@@ -18,9 +18,11 @@ type Config struct {
 	HandsMode             string
 	SandboxBin            string
 	SandboxTemplate       string
+	SandboxAllowEgress    bool
 	WorkspaceRoot         string
 	StateStoreMode        string
 	GEAPAgentEngineID     string
+	GEAPLocation          string
 	GEAPBaseURL           string
 	StaticSkillsDir       string
 	StaticMCPConfig       string
@@ -88,9 +90,11 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		HandsMode:             handsMode,
 		SandboxBin:            envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
 		SandboxTemplate:       sandboxTemplate,
+		SandboxAllowEgress:    strings.EqualFold(strings.TrimSpace(getenv("SANDBOX_ALLOW_EGRESS")), "true"),
 		WorkspaceRoot:         workspaceRoot,
 		StateStoreMode:        stateMode,
 		GEAPAgentEngineID:     geapEngineID,
+		GEAPLocation:          envOrDefault(getenv, "GEAP_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1")),
 		GEAPBaseURL:           strings.TrimSpace(getenv("GEAP_BASE_URL")),
 		StaticSkillsDir:       envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
 		StaticMCPConfig:       strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),

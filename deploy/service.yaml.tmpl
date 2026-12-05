@@ -4,13 +4,15 @@ metadata:
   name: ${SERVICE_NAME}
   annotations:
     run.googleapis.com/launch-stage: BETA
-    apphub.cloud.google.com/functional-type: AGENT
+    apphub.cloud.google.com/functional-type: agent
+    run.googleapis.com/maxScale: "1"
 spec:
   template:
     metadata:
       annotations:
         run.googleapis.com/execution-environment: gen2
         run.googleapis.com/identity-type: agent-identity
+        run.googleapis.com/identity-certificate-enabled: "true"
         autoscaling.knative.dev/minScale: "0"
         autoscaling.knative.dev/maxScale: "1"
     spec:
@@ -27,8 +29,6 @@ spec:
               cpu: "2"
               memory: 2Gi
           env:
-            - name: PORT
-              value: "8080"
             - name: LOG_LEVEL
               value: "info"
             - name: HARNESS_BIN
@@ -41,6 +41,8 @@ spec:
               value: "cloudrun"
             - name: SANDBOX_TEMPLATE
               value: "hands-python"
+            - name: SANDBOX_ALLOW_EGRESS
+              value: "true"
             - name: SANDBOX_WORKSPACE_ROOT
               value: "/workspaces"
             - name: STATIC_SKILLS_DIR
@@ -56,6 +58,8 @@ spec:
             - name: GOOGLE_CLOUD_PROJECT
               value: "${PROJECT_ID}"
             - name: GOOGLE_CLOUD_LOCATION
+              value: "global"
+            - name: GEAP_LOCATION
               value: "${REGION}"
             - name: GEAP_AGENT_ENGINE_ID
               value: "${GEAP_AGENT_ENGINE_ID}"

@@ -41,7 +41,7 @@ if ! gcloud artifacts repositories describe "${AR_REPO}" \
 fi
 
 echo "==> [3/4] Provisioning passive GEAP Agent Runtime (identityType=AGENT_IDENTITY) in ${REGION}"
-TOKEN="$(gcloud auth print-access-token)"
+TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)"
 BASE_URL="https://${REGION}-aiplatform.googleapis.com/v1beta1/projects/${PROJECT_ID}/locations/${REGION}"
 
 EXISTING_ENGINE_NAME="$(curl -fsSL \
@@ -124,7 +124,7 @@ if [[ -z "${ORG_ID}" ]]; then
 else
   AGENT_PRINCIPAL="principal://agents.global.org-${ORG_ID}.system.id.goog/resources/run/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
   echo "    Cloud Run Agent Identity principal: ${AGENT_PRINCIPAL}"
-  for role in roles/aiplatform.user roles/agentregistry.viewer roles/logging.logWriter; do
+  for role in roles/aiplatform.user roles/agentregistry.viewer roles/mcp.toolUser roles/logging.logWriter; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
       --member="${AGENT_PRINCIPAL}" \
       --role="${role}" \

@@ -92,10 +92,10 @@ func writeWorkspaceFile(root, sessionID, relPath string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return fmt.Errorf("create parent dir for %q: %w", relPath, err)
 	}
-	if err := os.WriteFile(target, data, 0o640); err != nil {
+	if err := os.WriteFile(target, data, 0o644); err != nil {
 		return fmt.Errorf("write workspace file %q: %w", relPath, err)
 	}
 	return nil

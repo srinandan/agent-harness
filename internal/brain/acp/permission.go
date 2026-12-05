@@ -82,9 +82,12 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 	if title == "" {
 		return false
 	}
-	// Match Hands tool names directly (exact or prefixed).
+	// Strip display verbs added by ACP harnesses (e.g., "Run mcp_agentregistry_search_skills").
+	normalized := strings.TrimSpace(strings.TrimPrefix(title, "run "))
+
+	// Match Hands tool names directly (exact or prefixed, including hashed server prefixes).
 	for _, handsTool := range []string{"sandbox_exec", "sandbox_read_file", "sandbox_write_file", "stage_skill"} {
-		if title == handsTool || strings.HasSuffix(title, ":"+handsTool) || strings.HasSuffix(title, "/"+handsTool) || strings.HasSuffix(title, "_"+handsTool) {
+		if normalized == handsTool || strings.HasSuffix(normalized, ":"+handsTool) || strings.HasSuffix(normalized, "/"+handsTool) || strings.HasSuffix(normalized, "_"+handsTool) {
 			return true
 		}
 	}
@@ -97,9 +100,9 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 			server + "/",
 		}
 		for _, pref := range prefixes {
-			if strings.HasPrefix(title, pref) {
+			if strings.HasPrefix(normalized, pref) {
 				if server == "agentregistry" {
-					toolName := strings.TrimPrefix(title, pref)
+					toolName := stripSessionHashPrefix(strings.TrimPrefix(normalized, pref))
 					return isReadOnlyRegistryTool(toolName)
 				}
 				return true
@@ -107,6 +110,22 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 		}
 	}
 	return false
+}
+
+// stripSessionHashPrefix removes an optional 8-hex-char disambiguation prefix
+// inserted by ACP harnesses (e.g., "6d9053ed_search_skills" -> "search_skills").
+func stripSessionHashPrefix(toolName string) string {
+	idx := strings.IndexByte(toolName, '_')
+	if idx != 8 {
+		return toolName
+	}
+	for i := 0; i < 8; i++ {
+		c := toolName[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return toolName
+		}
+	}
+	return toolName[9:]
 }
 
 func isReadOnlyRegistryTool(toolName string) bool {

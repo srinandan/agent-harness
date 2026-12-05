@@ -34,14 +34,36 @@ with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
 PY
 
 echo "==> Registering skill '${SKILL_ID}' in Agent Registry (${PROJECT_ID}/${LOCATION})"
-if gcloud alpha agent-registry skills describe "${SKILL_ID}" \
-  --project="${PROJECT_ID}" \
-  --location="${LOCATION}" >/dev/null 2>&1; then
-  gcloud alpha agent-registry skills update "${SKILL_ID}" \
+EXISTING_ID=""
+for candidate in "private-${SKILL_ID}" "${SKILL_ID}"; do
+  if gcloud alpha agent-registry skills describe "${candidate}" \
+    --project="${PROJECT_ID}" \
+    --location="${LOCATION}" >/dev/null 2>&1; then
+    EXISTING_ID="${candidate}"
+    break
+  fi
+done
+
+if [[ -n "${EXISTING_ID}" ]]; then
+  REV_ID="rev-$(date -u +%Y%m%d%H%M%S)"
+  gcloud alpha agent-registry skills revisions create "${REV_ID}" \
+    --skill="${EXISTING_ID}" \
     --project="${PROJECT_ID}" \
     --location="${LOCATION}" \
-    --display-name="Open-Meteo 10-Day Forecast" \
-    --description="Fetches a 10-day weather forecast and summary stats via Open-Meteo (zero API keys)"
+    --payload="${TMP_ZIP}"
+  echo "    Waiting for Agent Registry blocking scan on ${REV_ID}..."
+  for _ in $(seq 1 30); do
+    if gcloud alpha agent-registry skills update "${EXISTING_ID}" \
+      --project="${PROJECT_ID}" \
+      --location="${LOCATION}" \
+      --display-name="Open-Meteo 10-Day Forecast" \
+      --description="Fetches a 10-day weather forecast and summary stats via Open-Meteo (zero API keys)" \
+      --default-revision="projects/${PROJECT_ID}/locations/${LOCATION}/skills/${EXISTING_ID}/revisions/${REV_ID}" \
+      --target-state=active 2>/dev/null; then
+      break
+    fi
+    sleep 3
+  done
 else
   gcloud alpha agent-registry skills create "${SKILL_ID}" \
     --project="${PROJECT_ID}" \
@@ -49,5 +71,6 @@ else
     --display-name="Open-Meteo 10-Day Forecast" \
     --description="Fetches a 10-day weather forecast and summary stats via Open-Meteo (zero API keys)" \
     --type=simple \
+    --target-state=active \
     --payload="${TMP_ZIP}"
 fi

@@ -1,42 +1,40 @@
-# Stage 1: Build Go control plane binary
-FROM golang:1.27.4 AS go-builder
+# Stage 1: Build Go control plane binary and fetch agy ACP CLI
+FROM golang:1.27.4 AS builder
+ARG INSTALL_AGY=true
 WORKDIR /src
 
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
 
-# Stage 2: Brain runtime container (Go control plane + agy ACP CLI)
-FROM debian:bookworm-slim
-ARG INSTALL_AGY=true
+RUN mkdir -p /out/bin /out/workspaces \
+    && if [ "${INSTALL_AGY}" = "true" ]; then \
+         curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /out/bin \
+         && chmod 0755 /out/bin/agy; \
+       else \
+         touch /out/bin/.placeholder; \
+       fi
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl bash \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN if [ "${INSTALL_AGY}" = "true" ]; then \
-      curl -fsSL https://antigravity.google/cli/install.sh | bash \
-      && install -m 0755 /root/.local/bin/agy /usr/local/bin/agy \
-      && rm -rf /root/.local; \
-    fi
-
-RUN useradd --create-home --shell /bin/bash appuser
+# Stage 2: Minimal distroless Brain container (glibc for agy + Go static binary, zero shell)
+FROM gcr.io/distroless/base-debian12:nonroot
 WORKDIR /app
 
-COPY --from=go-builder /out/server /app/server
+COPY --from=builder /out/server /app/server
+COPY --from=builder /out/bin/ /usr/local/bin/
 # Bake only predetermined static skills into the Brain image. Dynamic skills
 # (such as open-meteo-forecast) are discovered lazily via Agent Registry MCP
 # and materialized on demand with `stage_skill`.
-COPY skills/weather-briefing/ /app/skills/weather-briefing/
+COPY --chown=65532:65532 skills/weather-briefing/ /app/skills/weather-briefing/
+COPY --from=builder --chown=65532:65532 /out/workspaces /workspaces
 
-RUN mkdir -p /workspaces && chown -R appuser:appuser /app /workspaces
-
-USER appuser
+USER nonroot:nonroot
 EXPOSE 8080
 
 ENV PORT=8080 \
+    HOME=/tmp \
+    PATH=/usr/local/bin:/usr/bin:/bin \
     STATIC_SKILLS_DIR=/app/skills \
     HANDS_MODE=cloudrun \
     SANDBOX_TEMPLATE=hands-python \

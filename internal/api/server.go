@@ -38,6 +38,7 @@ type Dependencies struct {
 	StaticTools   providers.ToolProvider
 	DynamicTools  providers.ToolProvider
 	RegistryMCP   RegistryMCPProvider
+	ContextHints  []string
 	HandsMode     string
 	StateMode     string
 }
@@ -55,6 +56,7 @@ func NewServer(deps Dependencies) *Server {
 	}
 	s := &Server{deps: deps, mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
 	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("GET /v1/sessions/{session_id}", s.handleGetSession)
 	s.mux.HandleFunc("POST /v1/sessions/{session_id}/messages", s.handlePostMessage)
@@ -274,6 +276,7 @@ func (s *Server) streamTurn(
 		History:        sess.Events,
 		Memories:       memories,
 		Skills:         loadedSkills,
+		ContextHints:   s.deps.ContextHints,
 		MCPServers:     mcpSpecs,
 		RefreshSession: refreshProviders,
 	}, func(ev brain.Event) {
@@ -379,7 +382,8 @@ func (s *Server) buildSessionMCPSpecs(ctx context.Context, sessionID string, use
 		}
 	}
 	toolProviders := []providers.ToolProvider{s.deps.StaticTools}
-	if useRegistry && s.deps.DynamicTools != nil {
+	// Fallback to eager dynamic MCP listing only when lazy RegistryMCP is not attached.
+	if useRegistry && s.deps.DynamicTools != nil && s.deps.RegistryMCP == nil {
 		toolProviders = append(toolProviders, s.deps.DynamicTools)
 	}
 	discovered, err := providers.NewCompositeToolProvider(s.deps.Logger, toolProviders...).ListMCPServers(ctx)

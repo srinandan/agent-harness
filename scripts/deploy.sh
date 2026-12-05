@@ -22,7 +22,7 @@ BRAIN_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-b
 HANDS_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-hands:${TAG}"
 
 if [[ -z "${GEAP_AGENT_ENGINE_ID:-}" ]]; then
-  TOKEN="$(gcloud auth print-access-token)"
+  TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)"
   ENGINE_NAME="$(curl -fsSL \
     -H "Authorization: Bearer ${TOKEN}" \
     -H "x-goog-user-project: ${PROJECT_ID}" \
@@ -60,6 +60,7 @@ if ! gcloud beta run services describe "${SERVICE_NAME}" \
     --concurrency=1 \
     --cpu=2 \
     --memory=2Gi \
+    --set-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=global,GEAP_LOCATION=${REGION},GEAP_AGENT_ENGINE_ID=${GEAP_AGENT_ENGINE_ID},AGENT_REGISTRY_LOCATION=${AGENT_REGISTRY_LOCATION}" \
     --no-allow-unauthenticated \
     --quiet
 fi

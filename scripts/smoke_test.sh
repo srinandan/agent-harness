@@ -12,8 +12,8 @@ if [[ "${BASE_URL}" == https://* ]]; then
   AUTH_HEADER=(-H "Authorization: Bearer ${ID_TOKEN}")
 fi
 
-echo "==> [1/3] Checking ${BASE_URL}/healthz"
-curl -fsSL "${AUTH_HEADER[@]}" "${BASE_URL}/healthz"
+echo "==> [1/3] Checking ${BASE_URL}/v1/health"
+curl -fsSL "${AUTH_HEADER[@]}" "${BASE_URL}/v1/health"
 echo ""
 
 echo "==> [2/3] Session 1: 10-day Tokyo forecast + unit preference (Celsius)"

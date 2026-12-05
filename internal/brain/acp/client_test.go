@@ -241,4 +241,14 @@ func TestMapUpdateEdgeCases(t *testing.T) {
 	if _, ok := MapUpdate(SessionUpdateParams{Update: SessionUpdate{SessionUpdate: "unknown_kind"}}); ok {
 		t.Fatal("expected unknown update kind ignored")
 	}
+	ev, ok := MapUpdate(SessionUpdateParams{Update: SessionUpdate{
+		SessionUpdate: "tool_call_update",
+		ToolCallID:    "tc-arr",
+		Title:         "Run mcp_hands_sandbox_exec",
+		Status:        "completed",
+		Content:       json.RawMessage(`[{"type":"content","content":{"type":"text","text":"{\"exit_code\":0}"}}]`),
+	}})
+	if !ok || ev.Type != brain.EventToolResult || ev.Data["output"] != `{"exit_code":0}` {
+		t.Fatalf("unexpected array tool_call_update event: ok=%v ev=%+v", ok, ev)
+	}
 }

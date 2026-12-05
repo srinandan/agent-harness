@@ -6,8 +6,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd --create-home --shell /bin/sh sandboxuser
-RUN mkdir -p /workspace && chown sandboxuser:sandboxuser /workspace
+RUN groupadd --gid 65532 sandboxuser \
+    && useradd --uid 65532 --gid 65532 --create-home --shell /bin/sh sandboxuser
+RUN mkdir -p /workspace && chown 65532:65532 /workspace
 
 USER sandboxuser
 WORKDIR /workspace

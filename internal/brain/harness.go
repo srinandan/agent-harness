@@ -39,6 +39,7 @@ type TurnRequest struct {
 	History        []state.TurnEvent
 	Memories       []state.Memory
 	Skills         []string
+	ContextHints   []string
 	MCPServers     []MCPServerSpec
 	RefreshSession bool
 }
