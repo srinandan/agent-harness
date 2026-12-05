@@ -16,8 +16,11 @@ Agent Harness deploys to Cloud Run with `--functional-type=agent` and `--identit
 
 Add a pure Go stdlib A2A protocol adapter directly on the control plane HTTP server (`internal/api/a2a.go`) sharing the exact same turn execution coordinator as `/v1/sessions/{id}/messages`:
 
-1. **Agent Card discovery (`GET /.well-known/agent-card.json`)**:
-   - Serve an A2A v1.0 Agent Card (omitting deprecated v0.3-only top-level fields so Agent Registry validates it cleanly as a v1.0 card).
+1. **Agent Card discovery (`GET /.well-known/agent-card.json`) & Extended Agent Card (`GET /extendedAgentCard`)**:
+   - Serve an A2A v1.0 Agent Card (omitting deprecated v0.3-only top-level fields such as `security` and `supportsAuthenticatedExtendedCard` so Agent Registry validates it cleanly as a v1.0 card).
+   - When called **without** an `Authorization` header (e.g., local dev or unauthenticated Cloud Run), return the plain Agent Card (`capabilities.extendedAgentCard: false`, omitting `securitySchemes` and `securityRequirements`).
+   - When called **with** an `Authorization` header (e.g., Cloud Run with `--no-allow-unauthenticated`), advertise A2A v1.0 `securitySchemes` (`httpAuthSecurityScheme`), `securityRequirements`, and `capabilities.extendedAgentCard: true` without ever echoing credentials.
+   - Serve the authenticated Extended Agent Card at `GET /extendedAgentCard` (returning `401 Unauthorized` if `Authorization` is missing) and via JSON-RPC `GetExtendedAgentCard` / `agent/getAuthenticatedExtendedCard`, enriching `skills` with dynamically discovered Agent Registry skills alongside static skills.
    - Derive `name` and `description` from the loaded agent profile (`HARNESS_AGENT_FILE`, default `agents/default.md`), and derive `skills` from `StaticSkills` (falling back to a default profile-derived skill so `skills` is always non-empty).
    - Derive `supportedInterfaces[0].url` (`.../a2a`, `protocolBinding: "JSONRPC"`, `protocolVersion: "1.0.0"`) from `PUBLIC_BASE_URL` when set, or from the incoming request's `X-Forwarded-Proto` and `Host`.
 2. **A2A JSON-RPC 2.0 endpoint (`POST /a2a`)**:

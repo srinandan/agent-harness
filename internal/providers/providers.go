@@ -38,9 +38,16 @@ var skillNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 type Skill struct {
 	Name        string            `json:"name"`
 	DisplayName string            `json:"display_name,omitempty"`
+	Description string            `json:"description,omitempty"`
 	Revision    string            `json:"revision,omitempty"`
 	Source      string            `json:"source,omitempty"`
 	Files       map[string][]byte `json:"-"`
+}
+
+// SkillMetadataLister is optionally implemented by SkillProviders that can
+// return lightweight skill metadata without downloading full skill archives.
+type SkillMetadataLister interface {
+	ListSkillMetadata(ctx context.Context) ([]Skill, error)
 }
 
 // SkillProvider lists and resolves available skills from a backing source

@@ -4,6 +4,30 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [v0.3] - 2026-12-05
+
+### Added
+- **A2A protocol endpoint and Agent Card (`ADR-0010`, #26, #29)**:
+  - Added `GET /.well-known/agent-card.json` serving a strict A2A v1.0 Agent Card compliant with Agent Registry schema validation (plain card when unauthenticated; advertises A2A v1.0 `securitySchemes`, `securityRequirements`, and `capabilities.extendedAgentCard: true` when an `Authorization` header is present).
+  - Added Authenticated Extended Agent Card support via `GET /extendedAgentCard` and JSON-RPC `GetExtendedAgentCard` / `agent/getAuthenticatedExtendedCard` (merging dynamic skills alongside static skills for authenticated callers).
+  - Added JSON-RPC 2.0 `POST /a2a` supporting both A2A v0.3 (`message/send`, `message/stream`, `tasks/get`) and v1.0 (`SendMessage`, `SendStreamingMessage`, `GetTask`) over the shared control-plane turn coordinator, Model Armor zero-leak guardrails, OTel telemetry, and GEAP state seams.
+- **ACP token usage -> OpenTelemetry GenAI metrics & SSE `done` (#24, #29)**:
+  - Parsed per-turn `usage` (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`) from ACP `PromptResult` and context window occupancy (`used`, `size`) from `usage_update` notifications.
+  - Emitted `gen_ai.client.token.usage` histograms, `gen_ai.usage.*` span attributes, and optional `usage` payloads on SSE `done` and A2A task metadata.
+- **Model Armor `ScreenToolOutput` for indirect prompt injection on Hands MCP (#25, #29)**:
+  - Extended `guardrails.Guardrail` with `ScreenToolOutput` (`stage: "tool_output"`), implemented in `modelarmor.Client` via `:sanitizeUserPrompt` so prompt-injection, SDP, RAI, and malicious-URI filters screen untrusted `sandbox_exec` and `sandbox_read_file` outputs before they enter Brain context (`MODEL_ARMOR_SCREEN_TOOL_OUTPUT=true`, `MODEL_ARMOR_TOOL_TEMPLATE`).
+- **Async memory generation & `DELETE /v1/sessions/{id}` cleanup (#27, #29)**:
+  - Added `DELETE /v1/sessions/{session_id}` (`204 No Content`), backed by `SessionStore.DeleteSession` (in-memory + GEAP REST), traversal/symlink-safe `Hands.RemoveWorkspace`, and optional `brain.SessionCloser` (`session/close`) on `agy.Adapter`.
+  - Added bounded async `GenerateMemories` worker (`ASYNC_MEMORY_GENERATION=true`) drained cleanly on server shutdown (`Server.Close`).
+- **Verified container supply chain (#28, #29)**:
+  - Added `options.requestedVerifyOption: VERIFIED` to `deploy/cloudbuild.yaml` for Cloud Build SLSA Build Level 3 in-toto provenance.
+  - Enabled `containerscanning.googleapis.com` in `scripts/setup_infra.sh` (`SETUP_SUPPLY_CHAIN=true`) and automatic signed SPDX 2.3 SBOM export in `scripts/build.sh` (`EXPORT_SBOM=true`).
+
+### Changed
+- Raised Cloud Run `containerConcurrency` from `1` to `8` (keeping `maxScale: 1`) so health checks, Agent Card, and session endpoints never queue/429 behind an active turn (#31).
+- Switched the Cloud Run deploy default `HARNESS_MODEL` in `Makefile` and `scripts/deploy.sh` from `auto` (`gemini-4-carbon-medium`) to `gemini-4-hydrogen-medium` for faster everyday turns (callers can still override per session or per turn).
+- Added Apache-2.0 license headers across all Go, shell, Python, and YAML source files via `addlicense` (#30).
+
 ## [v0.2] - 2026-12-05
 
 ### Added

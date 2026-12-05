@@ -1,7 +1,7 @@
 GOOGLE_CLOUD_LOCATION ?= us-central1
 AGENT_REGISTRY_LOCATION ?= global
 SERVICE_NAME ?= agent-harness
-HARNESS_MODEL ?= auto
+HARNESS_MODEL ?= gemini-4-hydrogen-medium
 HARNESS_AGENT_FILE ?= /app/agents/default.md
 HARNESS_MAX_ACTIVE_SESSIONS ?= 2
 MODEL_ARMOR_ENABLED ?= true

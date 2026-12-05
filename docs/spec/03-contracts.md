@@ -103,7 +103,10 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 
 ### `GET /.well-known/agent-card.json`
 
-Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registry's schema validation:
+Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registry's schema validation.
+
+- **Unauthenticated (no `Authorization` header, e.g., local dev or unauthenticated Cloud Run)**: returns the plain Agent Card with `capabilities.extendedAgentCard: false` and omits `securitySchemes` / `securityRequirements`.
+- **Authenticated (`Authorization` header present, e.g., Cloud Run with `--no-allow-unauthenticated`)**: sets `capabilities.extendedAgentCard: true` and includes A2A v1.0 `securitySchemes` (`httpAuthSecurityScheme` for the detected HTTP auth scheme such as `Bearer`/`JWT`, never echoing the token) and `securityRequirements`.
 
 ```json
 {
@@ -120,8 +123,26 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
   "capabilities": {
     "streaming": true,
     "pushNotifications": false,
-    "extendedAgentCard": false
+    "extendedAgentCard": true
   },
+  "securitySchemes": {
+    "bearerAuth": {
+      "httpAuthSecurityScheme": {
+        "scheme": "Bearer",
+        "bearerFormat": "JWT",
+        "description": "HTTP Bearer authentication (e.g., Google Cloud Run IAM identity token)."
+      }
+    }
+  },
+  "securityRequirements": [
+    {
+      "schemes": {
+        "bearerAuth": {
+          "list": []
+        }
+      }
+    }
+  ],
   "defaultInputModes": ["text/plain"],
   "defaultOutputModes": ["text/plain"],
   "skills": [
@@ -135,6 +156,10 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 }
 ```
 
+### `GET /extendedAgentCard`
+
+Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an `Authorization` header (returns `401 Unauthorized` with `WWW-Authenticate: Bearer` when absent) and returns the authenticated Agent Card enriched with dynamically discovered skills from `DynamicSkills` alongside `StaticSkills`.
+
 ### `POST /a2a`
 
 JSON-RPC 2.0 A2A endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry.
@@ -143,6 +168,7 @@ Supported methods:
 - `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `rejected` on guardrail block, or `failed`).
 - `message/stream` / `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames (`TaskStatusUpdateEvent` + `TaskArtifactUpdateEvent`, buffering final answer text until Model Armor approves the response).
 - `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` (or JSON-RPC `-32001` when unknown).
+- `GetExtendedAgentCard` / `agent/getAuthenticatedExtendedCard`: returns the authenticated Extended Agent Card when an `Authorization` header is present (or JSON-RPC `-32002` when unauthenticated).
 
 ## 2. Core Go seam interfaces
 
