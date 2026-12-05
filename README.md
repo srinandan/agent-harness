@@ -18,31 +18,36 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
   API Caller (curl / downstream app)
                | HTTP POST + SSE Stream (/v1/sessions, /v1/sessions/{id}/messages)
                v
-  +----------------------------------------------------------------------+
-  |        Cloud Run Service: Main Container (sandboxLauncher: true)     |
-  |                                                                      |
-  |   Go Control Plane Server (:8080)                                    |
-  |     - REST/SSE API & Session Coordinator                             |
-  |     - ACP Client (JSON-RPC over stdio; host shell denied)            |
-  |     - Local Hands MCP Server (bridges tool calls -> sandbox CLI)     |
-  |     - Pluggable Providers & State Adapters                           |
-  |         |                    |                      |                |
-  |   [ACP stdio]       [Tool/Skill Seams]      [Session/Memory Seams]   |
-  |         v                    |                      |                |
-  |   +-----------+              |                      |                |
-  |   |   Brain   |              |                      |                |
-  |   | (agy acp) |              |                      |                |
-  |   +-----------+              |                      |                |
-  +------|-----------------------|----------------------|----------------+
-         | sandbox run/do        |                      |
-         | (isolated subPath)    v                      v
-         v             +------------------+   +-------------------------+
-  +----------------+   |  Agent Registry  |   | GEAP Sessions &         |
-  |     Hands      |   |  (Dynamic Tools  |   | Memory Bank (REST)      |
-  | Cloud Run      |   |   & Skills)      |   | + Local In-Memory Dev   |
-  | Sandbox        |   | + Local Static   |   +-------------------------+
-  | (zero secrets) |   +------------------+
-  +----------------+
+  +-------------------------------------------------------------------------------+
+  |          Cloud Run Service: Main Container (sandboxLauncher: true)            |
+  |                                                                               |
+  |   Go Control Plane Server (:8080)                                             |
+  |     - REST/SSE API, Session Coordinator & OTel GenAI Telemetry                |
+  |     - Guardrail Seam (zero-leak prompt & response screening)                  |
+  |     - ACP Client (JSON-RPC stdio, --process-per-session, host shell denied)   |
+  |     - Local Hands MCP Server (bridges tool calls -> sandbox CLI)              |
+  |     - Pluggable Providers & State Adapters                                    |
+  |         |                  |                 |                      |         |
+  |   [ACP stdio]      [Guardrail Seam]  [Tool/Skill Seams]   [Session/Memory]    |
+  |         v                  |                 |                      |         |
+  |   +------------------+     |                 |                      |         |
+  |   |      Brain       |     |                 |                      |         |
+  |   |    (agy acp)     |     |                 |                      |         |
+  |   |  +------------+  |     |                 |                      |         |
+  |   |  |  Profile   |  |     |                 |                      |         |
+  |   |  | default.md |  |     |                 |                      |         |
+  |   |  +------------+  |     |                 |                      |         |
+  |   +--------|---------+     |                 |                      |         |
+  +------------|---------------|-----------------|----------------------|---------+
+               | sandbox run   |                 |                      |
+               | (subPath)     v                 v                      v
+               v        +--------------+  +---------------+  +--------------------+
+       +--------------+ | Model Armor  |  |Agent Registry |  | GEAP Sessions &    |
+       |    Hands     | | Template+DLP |  | Dynamic Tools |  | Memory Bank (REST) |
+       |  Cloud Run   | | + Floor Set. |  | & Skills      |  | + Local In-Memory  |
+       |   Sandbox    | | (+ Noop dev) |  | + Static      |  +--------------------+
+       |(zero secrets)| +--------------+  +---------------+
+       +--------------+
 ```
 
 ## Capabilities

@@ -29,7 +29,8 @@ flowchart TD
         Coord --> Providers["SkillProvider & ToolProvider"]
         Coord --> State["SessionStore & MemoryStore"]
         Coord --> ACP["ACP Client (JSON-RPC stdio)"]
-        ACP <-->|"stdio"| Brain["Brain Harness (agy acp)"]
+        Profile["Agent Profile (agents/default.md)"] -->|"system prompt + tools: []"| ACP
+        ACP <-->|"stdio (--process-per-session)"| Brain["Brain Harness (agy acp)"]
         Brain -->|"MCP (localhost)"| HandsMCP["Local Hands MCP Server"]
         HandsMCP --> HandsExec["HandsExecutor"]
         Brain -.->|"Host shell request"| PermDeny["ACP Permission Gate (DENY)"]
