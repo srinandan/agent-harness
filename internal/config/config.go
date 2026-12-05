@@ -48,6 +48,7 @@ type Config struct {
 	ModelArmorBaseURL          string
 	ModelArmorFailClosed       bool
 	AsyncMemoryGeneration      bool
+	PublicBaseURL              string
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -177,6 +178,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		ModelArmorBaseURL:          strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL")),
 		ModelArmorFailClosed:       maFailClosed,
 		AsyncMemoryGeneration:      asyncMemory,
+		PublicBaseURL:              strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
 	}, nil
 }
 

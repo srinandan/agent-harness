@@ -14,7 +14,7 @@ In v1, the service is not user-scoped. One or more callers can create sessions a
 
 1. A caller creates a session with `POST /v1/sessions`, optionally passing a memory `scope`, static skill names to pre-stage, or a `use_registry` flag.
 2. The server allocates a `session_id`, writes a session record to `SessionStore`, stages any requested predetermined skills, and creates an isolated per-session workspace directory under the shared memory volume.
-3. Callers inspect session metadata and recorded turns with `GET /v1/sessions/{id}`.
+3. Callers inspect session metadata and recorded turns with `GET /v1/sessions/{id}` and delete a session (closing its ACP worker, removing its workspace, and deleting its `SessionStore` record) with `DELETE /v1/sessions/{id}`.
 4. If a Cloud Run instance restarts or scales out between turns, the server hydrates a fresh Brain ACP session using recent turns from `SessionStore` and relevant facts from `MemoryStore`.
 
 ### 2. Turn execution and streaming
@@ -43,6 +43,13 @@ To keep the repository focused on the reusable harness rather than application l
 2. The Brain uses the predetermined `skills/weather-briefing/SKILL.md` skill and discovers `open-meteo-forecast` lazily via Agent Registry MCP (or uses a pre-staged local copy offline). Open-Meteo requires no third-party API key.
 3. The Brain calls `stage_skill` if needed, then invokes `sandbox_exec` on the Hands MCP server to run the Python forecast script inside an ephemeral Cloud Run Sandbox mounted to the session's `subPath` workspace.
 4. In session 2, the caller asks for the 10-day forecast for another city without repeating preferences. The Brain recalls the saved unit and formatting preference from `MemoryStore` and applies it automatically.
+
+### 5. Agent2Agent (A2A) discovery and invocation
+
+To interoperate with Agent Registry, Gemini Enterprise, and ADK `RemoteA2aAgent`:
+
+1. `GET /.well-known/agent-card.json` publishes an A2A v1.0 Agent Card describing the loaded agent profile, streaming capabilities, JSON-RPC interface URL (`/a2a`), and available skills.
+2. `POST /a2a` handles JSON-RPC 2.0 `message/send` (`SendMessage`), `message/stream` (`SendStreamingMessage`), and `tasks/get` (`GetTask`) using the same session coordinator, Model Armor zero-leak guardrails, and GEAP persistence as `/v1/sessions/{id}/messages`.
 
 ## Local development and offline testing
 

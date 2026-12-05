@@ -1,0 +1,603 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/state"
+)
+
+const (
+	a2aAgentVersion    = "0.3.0"
+	a2aProtocolVersion = "1.0.0"
+)
+
+// A2A v1.0 Agent Card types aligned with Google Cloud Agent Registry schema
+// validation (omitting deprecated v0.3-only top-level fields).
+
+type a2aAgentCard struct {
+	Name                string          `json:"name"`
+	Description         string          `json:"description"`
+	Version             string          `json:"version"`
+	SupportedInterfaces []a2aInterface  `json:"supportedInterfaces"`
+	Capabilities        a2aCapabilities `json:"capabilities"`
+	DefaultInputModes   []string        `json:"defaultInputModes"`
+	DefaultOutputModes  []string        `json:"defaultOutputModes"`
+	Skills              []a2aCardSkill  `json:"skills"`
+}
+
+type a2aInterface struct {
+	URL             string `json:"url"`
+	ProtocolBinding string `json:"protocolBinding"`
+	ProtocolVersion string `json:"protocolVersion"`
+}
+
+type a2aCapabilities struct {
+	Streaming         bool `json:"streaming"`
+	PushNotifications bool `json:"pushNotifications"`
+	ExtendedAgentCard bool `json:"extendedAgentCard"`
+}
+
+type a2aCardSkill struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags"`
+}
+
+// A2A JSON-RPC 2.0 wire types.
+
+type a2aRPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type a2aRPCResponse struct {
+	JSONRPC string       `json:"jsonrpc"`
+	ID      any          `json:"id,omitempty"`
+	Result  any          `json:"result,omitempty"`
+	Error   *a2aRPCError `json:"error,omitempty"`
+}
+
+type a2aRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type a2aSendMessageParams struct {
+	Message  a2aMessage     `json:"message"`
+	Metadata map[string]any `json:"metadata,omitempty"`
+}
+
+type a2aMessage struct {
+	Kind      string         `json:"kind,omitempty"`
+	MessageID string         `json:"messageId,omitempty"`
+	Role      string         `json:"role"`
+	ContextID string         `json:"contextId,omitempty"`
+	TaskID    string         `json:"taskId,omitempty"`
+	Parts     []a2aPart      `json:"parts"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+}
+
+type a2aPart struct {
+	Kind string `json:"kind,omitempty"`
+	Type string `json:"type,omitempty"`
+	Text string `json:"text,omitempty"`
+}
+
+type a2aTask struct {
+	Kind      string         `json:"kind"`
+	ID        string         `json:"id"`
+	ContextID string         `json:"contextId"`
+	Status    a2aTaskStatus  `json:"status"`
+	Artifacts []a2aArtifact  `json:"artifacts,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+}
+
+type a2aTaskStatus struct {
+	State     string      `json:"state"`
+	Message   *a2aMessage `json:"message,omitempty"`
+	Timestamp string      `json:"timestamp"`
+}
+
+type a2aArtifact struct {
+	ArtifactID string    `json:"artifactId"`
+	Name       string    `json:"name,omitempty"`
+	Parts      []a2aPart `json:"parts"`
+}
+
+type a2aTaskStatusUpdateEvent struct {
+	Kind      string         `json:"kind"`
+	TaskID    string         `json:"taskId"`
+	ContextID string         `json:"contextId"`
+	Status    a2aTaskStatus  `json:"status"`
+	Final     bool           `json:"final"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+}
+
+type a2aTaskArtifactUpdateEvent struct {
+	Kind      string      `json:"kind"`
+	TaskID    string      `json:"taskId"`
+	ContextID string      `json:"contextId"`
+	Artifact  a2aArtifact `json:"artifact"`
+	LastChunk bool        `json:"lastChunk"`
+}
+
+func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(s.deps.AgentName)
+	if name == "" {
+		name = "agent-harness"
+	}
+	desc := strings.TrimSpace(s.deps.AgentDescription)
+	if desc == "" {
+		desc = "Headless Cloud Run agent harness with isolated sandboxed Hands."
+	}
+
+	skills := s.buildAgentCardSkills(r.Context(), name, desc)
+	card := a2aAgentCard{
+		Name:        name,
+		Description: desc,
+		Version:     a2aAgentVersion,
+		SupportedInterfaces: []a2aInterface{
+			{
+				URL:             s.resolveA2AEndpointURL(r),
+				ProtocolBinding: "JSONRPC",
+				ProtocolVersion: a2aProtocolVersion,
+			},
+		},
+		Capabilities: a2aCapabilities{
+			Streaming:         true,
+			PushNotifications: false,
+			ExtendedAgentCard: false,
+		},
+		DefaultInputModes:  []string{"text/plain"},
+		DefaultOutputModes: []string{"text/plain"},
+		Skills:             skills,
+	}
+	writeJSON(w, http.StatusOK, card)
+}
+
+func (s *Server) resolveA2AEndpointURL(r *http.Request) string {
+	if base := strings.TrimRight(strings.TrimSpace(s.deps.PublicBaseURL), "/"); base != "" {
+		return base + "/a2a"
+	}
+	scheme := "http"
+	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+		scheme = strings.Split(proto, ",")[0]
+	} else if r.TLS != nil {
+		scheme = "https"
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		host = "localhost:8080"
+	}
+	return fmt.Sprintf("%s://%s/a2a", scheme, host)
+}
+
+func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string) []a2aCardSkill {
+	var out []a2aCardSkill
+	if s.deps.StaticSkills != nil {
+		if listed, err := s.deps.StaticSkills.ListSkills(ctx); err == nil {
+			for _, sk := range listed {
+				skName := strings.TrimSpace(sk.DisplayName)
+				if skName == "" {
+					skName = sk.Name
+				}
+				skDesc := extractSkillDescription(sk.Files["SKILL.md"])
+				if skDesc == "" {
+					skDesc = "Skill " + skName
+				}
+				out = append(out, a2aCardSkill{
+					ID:          sk.Name,
+					Name:        skName,
+					Description: skDesc,
+					Tags:        []string{"agent-harness", sk.Name},
+				})
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, a2aCardSkill{
+			ID:          agentName,
+			Name:        agentName,
+			Description: agentDesc,
+			Tags:        []string{"agent-harness", "general"},
+		})
+	}
+	return out
+}
+
+func extractSkillDescription(skillMD []byte) string {
+	if len(skillMD) == 0 {
+		return ""
+	}
+	lines := strings.Split(string(skillMD), "\n")
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+		return ""
+	}
+	for i := 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "---" {
+			break
+		}
+		key, val, ok := strings.Cut(trimmed, ":")
+		if !ok || strings.TrimSpace(key) != "description" {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if val != ">" && val != ">-" && val != "|" && val != "|-" {
+			return strings.Trim(val, `"'`)
+		}
+		var parts []string
+		for j := i + 1; j < len(lines); j++ {
+			next := lines[j]
+			if strings.TrimSpace(next) == "---" {
+				break
+			}
+			if len(next) > 0 && (next[0] == ' ' || next[0] == '\t') {
+				parts = append(parts, strings.TrimSpace(next))
+				continue
+			}
+			break
+		}
+		return strings.Join(parts, " ")
+	}
+	return ""
+}
+
+func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
+	var req a2aRPCRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &a2aRPCError{Code: -32700, Message: "invalid JSON-RPC request"},
+		})
+		return
+	}
+
+	switch req.Method {
+	case "message/send", "SendMessage":
+		s.handleA2ASend(w, r, req, false)
+	case "message/stream", "SendStreamingMessage":
+		s.handleA2ASend(w, r, req, true)
+	case "tasks/get", "GetTask":
+		s.handleA2AGetTask(w, req)
+	default:
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32601, Message: "method not found: " + req.Method},
+		})
+	}
+}
+
+func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, streaming bool) {
+	var params a2aSendMessageParams
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32602, Message: "invalid message params"},
+		})
+		return
+	}
+
+	text := extractA2AText(params.Message.Parts)
+	if text == "" {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32602, Message: "message must contain at least one non-empty text part"},
+		})
+		return
+	}
+
+	sessionID := strings.TrimSpace(params.Message.ContextID)
+	if sessionID != "" {
+		if err := hands.ValidateSessionID(sessionID); err != nil {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32602, Message: "invalid contextId format"},
+			})
+			return
+		}
+	} else {
+		sessionID = newPrefixedID("sess-")
+	}
+
+	scope := "default"
+	if v, ok := params.Metadata["scope"].(string); ok && strings.TrimSpace(v) != "" {
+		scope = strings.TrimSpace(v)
+	}
+	overrideModel, _ := params.Metadata["model"].(string)
+
+	sess, err := s.deps.Sessions.GetSession(r.Context(), sessionID)
+	if err != nil {
+		if !errors.Is(err, state.ErrNotFound) {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32603, Message: "failed to load session"},
+			})
+			return
+		}
+		var errCode, errMsg string
+		sess, errCode, _, errMsg = s.createSessionRecord(r.Context(), sessionID, scope, nil, overrideModel, true)
+		if errCode != "" {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32603, Message: errMsg},
+			})
+			return
+		}
+	}
+
+	workDir, err := s.deps.Hands.PrepareWorkspace(r.Context(), sess.SessionID)
+	if err != nil {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32603, Message: "failed to prepare workspace"},
+		})
+		return
+	}
+
+	memories, memErr := s.deps.Memories.RetrieveMemories(r.Context(), sess.Scope, text, 5)
+	if memErr != nil {
+		s.deps.Logger.WarnContext(r.Context(), "memory retrieval failed", "session_id", sess.SessionID, "error", memErr)
+		memories = nil
+	}
+
+	taskID := strings.TrimSpace(params.Message.TaskID)
+	if taskID == "" {
+		taskID = newPrefixedID("task-")
+	}
+
+	if !streaming {
+		outcome := s.executeTurn(r.Context(), sess, workDir, text, overrideModel, false, memories, turnCallbacks{})
+		task := buildA2ATask(taskID, outcome)
+		s.recordA2ATask(task)
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  task,
+		})
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32603, Message: "streaming not supported"},
+		})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	emitFrame := func(result any) {
+		b, err := json.Marshal(a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  result,
+		})
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		flusher.Flush()
+	}
+
+	emitFrame(a2aTaskStatusUpdateEvent{
+		Kind:      "status-update",
+		TaskID:    taskID,
+		ContextID: sess.SessionID,
+		Status: a2aTaskStatus{
+			State:     "working",
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		},
+		Final: false,
+	})
+
+	outcome := s.executeTurn(r.Context(), sess, workDir, text, overrideModel, false, memories, turnCallbacks{
+		onEvent: func(ev brain.Event) {
+			if ev.Type == brain.EventToolCall {
+				name, _ := ev.Data["name"].(string)
+				emitFrame(a2aTaskStatusUpdateEvent{
+					Kind:      "status-update",
+					TaskID:    taskID,
+					ContextID: sess.SessionID,
+					Status: a2aTaskStatus{
+						State:     "working",
+						Timestamp: time.Now().UTC().Format(time.RFC3339),
+						Message: &a2aMessage{
+							Kind:      "message",
+							MessageID: newPrefixedID("msg-"),
+							Role:      "agent",
+							ContextID: sess.SessionID,
+							TaskID:    taskID,
+							Parts:     []a2aPart{{Kind: "text", Text: "Executing tool: " + name}},
+						},
+					},
+					Final: false,
+				})
+			}
+		},
+	})
+
+	task := buildA2ATask(taskID, outcome)
+	s.recordA2ATask(task)
+
+	if len(task.Artifacts) > 0 {
+		emitFrame(a2aTaskArtifactUpdateEvent{
+			Kind:      "artifact-update",
+			TaskID:    task.ID,
+			ContextID: task.ContextID,
+			Artifact:  task.Artifacts[0],
+			LastChunk: true,
+		})
+	}
+	emitFrame(a2aTaskStatusUpdateEvent{
+		Kind:      "status-update",
+		TaskID:    task.ID,
+		ContextID: task.ContextID,
+		Status:    task.Status,
+		Final:     true,
+		Metadata:  task.Metadata,
+	})
+}
+
+func (s *Server) handleA2AGetTask(w http.ResponseWriter, req a2aRPCRequest) {
+	var params struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.ID) == "" {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32602, Message: "task id is required"},
+		})
+		return
+	}
+
+	s.taskMu.RLock()
+	task, ok := s.tasks[params.ID]
+	s.taskMu.RUnlock()
+	if !ok {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32001, Message: "task not found"},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, a2aRPCResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  task,
+	})
+}
+
+func (s *Server) recordA2ATask(task a2aTask) {
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	if _, exists := s.tasks[task.ID]; !exists {
+		if len(s.taskOrder) >= maxTrackedA2ATasks {
+			evict := s.taskOrder[0]
+			s.taskOrder = s.taskOrder[1:]
+			delete(s.tasks, evict)
+		}
+		s.taskOrder = append(s.taskOrder, task.ID)
+	}
+	s.tasks[task.ID] = task
+}
+
+func buildA2ATask(taskID string, outcome turnOutcome) a2aTask {
+	now := time.Now().UTC().Format(time.RFC3339)
+	meta := map[string]any{}
+	if outcome.Model != "" {
+		meta["model"] = outcome.Model
+	}
+	if !outcome.Usage.IsZero() {
+		meta["usage"] = outcome.Usage
+	}
+
+	if outcome.GuardrailBlocked {
+		meta["guardrail"] = map[string]any{
+			"stage":           string(outcome.BlockStage),
+			"reason":          outcome.BlockReason,
+			"matched_filters": outcome.BlockFilters,
+		}
+		return a2aTask{
+			Kind:      "task",
+			ID:        taskID,
+			ContextID: outcome.SessionID,
+			Status: a2aTaskStatus{
+				State:     "rejected",
+				Timestamp: now,
+				Message: &a2aMessage{
+					Kind:      "message",
+					MessageID: newPrefixedID("msg-"),
+					Role:      "agent",
+					ContextID: outcome.SessionID,
+					TaskID:    taskID,
+					Parts:     []a2aPart{{Kind: "text", Text: outcome.BlockMessage}},
+				},
+			},
+			Metadata: meta,
+		}
+	}
+
+	if outcome.Err != nil {
+		return a2aTask{
+			Kind:      "task",
+			ID:        taskID,
+			ContextID: outcome.SessionID,
+			Status: a2aTaskStatus{
+				State:     "failed",
+				Timestamp: now,
+				Message: &a2aMessage{
+					Kind:      "message",
+					MessageID: newPrefixedID("msg-"),
+					Role:      "agent",
+					ContextID: outcome.SessionID,
+					TaskID:    taskID,
+					Parts:     []a2aPart{{Kind: "text", Text: outcome.Err.Error()}},
+				},
+			},
+			Metadata: meta,
+		}
+	}
+
+	return a2aTask{
+		Kind:      "task",
+		ID:        taskID,
+		ContextID: outcome.SessionID,
+		Status: a2aTaskStatus{
+			State:     "completed",
+			Timestamp: now,
+			Message: &a2aMessage{
+				Kind:      "message",
+				MessageID: newPrefixedID("msg-"),
+				Role:      "agent",
+				ContextID: outcome.SessionID,
+				TaskID:    taskID,
+				Parts:     []a2aPart{{Kind: "text", Text: outcome.FinalText}},
+			},
+		},
+		Artifacts: []a2aArtifact{
+			{
+				ArtifactID: newPrefixedID("art-"),
+				Name:       "response",
+				Parts:      []a2aPart{{Kind: "text", Text: outcome.FinalText}},
+			},
+		},
+		Metadata: meta,
+	}
+}
+
+func extractA2AText(parts []a2aPart) string {
+	var texts []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p.Text); t != "" {
+			texts = append(texts, t)
+		}
+	}
+	return strings.Join(texts, "\n")
+}

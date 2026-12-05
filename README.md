@@ -15,8 +15,8 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 ## Architecture
 
 ```text
-  API Caller (curl / downstream app)
-               | HTTP POST + SSE Stream (/v1/sessions, /v1/sessions/{id}/messages)
+  API Caller (curl / A2A client / downstream app)
+               | REST+SSE (/v1/sessions) & A2A (/a2a, /.well-known/agent-card.json)
                v
   +-------------------------------------------------------------------------------+
   |          Cloud Run Service: Main Container (sandboxLauncher: true)            |
@@ -57,8 +57,9 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 | Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface with a declarative Markdown agent profile ([`agents/default.md`](agents/default.md)) that strips host coding tools and sets the domain system prompt, so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
 | Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Scripts, shell commands, and code run inside ephemeral Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
 | Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy discovery through the hosted Agent Registry MCP server and a control-plane `stage_skill` bridge. |
-| Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run, and switches to an in-memory store for offline development and unit tests. |
-| Dual-layer Model Armor guardrails | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt and response screening behind a pluggable `Guardrail` seam (`MODEL_ARMOR_ENABLED=false` disables it cleanly). |
+| Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run (with non-blocking async memory generation and `DELETE /v1/sessions/{id}` cleanup), and switches to an in-memory store for offline development and unit tests. |
+| Dual-layer Model Armor guardrails | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt, tool-output, and response screening behind a pluggable `Guardrail` seam (`MODEL_ARMOR_ENABLED=false` disables it cleanly). |
+| A2A protocol & Agent Card | Publishes an Agent Registry-compliant A2A v1.0 Agent Card at `GET /.well-known/agent-card.json` and a JSON-RPC 2.0 endpoint at `POST /a2a` (`message/send`, `message/stream`, `tasks/get`) sharing the exact same guardrails, telemetry, and state seams. |
 | API-first proving sample | Ships a 10-day weather forecast scenario with no web UI, exercising every layer over `curl` and SSE. |
 
 ## Security posture

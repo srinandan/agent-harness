@@ -47,6 +47,8 @@ type Dependencies struct {
 	Telemetry             *telemetry.Provider
 	ContextHints          []string
 	AgentName             string
+	AgentDescription      string
+	PublicBaseURL         string
 	DefaultModel          string
 	HandsMode             string
 	StateMode             string
@@ -56,14 +58,19 @@ type Dependencies struct {
 const (
 	maxConcurrentMemoryJobs = 4
 	asyncMemoryTimeout      = 15 * time.Second
+	maxTrackedA2ATasks      = 256
 )
 
-// Server serves the headless REST + SSE control plane API.
+// Server serves the headless REST + SSE control plane API and A2A endpoint.
 type Server struct {
 	deps   Dependencies
 	mux    *http.ServeMux
 	memSem chan struct{}
 	memWG  sync.WaitGroup
+
+	taskMu    sync.RWMutex
+	tasks     map[string]a2aTask
+	taskOrder []string
 }
 
 // NewServer constructs an HTTP/SSE API server over the injected seams.
@@ -78,9 +85,12 @@ func NewServer(deps Dependencies) *Server {
 		deps:   deps,
 		mux:    http.NewServeMux(),
 		memSem: make(chan struct{}, maxConcurrentMemoryJobs),
+		tasks:  make(map[string]a2aTask),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
+	s.mux.HandleFunc("GET /.well-known/agent-card.json", s.handleAgentCard)
+	s.mux.HandleFunc("POST /a2a", s.handleA2A)
 	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("GET /v1/sessions/{session_id}", s.handleGetSession)
 	s.mux.HandleFunc("DELETE /v1/sessions/{session_id}", s.handleDeleteSession)
@@ -112,7 +122,7 @@ func (s *Server) Handler() http.Handler {
 		traced := telemetry.HTTPMiddleware(s.deps.Telemetry.Tracer, h)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			traced.ServeHTTP(w, r)
-			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages") {
+			if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/messages") || r.URL.Path == "/a2a") {
 				flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
 				_ = s.deps.Telemetry.ForceFlush(flushCtx)
@@ -186,20 +196,45 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sessionID := newPrefixedID("sess-")
-	if _, err := s.deps.Hands.PrepareWorkspace(r.Context(), sessionID); err != nil {
-		s.deps.Logger.Error("prepare workspace failed", "session_id", sessionID, "error", err)
-		writeError(w, http.StatusInternalServerError, "workspace_error", "failed to prepare session workspace")
+	sess, errCode, errStatus, errMsg := s.createSessionRecord(r.Context(), sessionID, scope, req.Skills, req.Model, req.UseRegistry)
+	if errCode != "" {
+		writeError(w, errStatus, errCode, errMsg)
 		return
 	}
 
-	loadedSkills, mcpNames, err := s.resolveAndStageProviders(r.Context(), sessionID, req.Skills, req.UseRegistry)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"session_id":         sess.SessionID,
+		"scope":              sess.Scope,
+		"model":              sess.Model,
+		"loaded_skills":      sess.LoadedSkills,
+		"loaded_mcp_servers": sess.LoadedMCPServers,
+		"created_at":         sess.CreatedAt.Format(time.RFC3339),
+	})
+}
+
+func (s *Server) createSessionRecord(
+	ctx context.Context,
+	sessionID string,
+	scope string,
+	requestedSkills []string,
+	requestedModel string,
+	useRegistry bool,
+) (state.Session, string, int, string) {
+	if strings.TrimSpace(scope) == "" {
+		scope = "default"
+	}
+	if _, err := s.deps.Hands.PrepareWorkspace(ctx, sessionID); err != nil {
+		s.deps.Logger.ErrorContext(ctx, "prepare workspace failed", "session_id", sessionID, "error", err)
+		return state.Session{}, "workspace_error", http.StatusInternalServerError, "failed to prepare session workspace"
+	}
+
+	loadedSkills, mcpNames, err := s.resolveAndStageProviders(ctx, sessionID, requestedSkills, useRegistry)
 	if err != nil {
-		s.deps.Logger.Error("resolve providers failed", "session_id", sessionID, "error", err)
-		writeError(w, http.StatusBadGateway, "provider_error", "failed to load tools or skills")
-		return
+		s.deps.Logger.ErrorContext(ctx, "resolve providers failed", "session_id", sessionID, "error", err)
+		return state.Session{}, "provider_error", http.StatusBadGateway, "failed to load tools or skills"
 	}
 
-	model := strings.TrimSpace(req.Model)
+	model := strings.TrimSpace(requestedModel)
 	if model == "" {
 		model = strings.TrimSpace(s.deps.DefaultModel)
 	}
@@ -216,20 +251,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:        time.Now().UTC(),
 		Events:           []state.TurnEvent{},
 	}
-	if err := s.deps.Sessions.CreateSession(r.Context(), sess); err != nil {
-		s.deps.Logger.ErrorContext(r.Context(), "create session failed", "session_id", sessionID, "error", err)
-		writeError(w, http.StatusInternalServerError, "state_error", "failed to persist session")
-		return
+	if err := s.deps.Sessions.CreateSession(ctx, sess); err != nil {
+		s.deps.Logger.ErrorContext(ctx, "create session failed", "session_id", sessionID, "error", err)
+		return state.Session{}, "state_error", http.StatusInternalServerError, "failed to persist session"
 	}
-
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"session_id":         sess.SessionID,
-		"scope":              sess.Scope,
-		"model":              sess.Model,
-		"loaded_skills":      sess.LoadedSkills,
-		"loaded_mcp_servers": sess.LoadedMCPServers,
-		"created_at":         sess.CreatedAt.Format(time.RFC3339),
-	})
+	return sess, "", 0, ""
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -331,6 +357,30 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	s.streamTurn(r.Context(), w, flusher, sess, workDir, req.Message, req.Model, req.RefreshProviders, memories)
 }
 
+// turnOutcome captures the terminal result of a control-plane turn shared by
+// both the REST+SSE API and the A2A protocol endpoint.
+type turnOutcome struct {
+	SessionID       string
+	Model           string
+	FinalText       string
+	Usage           brain.TokenUsage
+	MemoriesUpdated bool
+
+	GuardrailBlocked bool
+	BlockStage       guardrails.Stage
+	BlockReason      string
+	BlockFilters     []string
+	BlockMessage     string
+
+	ErrCode string
+	Err     error
+}
+
+type turnCallbacks struct {
+	onSessionReady func(model string, loadedSkills []string, memoriesInjected int)
+	onEvent        func(ev brain.Event)
+}
+
 func (s *Server) streamTurn(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -356,6 +406,60 @@ func (s *Server) streamTurn(
 		flusher.Flush()
 	}
 
+	outcome := s.executeTurn(ctx, sess, workDir, message, overrideModel, refreshProviders, memories, turnCallbacks{
+		onSessionReady: func(model string, loadedSkills []string, memoriesInjected int) {
+			emitSSE("session_ready", map[string]any{
+				"session_id":        sess.SessionID,
+				"model":             model,
+				"loaded_skills":     loadedSkills,
+				"memories_injected": memoriesInjected,
+			})
+		},
+		onEvent: func(ev brain.Event) {
+			emitSSE(string(ev.Type), ev.Data)
+		},
+	})
+
+	if outcome.GuardrailBlocked {
+		matched := outcome.BlockFilters
+		if matched == nil {
+			matched = []string{}
+		}
+		emitSSE("guardrail_block", map[string]any{
+			"stage":           string(outcome.BlockStage),
+			"reason":          outcome.BlockReason,
+			"matched_filters": matched,
+			"message":         outcome.BlockMessage,
+		})
+		return
+	}
+	if outcome.Err != nil {
+		emitSSE("error", map[string]any{"code": outcome.ErrCode, "message": outcome.Err.Error()})
+		return
+	}
+
+	donePayload := map[string]any{
+		"session_id":       outcome.SessionID,
+		"model":            outcome.Model,
+		"final_text":       outcome.FinalText,
+		"memories_updated": outcome.MemoriesUpdated,
+	}
+	if !outcome.Usage.IsZero() {
+		donePayload["usage"] = outcome.Usage
+	}
+	emitSSE("done", donePayload)
+}
+
+func (s *Server) executeTurn(
+	ctx context.Context,
+	sess state.Session,
+	workDir string,
+	message string,
+	overrideModel string,
+	refreshProviders bool,
+	memories []state.Memory,
+	cb turnCallbacks,
+) turnOutcome {
 	requestedModel := strings.TrimSpace(overrideModel)
 	if requestedModel == "" {
 		requestedModel = strings.TrimSpace(sess.Model)
@@ -380,9 +484,11 @@ func (s *Server) streamTurn(
 		UserMessage:      message,
 	})
 
-	if !s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, message, "", emitSSE) {
+	if block, blocked := s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, message, ""); blocked {
 		turnSpan.End(requestedModel, "", nil)
-		return
+		block.SessionID = sess.SessionID
+		block.Model = requestedModel
+		return block
 	}
 
 	userEvent := state.TurnEvent{Role: "user", Text: message, Timestamp: time.Now().UTC()}
@@ -398,12 +504,9 @@ func (s *Server) streamTurn(
 		}
 	}
 
-	emitSSE("session_ready", map[string]any{
-		"session_id":        sess.SessionID,
-		"model":             requestedModel,
-		"loaded_skills":     loadedSkills,
-		"memories_injected": len(memories),
-	})
+	if cb.onSessionReady != nil {
+		cb.onSessionReady(requestedModel, loadedSkills, len(memories))
+	}
 
 	openTools := make(map[string]func(string, any, error))
 	closeRemainingTools := func() {
@@ -456,15 +559,21 @@ func (s *Server) streamTurn(
 			bufferedTextDeltas = append(bufferedTextDeltas, ev)
 			return
 		}
-		emitSSE(string(ev.Type), ev.Data)
+		if cb.onEvent != nil {
+			cb.onEvent(ev)
+		}
 	})
 	closeRemainingTools()
 
 	if err != nil {
 		turnSpan.End(requestedModel, "", err)
 		s.deps.Logger.ErrorContext(ctx, "harness turn failed", "session_id", sess.SessionID, "error", err)
-		emitSSE("error", map[string]any{"code": "harness_error", "message": err.Error()})
-		return
+		return turnOutcome{
+			SessionID: sess.SessionID,
+			Model:     requestedModel,
+			ErrCode:   "harness_error",
+			Err:       err,
+		}
 	}
 
 	resolvedModel := result.Model
@@ -489,19 +598,28 @@ func (s *Server) streamTurn(
 		finalText = joinTextDeltas(bufferedTextDeltas)
 	}
 
-	if !s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, message, finalText, emitSSE) {
+	if block, blocked := s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, message, finalText); blocked {
 		turnSpan.End(resolvedModel, "", nil)
-		return
+		block.SessionID = sess.SessionID
+		block.Model = resolvedModel
+		block.Usage = result.Usage
+		return block
 	}
 
 	if err := s.deps.Sessions.AppendEvent(ctx, sess.SessionID, userEvent); err != nil {
 		turnSpan.End(resolvedModel, "", err)
-		emitSSE("error", map[string]any{"code": "state_error", "message": "failed to record user event"})
-		return
+		return turnOutcome{
+			SessionID: sess.SessionID,
+			Model:     resolvedModel,
+			ErrCode:   "state_error",
+			Err:       errors.New("failed to record user event"),
+		}
 	}
 
-	for _, ev := range bufferedTextDeltas {
-		emitSSE(string(ev.Type), ev.Data)
+	if cb.onEvent != nil {
+		for _, ev := range bufferedTextDeltas {
+			cb.onEvent(ev)
+		}
 	}
 
 	turnSpan.End(resolvedModel, finalText, nil)
@@ -513,16 +631,13 @@ func (s *Server) streamTurn(
 
 	memUpdated := s.scheduleMemoryGeneration(ctx, sess.SessionID, sess.Scope, []state.TurnEvent{userEvent, assistantEvent})
 
-	donePayload := map[string]any{
-		"session_id":       sess.SessionID,
-		"model":            resolvedModel,
-		"final_text":       finalText,
-		"memories_updated": memUpdated,
+	return turnOutcome{
+		SessionID:       sess.SessionID,
+		Model:           resolvedModel,
+		FinalText:       finalText,
+		Usage:           result.Usage,
+		MemoriesUpdated: memUpdated,
 	}
-	if !result.Usage.IsZero() {
-		donePayload["usage"] = result.Usage
-	}
-	emitSSE("done", donePayload)
 }
 
 func (s *Server) scheduleMemoryGeneration(ctx context.Context, sessionID, scope string, events []state.TurnEvent) bool {
@@ -564,10 +679,9 @@ func (s *Server) screenTurnContent(
 	stage guardrails.Stage,
 	prompt string,
 	response string,
-	emitSSE func(string, any),
-) bool {
+) (turnOutcome, bool) {
 	if !s.deps.Guardrail.Enabled() {
-		return true
+		return turnOutcome{}, false
 	}
 
 	checkCtx, endCheck := genAI.StartGuardrailCheck(ctx, telemetry.GuardrailCheckParams{
@@ -590,18 +704,18 @@ func (s *Server) screenTurnContent(
 			endCheck("fail_open", nil, err)
 			s.deps.Logger.WarnContext(ctx, "guardrail screening failed; allowing (fail-open)",
 				"session_id", sessionID, "stage", string(stage), "error", err)
-			return true
+			return turnOutcome{}, false
 		}
 		endCheck("error", nil, err)
 		s.deps.Logger.ErrorContext(ctx, "guardrail screening failed; blocking (fail-closed)",
 			"session_id", sessionID, "stage", string(stage), "error", err)
-		emitSSE("guardrail_block", map[string]any{
-			"stage":           string(stage),
-			"reason":          "guardrail_error",
-			"matched_filters": []string{},
-			"message":         guardrailErrorMessage(stage),
-		})
-		return false
+		return turnOutcome{
+			GuardrailBlocked: true,
+			BlockStage:       stage,
+			BlockReason:      "guardrail_error",
+			BlockFilters:     []string{},
+			BlockMessage:     guardrailErrorMessage(stage),
+		}, true
 	}
 
 	if !decision.Allowed {
@@ -617,17 +731,17 @@ func (s *Server) screenTurnContent(
 			"matched_filters", matched,
 			"reason", decision.Reason,
 		)
-		emitSSE("guardrail_block", map[string]any{
-			"stage":           string(stage),
-			"reason":          decision.Reason,
-			"matched_filters": matched,
-			"message":         guardrailPolicyMessage(stage),
-		})
-		return false
+		return turnOutcome{
+			GuardrailBlocked: true,
+			BlockStage:       stage,
+			BlockReason:      decision.Reason,
+			BlockFilters:     matched,
+			BlockMessage:     guardrailPolicyMessage(stage),
+		}, true
 	}
 
 	endCheck("allowed", nil, nil)
-	return true
+	return turnOutcome{}, false
 }
 
 func guardrailPolicyMessage(stage guardrails.Stage) string {

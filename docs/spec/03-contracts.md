@@ -101,6 +101,49 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional) | Turn finished cleanly (`usage` reports `input_tokens`, `output_tokens`, `cached_read_tokens`, `cached_write_tokens`, `thought_tokens`, `total_tokens`, `context_used`, `context_size` when provided by the ACP harness) |
 | `error` | `code`, `message` | Terminal or recoverable turn error |
 
+### `GET /.well-known/agent-card.json`
+
+Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registry's schema validation:
+
+```json
+{
+  "name": "agent-harness-default",
+  "description": "Headless Cloud Run agent harness...",
+  "version": "0.3.0",
+  "supportedInterfaces": [
+    {
+      "url": "https://<service-url>/a2a",
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0.0"
+    }
+  ],
+  "capabilities": {
+    "streaming": true,
+    "pushNotifications": false,
+    "extendedAgentCard": false
+  },
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
+  "skills": [
+    {
+      "id": "weather-briefing",
+      "name": "weather-briefing",
+      "description": "...",
+      "tags": ["agent-harness", "weather-briefing"]
+    }
+  ]
+}
+```
+
+### `POST /a2a`
+
+JSON-RPC 2.0 A2A endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry.
+
+Supported methods:
+- `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `rejected` on guardrail block, or `failed`).
+- `message/stream` / `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames (`TaskStatusUpdateEvent` + `TaskArtifactUpdateEvent`, buffering final answer text until Model Armor approves the response).
+- `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` (or JSON-RPC `-32001` when unknown).
+
 ## 2. Core Go seam interfaces
 
 ```go

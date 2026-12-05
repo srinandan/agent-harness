@@ -150,6 +150,7 @@ func run() error {
 
 	var agentProfile *brain.AgentProfile
 	agentName := "default"
+	agentDescription := "Headless Cloud Run agent harness with isolated sandboxed Hands."
 	if cfg.HarnessAgentFile != "" && cfg.HarnessBin != "stub" {
 		p, err := brain.LoadAgentProfile(cfg.HarnessAgentFile)
 		if err != nil {
@@ -157,6 +158,9 @@ func run() error {
 		}
 		agentProfile = &p
 		agentName = p.Name
+		if p.Description != "" {
+			agentDescription = p.Description
+		}
 	}
 
 	var harness brain.Harness
@@ -204,6 +208,8 @@ func run() error {
 		Telemetry:             tel,
 		ContextHints:          contextHints,
 		AgentName:             agentName,
+		AgentDescription:      agentDescription,
+		PublicBaseURL:         cfg.PublicBaseURL,
 		DefaultModel:          cfg.HarnessModel,
 		HandsMode:             cfg.HandsMode,
 		StateMode:             cfg.StateStoreMode,
