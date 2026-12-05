@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -421,20 +422,22 @@ func MapUpdate(params SessionUpdateParams) (brain.Event, bool) {
 	u := params.Update
 	switch u.SessionUpdate {
 	case "agent_thought_chunk":
-		if u.Content == nil || u.Content.Text == "" {
+		text := extractContentText(u.Content)
+		if text == "" {
 			return brain.Event{}, false
 		}
 		return brain.Event{
 			Type: brain.EventThought,
-			Data: map[string]any{"delta": u.Content.Text},
+			Data: map[string]any{"delta": text},
 		}, true
 	case "agent_message_chunk":
-		if u.Content == nil || u.Content.Text == "" {
+		text := extractContentText(u.Content)
+		if text == "" {
 			return brain.Event{}, false
 		}
 		return brain.Event{
 			Type: brain.EventTextDelta,
-			Data: map[string]any{"delta": u.Content.Text},
+			Data: map[string]any{"delta": text},
 		}, true
 	case "tool_call":
 		return brain.Event{
@@ -450,8 +453,10 @@ func MapUpdate(params SessionUpdateParams) (brain.Event, bool) {
 			return brain.Event{}, false
 		}
 		out := decodeRawOrString(u.RawOutput)
-		if out == nil && u.Content != nil {
-			out = u.Content.Text
+		if out == nil {
+			if text := extractContentText(u.Content); text != "" {
+				out = text
+			}
 		}
 		return brain.Event{
 			Type: brain.EventToolResult,
@@ -465,6 +470,38 @@ func MapUpdate(params SessionUpdateParams) (brain.Event, bool) {
 	default:
 		return brain.Event{}, false
 	}
+}
+
+func extractContentText(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var blk ContentBlock
+		if err := json.Unmarshal(raw, &blk); err == nil {
+			return blk.Text
+		}
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var items []struct {
+			Text    string        `json:"text"`
+			Content *ContentBlock `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &items); err == nil {
+			var parts []string
+			for _, it := range items {
+				if it.Text != "" {
+					parts = append(parts, it.Text)
+				} else if it.Content != nil && it.Content.Text != "" {
+					parts = append(parts, it.Content.Text)
+				}
+			}
+			return strings.Join(parts, "\n")
+		}
+	}
+	return ""
 }
 
 func decodeRawOrString(raw json.RawMessage) any {

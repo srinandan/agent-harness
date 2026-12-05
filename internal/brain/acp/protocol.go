@@ -109,9 +109,11 @@ type SessionUpdateParams struct {
 }
 
 // SessionUpdate covers the canonical ACP update notification shapes.
+// Content may be a single ContentBlock (message/thought chunks) or an array of
+// content items (tool_call_update).
 type SessionUpdate struct {
 	SessionUpdate string          `json:"sessionUpdate"`
-	Content       *ContentBlock   `json:"content,omitempty"`
+	Content       json.RawMessage `json:"content,omitempty"`
 	ToolCallID    string          `json:"toolCallId,omitempty"`
 	Title         string          `json:"title,omitempty"`
 	Kind          string          `json:"kind,omitempty"`
