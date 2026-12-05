@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/srinandan/antigravity/internal/brain"
+	"github.com/srinandan/agent-harness/internal/brain"
 )
 
 // TestHelperACPProcess acts as a deterministic fake ACP stdio agent when

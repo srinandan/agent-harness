@@ -1,4 +1,4 @@
-module github.com/srinandan/antigravity
+module github.com/srinandan/agent-harness
 
 go 1.27.4
 

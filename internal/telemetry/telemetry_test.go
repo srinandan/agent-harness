@@ -59,7 +59,7 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 
 	prov, err := NewTestProvider(Config{
 		Mode:           "stdout",
-		ServiceName:    "antigravity-harness",
+		ServiceName:    "agent-harness",
 		ProjectID:      "demo-proj",
 		Region:         "us-central1",
 		CaptureContent: true,
@@ -105,13 +105,13 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 		byName[s.Name] = s
 	}
 
-	agentSpan, ok := byName["invoke_agent antigravity-harness"]
+	agentSpan, ok := byName["invoke_agent agent-harness"]
 	if !ok {
 		t.Fatalf("missing invoke_agent span in %+v", byName)
 	}
 	assertAttr(t, agentSpan.Attributes, AttrGenAIOperationName, "invoke_agent")
 	assertAttr(t, agentSpan.Attributes, AttrGenAIProviderName, DefaultGenAIProvider)
-	assertAttr(t, agentSpan.Attributes, AttrGenAIAgentName, "antigravity-harness")
+	assertAttr(t, agentSpan.Attributes, AttrGenAIAgentName, "agent-harness")
 	assertAttr(t, agentSpan.Attributes, AttrGenAIConversationID, "sess-otel1234")
 	assertAttr(t, agentSpan.Attributes, AttrGenAIRequestModel, "auto")
 	assertAttr(t, agentSpan.Attributes, AttrGenAIResponseModel, "gemini-4-hydrogen-medium")
@@ -150,8 +150,8 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 		"gen_ai.agent.invocations",
 		"gen_ai.tool.executions",
 		"gen_ai.tool.duration",
-		"antigravity.sandbox.executions",
-		"antigravity.sandbox.duration",
+		"harness.sandbox.executions",
+		"harness.sandbox.duration",
 	} {
 		if !metricNames[want] {
 			t.Errorf("missing expected metric %q in %+v", want, metricNames)
@@ -195,7 +195,7 @@ func TestGenAIPrivacyDefaultOmitsContentEvents(t *testing.T) {
 	logProc := &captureLogProcessor{}
 
 	prov, err := NewTestProvider(Config{
-		ServiceName:    "antigravity-harness",
+		ServiceName:    "agent-harness",
 		CaptureContent: false,
 	}, spanExp, metricReader, logProc)
 	if err != nil {
@@ -221,7 +221,7 @@ func TestHTTPMiddlewareRouteNamingAndFlusher(t *testing.T) {
 	metricReader := sdkmetric.NewManualReader()
 	logProc := &captureLogProcessor{}
 
-	prov, err := NewTestProvider(Config{ServiceName: "antigravity-harness"}, spanExp, metricReader, logProc)
+	prov, err := NewTestProvider(Config{ServiceName: "agent-harness"}, spanExp, metricReader, logProc)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/srinandan/antigravity/internal/gcpauth"
+	"github.com/srinandan/agent-harness/internal/gcpauth"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
@@ -39,7 +39,7 @@ import (
 )
 
 const (
-	instrumentationName    = "github.com/srinandan/antigravity"
+	instrumentationName    = "github.com/srinandan/agent-harness"
 	instrumentationVersion = "0.1.0"
 	defaultOTLPEndpoint    = "https://telemetry.googleapis.com"
 )
@@ -82,10 +82,10 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 		mode = "noop"
 	}
 	if cfg.ServiceName == "" {
-		cfg.ServiceName = "antigravity-harness"
+		cfg.ServiceName = "agent-harness"
 	}
 	if cfg.ServiceNamespace == "" {
-		cfg.ServiceNamespace = "antigravity"
+		cfg.ServiceNamespace = "agent-harness"
 	}
 	if cfg.ServiceVersion == "" {
 		cfg.ServiceVersion = instrumentationVersion
@@ -161,7 +161,7 @@ func NewTestProvider(
 	logProcessor sdklog.Processor,
 ) (*Provider, error) {
 	if cfg.ServiceName == "" {
-		cfg.ServiceName = "antigravity-harness"
+		cfg.ServiceName = "agent-harness"
 	}
 	if cfg.LogWriter == nil {
 		cfg.LogWriter = io.Discard

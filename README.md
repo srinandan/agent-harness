@@ -1,14 +1,14 @@
-# Antigravity Harness (Cloud Run)
+# Agent Harness (Cloud Run)
 
-[![CI](https://github.com/srinandan/antigravity/actions/workflows/ci.yml/badge.svg)](https://github.com/srinandan/antigravity/actions/workflows/ci.yml)
-[![OSV-Scanner](https://github.com/srinandan/antigravity/actions/workflows/osv-scanner.yml/badge.svg)](https://github.com/srinandan/antigravity/actions/workflows/osv-scanner.yml)
-[![CodeQL](https://github.com/srinandan/antigravity/actions/workflows/codeql.yml/badge.svg)](https://github.com/srinandan/antigravity/actions/workflows/codeql.yml)
-[![Release](https://img.shields.io/github/v/tag/srinandan/antigravity?label=version)](https://github.com/srinandan/antigravity/tags)
-[![License](https://img.shields.io/github/license/srinandan/antigravity)](./LICENSE)
-[![Go Version](https://img.shields.io/github/go-mod/go-version/srinandan/antigravity?filename=go.mod)](./go.mod)
+[![CI](https://github.com/srinandan/agent-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/srinandan/agent-harness/actions/workflows/ci.yml)
+[![OSV-Scanner](https://github.com/srinandan/agent-harness/actions/workflows/osv-scanner.yml/badge.svg)](https://github.com/srinandan/agent-harness/actions/workflows/osv-scanner.yml)
+[![CodeQL](https://github.com/srinandan/agent-harness/actions/workflows/codeql.yml/badge.svg)](https://github.com/srinandan/agent-harness/actions/workflows/codeql.yml)
+[![Release](https://img.shields.io/github/v/tag/srinandan/agent-harness?label=version)](https://github.com/srinandan/agent-harness/tags)
+[![License](https://img.shields.io/github/license/srinandan/agent-harness)](./LICENSE)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/srinandan/agent-harness?filename=go.mod)](./go.mod)
 [![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](./deploy/Dockerfile.hands)
 
-Antigravity Harness is a small, headless Go REST and SSE agent server built for Cloud Run. It gives demos and prototypes a reusable foundation: a swappable Agent Client Protocol (ACP) Brain (`agy acp` by default), isolated Cloud Run Sandbox Hands, pluggable Agent Registry discovery, and GEAP Sessions and Memory Bank persistence.
+Agent Harness is a small, headless Go REST and SSE agent server built for Cloud Run. It gives demos and prototypes a reusable foundation: a swappable Agent Client Protocol (ACP) Brain (`agy acp` by default), isolated Cloud Run Sandbox Hands, pluggable Agent Registry discovery, and GEAP Sessions and Memory Bank persistence.
 
 > Disclaimer: This repository is an experimental reference implementation and personal prototyping foundation. It is not an official Google or Google Cloud product.
 
@@ -97,7 +97,7 @@ make register-skills
 make deploy
 
 # 5. Run end-to-end smoke test against the deployed Cloud Run service
-BASE_URL="$(gcloud run services describe antigravity-harness --region=us-central1 --format='value(status.url)')" make smoke-test
+BASE_URL="$(gcloud run services describe agent-harness --region=us-central1 --format='value(status.url)')" make smoke-test
 
 # Teardown Cloud Run service
 make clean

@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/srinandan/antigravity/internal/brain"
+	"github.com/srinandan/agent-harness/internal/brain"
 )
 
 // StaticSkillProvider loads predetermined skills from a local directory where

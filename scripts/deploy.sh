@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploys Antigravity Harness to Cloud Run with:
+# Deploys Agent Harness to Cloud Run with:
 #   - --functional-type=agent & --identity-type=agent-identity (immutable on create)
 #   - sandboxLauncher: true + hands-python Cloud Run Sandbox template (subPath isolation)
 #   - scaling bounded to min=0 .. max=1 instance
@@ -7,12 +7,12 @@ set -euo pipefail
 
 PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
 REGION="${2:-${GOOGLE_CLOUD_LOCATION:-us-central1}}"
-SERVICE_NAME="${3:-${SERVICE_NAME:-antigravity-harness}}"
-AR_REPO="${AR_REPO:-antigravity}"
+SERVICE_NAME="${3:-${SERVICE_NAME:-agent-harness}}"
+AR_REPO="${AR_REPO:-agent-harness}"
 TAG="${_COMMIT_SHA:-latest}"
 AGENT_REGISTRY_LOCATION="${AGENT_REGISTRY_LOCATION:-global}"
 HARNESS_MODEL="${HARNESS_MODEL:-auto}"
-ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME:-antigravity-harness-state}"
+ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME:-agent-harness-state}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
   echo "Usage: $0 <PROJECT_ID> [REGION] [SERVICE_NAME]" >&2
@@ -66,7 +66,7 @@ if ! gcloud beta run services describe "${SERVICE_NAME}" \
     --quiet
 fi
 
-RENDERED="$(mktemp -t antigravity-service-XXXXXX.yaml)"
+RENDERED="$(mktemp -t agent-harness-service-XXXXXX.yaml)"
 trap 'rm -f "${RENDERED}"' EXIT
 
 export PROJECT_ID REGION SERVICE_NAME BRAIN_IMAGE HANDS_IMAGE AGENT_REGISTRY_LOCATION GEAP_AGENT_ENGINE_ID HARNESS_MODEL

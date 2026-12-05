@@ -10,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/srinandan/antigravity/internal/brain"
-	"github.com/srinandan/antigravity/internal/hands"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/hands"
 )
 
 // ErrSkillNotFound indicates a requested skill ID could not be resolved.

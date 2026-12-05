@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/srinandan/antigravity/internal/brain"
-	"github.com/srinandan/antigravity/internal/brain/acp"
-	"github.com/srinandan/antigravity/internal/state"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/brain/acp"
+	"github.com/srinandan/agent-harness/internal/state"
 )
 
 func TestHelperAgyAdapterProcess(t *testing.T) {

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/srinandan/antigravity/internal/brain"
-	"github.com/srinandan/antigravity/internal/brain/acp"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/brain/acp"
 )
 
 // Options configures the ACP Brain adapter (defaults to `agy acp`).

@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/srinandan/antigravity/internal/state"
+	"github.com/srinandan/agent-harness/internal/state"
 )
 
 // EventType enumerates SSE-aligned progress events emitted during a turn.

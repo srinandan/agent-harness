@@ -16,7 +16,7 @@ coverage.html
 service-account*.json
 
 # --- Local runtime state ---
-.antigravity-local/
+.agent-harness-local/
 workspaces/
 __pycache__/
 *.py[cod]

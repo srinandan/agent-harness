@@ -62,7 +62,7 @@ func NewGenAI(
 	captureContent bool,
 ) (*GenAI, error) {
 	if agentName == "" {
-		agentName = "antigravity-harness"
+		agentName = "agent-harness"
 	}
 
 	opDur, err := meter.Float64Histogram(
@@ -104,22 +104,22 @@ func NewGenAI(
 	}
 
 	sbExec, err := meter.Int64Counter(
-		"antigravity.sandbox.executions",
+		"harness.sandbox.executions",
 		metric.WithDescription("Number of Cloud Run Sandbox Hands executions."),
 		metric.WithUnit("{execution}"),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("create antigravity.sandbox.executions counter: %w", err)
+		return nil, fmt.Errorf("create harness.sandbox.executions counter: %w", err)
 	}
 
 	sbDur, err := meter.Float64Histogram(
-		"antigravity.sandbox.duration",
+		"harness.sandbox.duration",
 		metric.WithDescription("Duration of Cloud Run Sandbox Hands executions."),
 		metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries(genAIDurationBuckets...),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("create antigravity.sandbox.duration histogram: %w", err)
+		return nil, fmt.Errorf("create harness.sandbox.duration histogram: %w", err)
 	}
 
 	return &GenAI{
@@ -178,9 +178,9 @@ func (g *GenAI) StartAgentTurn(ctx context.Context, p AgentTurnParams) (context.
 			attribute.String(AttrGenAIAgentName, g.agentName),
 			attribute.String(AttrGenAIConversationID, p.SessionID),
 			attribute.String(AttrGenAIRequestModel, reqModel),
-			attribute.String("antigravity.harness", p.Harness),
-			attribute.String("antigravity.hands_mode", p.HandsMode),
-			attribute.Int("antigravity.memories_injected", p.MemoriesInjected),
+			attribute.String("harness.backend", p.Harness),
+			attribute.String("harness.hands_mode", p.HandsMode),
+			attribute.Int("harness.memories_injected", p.MemoriesInjected),
 		),
 	)
 
@@ -251,7 +251,7 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 		attribute.String(AttrGenAIRequestModel, s.requestModel),
 		attribute.String(AttrGenAIResponseModel, respModel),
 		attribute.Float64("duration_seconds", dur),
-		attribute.String("antigravity.status", status),
+		attribute.String("harness.status", status),
 	}
 	if err != nil {
 		eventAttrs = append(eventAttrs, attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
@@ -358,7 +358,7 @@ func (g *GenAI) StartToolCall(ctx context.Context, p ToolCallParams) (context.Co
 }
 
 // StartSandboxExec opens a child span for a Hands sandbox command execution and
-// records `antigravity.sandbox.executions` and `antigravity.sandbox.duration`.
+// records `harness.sandbox.executions` and `harness.sandbox.duration`.
 func (g *GenAI) StartSandboxExec(ctx context.Context, sessionID, template string, command []string) (context.Context, func(exitCode int, timedOut bool, err error)) {
 	if g == nil {
 		return ctx, func(int, bool, error) {}
@@ -375,16 +375,16 @@ func (g *GenAI) StartSandboxExec(ctx context.Context, sessionID, template string
 			attribute.String(AttrGenAIToolName, "sandbox_exec"),
 			attribute.String(AttrGenAIToolType, "extension"),
 			attribute.String(AttrGenAIConversationID, sessionID),
-			attribute.String("antigravity.sandbox.template", template),
-			attribute.String("antigravity.sandbox.command_bin", bin),
+			attribute.String("harness.sandbox.template", template),
+			attribute.String("harness.sandbox.command_bin", bin),
 		),
 	)
 
 	return ctx, func(exitCode int, timedOut bool, err error) {
 		dur := time.Since(start).Seconds()
 		span.SetAttributes(
-			attribute.Int("antigravity.sandbox.exit_code", exitCode),
-			attribute.Bool("antigravity.sandbox.timed_out", timedOut),
+			attribute.Int("harness.sandbox.exit_code", exitCode),
+			attribute.Bool("harness.sandbox.timed_out", timedOut),
 		)
 		if err != nil {
 			span.RecordError(err)

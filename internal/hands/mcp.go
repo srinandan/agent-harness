@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/srinandan/antigravity/internal/telemetry"
+	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
 // StagedSkillResult describes a skill materialized into a session workspace

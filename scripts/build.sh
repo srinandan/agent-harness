@@ -4,8 +4,8 @@ set -euo pipefail
 
 PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
 REGION="${2:-${GOOGLE_CLOUD_LOCATION:-us-central1}}"
-SERVICE_NAME="${3:-${SERVICE_NAME:-antigravity-harness}}"
-AR_REPO="${AR_REPO:-antigravity}"
+SERVICE_NAME="${3:-${SERVICE_NAME:-agent-harness}}"
+AR_REPO="${AR_REPO:-agent-harness}"
 TAG="${_COMMIT_SHA:-latest}"
 
 if [[ -z "${PROJECT_ID}" ]]; then

@@ -1,6 +1,6 @@
 # Architecture
 
-This document covers how Antigravity Harness is structured, which Go interfaces keep its components swappable, and how Cloud Run Sandbox enforces the Brain and Hands security boundary. See [`01-functional.md`](01-functional.md) for API behavior and [`docs/adr/`](../adr/) for decision rationale.
+This document covers how Agent Harness is structured, which Go interfaces keep its components swappable, and how Cloud Run Sandbox enforces the Brain and Hands security boundary. See [`01-functional.md`](01-functional.md) for API behavior and [`docs/adr/`](../adr/) for decision rationale.
 
 ## Stack summary
 

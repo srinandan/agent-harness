@@ -10,15 +10,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/srinandan/antigravity/internal/api"
-	"github.com/srinandan/antigravity/internal/brain"
-	"github.com/srinandan/antigravity/internal/brain/agy"
-	"github.com/srinandan/antigravity/internal/config"
-	"github.com/srinandan/antigravity/internal/hands"
-	"github.com/srinandan/antigravity/internal/providers"
-	"github.com/srinandan/antigravity/internal/state"
-	"github.com/srinandan/antigravity/internal/state/geap"
-	"github.com/srinandan/antigravity/internal/telemetry"
+	"github.com/srinandan/agent-harness/internal/api"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/brain/agy"
+	"github.com/srinandan/agent-harness/internal/config"
+	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/providers"
+	"github.com/srinandan/agent-harness/internal/state"
+	"github.com/srinandan/agent-harness/internal/state/geap"
+	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
 func main() {

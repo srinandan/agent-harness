@@ -1,6 +1,6 @@
 GOOGLE_CLOUD_LOCATION ?= us-central1
 AGENT_REGISTRY_LOCATION ?= global
-SERVICE_NAME ?= antigravity-harness
+SERVICE_NAME ?= agent-harness
 HARNESS_MODEL ?= auto
 _COMMIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 
@@ -12,7 +12,7 @@ GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
         local-build local-run local-clean lint test coverage check
 
 help:
-	@echo "Antigravity Harness Makefile"
+	@echo "Agent Harness Makefile"
 	@echo "----------------------------"
 	@echo "Cloud Operations (GCP / Cloud Run):"
 	@echo "  make setup-infra      - Provision APIs, Artifact Registry, GEAP Agent Runtime (AGENT_IDENTITY), and IAM"
