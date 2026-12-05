@@ -7,6 +7,7 @@ This document covers how Agent Harness is structured, which Go interfaces keep i
 | Layer | Choice | ADR |
 |---|---|---|
 | Control plane & API server | Go (`net/http`, SSE, `log/slog`) | [ADR-0001](../adr/0001-go-server-with-acp-cli-harness.md), [ADR-0006](../adr/0006-structured-logging-and-least-privilege-identities.md) |
+| Guardrails | Pluggable `Guardrail` seam: Model Armor dual-layer protection (project Floor Settings + regional REST template with DLP inspect) + `Noop` local fallback | [ADR-0008](../adr/0008-model-armor-dual-layer-guardrails.md) |
 | Observability | OpenTelemetry Go SDK (logs, metrics, traces) with GenAI semantic conventions (`gen_ai.*`) exported over OTLP/HTTP | [ADR-0007](../adr/0007-opentelemetry-genai-semantic-conventions.md) |
 | Brain (agent harness) | ACP over stdio; `agy acp` default adapter with configurable `HARNESS_MODEL` (`auto` default) | [ADR-0001](../adr/0001-go-server-with-acp-cli-harness.md) |
 | Hands (execution sandbox) | Cloud Run Sandbox (`sandboxLauncher: true`, sandbox templates, per-session `subPath` volume) | [ADR-0002](../adr/0002-brain-and-hands-cloud-run-sandbox.md) |
@@ -24,6 +25,7 @@ flowchart TD
 
     subgraph MainContainer ["Cloud Run Main Container (sandboxLauncher: true)"]
         HTTP --> Coord["Session Coordinator"]
+        Coord --> Guard["Guardrail Seam"]
         Coord --> Providers["SkillProvider & ToolProvider"]
         Coord --> State["SessionStore & MemoryStore"]
         Coord --> ACP["ACP Client (JSON-RPC stdio)"]
@@ -37,6 +39,7 @@ flowchart TD
     Sandbox <-->|"emptyDir subPath"| Vol["Isolated Session Workspace"]
     Coord <-->|"stage skills & read artifacts"| Vol
 
+    Guard --> MA["Model Armor (Regional Template + DLP)"]
     Providers --> Static["Local skills/ & MCP config"]
     Providers --> AR["Agent Registry API & MCP"]
     State --> InMem["In-Memory Fallback"]
@@ -51,6 +54,7 @@ Every external or swappable dependency sits behind a small Go interface under `i
 2. `hands.Executor` (`internal/hands`) runs commands and file operations inside an isolated workspace (`Exec`, `ReadFile`, `WriteFile`). `CloudRunSandboxExecutor` invokes `sandbox run` with `--template` and `--template-var=SESSION_DIR=<session_id>`, while `LocalExecutor` runs against a confined local directory for offline development and tests.
 3. `providers.SkillProvider` and `providers.ToolProvider` (`internal/providers`) list and fetch skill bundles and MCP server specs. `StaticSkillProvider` and `StaticToolProvider` load local files, `AgentRegistryProvider` handles Agent Registry downloads and the hosted MCP endpoint, and `Composite*Provider` combines them.
 4. `state.SessionStore` and `state.MemoryStore` (`internal/state`) store session events and manage semantic memories. `geap.Store` calls GEAP Sessions and Memory Bank over REST against a passive Agent Runtime resource, while `MemoryStore` keeps everything in memory for local dev and CI.
+5. `guardrails.Guardrail` (`internal/guardrails`) screens user prompts and completed model responses at the control-plane boundary (`Enabled`, `ScreenUserPrompt`, `ScreenModelResponse`). `modelarmor.Client` calls Google Cloud Model Armor over REST using `internal/gcpauth.TokenProvider`, while `guardrails.Noop` passes requests through when guardrails are disabled or unconfigured.
 
 ## Cloud Run Sandbox topology
 
@@ -64,4 +68,4 @@ The Cloud Run service template (`deploy/service.yaml.tmpl`) wires two container 
 1. The Brain never runs untrusted shell commands locally. The Go ACP client denies host shell and filesystem execution requests, and runs `agy acp --sandbox` so execution goes through the local Hands MCP server.
 2. Hands hold zero control-plane secrets. Cloud Run Sandbox containers never receive `GEMINI_API_KEY`, ADC tokens, or cloud-admin scopes, and every call enforces a timeout.
 3. `HandsExecutor` normalizes every file path and rejects relative (`..`) or symlink escapes outside the session's `subPath` directory.
-4. The Cloud Run service deploys with `--functional-type=agent` and `--identity-type=agent-identity` (both immutable after creation). Cloud Run registers the service in Agent Registry automatically and binds a system-managed SPIFFE Agent Identity granted only GEAP user access, Agent Registry viewer access, and log writer permissions. Scaling stays bounded at `min=0` to `max=1` instance instead of Cloud Run's default of 100. See [ADR-0006](../adr/0006-structured-logging-and-least-privilege-identities.md).
+4. The Cloud Run service deploys with `--functional-type=agent` and `--identity-type=agent-identity` (both immutable after creation). Cloud Run registers the service in Agent Registry automatically and binds a system-managed SPIFFE Agent Identity granted only GEAP user access, Agent Registry viewer and MCP tool user access, Model Armor user access, telemetry/log writer permissions, and service usage consumer permissions. Scaling stays bounded at `min=0` to `max=1` instance instead of Cloud Run's default of 100. See [ADR-0006](../adr/0006-structured-logging-and-least-privilege-identities.md) and [ADR-0008](../adr/0008-model-armor-dual-layer-guardrails.md).

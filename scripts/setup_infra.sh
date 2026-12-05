@@ -5,6 +5,8 @@
 #   3. Provisions a passive GEAP Agent Runtime (ReasoningEngine) with
 #      identityType=AGENT_IDENTITY to back Sessions and Memory Bank
 #   4. Grants least-privilege IAM roles to the Cloud Run SPIFFE Agent Identity
+#   5. Configures Model Armor dual-layer guardrails (Layer 1 Floor Settings +
+#      Layer 2 regional DLP inspect template and Model Armor template)
 set -euo pipefail
 
 PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
@@ -12,13 +14,17 @@ REGION="${2:-${GOOGLE_CLOUD_LOCATION:-us-central1}}"
 SERVICE_NAME="${3:-${SERVICE_NAME:-agent-harness}}"
 AR_REPO="${AR_REPO:-agent-harness}"
 ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME:-agent-harness-state}"
+SETUP_MODEL_ARMOR="${SETUP_MODEL_ARMOR:-true}"
+MODEL_ARMOR_FLOOR_MODE="${MODEL_ARMOR_FLOOR_MODE:-inspect_and_block}"
+MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-agent-harness}"
+DLP_INSPECT_TEMPLATE_ID="${DLP_INSPECT_TEMPLATE_ID:-agent-harness-secrets}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
   echo "Usage: $0 <PROJECT_ID> [REGION] [SERVICE_NAME]" >&2
   exit 1
 fi
 
-echo "==> [1/4] Enabling required Google Cloud APIs in ${PROJECT_ID}"
+echo "==> [1/5] Enabling required Google Cloud APIs in ${PROJECT_ID}"
 gcloud services enable \
   run.googleapis.com \
   artifactregistry.googleapis.com \
@@ -30,9 +36,11 @@ gcloud services enable \
   telemetry.googleapis.com \
   cloudtrace.googleapis.com \
   monitoring.googleapis.com \
+  modelarmor.googleapis.com \
+  dlp.googleapis.com \
   --project="${PROJECT_ID}"
 
-echo "==> [2/4] Ensuring Artifact Registry repository ${AR_REPO} in ${REGION}"
+echo "==> [2/5] Ensuring Artifact Registry repository ${AR_REPO} in ${REGION}"
 if ! gcloud artifacts repositories describe "${AR_REPO}" \
   --project="${PROJECT_ID}" \
   --location="${REGION}" >/dev/null 2>&1; then
@@ -43,7 +51,7 @@ if ! gcloud artifacts repositories describe "${AR_REPO}" \
     --description="Agent Harness Brain and Hands container images"
 fi
 
-echo "==> [3/4] Provisioning passive GEAP Agent Runtime (identityType=AGENT_IDENTITY) in ${REGION}"
+echo "==> [3/5] Provisioning passive GEAP Agent Runtime (identityType=AGENT_IDENTITY) in ${REGION}"
 TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)"
 BASE_URL="https://${REGION}-aiplatform.googleapis.com/v1beta1/projects/${PROJECT_ID}/locations/${REGION}"
 
@@ -112,7 +120,7 @@ print(d.get('response', {}).get('name', ''))
   echo "    Created GEAP Agent Runtime (AGENT_IDENTITY): ${ENGINE_ID}"
 fi
 
-echo "==> [4/4] Granting least-privilege IAM roles to Cloud Run Agent Identity"
+echo "==> [4/5] Granting least-privilege IAM roles to Cloud Run Agent Identity"
 PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
 ORG_ID="$(gcloud projects get-ancestors "${PROJECT_ID}" --format='json' | python3 -c "
 import json, sys
@@ -127,7 +135,7 @@ if [[ -z "${ORG_ID}" ]]; then
 else
   AGENT_PRINCIPAL="principal://agents.global.org-${ORG_ID}.system.id.goog/resources/run/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
   echo "    Cloud Run Agent Identity principal: ${AGENT_PRINCIPAL}"
-  for role in roles/aiplatform.user roles/agentregistry.viewer roles/mcp.toolUser roles/logging.logWriter roles/telemetry.writer roles/serviceusage.serviceUsageConsumer; do
+  for role in roles/aiplatform.user roles/agentregistry.viewer roles/mcp.toolUser roles/modelarmor.user roles/logging.logWriter roles/telemetry.writer roles/serviceusage.serviceUsageConsumer; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
       --member="${AGENT_PRINCIPAL}" \
       --role="${role}" \
@@ -137,9 +145,179 @@ else
   done
 fi
 
+MA_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${REGION}/templates/${MODEL_ARMOR_TEMPLATE_ID}"
+if [[ "${SETUP_MODEL_ARMOR}" == "true" ]]; then
+  echo "==> [5/5] Provisioning Model Armor dual-layer guardrails (Layer 1 Floor Settings + Layer 2 regional template)"
+
+  case "${MODEL_ARMOR_FLOOR_MODE}" in
+    inspect_and_block)
+      FLOOR_ENFORCEMENT_FIELD='"inspectAndBlock": true'
+      ;;
+    inspect_only)
+      FLOOR_ENFORCEMENT_FIELD='"inspectOnly": true'
+      ;;
+    *)
+      echo "Invalid MODEL_ARMOR_FLOOR_MODE=${MODEL_ARMOR_FLOOR_MODE} (must be inspect_and_block or inspect_only)" >&2
+      exit 1
+      ;;
+  esac
+
+  echo "    Patching Layer 1 Floor Settings (mode=${MODEL_ARMOR_FLOOR_MODE}) on projects/${PROJECT_ID}/locations/global/floorSetting"
+  curl -fsSL -X PATCH \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "x-goog-user-project: ${PROJECT_ID}" \
+    -H "Content-Type: application/json" \
+    "https://modelarmor.googleapis.com/v1/projects/${PROJECT_ID}/locations/global/floorSetting" \
+    -d "{
+      \"filterConfig\": {
+        \"raiSettings\": {
+          \"raiFilters\": [
+            {\"filterType\": \"HATE_SPEECH\", \"confidenceLevel\": \"HIGH\"},
+            {\"filterType\": \"DANGEROUS\", \"confidenceLevel\": \"HIGH\"},
+            {\"filterType\": \"SEXUALLY_EXPLICIT\", \"confidenceLevel\": \"HIGH\"},
+            {\"filterType\": \"HARASSMENT\", \"confidenceLevel\": \"HIGH\"}
+          ]
+        },
+        \"piAndJailbreakFilterSettings\": {
+          \"filterEnforcement\": \"ENABLED\",
+          \"confidenceLevel\": \"MEDIUM_AND_ABOVE\"
+        },
+        \"maliciousUriFilterSettings\": {
+          \"filterEnforcement\": \"ENABLED\"
+        },
+        \"sdpSettings\": {
+          \"basicConfig\": {
+            \"filterEnforcement\": \"ENABLED\"
+          }
+        }
+      },
+      \"enableFloorSettingEnforcement\": true,
+      \"integratedServices\": [\"AI_PLATFORM\", \"GOOGLE_MCP_SERVER\"],
+      \"aiPlatformFloorSetting\": {
+        ${FLOOR_ENFORCEMENT_FIELD},
+        \"enableCloudLogging\": true
+      },
+      \"googleMcpServerFloorSetting\": {
+        ${FLOOR_ENFORCEMENT_FIELD},
+        \"enableCloudLogging\": true
+      },
+      \"floorSettingMetadata\": {
+        \"multiLanguageDetection\": {
+          \"enableMultiLanguageDetection\": true
+        }
+      }
+    }" >/dev/null
+
+  DLP_BASE="https://dlp.googleapis.com/v2/projects/${PROJECT_ID}/locations/${REGION}/inspectTemplates"
+  DLP_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${REGION}/inspectTemplates/${DLP_INSPECT_TEMPLATE_ID}"
+  DLP_INSPECT_OBJ='{
+    "displayName": "Agent Harness Secrets and PII",
+    "description": "Detects cloud credentials, PII, and deterministic canary secrets for Agent Harness Model Armor screening",
+    "inspectConfig": {
+      "minLikelihood": "POSSIBLE",
+      "infoTypes": [
+        {"name": "GCP_API_KEY"},
+        {"name": "GCP_CREDENTIALS"},
+        {"name": "AUTH_TOKEN"},
+        {"name": "JSON_WEB_TOKEN"},
+        {"name": "AWS_CREDENTIALS"},
+        {"name": "US_SOCIAL_SECURITY_NUMBER"},
+        {"name": "CREDIT_CARD_NUMBER"}
+      ],
+      "customInfoTypes": [
+        {
+          "infoType": {"name": "AGENT_HARNESS_CANARY_SECRET"},
+          "likelihood": "VERY_LIKELY",
+          "regex": {"pattern": "HARNESS-SECRET-[A-Z0-9]{8,}"}
+        }
+      ]
+    }
+  }'
+
+  echo "    Ensuring Layer 2 regional DLP inspect template ${DLP_TEMPLATE_NAME}"
+  DLP_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "x-goog-user-project: ${PROJECT_ID}" \
+    "${DLP_BASE}/${DLP_INSPECT_TEMPLATE_ID}")"
+  if [[ "${DLP_STATUS}" == "200" ]]; then
+    curl -fsSL -X PATCH \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "x-goog-user-project: ${PROJECT_ID}" \
+      -H "Content-Type: application/json" \
+      "${DLP_BASE}/${DLP_INSPECT_TEMPLATE_ID}" \
+      -d "{\"inspectTemplate\": ${DLP_INSPECT_OBJ}, \"updateMask\": \"displayName,description,inspectConfig\"}" >/dev/null
+  else
+    curl -fsSL -X POST \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "x-goog-user-project: ${PROJECT_ID}" \
+      -H "Content-Type: application/json" \
+      "${DLP_BASE}" \
+      -d "{\"templateId\": \"${DLP_INSPECT_TEMPLATE_ID}\", \"inspectTemplate\": ${DLP_INSPECT_OBJ}}" >/dev/null
+  fi
+
+  MA_BASE="https://modelarmor.${REGION}.rep.googleapis.com/v1"
+  MA_PAYLOAD="{
+    \"filterConfig\": {
+      \"raiSettings\": {
+        \"raiFilters\": [
+          {\"filterType\": \"HATE_SPEECH\", \"confidenceLevel\": \"HIGH\"},
+          {\"filterType\": \"DANGEROUS\", \"confidenceLevel\": \"HIGH\"},
+          {\"filterType\": \"SEXUALLY_EXPLICIT\", \"confidenceLevel\": \"HIGH\"},
+          {\"filterType\": \"HARASSMENT\", \"confidenceLevel\": \"HIGH\"}
+        ]
+      },
+      \"piAndJailbreakFilterSettings\": {
+        \"filterEnforcement\": \"ENABLED\",
+        \"confidenceLevel\": \"MEDIUM_AND_ABOVE\"
+      },
+      \"maliciousUriFilterSettings\": {
+        \"filterEnforcement\": \"ENABLED\"
+      },
+      \"sdpSettings\": {
+        \"advancedConfig\": {
+          \"inspectTemplate\": \"${DLP_TEMPLATE_NAME}\"
+        }
+      }
+    },
+    \"templateMetadata\": {
+      \"logTemplateOperations\": true,
+      \"logSanitizeOperations\": true,
+      \"multiLanguageDetection\": {
+        \"enableMultiLanguageDetection\": true
+      }
+    }
+  }"
+
+  echo "    Ensuring Layer 2 regional Model Armor template ${MA_TEMPLATE_NAME}"
+  MA_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "x-goog-user-project: ${PROJECT_ID}" \
+    "${MA_BASE}/${MA_TEMPLATE_NAME}")"
+  if [[ "${MA_STATUS}" == "200" ]]; then
+    curl -fsSL -X PATCH \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "x-goog-user-project: ${PROJECT_ID}" \
+      -H "Content-Type: application/json" \
+      "${MA_BASE}/${MA_TEMPLATE_NAME}?updateMask=filterConfig,templateMetadata" \
+      -d "${MA_PAYLOAD}" >/dev/null
+  else
+    curl -fsSL -X POST \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "x-goog-user-project: ${PROJECT_ID}" \
+      -H "Content-Type: application/json" \
+      "${MA_BASE}/projects/${PROJECT_ID}/locations/${REGION}/templates?template_id=${MODEL_ARMOR_TEMPLATE_ID}" \
+      -d "${MA_PAYLOAD}" >/dev/null
+  fi
+else
+  echo "==> [5/5] Skipping Model Armor provisioning (SETUP_MODEL_ARMOR=${SETUP_MODEL_ARMOR})"
+fi
+
 echo ""
 echo "Foundational infrastructure ready:"
 echo "  GOOGLE_CLOUD_PROJECT=${PROJECT_ID}"
 echo "  GOOGLE_CLOUD_LOCATION=${REGION}"
 echo "  GEAP_AGENT_ENGINE_ID=${ENGINE_ID}"
 echo "  SERVICE_NAME=${SERVICE_NAME}"
+if [[ "${SETUP_MODEL_ARMOR}" == "true" ]]; then
+  echo "  MODEL_ARMOR_TEMPLATE=${MA_TEMPLATE_NAME}"
+fi

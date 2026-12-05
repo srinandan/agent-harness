@@ -51,6 +51,8 @@ type GenAI struct {
 	toolDuration      metric.Float64Histogram
 	sandboxExecutions metric.Int64Counter
 	sandboxDuration   metric.Float64Histogram
+	guardrailChecks   metric.Int64Counter
+	guardrailDuration metric.Float64Histogram
 }
 
 // NewGenAI creates GenAI semantic convention metric instruments and recorders.
@@ -122,6 +124,25 @@ func NewGenAI(
 		return nil, fmt.Errorf("create harness.sandbox.duration histogram: %w", err)
 	}
 
+	grChecks, err := meter.Int64Counter(
+		"harness.guardrail.checks",
+		metric.WithDescription("Number of guardrail screening checks executed."),
+		metric.WithUnit("{check}"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create harness.guardrail.checks counter: %w", err)
+	}
+
+	grDur, err := meter.Float64Histogram(
+		"harness.guardrail.duration",
+		metric.WithDescription("Duration of guardrail screening checks."),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(genAIDurationBuckets...),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create harness.guardrail.duration histogram: %w", err)
+	}
+
 	return &GenAI{
 		tracer:            tracer,
 		logger:            logger,
@@ -133,6 +154,8 @@ func NewGenAI(
 		toolDuration:      toolDur,
 		sandboxExecutions: sbExec,
 		sandboxDuration:   sbDur,
+		guardrailChecks:   grChecks,
+		guardrailDuration: grDur,
 	}, nil
 }
 
@@ -404,6 +427,71 @@ func (g *GenAI) StartSandboxExec(ctx context.Context, sessionID, template string
 		)
 		g.sandboxExecutions.Add(ctx, 1, attrs)
 		g.sandboxDuration.Record(ctx, dur, attrs)
+		span.End()
+	}
+}
+
+// GuardrailCheckParams describes a single guardrail screening call.
+type GuardrailCheckParams struct {
+	SessionID string
+	Stage     string // "user_prompt" or "model_response"
+	Template  string
+}
+
+// StartGuardrailCheck opens a child `guardrail.check` span and returns an end
+// callback that records `harness.guardrail.checks` and `harness.guardrail.duration`.
+func (g *GenAI) StartGuardrailCheck(ctx context.Context, p GuardrailCheckParams) (context.Context, func(outcome string, matchedFilters []string, err error)) {
+	if g == nil {
+		return ctx, func(string, []string, error) {}
+	}
+	stage := strings.TrimSpace(p.Stage)
+	if stage == "" {
+		stage = "unknown"
+	}
+
+	attrs := []attribute.KeyValue{
+		attribute.String(AttrGenAIConversationID, p.SessionID),
+		attribute.String("harness.guardrail.stage", stage),
+	}
+	if tmpl := strings.TrimSpace(p.Template); tmpl != "" {
+		attrs = append(attrs, attribute.String("harness.guardrail.template", tmpl))
+	}
+
+	start := time.Now()
+	ctx, span := g.tracer.Start(ctx, "guardrail.check",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attrs...),
+	)
+
+	return ctx, func(outcome string, matchedFilters []string, err error) {
+		dur := time.Since(start).Seconds()
+		out := strings.ToLower(strings.TrimSpace(outcome))
+		if out == "" {
+			if err != nil {
+				out = "error"
+			} else {
+				out = "allowed"
+			}
+		}
+
+		span.SetAttributes(attribute.String("harness.guardrail.outcome", out))
+		if len(matchedFilters) > 0 {
+			span.SetAttributes(attribute.StringSlice("harness.guardrail.matched_filters", matchedFilters))
+		}
+		if err != nil {
+			span.SetAttributes(attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		} else {
+			span.SetStatus(codes.Ok, "")
+		}
+
+		mAttrs := metric.WithAttributes(
+			attribute.String("guardrail.stage", stage),
+			attribute.String("guardrail.outcome", out),
+		)
+		g.guardrailChecks.Add(ctx, 1, mAttrs)
+		g.guardrailDuration.Record(ctx, dur, mAttrs)
 		span.End()
 	}
 }

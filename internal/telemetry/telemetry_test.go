@@ -93,12 +93,19 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 	_, endSandbox := prov.GenAI.StartSandboxExec(toolCtx, "sess-otel1234", "hands-python", []string{"python3", "fetch.py"})
 	endSandbox(0, false, nil)
 
+	_, endGuardrail := prov.GenAI.StartGuardrailCheck(ctx, GuardrailCheckParams{
+		SessionID: "sess-otel1234",
+		Stage:     "model_response",
+		Template:  "projects/demo-proj/locations/us-central1/templates/agent-harness",
+	})
+	endGuardrail("blocked", []string{"sdp:AGENT_HARNESS_CANARY_SECRET"}, nil)
+
 	turn.End("gemini-4-hydrogen-medium", "Sunny 15C", nil)
 
 	// 1. Verify GenAI spans and semantic attributes.
 	spans := spanExp.GetSpans()
-	if len(spans) != 3 {
-		t.Fatalf("expected 3 spans (tool, sandbox, agent), got %d", len(spans))
+	if len(spans) != 4 {
+		t.Fatalf("expected 4 spans (tool, sandbox, guardrail, agent), got %d", len(spans))
 	}
 	byName := make(map[string]tracetest.SpanStub, len(spans))
 	for _, s := range spans {
@@ -134,6 +141,16 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 		t.Fatalf("sandbox span kind = %v, want Client", sbSpan.SpanKind)
 	}
 
+	grSpan, ok := byName["guardrail.check"]
+	if !ok {
+		t.Fatalf("missing guardrail.check span")
+	}
+	assertAttr(t, grSpan.Attributes, "harness.guardrail.stage", "model_response")
+	assertAttr(t, grSpan.Attributes, "harness.guardrail.outcome", "blocked")
+	if grSpan.Parent.SpanID() != agentSpan.SpanContext.SpanID() {
+		t.Fatalf("guardrail span parent = %s, want agent span %s", grSpan.Parent.SpanID(), agentSpan.SpanContext.SpanID())
+	}
+
 	// 2. Verify GenAI metrics.
 	var rm metricdata.ResourceMetrics
 	if err := metricReader.Collect(context.Background(), &rm); err != nil {
@@ -152,6 +169,8 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 		"gen_ai.tool.duration",
 		"harness.sandbox.executions",
 		"harness.sandbox.duration",
+		"harness.guardrail.checks",
+		"harness.guardrail.duration",
 	} {
 		if !metricNames[want] {
 			t.Errorf("missing expected metric %q in %+v", want, metricNames)

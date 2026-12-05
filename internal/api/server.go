@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
@@ -28,23 +29,25 @@ type RegistryMCPProvider interface {
 
 // Dependencies bundles the seams required by the HTTP/SSE control plane.
 type Dependencies struct {
-	Logger        *slog.Logger
-	Sessions      state.SessionStore
-	Memories      state.MemoryStore
-	Hands         hands.Executor
-	HandsMCP      *hands.MCPServer
-	Harness       brain.Harness
-	StaticSkills  providers.SkillProvider
-	DynamicSkills providers.SkillProvider
-	StaticTools   providers.ToolProvider
-	DynamicTools  providers.ToolProvider
-	RegistryMCP   RegistryMCPProvider
-	Telemetry     *telemetry.Provider
-	ContextHints  []string
-	DefaultModel  string
-	HandsMode     string
-	StateMode     string
-	OTelMode      string
+	Logger            *slog.Logger
+	Sessions          state.SessionStore
+	Memories          state.MemoryStore
+	Hands             hands.Executor
+	HandsMCP          *hands.MCPServer
+	Harness           brain.Harness
+	StaticSkills      providers.SkillProvider
+	DynamicSkills     providers.SkillProvider
+	StaticTools       providers.ToolProvider
+	DynamicTools      providers.ToolProvider
+	RegistryMCP       RegistryMCPProvider
+	Guardrail         guardrails.Guardrail
+	GuardrailFailOpen bool
+	Telemetry         *telemetry.Provider
+	ContextHints      []string
+	DefaultModel      string
+	HandsMode         string
+	StateMode         string
+	OTelMode          string
 }
 
 // Server serves the headless REST + SSE control plane API.
@@ -57,6 +60,9 @@ type Server struct {
 func NewServer(deps Dependencies) *Server {
 	if deps.Logger == nil {
 		deps.Logger = slog.Default()
+	}
+	if deps.Guardrail == nil {
+		deps.Guardrail = guardrails.Noop{}
 	}
 	s := &Server{deps: deps, mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -112,13 +118,14 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	if otelMode == "" {
 		otelMode = "noop"
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"status":     "ok",
-		"harness":    s.deps.Harness.Name(),
-		"model":      model,
-		"hands_mode": s.deps.HandsMode,
-		"state_mode": s.deps.StateMode,
-		"otel_mode":  otelMode,
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":              "ok",
+		"harness":             s.deps.Harness.Name(),
+		"model":               model,
+		"hands_mode":          s.deps.HandsMode,
+		"state_mode":          s.deps.StateMode,
+		"otel_mode":           otelMode,
+		"model_armor_enabled": s.deps.Guardrail.Enabled(),
 	})
 }
 
@@ -310,6 +317,13 @@ func (s *Server) streamTurn(
 		UserMessage:      message,
 	})
 
+	if !s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, message, "", emitSSE) {
+		turnSpan.End(requestedModel, "", nil)
+		return
+	}
+
+	userEvent := state.TurnEvent{Role: "user", Text: message, Timestamp: time.Now().UTC()}
+
 	mcpSpecs := s.buildSessionMCPSpecs(ctx, sess.SessionID, true)
 	loadedSkills := sess.LoadedSkills
 	if refreshProviders {
@@ -328,13 +342,6 @@ func (s *Server) streamTurn(
 		"memories_injected": len(memories),
 	})
 
-	userEvent := state.TurnEvent{Role: "user", Text: message, Timestamp: time.Now().UTC()}
-	if err := s.deps.Sessions.AppendEvent(ctx, sess.SessionID, userEvent); err != nil {
-		turnSpan.End(requestedModel, "", err)
-		emitSSE("error", map[string]any{"code": "state_error", "message": "failed to record user event"})
-		return
-	}
-
 	openTools := make(map[string]func(string, any, error))
 	closeRemainingTools := func() {
 		for id, endFn := range openTools {
@@ -342,6 +349,9 @@ func (s *Server) streamTurn(
 			delete(openTools, id)
 		}
 	}
+
+	guardrailEnabled := s.deps.Guardrail.Enabled()
+	var bufferedTextDeltas []brain.Event
 
 	result, err := s.deps.Harness.RunTurn(ctx, brain.TurnRequest{
 		SessionID:      sess.SessionID,
@@ -379,6 +389,10 @@ func (s *Server) streamTurn(
 				}
 			}
 		}
+		if guardrailEnabled && ev.Type == brain.EventTextDelta {
+			bufferedTextDeltas = append(bufferedTextDeltas, ev)
+			return
+		}
 		emitSSE(string(ev.Type), ev.Data)
 	})
 	closeRemainingTools()
@@ -394,9 +408,30 @@ func (s *Server) streamTurn(
 	if resolvedModel == "" {
 		resolvedModel = requestedModel
 	}
-	turnSpan.End(resolvedModel, result.FinalText, nil)
 
-	assistantEvent := state.TurnEvent{Role: "assistant", Text: result.FinalText, Timestamp: time.Now().UTC()}
+	finalText := result.FinalText
+	if finalText == "" && len(bufferedTextDeltas) > 0 {
+		finalText = joinTextDeltas(bufferedTextDeltas)
+	}
+
+	if !s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, message, finalText, emitSSE) {
+		turnSpan.End(resolvedModel, "", nil)
+		return
+	}
+
+	if err := s.deps.Sessions.AppendEvent(ctx, sess.SessionID, userEvent); err != nil {
+		turnSpan.End(resolvedModel, "", err)
+		emitSSE("error", map[string]any{"code": "state_error", "message": "failed to record user event"})
+		return
+	}
+
+	for _, ev := range bufferedTextDeltas {
+		emitSSE(string(ev.Type), ev.Data)
+	}
+
+	turnSpan.End(resolvedModel, finalText, nil)
+
+	assistantEvent := state.TurnEvent{Role: "assistant", Text: finalText, Timestamp: time.Now().UTC()}
 	if err := s.deps.Sessions.AppendEvent(ctx, sess.SessionID, assistantEvent); err != nil {
 		s.deps.Logger.WarnContext(ctx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
 	}
@@ -410,9 +445,106 @@ func (s *Server) streamTurn(
 	emitSSE("done", map[string]any{
 		"session_id":       sess.SessionID,
 		"model":            resolvedModel,
-		"final_text":       result.FinalText,
+		"final_text":       finalText,
 		"memories_updated": memUpdated,
 	})
+}
+
+func (s *Server) screenTurnContent(
+	ctx context.Context,
+	genAI *telemetry.GenAI,
+	sessionID string,
+	stage guardrails.Stage,
+	prompt string,
+	response string,
+	emitSSE func(string, any),
+) bool {
+	if !s.deps.Guardrail.Enabled() {
+		return true
+	}
+
+	checkCtx, endCheck := genAI.StartGuardrailCheck(ctx, telemetry.GuardrailCheckParams{
+		SessionID: sessionID,
+		Stage:     string(stage),
+	})
+
+	var (
+		decision guardrails.Decision
+		err      error
+	)
+	if stage == guardrails.StageUserPrompt {
+		decision, err = s.deps.Guardrail.ScreenUserPrompt(checkCtx, prompt)
+	} else {
+		decision, err = s.deps.Guardrail.ScreenModelResponse(checkCtx, prompt, response)
+	}
+
+	if err != nil {
+		if s.deps.GuardrailFailOpen {
+			endCheck("fail_open", nil, err)
+			s.deps.Logger.WarnContext(ctx, "guardrail screening failed; allowing (fail-open)",
+				"session_id", sessionID, "stage", string(stage), "error", err)
+			return true
+		}
+		endCheck("error", nil, err)
+		s.deps.Logger.ErrorContext(ctx, "guardrail screening failed; blocking (fail-closed)",
+			"session_id", sessionID, "stage", string(stage), "error", err)
+		emitSSE("guardrail_block", map[string]any{
+			"stage":           string(stage),
+			"reason":          "guardrail_error",
+			"matched_filters": []string{},
+			"message":         guardrailErrorMessage(stage),
+		})
+		return false
+	}
+
+	if !decision.Allowed {
+		matched := decision.MatchedFilters
+		if matched == nil {
+			matched = []string{}
+		}
+		endCheck("blocked", matched, nil)
+		s.deps.Logger.WarnContext(ctx, "guardrail blocked content",
+			"session_id", sessionID,
+			"stage", string(stage),
+			"template", decision.Template,
+			"matched_filters", matched,
+			"reason", decision.Reason,
+		)
+		emitSSE("guardrail_block", map[string]any{
+			"stage":           string(stage),
+			"reason":          decision.Reason,
+			"matched_filters": matched,
+			"message":         guardrailPolicyMessage(stage),
+		})
+		return false
+	}
+
+	endCheck("allowed", nil, nil)
+	return true
+}
+
+func guardrailPolicyMessage(stage guardrails.Stage) string {
+	if stage == guardrails.StageModelResponse {
+		return "Response blocked by Model Armor guardrail."
+	}
+	return "Request blocked by Model Armor guardrail."
+}
+
+func guardrailErrorMessage(stage guardrails.Stage) string {
+	if stage == guardrails.StageModelResponse {
+		return "Response blocked because guardrail screening failed (fail-closed)."
+	}
+	return "Request blocked because guardrail screening failed (fail-closed)."
+}
+
+func joinTextDeltas(events []brain.Event) string {
+	var b strings.Builder
+	for _, ev := range events {
+		if delta, ok := ev.Data["delta"].(string); ok {
+			b.WriteString(delta)
+		}
+	}
+	return b.String()
 }
 
 func (s *Server) resolveAndStageProviders(

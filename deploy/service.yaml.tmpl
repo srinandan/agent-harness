@@ -71,6 +71,14 @@ spec:
               value: "${REGION}"
             - name: GEAP_AGENT_ENGINE_ID
               value: "${GEAP_AGENT_ENGINE_ID}"
+            - name: MODEL_ARMOR_ENABLED
+              value: "${MODEL_ARMOR_ENABLED}"
+            - name: MODEL_ARMOR_LOCATION
+              value: "${REGION}"
+            - name: MODEL_ARMOR_TEMPLATE_ID
+              value: "${MODEL_ARMOR_TEMPLATE_ID}"
+            - name: MODEL_ARMOR_FAIL_CLOSED
+              value: "${MODEL_ARMOR_FAIL_CLOSED}"
           volumeMounts:
             - name: workspaces
               mountPath: /workspaces

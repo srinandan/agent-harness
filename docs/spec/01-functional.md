@@ -21,10 +21,11 @@ In v1, the service is not user-scoped. One or more callers can create sessions a
 
 Callers send prompts to `POST /v1/sessions/{id}/messages`:
 
-1. Before running the turn, the server prepares session context: it loads predetermined static skills and MCP definitions, attaches the hosted Agent Registry MCP server when dynamic discovery is enabled, and injects matching long-term memories from `MemoryStore` for the session's scope.
-2. The server dispatches the prompt to the Brain (`agy acp` over stdio) and streams structured Server-Sent Events (SSE) in real time: thoughts, tool calls, sandbox runs, text deltas, and turn completion.
-3. If the Brain asks to run a host shell command directly, the Go ACP permission gate denies the request. All commands, code, and skill scripts execute through the Hands MCP tools inside Cloud Run Sandbox.
-4. Once the turn completes, the server appends the user and assistant events to `SessionStore` and triggers memory extraction in `MemoryStore`.
+1. When Model Armor guardrails are enabled, the server screens the user prompt before writing to `SessionStore` or invoking the Brain. If a policy filter matches (or screening fails in fail-closed mode), the server emits an SSE `guardrail_block` event (`stage: "user_prompt"`) and stops immediately.
+2. Before running the turn, the server prepares session context: it loads predetermined static skills and MCP definitions, attaches the hosted Agent Registry MCP server when dynamic discovery is enabled, and injects matching long-term memories from `MemoryStore` for the session's scope.
+3. The server dispatches the prompt to the Brain (`agy acp` over stdio) and streams structured Server-Sent Events (SSE) in real time: thoughts, tool calls, sandbox runs, text deltas, and turn completion. While guardrails are enabled, `thought`, `tool_call`, and `tool_result` events stream live while `text_delta` chunks buffer until the final response is screened.
+4. If the Brain asks to run a host shell command directly, the Go ACP permission gate denies the request. All commands, code, and skill scripts execute through the Hands MCP tools inside Cloud Run Sandbox.
+5. When guardrails are enabled, the server screens the completed model response before sending answer text or persisting the turn. On block, it emits `guardrail_block` (`stage: "model_response"`), skips `SessionStore` and `MemoryStore` writes, and delivers zero unsafe `text_delta` bytes. Otherwise, buffered `text_delta` chunks flush, the server appends the user and assistant events to `SessionStore`, and triggers memory extraction in `MemoryStore`.
 
 ### 3. Static and dynamic skill loading
 
@@ -45,6 +46,6 @@ To keep the repository focused on the reusable harness rather than application l
 
 ## Local development and offline testing
 
-Setting `HANDS_MODE=local`, `STATE_STORE_MODE=memory`, and `AGENT_REGISTRY_ENABLED=false` runs the entire HTTP and SSE control plane locally with zero GCP dependencies.
+Setting `HANDS_MODE=local`, `STATE_STORE_MODE=memory`, and `AGENT_REGISTRY_ENABLED=false` (with no Model Armor template configured or `MODEL_ARMOR_ENABLED=false`) runs the entire HTTP and SSE control plane locally with zero GCP dependencies.
 
-Unit tests use deterministic fakes for ACP, Hands, Agent Registry, and GEAP Sessions and Memory Bank.
+Unit tests use deterministic fakes for ACP, Hands, Agent Registry, Model Armor, and GEAP Sessions and Memory Bank.

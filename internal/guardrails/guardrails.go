@@ -1,0 +1,45 @@
+package guardrails
+
+import "context"
+
+// Stage identifies which turn boundary is being screened.
+type Stage string
+
+const (
+	// StageUserPrompt screens incoming user text before persistence or Brain execution.
+	StageUserPrompt Stage = "user_prompt"
+	// StageModelResponse screens completed assistant text before streaming or persistence.
+	StageModelResponse Stage = "model_response"
+)
+
+// Decision is the outcome of a guardrail screening check.
+type Decision struct {
+	Allowed        bool     `json:"allowed"`
+	Stage          Stage    `json:"stage"`
+	Template       string   `json:"template,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+	MatchedFilters []string `json:"matched_filters,omitempty"`
+}
+
+// Guardrail screens untrusted user prompts and model responses at the control-plane boundary.
+type Guardrail interface {
+	Enabled() bool
+	ScreenUserPrompt(ctx context.Context, prompt string) (Decision, error)
+	ScreenModelResponse(ctx context.Context, prompt, response string) (Decision, error)
+}
+
+// Noop is a pass-through guardrail used when Model Armor is disabled or unconfigured.
+type Noop struct{}
+
+// Enabled reports false so callers skip buffering and screening overhead.
+func (Noop) Enabled() bool { return false }
+
+// ScreenUserPrompt always allows the prompt.
+func (Noop) ScreenUserPrompt(_ context.Context, _ string) (Decision, error) {
+	return Decision{Allowed: true, Stage: StageUserPrompt}, nil
+}
+
+// ScreenModelResponse always allows the response.
+func (Noop) ScreenModelResponse(_ context.Context, _, _ string) (Decision, error) {
+	return Decision{Allowed: true, Stage: StageModelResponse}, nil
+}

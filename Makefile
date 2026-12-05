@@ -2,9 +2,12 @@ GOOGLE_CLOUD_LOCATION ?= us-central1
 AGENT_REGISTRY_LOCATION ?= global
 SERVICE_NAME ?= agent-harness
 HARNESS_MODEL ?= auto
+MODEL_ARMOR_ENABLED ?= true
+MODEL_ARMOR_TEMPLATE_ID ?= agent-harness
+MODEL_ARMOR_FAIL_CLOSED ?= true
 _COMMIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 
-export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL _COMMIT_SHA
+export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL MODEL_ARMOR_ENABLED MODEL_ARMOR_TEMPLATE_ID MODEL_ARMOR_FAIL_CLOSED _COMMIT_SHA
 
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 
@@ -15,7 +18,7 @@ help:
 	@echo "Agent Harness Makefile"
 	@echo "----------------------------"
 	@echo "Cloud Operations (GCP / Cloud Run):"
-	@echo "  make setup-infra      - Provision APIs, Artifact Registry, GEAP Agent Runtime (AGENT_IDENTITY), and IAM"
+	@echo "  make setup-infra      - Provision APIs, Artifact Registry, GEAP Agent Runtime, Model Armor guardrails, and IAM"
 	@echo "  make setup-all        - Alias for setup-infra"
 	@echo "  make build            - Build & push Brain and Hands container images to Artifact Registry"
 	@echo "  make deploy           - Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1)"

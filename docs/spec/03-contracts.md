@@ -17,7 +17,8 @@ Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/healt
   "model": "auto",
   "hands_mode": "cloudrun",
   "state_mode": "geap",
-  "otel_mode": "otlp"
+  "otel_mode": "otlp",
+  "model_armor_enabled": true
 }
 ```
 
@@ -86,7 +87,8 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `tool_call` | `call_id`, `name`, `args` | Brain invoked a tool (MCP or built-in) |
 | `sandbox_exec` | `template`, `command`, `exit_code`, `duration_ms` | Hands executed a command in Cloud Run Sandbox |
 | `tool_result` | `call_id`, `name`, `status`, `output` | Tool execution result returned to Brain |
-| `text_delta` | `delta` | Streaming assistant response text |
+| `text_delta` | `delta` | Streaming assistant response text (buffered until response screening passes when Model Armor is enabled) |
+| `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (or fails closed on screening error) |
 | `done` | `session_id`, `final_text`, `memories_updated` | Turn finished cleanly |
 | `error` | `code`, `message` | Terminal or recoverable turn error |
 
@@ -127,6 +129,13 @@ type SessionStore interface {
 type MemoryStore interface {
     RetrieveMemories(ctx context.Context, scope string, query string, limit int) ([]Memory, error)
     GenerateMemories(ctx context.Context, scope string, events []TurnEvent) error
+}
+
+// internal/guardrails
+type Guardrail interface {
+    Enabled() bool
+    ScreenUserPrompt(ctx context.Context, prompt string) (Decision, error)
+    ScreenModelResponse(ctx context.Context, prompt, response string) (Decision, error)
 }
 ```
 

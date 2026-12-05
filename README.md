@@ -53,6 +53,7 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 | Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Scripts, shell commands, and code run inside ephemeral Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
 | Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy discovery through the hosted Agent Registry MCP server and a control-plane `stage_skill` bridge. |
 | Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run, and switches to an in-memory store for offline development and unit tests. |
+| Dual-layer Model Armor guardrails | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt and response screening behind a pluggable `Guardrail` seam (`MODEL_ARMOR_ENABLED=false` disables it cleanly). |
 | API-first proving sample | Ships a 10-day weather forecast scenario with no web UI, exercising every layer over `curl` and SSE. |
 
 ## Documentation and repository map
@@ -84,7 +85,7 @@ make smoke-test    # Run two-session 10-day weather SSE smoke test
 Use the Makefile targets to provision foundational infrastructure, build images, register the dynamic sample skill, and deploy to Cloud Run:
 
 ```bash
-# 1. Provision APIs, Artifact Registry, GEAP Agent Runtime (AGENT_IDENTITY), and Agent Identity IAM
+# 1. Provision APIs, Artifact Registry, GEAP Agent Runtime (AGENT_IDENTITY), Model Armor guardrails, and Agent Identity IAM
 make setup-infra
 
 # 2. Build and push Brain & Hands container images via Cloud Build
