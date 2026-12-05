@@ -15,6 +15,7 @@ type Config struct {
 	HarnessBin            string
 	HarnessArgs           []string
 	HarnessAuthMethod     string
+	HarnessModel          string
 	HandsMode             string
 	SandboxBin            string
 	SandboxTemplate       string
@@ -32,6 +33,10 @@ type Config struct {
 	AgentRegistryLocation string
 	GoogleCloudProject    string
 	GoogleCloudLocation   string
+	OTelMode              string
+	OTelEndpoint          string
+	OTelServiceName       string
+	OTelCaptureContent    bool
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -81,12 +86,20 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT and GEAP_AGENT_ENGINE_ID are required when STATE_STORE_MODE=geap")
 	}
 
+	otelMode := strings.ToLower(envOrDefault(getenv, "OTEL_MODE", "noop"))
+	if otelMode != "noop" && otelMode != "stdout" && otelMode != "otlp" {
+		return Config{}, fmt.Errorf("invalid OTEL_MODE %q: must be \"noop\", \"stdout\", or \"otlp\"", otelMode)
+	}
+
+	serviceName := envOrDefault(getenv, "OTEL_SERVICE_NAME", envOrDefault(getenv, "K_SERVICE", "antigravity-harness"))
+
 	return Config{
 		Port:                  port,
 		LogLevel:              level,
 		HarnessBin:            envOrDefault(getenv, "HARNESS_BIN", "agy"),
 		HarnessArgs:           strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
 		HarnessAuthMethod:     detectAuthMethod(getenv),
+		HarnessModel:          envOrDefault(getenv, "HARNESS_MODEL", "auto"),
 		HandsMode:             handsMode,
 		SandboxBin:            envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
 		SandboxTemplate:       sandboxTemplate,
@@ -104,6 +117,10 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		AgentRegistryLocation: envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
 		GoogleCloudProject:    gcpProject,
 		GoogleCloudLocation:   envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1"),
+		OTelMode:              otelMode,
+		OTelEndpoint:          envOrDefault(getenv, "OTEL_EXPORTER_OTLP_ENDPOINT", "https://telemetry.googleapis.com"),
+		OTelServiceName:       serviceName,
+		OTelCaptureContent:    strings.EqualFold(strings.TrimSpace(getenv("OTEL_GENAI_CAPTURE_CONTENT")), "true"),
 	}, nil
 }
 

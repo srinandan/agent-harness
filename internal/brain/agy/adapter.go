@@ -16,11 +16,12 @@ import (
 
 // Options configures the ACP Brain adapter (defaults to `agy acp`).
 type Options struct {
-	Binary     string
-	Args       []string
-	AuthMethod string
-	Env        []string
-	Logger     *slog.Logger
+	Binary       string
+	Args         []string
+	AuthMethod   string
+	DefaultModel string
+	Env          []string
+	Logger       *slog.Logger
 }
 
 // Adapter implements brain.Harness over an ACP stdio subprocess (agy acp by
@@ -29,9 +30,10 @@ type Adapter struct {
 	opts   Options
 	logger *slog.Logger
 
-	mu       sync.Mutex
-	client   *acp.Client
-	sessions map[string]string // logical session_id -> ACP sessionId
+	mu            sync.Mutex
+	client        *acp.Client
+	sessions      map[string]string // logical session_id -> ACP sessionId
+	sessionModels map[string]string // logical session_id -> resolved active model ID
 }
 
 // NewAdapter constructs an ACP Brain adapter with sane defaults.
@@ -47,9 +49,10 @@ func NewAdapter(opts Options) *Adapter {
 		logger = slog.Default()
 	}
 	return &Adapter{
-		opts:     opts,
-		logger:   logger,
-		sessions: make(map[string]string),
+		opts:          opts,
+		logger:        logger,
+		sessions:      make(map[string]string),
+		sessionModels: make(map[string]string),
 	}
 }
 
@@ -69,7 +72,7 @@ func (a *Adapter) Start(ctx context.Context) error {
 // RunTurn executes a single user turn over ACP, lazily creating or re-hydrating
 // the ACP session and streaming progress events to emit.
 func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-	client, acpSessionID, coldStart, err := a.prepareSession(ctx, req)
+	client, acpSessionID, activeModel, coldStart, err := a.prepareSession(ctx, req)
 	if err != nil {
 		return brain.TurnResult{}, err
 	}
@@ -94,7 +97,10 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 		}
 		return brain.TurnResult{}, fmt.Errorf("agy run turn: %w", err)
 	}
-	return brain.TurnResult{FinalText: strings.TrimSpace(textBuf.String())}, nil
+	return brain.TurnResult{
+		FinalText: strings.TrimSpace(textBuf.String()),
+		Model:     activeModel,
+	}, nil
 }
 
 // Close terminates the underlying ACP subprocess if running.
@@ -103,6 +109,7 @@ func (a *Adapter) Close() error {
 	client := a.client
 	a.client = nil
 	clear(a.sessions)
+	clear(a.sessionModels)
 	a.mu.Unlock()
 
 	if client != nil {
@@ -111,28 +118,50 @@ func (a *Adapter) Close() error {
 	return nil
 }
 
-func (a *Adapter) prepareSession(ctx context.Context, req brain.TurnRequest) (*acp.Client, string, bool, error) {
+func (a *Adapter) prepareSession(ctx context.Context, req brain.TurnRequest) (*acp.Client, string, string, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	client, err := a.ensureClientLocked(ctx)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", "", false, err
 	}
 
 	if req.RefreshSession {
 		delete(a.sessions, req.SessionID)
-	}
-	if acpID, ok := a.sessions[req.SessionID]; ok {
-		return client, acpID, false, nil
+		delete(a.sessionModels, req.SessionID)
 	}
 
-	acpID, err := client.NewSession(ctx, req.WorkDir, convertMCPServers(req.MCPServers))
-	if err != nil {
-		return nil, "", false, fmt.Errorf("create acp session: %w", err)
+	acpID, existing := a.sessions[req.SessionID]
+	coldStart := !existing
+	if !existing {
+		res, err := client.NewSessionWithInfo(ctx, req.WorkDir, convertMCPServers(req.MCPServers))
+		if err != nil {
+			return nil, "", "", false, fmt.Errorf("create acp session: %w", err)
+		}
+		acpID = res.SessionID
+		a.sessions[req.SessionID] = acpID
+		if res.Models != nil && res.Models.CurrentModelID != "" {
+			a.sessionModels[req.SessionID] = res.Models.CurrentModelID
+		}
 	}
-	a.sessions[req.SessionID] = acpID
-	return client, acpID, true, nil
+
+	desired := strings.TrimSpace(req.Model)
+	if desired == "" {
+		desired = strings.TrimSpace(a.opts.DefaultModel)
+	}
+	activeModel := a.sessionModels[req.SessionID]
+	if desired != "" && !strings.EqualFold(desired, "auto") && desired != activeModel {
+		if err := client.SetModel(ctx, acpID, desired); err != nil {
+			return nil, "", "", false, fmt.Errorf("set acp model %q: %w", desired, err)
+		}
+		activeModel = desired
+		a.sessionModels[req.SessionID] = activeModel
+	}
+	if activeModel == "" {
+		activeModel = "auto"
+	}
+	return client, acpID, activeModel, coldStart, nil
 }
 
 func (a *Adapter) ensureClientLocked(ctx context.Context) (*acp.Client, error) {
@@ -173,6 +202,7 @@ func (a *Adapter) invalidateClient() {
 	defer a.mu.Unlock()
 	a.client = nil
 	clear(a.sessions)
+	clear(a.sessionModels)
 }
 
 func supportsAuthMethod(methods []acp.AuthMethod, target string) bool {

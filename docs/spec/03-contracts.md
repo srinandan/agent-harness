@@ -14,8 +14,10 @@ Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/healt
 {
   "status": "ok",
   "harness": "agy",
+  "model": "auto",
   "hands_mode": "cloudrun",
-  "state_mode": "geap"
+  "state_mode": "geap",
+  "otel_mode": "otlp"
 }
 ```
 
@@ -28,7 +30,8 @@ Request:
 {
   "scope": "default",
   "skills": ["weather-briefing"],
-  "use_registry": true
+  "use_registry": true,
+  "model": "auto"
 }
 ```
 
@@ -37,6 +40,7 @@ Response (`201 Created`):
 {
   "session_id": "sess-01J...",
   "scope": "default",
+  "model": "auto",
   "loaded_skills": ["weather-briefing"],
   "loaded_mcp_servers": ["hands", "agentregistry"],
   "created_at": "2026-12-05T18:00:00Z"
@@ -68,6 +72,7 @@ Request:
 ```json
 {
   "message": "What is the 10-day weather forecast for Tokyo? Prefer Celsius.",
+  "model": "gemini-4-hydrogen-medium",
   "refresh_providers": false
 }
 ```

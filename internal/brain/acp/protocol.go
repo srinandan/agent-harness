@@ -75,9 +75,22 @@ type SessionNewParams struct {
 	MCPServers []MCPServer `json:"mcpServers"`
 }
 
-// SessionNewResult carries the agent-assigned ACP session identifier.
+// SessionModels reports model selection metadata returned by session/new.
+type SessionModels struct {
+	CurrentModelID string `json:"currentModelId,omitempty"`
+}
+
+// SessionNewResult carries the agent-assigned ACP session identifier and
+// resolved default model metadata.
 type SessionNewResult struct {
+	SessionID string         `json:"sessionId"`
+	Models    *SessionModels `json:"models,omitempty"`
+}
+
+// SetModelParams switches the active model for an existing ACP session.
+type SetModelParams struct {
 	SessionID string `json:"sessionId"`
+	ModelID   string `json:"modelId"`
 }
 
 // ContentBlock represents one prompt content block sent to session/prompt.

@@ -25,6 +25,7 @@ func TestHelperAgyAdapterProcess(t *testing.T) {
 		_, _ = fmt.Fprintln(os.Stdout, string(b))
 	}
 	turn := 0
+	currentModel := "gemini-4-carbon-medium"
 	for scanner.Scan() {
 		var msg acp.RPCMessage
 		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
@@ -42,12 +43,23 @@ func TestHelperAgyAdapterProcess(t *testing.T) {
 		case "authenticate":
 			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/new":
-			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "acp_s1"}})
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{
+					"sessionId": "acp_s1",
+					"models":    map[string]any{"currentModelId": currentModel},
+				},
+			})
+		case "session/set_model":
+			var p acp.SetModelParams
+			_ = json.Unmarshal(msg.Params, &p)
+			currentModel = p.ModelID
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/prompt":
 			turn++
 			var p acp.PromptParams
 			_ = json.Unmarshal(msg.Params, &p)
-			reply := fmt.Sprintf("turn-%d: %s", turn, p.Prompt[0].Text)
+			reply := fmt.Sprintf("turn-%d [%s]: %s", turn, currentModel, p.Prompt[0].Text)
 			write(map[string]any{
 				"jsonrpc": "2.0", "method": "session/update",
 				"params": map[string]any{
@@ -97,13 +109,17 @@ func TestAdapterLifecycleAndWarmSessionReuse(t *testing.T) {
 	if !strings.Contains(res1.FinalText, "Prefers Celsius") || !strings.Contains(res1.FinalText, "earlier question") {
 		t.Fatalf("expected hydrated cold-start context in turn 1, got %q", res1.FinalText)
 	}
+	if res1.Model != "gemini-4-carbon-medium" {
+		t.Fatalf("auto default model = %q, want gemini-4-carbon-medium", res1.Model)
+	}
 	if len(streamed) != 1 || streamed[0].Type != brain.EventTextDelta {
 		t.Fatalf("unexpected streamed events: %+v", streamed)
 	}
 
-	// Second turn on same logical session reuses warm ACP session (no duplicate prior history header).
+	// Second turn on same logical session reuses warm ACP session and switches model via session/set_model.
 	req2 := req1
 	req2.Message = "what about rain?"
+	req2.Model = "gemini-4-hydrogen-medium"
 	res2, err := adapter.RunTurn(ctx, req2, nil)
 	if err != nil {
 		t.Fatalf("second RunTurn failed: %v", err)
@@ -111,7 +127,10 @@ func TestAdapterLifecycleAndWarmSessionReuse(t *testing.T) {
 	if strings.Contains(res2.FinalText, "[Prior Conversation Context]") {
 		t.Fatalf("warm turn should not re-inject cold history: %q", res2.FinalText)
 	}
-	if !strings.Contains(res2.FinalText, "turn-2:") || !strings.Contains(res2.FinalText, "what about rain?") {
+	if res2.Model != "gemini-4-hydrogen-medium" || !strings.Contains(res2.FinalText, "[gemini-4-hydrogen-medium]") {
+		t.Fatalf("expected switched model gemini-4-hydrogen-medium, got model=%q text=%q", res2.Model, res2.FinalText)
+	}
+	if !strings.Contains(res2.FinalText, "turn-2 [") || !strings.Contains(res2.FinalText, "what about rain?") {
 		t.Fatalf("unexpected warm turn response: %q", res2.FinalText)
 	}
 }

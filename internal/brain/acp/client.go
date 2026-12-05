@@ -125,15 +125,25 @@ func (c *Client) Authenticate(ctx context.Context, methodID string) error {
 // NewSession creates an ACP session rooted at cwd with the given MCP servers
 // and registers its fail-closed permission policy.
 func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPServer) (string, error) {
+	res, err := c.NewSessionWithInfo(ctx, cwd, mcpServers)
+	if err != nil {
+		return "", err
+	}
+	return res.SessionID, nil
+}
+
+// NewSessionWithInfo creates an ACP session and returns the full response
+// including the agent's resolved default model ID.
+func (c *Client) NewSessionWithInfo(ctx context.Context, cwd string, mcpServers []MCPServer) (SessionNewResult, error) {
 	if mcpServers == nil {
 		mcpServers = []MCPServer{}
 	}
 	var res SessionNewResult
 	if err := c.call(ctx, "session/new", SessionNewParams{CWD: cwd, MCPServers: mcpServers}, &res); err != nil {
-		return "", fmt.Errorf("acp session/new: %w", err)
+		return SessionNewResult{}, fmt.Errorf("acp session/new: %w", err)
 	}
 	if res.SessionID == "" {
-		return "", fmt.Errorf("acp session/new: empty sessionId in response")
+		return SessionNewResult{}, fmt.Errorf("acp session/new: empty sessionId in response")
 	}
 
 	names := make([]string, 0, len(mcpServers))
@@ -143,7 +153,16 @@ func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPSer
 	c.turnMu.Lock()
 	c.policies[res.SessionID] = NewPermissionPolicy(names)
 	c.turnMu.Unlock()
-	return res.SessionID, nil
+	return res, nil
+}
+
+// SetModel switches the active model on an existing ACP session via
+// `session/set_model`.
+func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) error {
+	if err := c.call(ctx, "session/set_model", SetModelParams{SessionID: sessionID, ModelID: modelID}, nil); err != nil {
+		return fmt.Errorf("acp session/set_model(%s): %w", modelID, err)
+	}
+	return nil
 }
 
 // Prompt sends a user prompt to sessionID, streaming mapped updates to emit.

@@ -35,8 +35,16 @@ spec:
               value: "agy"
             - name: HARNESS_ARGS
               value: "acp --disable-telemetry --sandbox"
+            - name: HARNESS_MODEL
+              value: "${HARNESS_MODEL}"
             - name: AGY_ADC_AUTH
               value: "true"
+            - name: OTEL_MODE
+              value: "otlp"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "https://telemetry.googleapis.com"
+            - name: OTEL_SERVICE_NAME
+              value: "${SERVICE_NAME}"
             - name: HANDS_MODE
               value: "cloudrun"
             - name: SANDBOX_TEMPLATE

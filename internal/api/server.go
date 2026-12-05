@@ -16,6 +16,7 @@ import (
 	"github.com/srinandan/antigravity/internal/hands"
 	"github.com/srinandan/antigravity/internal/providers"
 	"github.com/srinandan/antigravity/internal/state"
+	"github.com/srinandan/antigravity/internal/telemetry"
 )
 
 // RegistryMCPProvider builds an authenticated MCPServerSpec for a remote
@@ -38,9 +39,12 @@ type Dependencies struct {
 	StaticTools   providers.ToolProvider
 	DynamicTools  providers.ToolProvider
 	RegistryMCP   RegistryMCPProvider
+	Telemetry     *telemetry.Provider
 	ContextHints  []string
+	DefaultModel  string
 	HandsMode     string
 	StateMode     string
+	OTelMode      string
 }
 
 // Server serves the headless REST + SSE control plane API.
@@ -63,9 +67,14 @@ func NewServer(deps Dependencies) *Server {
 	return s
 }
 
-// Handler returns the root http.Handler wrapped with request logging.
+// Handler returns the root http.Handler wrapped with OpenTelemetry tracing and
+// request logging.
 func (s *Server) Handler() http.Handler {
-	return s.loggingMiddleware(s.mux)
+	h := s.loggingMiddleware(s.mux)
+	if s.deps.Telemetry != nil && s.deps.Telemetry.Tracer != nil {
+		return telemetry.HTTPMiddleware(s.deps.Telemetry.Tracer, h)
+	}
+	return h
 }
 
 func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
@@ -77,7 +86,7 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-ID", reqID)
 		start := time.Now()
 		next.ServeHTTP(w, r)
-		s.deps.Logger.Info("http_request",
+		s.deps.Logger.InfoContext(r.Context(), "http_request",
 			"request_id", reqID,
 			"method", r.Method,
 			"path", r.URL.Path,
@@ -87,17 +96,28 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	model := strings.TrimSpace(s.deps.DefaultModel)
+	if model == "" {
+		model = "auto"
+	}
+	otelMode := strings.TrimSpace(s.deps.OTelMode)
+	if otelMode == "" {
+		otelMode = "noop"
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":     "ok",
 		"harness":    s.deps.Harness.Name(),
+		"model":      model,
 		"hands_mode": s.deps.HandsMode,
 		"state_mode": s.deps.StateMode,
+		"otel_mode":  otelMode,
 	})
 }
 
 type createSessionRequest struct {
 	Scope       string   `json:"scope"`
 	Skills      []string `json:"skills"`
+	Model       string   `json:"model"`
 	UseRegistry bool     `json:"use_registry"`
 }
 
@@ -128,16 +148,25 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(s.deps.DefaultModel)
+	}
+	if model == "" {
+		model = "auto"
+	}
+
 	sess := state.Session{
 		SessionID:        sessionID,
 		Scope:            scope,
+		Model:            model,
 		LoadedSkills:     loadedSkills,
 		LoadedMCPServers: mcpNames,
 		CreatedAt:        time.Now().UTC(),
 		Events:           []state.TurnEvent{},
 	}
 	if err := s.deps.Sessions.CreateSession(r.Context(), sess); err != nil {
-		s.deps.Logger.Error("create session failed", "session_id", sessionID, "error", err)
+		s.deps.Logger.ErrorContext(r.Context(), "create session failed", "session_id", sessionID, "error", err)
 		writeError(w, http.StatusInternalServerError, "state_error", "failed to persist session")
 		return
 	}
@@ -145,6 +174,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"session_id":         sess.SessionID,
 		"scope":              sess.Scope,
+		"model":              sess.Model,
 		"loaded_skills":      sess.LoadedSkills,
 		"loaded_mcp_servers": sess.LoadedMCPServers,
 		"created_at":         sess.CreatedAt.Format(time.RFC3339),
@@ -171,6 +201,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 
 type postMessageRequest struct {
 	Message          string `json:"message"`
+	Model            string `json:"model"`
 	RefreshProviders bool   `json:"refresh_providers"`
 }
 
@@ -219,7 +250,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		memories = nil
 	}
 
-	s.streamTurn(r.Context(), w, flusher, sess, workDir, req.Message, req.RefreshProviders, memories)
+	s.streamTurn(r.Context(), w, flusher, sess, workDir, req.Message, req.Model, req.RefreshProviders, memories)
 }
 
 func (s *Server) streamTurn(
@@ -229,6 +260,7 @@ func (s *Server) streamTurn(
 	sess state.Session,
 	workDir string,
 	message string,
+	overrideModel string,
 	refreshProviders bool,
 	memories []state.Memory,
 ) {
@@ -246,12 +278,36 @@ func (s *Server) streamTurn(
 		flusher.Flush()
 	}
 
+	requestedModel := strings.TrimSpace(overrideModel)
+	if requestedModel == "" {
+		requestedModel = strings.TrimSpace(sess.Model)
+	}
+	if requestedModel == "" {
+		requestedModel = strings.TrimSpace(s.deps.DefaultModel)
+	}
+	if requestedModel == "" {
+		requestedModel = "auto"
+	}
+
+	var genAI *telemetry.GenAI
+	if s.deps.Telemetry != nil {
+		genAI = s.deps.Telemetry.GenAI
+	}
+	ctx, turnSpan := genAI.StartAgentTurn(ctx, telemetry.AgentTurnParams{
+		SessionID:        sess.SessionID,
+		RequestModel:     requestedModel,
+		Harness:          s.deps.Harness.Name(),
+		HandsMode:        s.deps.HandsMode,
+		MemoriesInjected: len(memories),
+		UserMessage:      message,
+	})
+
 	mcpSpecs := s.buildSessionMCPSpecs(ctx, sess.SessionID, true)
 	loadedSkills := sess.LoadedSkills
 	if refreshProviders {
 		refreshedSkills, _, err := s.resolveAndStageProviders(ctx, sess.SessionID, nil, true)
 		if err != nil {
-			s.deps.Logger.Warn("refresh providers failed", "session_id", sess.SessionID, "error", err)
+			s.deps.Logger.WarnContext(ctx, "refresh providers failed", "session_id", sess.SessionID, "error", err)
 		} else {
 			loadedSkills = refreshedSkills
 		}
@@ -259,20 +315,31 @@ func (s *Server) streamTurn(
 
 	emitSSE("session_ready", map[string]any{
 		"session_id":        sess.SessionID,
+		"model":             requestedModel,
 		"loaded_skills":     loadedSkills,
 		"memories_injected": len(memories),
 	})
 
 	userEvent := state.TurnEvent{Role: "user", Text: message, Timestamp: time.Now().UTC()}
 	if err := s.deps.Sessions.AppendEvent(ctx, sess.SessionID, userEvent); err != nil {
+		turnSpan.End(requestedModel, "", err)
 		emitSSE("error", map[string]any{"code": "state_error", "message": "failed to record user event"})
 		return
+	}
+
+	openTools := make(map[string]func(string, any, error))
+	closeRemainingTools := func() {
+		for id, endFn := range openTools {
+			endFn("completed", nil, nil)
+			delete(openTools, id)
+		}
 	}
 
 	result, err := s.deps.Harness.RunTurn(ctx, brain.TurnRequest{
 		SessionID:      sess.SessionID,
 		WorkDir:        workDir,
 		Message:        message,
+		Model:          requestedModel,
 		History:        sess.Events,
 		Memories:       memories,
 		Skills:         loadedSkills,
@@ -280,27 +347,61 @@ func (s *Server) streamTurn(
 		MCPServers:     mcpSpecs,
 		RefreshSession: refreshProviders,
 	}, func(ev brain.Event) {
+		if genAI != nil {
+			switch ev.Type {
+			case brain.EventToolCall:
+				callID, _ := ev.Data["call_id"].(string)
+				toolName, _ := ev.Data["name"].(string)
+				if callID != "" {
+					_, endTool := genAI.StartToolCall(ctx, telemetry.ToolCallParams{
+						SessionID: sess.SessionID,
+						CallID:    callID,
+						ToolName:  toolName,
+						ToolType:  "extension",
+						Args:      ev.Data["args"],
+					})
+					openTools[callID] = endTool
+				}
+			case brain.EventToolResult:
+				callID, _ := ev.Data["call_id"].(string)
+				status, _ := ev.Data["status"].(string)
+				if endTool, ok := openTools[callID]; ok {
+					endTool(status, ev.Data["output"], nil)
+					delete(openTools, callID)
+				}
+			}
+		}
 		emitSSE(string(ev.Type), ev.Data)
 	})
+	closeRemainingTools()
+
 	if err != nil {
-		s.deps.Logger.Error("harness turn failed", "session_id", sess.SessionID, "error", err)
+		turnSpan.End(requestedModel, "", err)
+		s.deps.Logger.ErrorContext(ctx, "harness turn failed", "session_id", sess.SessionID, "error", err)
 		emitSSE("error", map[string]any{"code": "harness_error", "message": err.Error()})
 		return
 	}
 
+	resolvedModel := result.Model
+	if resolvedModel == "" {
+		resolvedModel = requestedModel
+	}
+	turnSpan.End(resolvedModel, result.FinalText, nil)
+
 	assistantEvent := state.TurnEvent{Role: "assistant", Text: result.FinalText, Timestamp: time.Now().UTC()}
 	if err := s.deps.Sessions.AppendEvent(ctx, sess.SessionID, assistantEvent); err != nil {
-		s.deps.Logger.Warn("failed to persist assistant event", "session_id", sess.SessionID, "error", err)
+		s.deps.Logger.WarnContext(ctx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
 	}
 
 	memUpdated := true
 	if err := s.deps.Memories.GenerateMemories(ctx, sess.Scope, []state.TurnEvent{userEvent, assistantEvent}); err != nil {
-		s.deps.Logger.Warn("memory generation failed", "session_id", sess.SessionID, "error", err)
+		s.deps.Logger.WarnContext(ctx, "memory generation failed", "session_id", sess.SessionID, "error", err)
 		memUpdated = false
 	}
 
 	emitSSE("done", map[string]any{
 		"session_id":       sess.SessionID,
+		"model":            resolvedModel,
 		"final_text":       result.FinalText,
 		"memories_updated": memUpdated,
 	})

@@ -14,13 +14,15 @@ Use this skill when a caller asks for a multi-day weather forecast.
 
 1. Check remembered preferences. Apply any temperature unit (`celsius` or `fahrenheit`) or formatting preference injected from long-term memory, defaulting to Celsius when none is set.
 2. Discover and stage the forecast script. If `open-meteo-forecast` is not already staged under `.agents/skills/open-meteo-forecast/`, search Agent Registry via the `agentregistry` MCP server (`search_skills` with query `"weather forecast"`), then call `stage_skill` on the `hands` MCP server with the discovered skill ID (`open-meteo-forecast`) to unpack the script into the sandbox workspace.
-3. Run the script inside Hands. Do not run host shell commands. Call `sandbox_exec` on the `hands` MCP server with:
+3. Run the script inside Hands. Do not run host shell commands. Pass `--lat` and `--lon` whenever you know the city's coordinates so the script skips the geocoding request. Call `sandbox_exec` on the `hands` MCP server with:
    ```json
    {
      "command": [
        "python3",
        ".agents/skills/open-meteo-forecast/scripts/fetch_forecast.py",
        "--city", "<CITY>",
+       "--lat", "<LATITUDE>",
+       "--lon", "<LONGITUDE>",
        "--days", "10",
        "--unit", "<celsius|fahrenheit>"
      ],

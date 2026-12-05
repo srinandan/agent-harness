@@ -92,13 +92,18 @@ def summarize(place: dict, forecast: dict, unit: str) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch 10-day weather summary via Open-Meteo")
     parser.add_argument("--city", required=True, help="City name (e.g., Tokyo)")
+    parser.add_argument("--lat", type=float, default=None, help="Optional latitude (skips geocoding API when paired with --lon)")
+    parser.add_argument("--lon", type=float, default=None, help="Optional longitude (skips geocoding API when paired with --lat)")
     parser.add_argument("--days", type=int, default=10, help="Forecast days (1-16)")
     parser.add_argument("--unit", choices=["celsius", "fahrenheit"], default="celsius")
     args = parser.parse_args()
 
     days = max(1, min(16, args.days))
     try:
-        place = geocode_city(args.city)
+        if args.lat is not None and args.lon is not None:
+            place = {"name": args.city, "country": "", "latitude": args.lat, "longitude": args.lon}
+        else:
+            place = geocode_city(args.city)
         raw = fetch_forecast(place["latitude"], place["longitude"], days, args.unit)
         result = summarize(place, raw, args.unit)
     except Exception as exc:

@@ -12,7 +12,7 @@ This skill bundles a zero-dependency Python 3 script that calls the public Open-
 
 ## Execution
 
-Run the script inside the isolated Cloud Run Sandbox by calling `sandbox_exec` on the `hands` MCP server:
+Run the script inside the isolated Cloud Run Sandbox by calling `sandbox_exec` on the `hands` MCP server. Pass `--lat` and `--lon` when you already know the city's coordinates so the script skips the geocoding lookup:
 
 ```json
 {
@@ -20,6 +20,8 @@ Run the script inside the isolated Cloud Run Sandbox by calling `sandbox_exec` o
     "python3",
     ".agents/skills/open-meteo-forecast/scripts/fetch_forecast.py",
     "--city", "Tokyo",
+    "--lat", "35.6895",
+    "--lon", "139.6917",
     "--days", "10",
     "--unit", "celsius"
   ],
