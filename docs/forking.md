@@ -18,6 +18,8 @@ Edit [`agents/default.md`](../agents/default.md) (or add another profile under `
 - Replace the `# Role & Identity` and `# Execution Rules` H1 sections with your domain persona, decision rules, and output formatting instructions.
 - To opt out of custom agent profiles and revert to `agy`'s built-in default agent, set `HARNESS_AGENT_FILE=none`.
 
+**Security and performance trade-offs**: Using a custom profile with `tools: []` removes host coding tools from the model's tool schema completely (defense-in-depth ahead of the ACP permission gate), isolates each active session in its own `agy` worker process, and cuts input tokens and wasted tool retries on every LLM step. The trade-off is a small one-time worker startup delay on the first turn of a cold ACP session from `--process-per-session`; warm follow-up turns reuse the worker up to `HARNESS_MAX_ACTIVE_SESSIONS` (default `2`).
+
 ## 3. Swap static skills, MCP servers, and Agent Registry catalog
 
 - **Static skills**: Replace `skills/weather-briefing/` with your domain `SKILL.md` bundles and update the `COPY` line in [`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain). Keep `STATIC_SKILLS_DIR` pointed at `/app/skills` (or your local path).

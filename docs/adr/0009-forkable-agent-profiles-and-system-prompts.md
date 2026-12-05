@@ -48,6 +48,7 @@ Introduce a declarative, forkable agent profile mechanism wired cleanly behind t
 
 ## Consequences
 
-- Headless Cloud Run turns run with a lean, domain-specific system prompt and zero built-in host coding tools declared to the model, reducing token overhead and hardening the Brain/Hands boundary before tool calls are even proposed.
-- Forking Agent Harness for a new domain agent becomes a single-file persona change (`agents/default.md`) plus domain skills and MCP servers.
-- Enabling `--process-per-session` adds a short worker startup cost on cold ACP sessions, offset by session reuse for multi-turn conversations and bounded memory via `session/close` LRU eviction.
+- **Stronger defense-in-depth**: Setting `tools: []` removes built-in host coding tools (`run_command`, `read_file`, `write_file`, `edit_file`) from the model's function-calling schema so prompt injection cannot invoke them even before the ACP permission gate runs. Paired with `--process-per-session`, each active session runs in an isolated `agy` worker process alongside the existing ACP permission gate, distroless Brain container, and credential-free Hands sandboxes.
+- **Lower token overhead and cleaner tool selection**: Replacing the default coding prompt and removing ~10–15 coding tool schemas cuts input tokens on every model call and avoids wasted round-trips debating or retrying denied host tools.
+- **Cold-session worker trade-off**: `--process-per-session` adds a one-time worker spawn cost on the first turn of a cold ACP session. Multi-turn conversations reuse warm workers (up to `HARNESS_MAX_ACTIVE_SESSIONS`, default `2`), while idle workers evict via `session/close` to keep memory bounded inside the 2 GiB Cloud Run container.
+- **Single-file forkability**: Forking Agent Harness for a new domain agent becomes a single-file persona change (`agents/default.md`) plus domain skills and MCP servers.
