@@ -11,36 +11,30 @@ metadata:
 
 # Code coverage
 
-Coverage is a signal for finding untested code, not a target to write tests
-against. Don't add a test whose only purpose is moving the number.
+Treat coverage as a signal for finding untested branches, not a number to game. Skip tests whose only purpose is moving a percentage.
 
 ## Targets
 
-- Go packages (`internal/...`): **80% line coverage**, measured with:
-  ```bash
-  go test -race ./... -coverprofile=coverage.out && go tool cover -func=coverage.out
-  ```
-- **Security and isolation surfaces** (Brain permission denial, Hands
-  sandbox path confinement, credential stripping): aim close to **100%**
-  branch coverage regardless of package-wide averages. These invariants are
-  the core point of the Brain/Hands architecture.
+Aim for 80% line coverage across Go packages under `internal/...`, measured with:
+
+```bash
+go test -race ./... -coverprofile=coverage.out && go tool cover -func=coverage.out
+```
+
+For security and isolation boundaries (Brain permission denial, Hands workspace path confinement, and credential stripping), aim close to 100% branch coverage regardless of the package average. Those invariants are the reason the Brain and Hands split exists.
 
 ## Exclusions
 
-Don't count against the target, and don't chase coverage on:
-- `cmd/server/main.go` wiring and dependency-injection setup with no
-  branching logic
+Do not count these files against the target or write filler tests for them:
+
+- `cmd/server/main.go` wiring and dependency injection with no branching logic
 - Generated code
 - Thin transport wrappers with no branching logic of their own
 
 ## Where enforced
 
-Run locally before opening or updating any PR via `make check`, and verified
-in GitHub Actions (`ci.yml`).
+Run `make check` locally before pushing or updating a PR. GitHub Actions runs the same checks in `.github/workflows/ci.yml`.
 
 ## When coverage drops
 
-Treat a coverage regression as a prompt to ask "what code just got added
-without a test," not as a number to patch. If the honest answer is "this line
-genuinely doesn't need a test" (e.g., an unreachable defensive switch branch),
-note it in the PR rather than padding with a low-value test.
+Use a coverage dip as a prompt to ask what new code went in without a test. If the honest answer is that an unreachable defensive switch branch does not warrant a test, call that out in the PR instead of adding low-value padding.

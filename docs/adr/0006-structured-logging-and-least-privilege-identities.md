@@ -1,55 +1,30 @@
-# ADR-0006: Structured logging, Agent Identity, and bounded Cloud Run scaling
+# ADR-0006: Structured logging and Agent Identity on Cloud Run
 
 ## Status
+
 Accepted.
 
 ## Context
-The harness coordinates multi-step asynchronous flows across HTTP/SSE requests,
-ACP stdio subprocesses, Agent Registry lookups, GEAP Sessions/Memory Bank REST
-calls, and Cloud Run Sandbox executions. Debugging failures on Cloud Run
-requires correlated structured logs, running untrusted code demands strict IAM
-separation, and default Cloud Run scaling (`max-instances=100`) is excessive
-for a personal prototyping lego block.
+
+Each turn spans HTTP and SSE handling, ACP stdio JSON-RPC, Agent Registry lookups, GEAP Sessions and Memory Bank REST calls, and Cloud Run Sandbox execution. Debugging failures on Cloud Run requires correlated structured logs, running untrusted scripts requires strict IAM separation, and Cloud Run's default `max-instances=100` is too high for a personal prototyping foundation.
 
 ## Decision
-1. **Structured JSON logging (`log/slog`):** Emit JSON logs to `stdout` with
-   Cloud Logging severity fields and standard correlation attributes
-   (`request_id`, `session_id`, `harness`, `hands_mode`, `duration_ms`). Never
-   log raw secrets, bearer tokens, or full credential headers.
-2. **Cloud Run Agent auto-registration and SPIFFE Agent Identity:** Deploy the
-   Cloud Run service with `--functional-type=agent` and
-   `--identity-type=agent-identity` (both flags are immutable once created).
-   This automatically registers the harness as an Agent in Agent Registry and
-   assigns a system-managed SPIFFE Agent Identity principal:
-   `principal://agents.global.org-<ORG_ID>.system.id.goog/resources/run/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE_NAME>`.
-   Grant only minimum required roles to that Agent Identity:
-   - `roles/aiplatform.user` (model inference, Sessions, Memory Bank)
-   - `roles/agentregistry.viewer` (dynamic skill and MCP server discovery)
-   - `roles/logging.logWriter` (Cloud Logging)
-3. **Bounded scaling (0 to max 1):** Configure Cloud Run scaling with minimum
-   instances `0` and maximum instances `1` (`minScale: "0"`, `maxScale: "1"`),
-   preserving scale-to-zero idle cost while capping peak instances to 1 instead
-   of Cloud Run's default of 100.
-4. **Zero credentials in Hands:** Cloud Run Sandbox templates run without GCP
-   credentials, `GEMINI_API_KEY`, or Brain environment variables.
 
-## Alternatives Considered
-- **User-managed Cloud Run service account:** Supported for standard services,
-  but incompatible with `--functional-type=agent`, which requires
-  `--identity-type=agent-identity`.
-- **Cloud Run default scaling (`max=100`):** Risk of unintended concurrent
-  billing spikes during personal prototyping.
-- **Cloud Run fixed manual scaling (`manualInstanceCount: 1`):** Eliminates
-  scale-to-zero, incurring idle compute charges when unused.
+Adopt four operational defaults across the service and infrastructure scripts:
+
+1. Emit structured JSON logs to `stdout` using Go's `log/slog` with Cloud Logging severity fields and correlation attributes (`request_id`, `session_id`, `harness`, `hands_mode`, `duration_ms`). Never log raw secrets, bearer tokens, or credential headers.
+2. Deploy the Cloud Run service with `--functional-type=agent` and `--identity-type=agent-identity`, and provision the backing GEAP Agent Runtime with `identityType: AGENT_IDENTITY`. Both Cloud Run flags are immutable after creation; Cloud Run registers the service in Agent Registry automatically and binds a system-managed SPIFFE Agent Identity principal (`principal://agents.global.org-<ORG_ID>.system.id.goog/resources/run/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE_NAME>`). Grant that identity only three roles: `roles/aiplatform.user`, `roles/agentregistry.viewer`, and `roles/logging.logWriter`.
+3. Bound Cloud Run scaling to `minScale: "0"` and `maxScale: "1"`, keeping scale-to-zero idle cost while capping peak instances at one instead of 100.
+4. Run Cloud Run Sandbox templates (`hands-python`) without GCP credentials, `GEMINI_API_KEY`, or Brain environment variables.
+
+## Alternatives considered
+
+A user-managed Cloud Run service account works for regular services, yet is incompatible with `--functional-type=agent`, which requires `--identity-type=agent-identity`.
+
+Leaving Cloud Run at default scaling (`max=100`) risks unexpected billing spikes during prototyping, whereas fixed manual scaling (`manualInstanceCount: 1`) removes scale-to-zero and incurs idle charges.
 
 ## Consequences
-- **Positive:** Every turn can be traced end-to-end across Brain, Providers,
-  State, and Hands in Cloud Logging.
-- **Positive:** The Cloud Run harness automatically registers itself in Agent
-  Registry with a verifiable Agent Identity.
-- **Positive:** Peak Cloud Run concurrency/cost is bounded to at most 1 active
-  instance while still scaling to 0 when idle.
-- **Trade-off:** Because `--functional-type=agent` and
-  `--identity-type=agent-identity` are immutable, they must be set on initial
-  deployment, and IAM roles must be bound to the assigned Agent Identity
-  principal via `make setup-all`.
+
+Every turn traces end to end across Brain, Providers, State, and Hands in Cloud Logging. Cloud Run automatically registers the deployed harness in Agent Registry with a verifiable Agent Identity, while peak instance count stays capped at one and idle cost drops to zero.
+
+Because `--functional-type=agent` and `--identity-type=agent-identity` are immutable, they must be set on initial deployment, and foundational IAM and GEAP setup must run first through `make setup-infra`.
