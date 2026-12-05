@@ -1,0 +1,501 @@
+package geap
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/srinandan/antigravity/internal/gcpauth"
+	"github.com/srinandan/antigravity/internal/state"
+)
+
+const (
+	maxResponseBytes = 8 << 20 // 8 MiB
+	lroPollInterval  = 200 * time.Millisecond
+	lroMaxPolls      = 25
+)
+
+// Config configures the GEAP Sessions and Memory Bank REST client.
+type Config struct {
+	ProjectID     string
+	Location      string
+	AgentEngineID string
+	BaseURL       string
+	HTTPClient    *http.Client
+	Tokens        gcpauth.TokenProvider
+}
+
+// Client implements state.SessionStore and state.MemoryStore over the GEAP
+// (aiplatform.googleapis.com/v1beta1) REST API against a passive ReasoningEngine
+// resource (ADR-0004).
+type Client struct {
+	projectID     string
+	location      string
+	agentEngineID string
+	baseURL       string
+	httpClient    *http.Client
+	tokens        gcpauth.TokenProvider
+	pollInterval  time.Duration
+}
+
+// NewClient constructs a validated GEAP Sessions & Memory Bank REST client.
+func NewClient(cfg Config) (*Client, error) {
+	if strings.TrimSpace(cfg.ProjectID) == "" {
+		return nil, fmt.Errorf("geap state client: project_id is required")
+	}
+	if strings.TrimSpace(cfg.AgentEngineID) == "" {
+		return nil, fmt.Errorf("geap state client: agent_engine_id is required")
+	}
+	loc := strings.TrimSpace(cfg.Location)
+	if loc == "" {
+		loc = "us-central1"
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = fmt.Sprintf("https://%s-aiplatform.googleapis.com/v1beta1", loc)
+	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	tokens := cfg.Tokens
+	if tokens == nil {
+		tokens = gcpauth.NewADCTokenProvider()
+	}
+	return &Client{
+		projectID:     cfg.ProjectID,
+		location:      loc,
+		agentEngineID: cfg.AgentEngineID,
+		baseURL:       baseURL,
+		httpClient:    httpClient,
+		tokens:        tokens,
+		pollInterval:  lroPollInterval,
+	}, nil
+}
+
+func (c *Client) engineParent() string {
+	return fmt.Sprintf("projects/%s/locations/%s/reasoningEngines/%s", c.projectID, c.location, c.agentEngineID)
+}
+
+type apiError struct {
+	status int
+	url    string
+	body   string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("GEAP API %s returned HTTP %d: %s", e.url, e.status, e.body)
+}
+
+type lroResponse struct {
+	Name  string         `json:"name"`
+	Done  bool           `json:"done"`
+	Error map[string]any `json:"error,omitempty"`
+}
+
+// CreateSession creates a new GEAP Session with caller-chosen sessionId and
+// initial sessionState metadata.
+func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
+	if strings.TrimSpace(sess.SessionID) == "" {
+		return fmt.Errorf("geap create session: session_id is required")
+	}
+	scope := sess.Scope
+	if scope == "" {
+		scope = "default"
+	}
+	endpoint := fmt.Sprintf("%s/%s/sessions?sessionId=%s", c.baseURL, c.engineParent(), url.QueryEscape(sess.SessionID))
+	body := map[string]any{
+		"userId": scope,
+		"sessionState": map[string]any{
+			"scope":              scope,
+			"loaded_skills":      sess.LoadedSkills,
+			"loaded_mcp_servers": sess.LoadedMCPServers,
+		},
+	}
+
+	raw, err := c.doJSON(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return fmt.Errorf("geap create session %q: %w", sess.SessionID, err)
+	}
+	var op lroResponse
+	if json.Unmarshal(raw, &op) == nil && strings.Contains(op.Name, "/operations/") {
+		if err := c.waitLRO(ctx, op); err != nil {
+			return fmt.Errorf("geap create session %q operation: %w", sess.SessionID, err)
+		}
+	}
+	return nil
+}
+
+type geapSessionDTO struct {
+	Name         string         `json:"name"`
+	UserID       string         `json:"userId"`
+	CreateTime   string         `json:"createTime"`
+	SessionState map[string]any `json:"sessionState"`
+}
+
+type geapListEventsResponse struct {
+	SessionEvents []geapSessionEvent `json:"sessionEvents"`
+	NextPageToken string             `json:"nextPageToken"`
+}
+
+type geapSessionEvent struct {
+	Author       string          `json:"author"`
+	InvocationID string          `json:"invocationId,omitempty"`
+	Timestamp    string          `json:"timestamp,omitempty"`
+	Content      *geapContentDTO `json:"content,omitempty"`
+}
+
+type geapContentDTO struct {
+	Role  string        `json:"role"`
+	Parts []geapPartDTO `json:"parts"`
+}
+
+type geapPartDTO struct {
+	Text string `json:"text,omitempty"`
+}
+
+// GetSession retrieves session metadata and all chronological events from GEAP.
+func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Session, error) {
+	sessURL := fmt.Sprintf("%s/%s/sessions/%s", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
+	raw, err := c.doJSON(ctx, http.MethodGet, sessURL, nil)
+	if err != nil {
+		if isNotFound(err) {
+			return state.Session{}, fmt.Errorf("geap get session %q: %w", sessionID, state.ErrNotFound)
+		}
+		return state.Session{}, fmt.Errorf("geap get session %q: %w", sessionID, err)
+	}
+
+	var dto geapSessionDTO
+	if err := json.Unmarshal(raw, &dto); err != nil {
+		return state.Session{}, fmt.Errorf("decode geap session %q: %w", sessionID, err)
+	}
+
+	events, err := c.listEvents(ctx, sessionID)
+	if err != nil {
+		return state.Session{}, err
+	}
+
+	createdAt, _ := time.Parse(time.RFC3339, dto.CreateTime)
+	scope := stringFromState(dto.SessionState, "scope")
+	if scope == "" {
+		scope = dto.UserID
+	}
+
+	return state.Session{
+		SessionID:        sessionID,
+		Scope:            scope,
+		LoadedSkills:     stringSliceFromState(dto.SessionState, "loaded_skills"),
+		LoadedMCPServers: stringSliceFromState(dto.SessionState, "loaded_mcp_servers"),
+		CreatedAt:        createdAt,
+		Events:           events,
+	}, nil
+}
+
+func (c *Client) listEvents(ctx context.Context, sessionID string) ([]state.TurnEvent, error) {
+	base := fmt.Sprintf("%s/%s/sessions/%s/events", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
+	events := []state.TurnEvent{}
+	pageToken := ""
+
+	for {
+		endpoint := base
+		if pageToken != "" {
+			endpoint += "?pageToken=" + url.QueryEscape(pageToken)
+		}
+		raw, err := c.doJSON(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, fmt.Errorf("geap list events %q: %w", sessionID, err)
+		}
+		var page geapListEventsResponse
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return nil, fmt.Errorf("decode geap events %q: %w", sessionID, err)
+		}
+		for _, ev := range page.SessionEvents {
+			events = append(events, toTurnEvent(ev))
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		pageToken = page.NextPageToken
+	}
+	return events, nil
+}
+
+// AppendEvent appends a single user or assistant turn to a GEAP Session.
+func (c *Client) AppendEvent(ctx context.Context, sessionID string, event state.TurnEvent) error {
+	endpoint := fmt.Sprintf("%s/%s/sessions/%s:appendEvent", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
+	ts := event.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	contentRole := "user"
+	author := event.Role
+	if author == "" {
+		author = "user"
+	}
+	if author != "user" {
+		contentRole = "model"
+	}
+
+	payload := geapSessionEvent{
+		Author:       author,
+		InvocationID: newInvocationID(),
+		Timestamp:    ts.UTC().Format(time.RFC3339Nano),
+		Content: &geapContentDTO{
+			Role:  contentRole,
+			Parts: []geapPartDTO{{Text: event.Text}},
+		},
+	}
+
+	if _, err := c.doJSON(ctx, http.MethodPost, endpoint, payload); err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("geap append event %q: %w", sessionID, state.ErrNotFound)
+		}
+		return fmt.Errorf("geap append event %q: %w", sessionID, err)
+	}
+	return nil
+}
+
+type retrieveMemoriesResponse struct {
+	RetrievedMemories []struct {
+		Memory struct {
+			Name       string `json:"name"`
+			Fact       string `json:"fact"`
+			CreateTime string `json:"createTime"`
+		} `json:"memory"`
+	} `json:"retrievedMemories"`
+}
+
+// RetrieveMemories queries GEAP Memory Bank using semantic similarity search
+// (when query is non-empty) or simple scoped retrieval (when query is empty).
+func (c *Client) RetrieveMemories(ctx context.Context, scope string, query string, limit int) ([]state.Memory, error) {
+	if scope == "" {
+		scope = "default"
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+
+	endpoint := fmt.Sprintf("%s/%s/memories:retrieve", c.baseURL, c.engineParent())
+	payload := map[string]any{
+		"scope": map[string]string{"scope": scope},
+	}
+	if strings.TrimSpace(query) != "" {
+		payload["similaritySearchParams"] = map[string]any{
+			"searchQuery": query,
+			"topK":        limit,
+		}
+	} else {
+		payload["simpleRetrievalParams"] = map[string]any{
+			"pageSize": limit,
+		}
+	}
+
+	raw, err := c.doJSON(ctx, http.MethodPost, endpoint, payload)
+	if err != nil {
+		return nil, fmt.Errorf("geap retrieve memories: %w", err)
+	}
+	var resp retrieveMemoriesResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("decode geap retrieved memories: %w", err)
+	}
+
+	out := make([]state.Memory, 0, len(resp.RetrievedMemories))
+	for _, item := range resp.RetrievedMemories {
+		if strings.TrimSpace(item.Memory.Fact) == "" {
+			continue
+		}
+		createdAt, _ := time.Parse(time.RFC3339, item.Memory.CreateTime)
+		out = append(out, state.Memory{
+			ID:        path.Base(strings.TrimRight(item.Memory.Name, "/")),
+			Scope:     scope,
+			Fact:      item.Memory.Fact,
+			CreatedAt: createdAt,
+		})
+	}
+	return out, nil
+}
+
+// GenerateMemories triggers asynchronous LLM-driven memory extraction and
+// consolidation in GEAP Memory Bank for the provided conversation events.
+func (c *Client) GenerateMemories(ctx context.Context, scope string, events []state.TurnEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	if scope == "" {
+		scope = "default"
+	}
+
+	directEvents := make([]map[string]any, 0, len(events))
+	for _, ev := range events {
+		if strings.TrimSpace(ev.Text) == "" {
+			continue
+		}
+		role := "user"
+		if ev.Role != "user" {
+			role = "model"
+		}
+		directEvents = append(directEvents, map[string]any{
+			"content": map[string]any{
+				"role":  role,
+				"parts": []map[string]string{{"text": ev.Text}},
+			},
+		})
+	}
+	if len(directEvents) == 0 {
+		return nil
+	}
+
+	endpoint := fmt.Sprintf("%s/%s/memories:generate", c.baseURL, c.engineParent())
+	payload := map[string]any{
+		"scope": map[string]string{"scope": scope},
+		"directContentsSource": map[string]any{
+			"events": directEvents,
+		},
+	}
+
+	if _, err := c.doJSON(ctx, http.MethodPost, endpoint, payload); err != nil {
+		return fmt.Errorf("geap generate memories: %w", err)
+	}
+	return nil
+}
+
+func (c *Client) waitLRO(ctx context.Context, op lroResponse) error {
+	for range lroMaxPolls {
+		if op.Done {
+			if len(op.Error) > 0 {
+				return fmt.Errorf("operation %s failed: %v", op.Name, op.Error)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(c.pollInterval):
+		}
+		opURL := fmt.Sprintf("%s/%s", c.baseURL, strings.TrimLeft(op.Name, "/"))
+		raw, err := c.doJSON(ctx, http.MethodGet, opURL, nil)
+		if err != nil {
+			return err
+		}
+		op = lroResponse{}
+		if err := json.Unmarshal(raw, &op); err != nil {
+			return fmt.Errorf("decode lro status: %w", err)
+		}
+	}
+	return fmt.Errorf("operation %s did not complete within poll limit", op.Name)
+}
+
+func (c *Client) doJSON(ctx context.Context, method, reqURL string, body any) ([]byte, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("marshal request body: %w", err)
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("build request %s %s: %w", method, reqURL, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	tok, err := c.tokens.AccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	gcpauth.ApplyAuthHeaders(req, tok, c.projectID)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", method, reqURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read response %s: %w", reqURL, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &apiError{
+			status: resp.StatusCode,
+			url:    reqURL,
+			body:   strings.TrimSpace(string(raw)),
+		}
+	}
+	return raw, nil
+}
+
+func isNotFound(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.status == http.StatusNotFound
+}
+
+func toTurnEvent(ev geapSessionEvent) state.TurnEvent {
+	role := ev.Author
+	if role == "" && ev.Content != nil {
+		role = ev.Content.Role
+	}
+	if role == "model" {
+		role = "assistant"
+	}
+	var parts []string
+	if ev.Content != nil {
+		for _, p := range ev.Content.Parts {
+			if p.Text != "" {
+				parts = append(parts, p.Text)
+			}
+		}
+	}
+	ts, _ := time.Parse(time.RFC3339, ev.Timestamp)
+	return state.TurnEvent{
+		Role:      role,
+		Text:      strings.Join(parts, "\n"),
+		Timestamp: ts,
+	}
+}
+
+func stringFromState(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	v, _ := m[key].(string)
+	return v
+}
+
+func stringSliceFromState(m map[string]any, key string) []string {
+	if m == nil {
+		return []string{}
+	}
+	raw, ok := m[key].([]any)
+	if !ok {
+		return []string{}
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func newInvocationID() string {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("inv-%d", time.Now().UnixNano())
+	}
+	return "inv-" + hex.EncodeToString(buf)
+}

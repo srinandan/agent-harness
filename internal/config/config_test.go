@@ -66,6 +66,8 @@ func TestLoadFromEnv(t *testing.T) {
 				"SANDBOX_BIN":            "/bin/sandbox",
 				"SANDBOX_WORKSPACE_ROOT": "/workspaces",
 				"STATE_STORE_MODE":       "geap",
+				"GOOGLE_CLOUD_PROJECT":   "demo-proj",
+				"GEAP_AGENT_ENGINE_ID":   "123456",
 				"HARNESS_BIN":            "pi-acp",
 				"HARNESS_ARGS":           "--stdio --sandbox",
 			},
@@ -100,6 +102,11 @@ func TestLoadFromEnv(t *testing.T) {
 			name:    "invalid hands mode",
 			env:     map[string]string{"HANDS_MODE": "docker"},
 			wantErr: "invalid HANDS_MODE",
+		},
+		{
+			name:    "geap state store requires project and engine id",
+			env:     map[string]string{"STATE_STORE_MODE": "geap"},
+			wantErr: "GEAP_AGENT_ENGINE_ID",
 		},
 		{
 			name:    "agent registry requires project",

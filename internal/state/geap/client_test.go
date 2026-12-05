@@ -1,0 +1,227 @@
+package geap
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/srinandan/antigravity/internal/gcpauth"
+	"github.com/srinandan/antigravity/internal/state"
+)
+
+func TestNewClientValidation(t *testing.T) {
+	if _, err := NewClient(Config{}); err == nil {
+		t.Fatal("expected error for missing project_id")
+	}
+	if _, err := NewClient(Config{ProjectID: "p"}); err == nil {
+		t.Fatal("expected error for missing agent_engine_id")
+	}
+	c, err := NewClient(Config{ProjectID: "p", AgentEngineID: "12345"})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	if c.location != "us-central1" || !strings.Contains(c.baseURL, "us-central1-aiplatform.googleapis.com") {
+		t.Fatalf("unexpected defaults: loc=%q baseURL=%q", c.location, c.baseURL)
+	}
+}
+
+func TestClientSessionsAndEvents(t *testing.T) {
+	var lroPolls atomic.Int32
+	var appendedRole string
+	var appendedText string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer geap-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == base+"/sessions" && r.URL.Query().Get("sessionId") == "sess-abc12345":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/op-1",
+				"done": false,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/operations/op-1":
+			done := lroPolls.Add(1) >= 2
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/op-1",
+				"done": done,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/sessions/sess-abc12345:appendEvent":
+			var ev geapSessionEvent
+			_ = json.NewDecoder(r.Body).Decode(&ev)
+			appendedRole = ev.Content.Role
+			appendedText = ev.Content.Parts[0].Text
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-abc12345":
+			_ = json.NewEncoder(w).Encode(geapSessionDTO{
+				Name:       base + "/sessions/sess-abc12345",
+				UserID:     "weather",
+				CreateTime: "2026-12-05T18:00:00Z",
+				SessionState: map[string]any{
+					"scope":              "weather",
+					"loaded_skills":      []string{"weather-briefing"},
+					"loaded_mcp_servers": []string{"hands", "agentregistry"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-abc12345/events" && r.URL.Query().Get("pageToken") == "":
+			_ = json.NewEncoder(w).Encode(geapListEventsResponse{
+				SessionEvents: []geapSessionEvent{
+					{Author: "user", Timestamp: "2026-12-05T18:01:00Z", Content: &geapContentDTO{Role: "user", Parts: []geapPartDTO{{Text: "Tokyo weather?"}}}},
+				},
+				NextPageToken: "p2",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-abc12345/events" && r.URL.Query().Get("pageToken") == "p2":
+			_ = json.NewEncoder(w).Encode(geapListEventsResponse{
+				SessionEvents: []geapSessionEvent{
+					{Author: "model", Timestamp: "2026-12-05T18:01:05Z", Content: &geapContentDTO{Role: "model", Parts: []geapPartDTO{{Text: "Sunny 22C"}}}},
+				},
+			})
+		case r.URL.Path == base+"/sessions/missing-sess" || r.URL.Path == base+"/sessions/missing-sess:appendEvent":
+			http.Error(w, "not found", http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("geap-tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.pollInterval = 5 * time.Millisecond
+
+	ctx := context.Background()
+	err = client.CreateSession(ctx, state.Session{
+		SessionID:        "sess-abc12345",
+		Scope:            "weather",
+		LoadedSkills:     []string{"weather-briefing"},
+		LoadedMCPServers: []string{"hands", "agentregistry"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	if lroPolls.Load() < 2 {
+		t.Fatalf("expected LRO polling, got %d polls", lroPolls.Load())
+	}
+
+	if err := client.AppendEvent(ctx, "sess-abc12345", state.TurnEvent{Role: "assistant", Text: "Sunny 22C"}); err != nil {
+		t.Fatalf("AppendEvent failed: %v", err)
+	}
+	if appendedRole != "model" || appendedText != "Sunny 22C" {
+		t.Fatalf("unexpected appended event: role=%q text=%q", appendedRole, appendedText)
+	}
+
+	got, err := client.GetSession(ctx, "sess-abc12345")
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if got.Scope != "weather" || len(got.LoadedSkills) != 1 || len(got.Events) != 2 {
+		t.Fatalf("unexpected fetched session: %+v", got)
+	}
+	if got.Events[1].Role != "assistant" || got.Events[1].Text != "Sunny 22C" {
+		t.Fatalf("unexpected second event: %+v", got.Events[1])
+	}
+
+	// 404 maps to state.ErrNotFound.
+	if _, err := client.GetSession(ctx, "missing-sess"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("GetSession missing err = %v, want state.ErrNotFound", err)
+	}
+	if err := client.AppendEvent(ctx, "missing-sess", state.TurnEvent{Role: "user", Text: "x"}); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("AppendEvent missing err = %v, want state.ErrNotFound", err)
+	}
+}
+
+func TestClientMemoriesRetrieveAndGenerate(t *testing.T) {
+	var seenSimilarity bool
+	var seenSimple bool
+	var seenGeneratedEvents int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+		switch r.URL.Path {
+		case base + "/memories:retrieve":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if _, ok := body["similaritySearchParams"]; ok {
+				seenSimilarity = true
+			}
+			if _, ok := body["simpleRetrievalParams"]; ok {
+				seenSimple = true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"retrievedMemories": []map[string]any{
+					{
+						"memory": map[string]any{
+							"name":       base + "/memories/mem-42",
+							"fact":       "User prefers Celsius for weather forecasts.",
+							"createTime": "2026-12-05T18:00:00Z",
+						},
+					},
+				},
+			})
+		case base + "/memories:generate":
+			var body struct {
+				DirectContentsSource struct {
+					Events []any `json:"events"`
+				} `json:"directContentsSource"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenGeneratedEvents = len(body.DirectContentsSource.Events)
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": base + "/operations/gen-1", "done": false})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	mems, err := client.RetrieveMemories(ctx, "weather", "celsius units", 3)
+	if err != nil || len(mems) != 1 || mems[0].ID != "mem-42" || !seenSimilarity {
+		t.Fatalf("similarity RetrieveMemories = (%+v, %v, seenSim=%v)", mems, err, seenSimilarity)
+	}
+
+	if _, err := client.RetrieveMemories(ctx, "", "", 0); err != nil || !seenSimple {
+		t.Fatalf("simple RetrieveMemories err=%v seenSimple=%v", err, seenSimple)
+	}
+
+	err = client.GenerateMemories(ctx, "weather", []state.TurnEvent{
+		{Role: "user", Text: "Prefer Celsius"},
+		{Role: "assistant", Text: "Got it"},
+	})
+	if err != nil || seenGeneratedEvents != 2 {
+		t.Fatalf("GenerateMemories err=%v events=%d", err, seenGeneratedEvents)
+	}
+
+	// Empty events slice is a clean no-op.
+	if err := client.GenerateMemories(ctx, "weather", nil); err != nil {
+		t.Fatalf("empty GenerateMemories err=%v", err)
+	}
+}

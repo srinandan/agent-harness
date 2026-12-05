@@ -18,6 +18,7 @@ import (
 	"github.com/srinandan/antigravity/internal/hands"
 	"github.com/srinandan/antigravity/internal/providers"
 	"github.com/srinandan/antigravity/internal/state"
+	"github.com/srinandan/antigravity/internal/state/geap"
 )
 
 func main() {
@@ -35,7 +36,25 @@ func run() error {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
 
-	store := state.NewInMemoryStore()
+	var sessionStore state.SessionStore
+	var memoryStore state.MemoryStore
+	if cfg.StateStoreMode == "geap" {
+		geapStore, err := geap.NewClient(geap.Config{
+			ProjectID:     cfg.GoogleCloudProject,
+			Location:      cfg.GoogleCloudLocation,
+			AgentEngineID: cfg.GEAPAgentEngineID,
+			BaseURL:       cfg.GEAPBaseURL,
+		})
+		if err != nil {
+			return fmt.Errorf("init geap state store: %w", err)
+		}
+		sessionStore = geapStore
+		memoryStore = geapStore
+	} else {
+		memStore := state.NewInMemoryStore()
+		sessionStore = memStore
+		memoryStore = memStore
+	}
 
 	var handsExec hands.Executor
 	switch cfg.HandsMode {
@@ -102,8 +121,8 @@ func run() error {
 
 	apiServer := api.NewServer(api.Dependencies{
 		Logger:        logger,
-		Sessions:      store,
-		Memories:      store,
+		Sessions:      sessionStore,
+		Memories:      memoryStore,
 		Hands:         handsExec,
 		HandsMCP:      mcpServer,
 		Harness:       harness,
