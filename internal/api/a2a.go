@@ -281,13 +281,22 @@ func (s *Server) resolveA2AEndpointURL(r *http.Request) string {
 func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string, includeDynamic bool) []a2aCardSkill {
 	var out []a2aCardSkill
 	seen := make(map[string]struct{})
-	appendSkills := func(p interface {
-		ListSkills(context.Context) ([]providers.Skill, error)
-	}) {
+	appendSkills := func(p providers.SkillProvider) {
 		if p == nil {
 			return
 		}
-		listed, err := p.ListSkills(ctx)
+		listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		var (
+			listed []providers.Skill
+			err    error
+		)
+		if ml, ok := p.(providers.SkillMetadataLister); ok {
+			listed, err = ml.ListSkillMetadata(listCtx)
+		} else {
+			listed, err = p.ListSkills(listCtx)
+		}
 		if err != nil {
 			s.deps.Logger.WarnContext(ctx, "agent card skill listing failed", "error", err)
 			return
@@ -301,7 +310,10 @@ func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc 
 			if skName == "" {
 				skName = sk.Name
 			}
-			skDesc := extractSkillDescription(sk.Files["SKILL.md"])
+			skDesc := strings.TrimSpace(sk.Description)
+			if skDesc == "" {
+				skDesc = extractSkillDescription(sk.Files["SKILL.md"])
+			}
 			if skDesc == "" {
 				skDesc = "Skill " + skName
 			}

@@ -129,8 +129,41 @@ type arListSkillsResponse struct {
 type arSkill struct {
 	Name            string `json:"name"`
 	DisplayName     string `json:"displayName"`
+	Description     string `json:"description"`
 	TargetState     string `json:"targetState"`
 	DefaultRevision string `json:"defaultRevision"`
+}
+
+// ListSkillMetadata lists enabled skill metadata from Agent Registry without
+// downloading revision ZIP archives (used for fast Extended Agent Card queries).
+func (p *AgentRegistryProvider) ListSkillMetadata(ctx context.Context) ([]Skill, error) {
+	endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/skills", p.baseURL, p.projectID, p.location)
+	var out []Skill
+	pageToken := ""
+
+	for {
+		var page arListSkillsResponse
+		if err := p.getJSON(ctx, endpoint, pageToken, &page); err != nil {
+			return nil, fmt.Errorf("agent registry list skill metadata: %w", err)
+		}
+		for _, item := range page.Skills {
+			if item.TargetState == "TARGET_STATE_DISABLED" || item.DefaultRevision == "" {
+				continue
+			}
+			out = append(out, Skill{
+				Name:        normalizeSkillName(shortResourceID(item.Name)),
+				DisplayName: item.DisplayName,
+				Description: item.Description,
+				Revision:    item.DefaultRevision,
+				Source:      "agent-registry",
+			})
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		pageToken = page.NextPageToken
+	}
+	return out, nil
 }
 
 // ListSkills fetches all enabled skills and downloads their immutable revision
@@ -156,6 +189,7 @@ func (p *AgentRegistryProvider) ListSkills(ctx context.Context) ([]Skill, error)
 			out = append(out, Skill{
 				Name:        normalizeSkillName(shortResourceID(item.Name)),
 				DisplayName: item.DisplayName,
+				Description: item.Description,
 				Revision:    item.DefaultRevision,
 				Source:      "agent-registry",
 				Files:       files,

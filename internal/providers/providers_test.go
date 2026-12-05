@@ -238,6 +238,14 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	metaSkills, err := p.ListSkillMetadata(ctx)
+	if err != nil {
+		t.Fatalf("ListSkillMetadata failed: %v", err)
+	}
+	if len(metaSkills) != 1 || metaSkills[0].Name != "open-meteo-forecast" || zipDownloads.Load() != 0 {
+		t.Fatalf("ListSkillMetadata = (%+v, zipDownloads=%d), want 1 skill and 0 zip downloads", metaSkills, zipDownloads.Load())
+	}
+
 	skills, err := p.ListSkills(ctx)
 	if err != nil {
 		t.Fatalf("ListSkills failed: %v", err)
