@@ -1,0 +1,77 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: ${SERVICE_NAME}
+  annotations:
+    run.googleapis.com/launch-stage: BETA
+    apphub.cloud.google.com/functional-type: AGENT
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/identity-type: agent-identity
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+    spec:
+      containerConcurrency: 1
+      timeoutSeconds: 300
+      containers:
+        - name: brain
+          image: ${BRAIN_IMAGE}
+          sandboxLauncher: true
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          env:
+            - name: PORT
+              value: "8080"
+            - name: LOG_LEVEL
+              value: "info"
+            - name: HARNESS_BIN
+              value: "agy"
+            - name: HARNESS_ARGS
+              value: "acp --disable-telemetry --sandbox"
+            - name: AGY_ADC_AUTH
+              value: "true"
+            - name: HANDS_MODE
+              value: "cloudrun"
+            - name: SANDBOX_TEMPLATE
+              value: "hands-python"
+            - name: SANDBOX_WORKSPACE_ROOT
+              value: "/workspaces"
+            - name: STATIC_SKILLS_DIR
+              value: "/app/skills"
+            - name: AGENT_REGISTRY_ENABLED
+              value: "true"
+            - name: AGENT_REGISTRY_LOCATION
+              value: "${AGENT_REGISTRY_LOCATION}"
+            - name: AGENT_REGISTRY_MCP_URL
+              value: "https://agentregistry.googleapis.com/mcp"
+            - name: STATE_STORE_MODE
+              value: "geap"
+            - name: GOOGLE_CLOUD_PROJECT
+              value: "${PROJECT_ID}"
+            - name: GOOGLE_CLOUD_LOCATION
+              value: "${REGION}"
+            - name: GEAP_AGENT_ENGINE_ID
+              value: "${GEAP_AGENT_ENGINE_ID}"
+          volumeMounts:
+            - name: workspaces
+              mountPath: /workspaces
+      volumes:
+        - name: workspaces
+          emptyDir:
+            medium: Memory
+            sizeLimit: 512Mi
+      sandboxes:
+        templates:
+          - name: hands-python
+            image: ${HANDS_IMAGE}
+            volumeMounts:
+              - name: workspaces
+                mountPath: /workspace
+                subPath: $(SESSION_DIR)

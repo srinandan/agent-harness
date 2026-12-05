@@ -1,0 +1,23 @@
+steps:
+  - name: gcr.io/cloud-builders/docker
+    id: build-brain
+    args:
+      - build
+      - -f
+      - deploy/Dockerfile.brain
+      - -t
+      - ${_BRAIN_IMAGE}
+      - .
+  - name: gcr.io/cloud-builders/docker
+    id: build-hands
+    args:
+      - build
+      - -f
+      - deploy/Dockerfile.hands
+      - -t
+      - ${_HANDS_IMAGE}
+      - .
+
+images:
+  - ${_BRAIN_IMAGE}
+  - ${_HANDS_IMAGE}

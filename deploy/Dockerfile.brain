@@ -1,0 +1,48 @@
+# Stage 1: Build Go control plane binary
+FROM golang:1.27.4 AS go-builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/server ./cmd/server
+
+# Stage 2: Brain runtime container (Go control plane + agy ACP CLI)
+FROM debian:bookworm-slim
+ARG INSTALL_AGY=true
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl bash \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN if [ "${INSTALL_AGY}" = "true" ]; then \
+      curl -fsSL https://antigravity.google/cli/install.sh | bash \
+      && install -m 0755 /root/.local/bin/agy /usr/local/bin/agy \
+      && rm -rf /root/.local; \
+    fi
+
+RUN useradd --create-home --shell /bin/bash appuser
+WORKDIR /app
+
+COPY --from=go-builder /out/server /app/server
+# Bake only predetermined static skills into the Brain image. Dynamic skills
+# (such as open-meteo-forecast) are discovered lazily via Agent Registry MCP
+# and materialized on demand with `stage_skill`.
+COPY skills/weather-briefing/ /app/skills/weather-briefing/
+
+RUN mkdir -p /workspaces && chown -R appuser:appuser /app /workspaces
+
+USER appuser
+EXPOSE 8080
+
+ENV PORT=8080 \
+    STATIC_SKILLS_DIR=/app/skills \
+    HANDS_MODE=cloudrun \
+    SANDBOX_TEMPLATE=hands-python \
+    SANDBOX_WORKSPACE_ROOT=/workspaces \
+    AGY_ADC_AUTH=true \
+    AGENT_REGISTRY_ENABLED=true \
+    STATE_STORE_MODE=geap
+
+ENTRYPOINT ["/app/server"]
