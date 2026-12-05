@@ -3,12 +3,26 @@
 
 import argparse
 import json
+import socket
 import sys
 import urllib.parse
 import urllib.request
 
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+
+# Prefer IPv4 endpoints to avoid IPv6 TLS handshake timeouts in sandboxes
+# without IPv6 egress routing.
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _prefer_ipv4_getaddrinfo(*args, **kwargs):
+    results = _orig_getaddrinfo(*args, **kwargs)
+    ipv4 = [entry for entry in results if entry[0] == socket.AF_INET]
+    return ipv4 or results
+
+
+socket.getaddrinfo = _prefer_ipv4_getaddrinfo
 
 
 def fetch_json(url: str, timeout: int = 15) -> dict:

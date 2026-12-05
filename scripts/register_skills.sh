@@ -45,12 +45,25 @@ for candidate in "private-${SKILL_ID}" "${SKILL_ID}"; do
 done
 
 if [[ -n "${EXISTING_ID}" ]]; then
-  gcloud alpha agent-registry skills update "${EXISTING_ID}" \
+  REV_ID="rev-$(date -u +%Y%m%d%H%M%S)"
+  gcloud alpha agent-registry skills revisions create "${REV_ID}" \
+    --skill="${EXISTING_ID}" \
     --project="${PROJECT_ID}" \
     --location="${LOCATION}" \
-    --display-name="Open-Meteo 10-Day Forecast" \
-    --description="Fetches a 10-day weather forecast and summary stats via Open-Meteo (zero API keys)" \
-    --target-state=active
+    --payload="${TMP_ZIP}"
+  echo "    Waiting for Agent Registry blocking scan on ${REV_ID}..."
+  for _ in $(seq 1 30); do
+    if gcloud alpha agent-registry skills update "${EXISTING_ID}" \
+      --project="${PROJECT_ID}" \
+      --location="${LOCATION}" \
+      --display-name="Open-Meteo 10-Day Forecast" \
+      --description="Fetches a 10-day weather forecast and summary stats via Open-Meteo (zero API keys)" \
+      --default-revision="projects/${PROJECT_ID}/locations/${LOCATION}/skills/${EXISTING_ID}/revisions/${REV_ID}" \
+      --target-state=active 2>/dev/null; then
+      break
+    fi
+    sleep 3
+  done
 else
   gcloud alpha agent-registry skills create "${SKILL_ID}" \
     --project="${PROJECT_ID}" \
