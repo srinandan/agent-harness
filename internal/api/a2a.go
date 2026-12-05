@@ -25,6 +25,7 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
@@ -37,14 +38,34 @@ const (
 // validation (omitting deprecated v0.3-only top-level fields).
 
 type a2aAgentCard struct {
-	Name                string          `json:"name"`
-	Description         string          `json:"description"`
-	Version             string          `json:"version"`
-	SupportedInterfaces []a2aInterface  `json:"supportedInterfaces"`
-	Capabilities        a2aCapabilities `json:"capabilities"`
-	DefaultInputModes   []string        `json:"defaultInputModes"`
-	DefaultOutputModes  []string        `json:"defaultOutputModes"`
-	Skills              []a2aCardSkill  `json:"skills"`
+	Name                 string                       `json:"name"`
+	Description          string                       `json:"description"`
+	Version              string                       `json:"version"`
+	SupportedInterfaces  []a2aInterface               `json:"supportedInterfaces"`
+	Capabilities         a2aCapabilities              `json:"capabilities"`
+	SecuritySchemes      map[string]a2aSecurityScheme `json:"securitySchemes,omitempty"`
+	SecurityRequirements []a2aSecurityRequirement     `json:"securityRequirements,omitempty"`
+	DefaultInputModes    []string                     `json:"defaultInputModes"`
+	DefaultOutputModes   []string                     `json:"defaultOutputModes"`
+	Skills               []a2aCardSkill               `json:"skills"`
+}
+
+type a2aSecurityScheme struct {
+	HTTPAuthSecurityScheme *a2aHTTPAuthSecurityScheme `json:"httpAuthSecurityScheme,omitempty"`
+}
+
+type a2aHTTPAuthSecurityScheme struct {
+	Scheme       string `json:"scheme"`
+	BearerFormat string `json:"bearerFormat,omitempty"`
+	Description  string `json:"description,omitempty"`
+}
+
+type a2aSecurityRequirement struct {
+	Schemes map[string]a2aStringList `json:"schemes"`
+}
+
+type a2aStringList struct {
+	List []string `json:"list"`
 }
 
 type a2aInterface struct {
@@ -147,6 +168,21 @@ type a2aTaskArtifactUpdateEvent struct {
 }
 
 func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
+	card := s.buildAgentCard(r, false)
+	writeJSON(w, http.StatusOK, card)
+}
+
+func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request) {
+	if _, _, authenticated := detectAuthScheme(r); !authenticated {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Authorization header is required for extended agent card")
+		return
+	}
+	card := s.buildAgentCard(r, true)
+	writeJSON(w, http.StatusOK, card)
+}
+
+func (s *Server) buildAgentCard(r *http.Request, includeDynamicSkills bool) a2aAgentCard {
 	name := strings.TrimSpace(s.deps.AgentName)
 	if name == "" {
 		name = "agent-harness"
@@ -156,7 +192,8 @@ func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
 		desc = "Headless Cloud Run agent harness with isolated sandboxed Hands."
 	}
 
-	skills := s.buildAgentCardSkills(r.Context(), name, desc)
+	schemeKey, httpScheme, authenticated := detectAuthScheme(r)
+	skills := s.buildAgentCardSkills(r.Context(), name, desc, includeDynamicSkills)
 	card := a2aAgentCard{
 		Name:        name,
 		Description: desc,
@@ -171,13 +208,57 @@ func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
 		Capabilities: a2aCapabilities{
 			Streaming:         true,
 			PushNotifications: false,
-			ExtendedAgentCard: false,
+			ExtendedAgentCard: authenticated,
 		},
 		DefaultInputModes:  []string{"text/plain"},
 		DefaultOutputModes: []string{"text/plain"},
 		Skills:             skills,
 	}
-	writeJSON(w, http.StatusOK, card)
+	if authenticated {
+		card.SecuritySchemes = map[string]a2aSecurityScheme{
+			schemeKey: {HTTPAuthSecurityScheme: &httpScheme},
+		}
+		card.SecurityRequirements = []a2aSecurityRequirement{
+			{
+				Schemes: map[string]a2aStringList{
+					schemeKey: {List: []string{}},
+				},
+			},
+		}
+	}
+	return card
+}
+
+// detectAuthScheme inspects only the Authorization header's presence and HTTP
+// authentication scheme (never returning or logging credential values).
+func detectAuthScheme(r *http.Request) (string, a2aHTTPAuthSecurityScheme, bool) {
+	raw := strings.TrimSpace(r.Header.Get("Authorization"))
+	if raw == "" {
+		return "", a2aHTTPAuthSecurityScheme{}, false
+	}
+	scheme, _, _ := strings.Cut(raw, " ")
+	scheme = strings.TrimSpace(scheme)
+	switch {
+	case strings.EqualFold(scheme, "Bearer"):
+		return "bearerAuth", a2aHTTPAuthSecurityScheme{
+			Scheme:       "Bearer",
+			BearerFormat: "JWT",
+			Description:  "HTTP Bearer authentication (e.g., Google Cloud Run IAM identity token).",
+		}, true
+	case strings.EqualFold(scheme, "Basic"):
+		return "basicAuth", a2aHTTPAuthSecurityScheme{
+			Scheme:      "Basic",
+			Description: "HTTP Basic authentication.",
+		}, true
+	default:
+		if scheme == "" {
+			scheme = "Bearer"
+		}
+		return "httpAuth", a2aHTTPAuthSecurityScheme{
+			Scheme:      scheme,
+			Description: "HTTP Authorization header authentication.",
+		}, true
+	}
 }
 
 func (s *Server) resolveA2AEndpointURL(r *http.Request) string {
@@ -197,27 +278,45 @@ func (s *Server) resolveA2AEndpointURL(r *http.Request) string {
 	return fmt.Sprintf("%s://%s/a2a", scheme, host)
 }
 
-func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string) []a2aCardSkill {
+func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string, includeDynamic bool) []a2aCardSkill {
 	var out []a2aCardSkill
-	if s.deps.StaticSkills != nil {
-		if listed, err := s.deps.StaticSkills.ListSkills(ctx); err == nil {
-			for _, sk := range listed {
-				skName := strings.TrimSpace(sk.DisplayName)
-				if skName == "" {
-					skName = sk.Name
-				}
-				skDesc := extractSkillDescription(sk.Files["SKILL.md"])
-				if skDesc == "" {
-					skDesc = "Skill " + skName
-				}
-				out = append(out, a2aCardSkill{
-					ID:          sk.Name,
-					Name:        skName,
-					Description: skDesc,
-					Tags:        []string{"agent-harness", sk.Name},
-				})
-			}
+	seen := make(map[string]struct{})
+	appendSkills := func(p interface {
+		ListSkills(context.Context) ([]providers.Skill, error)
+	}) {
+		if p == nil {
+			return
 		}
+		listed, err := p.ListSkills(ctx)
+		if err != nil {
+			s.deps.Logger.WarnContext(ctx, "agent card skill listing failed", "error", err)
+			return
+		}
+		for _, sk := range listed {
+			if _, dup := seen[sk.Name]; dup {
+				continue
+			}
+			seen[sk.Name] = struct{}{}
+			skName := strings.TrimSpace(sk.DisplayName)
+			if skName == "" {
+				skName = sk.Name
+			}
+			skDesc := extractSkillDescription(sk.Files["SKILL.md"])
+			if skDesc == "" {
+				skDesc = "Skill " + skName
+			}
+			out = append(out, a2aCardSkill{
+				ID:          sk.Name,
+				Name:        skName,
+				Description: skDesc,
+				Tags:        []string{"agent-harness", sk.Name},
+			})
+		}
+	}
+
+	appendSkills(s.deps.StaticSkills)
+	if includeDynamic {
+		appendSkills(s.deps.DynamicSkills)
 	}
 	if len(out) == 0 {
 		out = append(out, a2aCardSkill{
@@ -285,6 +384,8 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		s.handleA2ASend(w, r, req, true)
 	case "tasks/get", "GetTask":
 		s.handleA2AGetTask(w, req)
+	case "GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard":
+		s.handleA2AGetExtendedAgentCard(w, r, req)
 	default:
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
@@ -292,6 +393,22 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 			Error:   &a2aRPCError{Code: -32601, Message: "method not found: " + req.Method},
 		})
 	}
+}
+
+func (s *Server) handleA2AGetExtendedAgentCard(w http.ResponseWriter, r *http.Request, req a2aRPCRequest) {
+	if _, _, authenticated := detectAuthScheme(r); !authenticated {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32002, Message: "authentication required for extended agent card"},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, a2aRPCResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  s.buildAgentCard(r, true),
+	})
 }
 
 func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, streaming bool) {

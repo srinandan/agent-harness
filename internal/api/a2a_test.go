@@ -123,7 +123,124 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 		if len(card.Skills) != 1 || card.Skills[0].ID != "agent-harness" {
 			t.Fatalf("expected fallback default skill, got %+v", card.Skills)
 		}
+		if card.Capabilities.ExtendedAgentCard || len(card.SecuritySchemes) != 0 || len(card.SecurityRequirements) != 0 {
+			t.Fatalf("unauthenticated card must omit auth metadata, got %+v", card)
+		}
 	})
+
+	t.Run("authenticated card and extended agent card endpoints", func(t *testing.T) {
+		dynSkills := fakeSkillProvider{
+			skills: []providers.Skill{
+				{
+					Name:        "dynamic-registry-skill",
+					DisplayName: "Dynamic Registry Skill",
+					Files: map[string][]byte{
+						"SKILL.md": []byte("---\nname: dynamic-registry-skill\ndescription: Dynamically discovered from Agent Registry.\n---\n"),
+					},
+				},
+			},
+		}
+		srv := NewServer(Dependencies{
+			Sessions:      store,
+			Memories:      store,
+			Hands:         exec,
+			HandsMCP:      mcpSrv,
+			Harness:       brain.StubHarness{},
+			StaticSkills:  providers.NewStaticSkillProvider("../../skills"),
+			DynamicSkills: dynSkills,
+			AgentName:     "agent-harness-default",
+		})
+		handler := srv.Handler()
+
+		// 1. Authenticated /.well-known/agent-card.json advertises A2A v1.0 securitySchemes & securityRequirements without leaking token.
+		const secretToken = "eyJ-super-secret-jwt-token-do-not-leak"
+		req := httptest.NewRequest(http.MethodGet, "https://agent.run.app/.well-known/agent-card.json", nil)
+		req.Header.Set("Authorization", "Bearer "+secretToken)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("auth agent card status = %d %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, secretToken) {
+			t.Fatalf("Agent Card leaked raw Authorization token: %s", body)
+		}
+		var raw map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &raw)
+		if _, hasLegacySecurity := raw["security"]; hasLegacySecurity {
+			t.Fatalf("v1.0 Agent Card must omit v0.3-only 'security' field: %s", body)
+		}
+		var card a2aAgentCard
+		if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+			t.Fatal(err)
+		}
+		if !card.Capabilities.ExtendedAgentCard {
+			t.Fatalf("expected extendedAgentCard=true when Authorization header present")
+		}
+		bs, ok := card.SecuritySchemes["bearerAuth"]
+		if !ok || bs.HTTPAuthSecurityScheme == nil || bs.HTTPAuthSecurityScheme.Scheme != "Bearer" || bs.HTTPAuthSecurityScheme.BearerFormat != "JWT" {
+			t.Fatalf("unexpected securitySchemes: %+v", card.SecuritySchemes)
+		}
+		if len(card.SecurityRequirements) != 1 {
+			t.Fatalf("unexpected securityRequirements: %+v", card.SecurityRequirements)
+		}
+		if _, ok := card.SecurityRequirements[0].Schemes["bearerAuth"]; !ok {
+			t.Fatalf("securityRequirements missing bearerAuth: %+v", card.SecurityRequirements)
+		}
+
+		// 2. GET /extendedAgentCard rejects unauthenticated callers with 401.
+		unauthRec := httptest.NewRecorder()
+		handler.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "https://agent.run.app/extendedAgentCard", nil))
+		if unauthRec.Code != http.StatusUnauthorized || unauthRec.Header().Get("WWW-Authenticate") == "" {
+			t.Fatalf("unauth /extendedAgentCard = (%d, %q), want 401 + WWW-Authenticate", unauthRec.Code, unauthRec.Header().Get("WWW-Authenticate"))
+		}
+
+		// 3. GET /extendedAgentCard merges dynamic skills when authenticated.
+		extReq := httptest.NewRequest(http.MethodGet, "https://agent.run.app/extendedAgentCard", nil)
+		extReq.Header.Set("Authorization", "Bearer "+secretToken)
+		extRec := httptest.NewRecorder()
+		handler.ServeHTTP(extRec, extReq)
+		if extRec.Code != http.StatusOK {
+			t.Fatalf("auth /extendedAgentCard = %d %s", extRec.Code, extRec.Body.String())
+		}
+		if strings.Contains(extRec.Body.String(), secretToken) || !strings.Contains(extRec.Body.String(), "dynamic-registry-skill") {
+			t.Fatalf("unexpected /extendedAgentCard body: %s", extRec.Body.String())
+		}
+
+		// 4. JSON-RPC GetExtendedAgentCard & agent/getAuthenticatedExtendedCard require Authorization.
+		for _, method := range []string{"GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard"} {
+			rpcUnauth := httptest.NewRecorder()
+			handler.ServeHTTP(rpcUnauth, httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e1","method":"`+method+`"}`)))
+			if !strings.Contains(rpcUnauth.Body.String(), `-32002`) {
+				t.Fatalf("unauth %s = %s, want -32002", method, rpcUnauth.Body.String())
+			}
+
+			rpcAuthReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e2","method":"`+method+`"}`))
+			rpcAuthReq.Header.Set("Authorization", "Bearer "+secretToken)
+			rpcAuth := httptest.NewRecorder()
+			handler.ServeHTTP(rpcAuth, rpcAuthReq)
+			if !strings.Contains(rpcAuth.Body.String(), `"bearerAuth"`) || !strings.Contains(rpcAuth.Body.String(), `"dynamic-registry-skill"`) {
+				t.Fatalf("auth %s = %s, want bearerAuth and dynamic skill", method, rpcAuth.Body.String())
+			}
+		}
+	})
+}
+
+type fakeSkillProvider struct {
+	skills []providers.Skill
+}
+
+func (f fakeSkillProvider) ListSkills(context.Context) ([]providers.Skill, error) {
+	return f.skills, nil
+}
+
+func (f fakeSkillProvider) GetSkill(_ context.Context, id string) (providers.Skill, error) {
+	for _, s := range f.skills {
+		if s.Name == id {
+			return s, nil
+		}
+	}
+	return providers.Skill{}, providers.ErrSkillNotFound
 }
 
 func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {

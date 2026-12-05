@@ -8,7 +8,8 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 
 ### Added
 - **A2A protocol endpoint and Agent Card (`ADR-0010`, #26, #29)**:
-  - Added `GET /.well-known/agent-card.json` serving a strict A2A v1.0 Agent Card compliant with Agent Registry schema validation (deriving skills from `StaticSkills` with YAML folded-description parsing and a non-empty fallback).
+  - Added `GET /.well-known/agent-card.json` serving a strict A2A v1.0 Agent Card compliant with Agent Registry schema validation (plain card when unauthenticated; advertises A2A v1.0 `securitySchemes`, `securityRequirements`, and `capabilities.extendedAgentCard: true` when an `Authorization` header is present).
+  - Added Authenticated Extended Agent Card support via `GET /extendedAgentCard` and JSON-RPC `GetExtendedAgentCard` / `agent/getAuthenticatedExtendedCard` (merging dynamic skills alongside static skills for authenticated callers).
   - Added JSON-RPC 2.0 `POST /a2a` supporting both A2A v0.3 (`message/send`, `message/stream`, `tasks/get`) and v1.0 (`SendMessage`, `SendStreamingMessage`, `GetTask`) over the shared control-plane turn coordinator, Model Armor zero-leak guardrails, OTel telemetry, and GEAP state seams.
 - **ACP token usage -> OpenTelemetry GenAI metrics & SSE `done` (#24, #29)**:
   - Parsed per-turn `usage` (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`) from ACP `PromptResult` and context window occupancy (`used`, `size`) from `usage_update` notifications.

@@ -104,6 +104,7 @@ func NewServer(deps Dependencies) *Server {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
 	s.mux.HandleFunc("GET /.well-known/agent-card.json", s.handleAgentCard)
+	s.mux.HandleFunc("GET /extendedAgentCard", s.handleExtendedAgentCard)
 	s.mux.HandleFunc("POST /a2a", s.handleA2A)
 	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("GET /v1/sessions/{session_id}", s.handleGetSession)
