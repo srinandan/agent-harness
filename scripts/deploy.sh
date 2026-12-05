@@ -11,6 +11,7 @@ SERVICE_NAME="${3:-${SERVICE_NAME:-antigravity-harness}}"
 AR_REPO="${AR_REPO:-antigravity}"
 TAG="${_COMMIT_SHA:-latest}"
 AGENT_REGISTRY_LOCATION="${AGENT_REGISTRY_LOCATION:-global}"
+HARNESS_MODEL="${HARNESS_MODEL:-auto}"
 ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME:-antigravity-harness-state}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
@@ -68,7 +69,7 @@ fi
 RENDERED="$(mktemp -t antigravity-service-XXXXXX.yaml)"
 trap 'rm -f "${RENDERED}"' EXIT
 
-export PROJECT_ID REGION SERVICE_NAME BRAIN_IMAGE HANDS_IMAGE AGENT_REGISTRY_LOCATION GEAP_AGENT_ENGINE_ID
+export PROJECT_ID REGION SERVICE_NAME BRAIN_IMAGE HANDS_IMAGE AGENT_REGISTRY_LOCATION GEAP_AGENT_ENGINE_ID HARNESS_MODEL
 python3 - <<'PY' > "${RENDERED}"
 import os
 with open("deploy/service.yaml.tmpl", "r", encoding="utf-8") as f:
@@ -81,6 +82,7 @@ for key in (
     "HANDS_IMAGE",
     "AGENT_REGISTRY_LOCATION",
     "GEAP_AGENT_ENGINE_ID",
+    "HARNESS_MODEL",
 ):
     text = text.replace("${" + key + "}", os.environ[key])
 print(text, end="")

@@ -27,6 +27,9 @@ gcloud services enable \
   agentregistry.googleapis.com \
   apphub.googleapis.com \
   iam.googleapis.com \
+  telemetry.googleapis.com \
+  cloudtrace.googleapis.com \
+  monitoring.googleapis.com \
   --project="${PROJECT_ID}"
 
 echo "==> [2/4] Ensuring Artifact Registry repository ${AR_REPO} in ${REGION}"
@@ -124,7 +127,7 @@ if [[ -z "${ORG_ID}" ]]; then
 else
   AGENT_PRINCIPAL="principal://agents.global.org-${ORG_ID}.system.id.goog/resources/run/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
   echo "    Cloud Run Agent Identity principal: ${AGENT_PRINCIPAL}"
-  for role in roles/aiplatform.user roles/agentregistry.viewer roles/mcp.toolUser roles/logging.logWriter; do
+  for role in roles/aiplatform.user roles/agentregistry.viewer roles/mcp.toolUser roles/logging.logWriter roles/telemetry.writer roles/serviceusage.serviceUsageConsumer; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
       --member="${AGENT_PRINCIPAL}" \
       --role="${role}" \

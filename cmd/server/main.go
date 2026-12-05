@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,6 +18,7 @@ import (
 	"github.com/srinandan/antigravity/internal/providers"
 	"github.com/srinandan/antigravity/internal/state"
 	"github.com/srinandan/antigravity/internal/state/geap"
+	"github.com/srinandan/antigravity/internal/telemetry"
 )
 
 func main() {
@@ -34,7 +34,25 @@ func run() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	tel, err := telemetry.Setup(context.Background(), telemetry.Config{
+		Mode:           cfg.OTelMode,
+		ServiceName:    cfg.OTelServiceName,
+		ProjectID:      cfg.GoogleCloudProject,
+		Region:         cfg.GEAPLocation,
+		OTLPEndpoint:   cfg.OTelEndpoint,
+		CaptureContent: cfg.OTelCaptureContent,
+		LogLevel:       cfg.LogLevel,
+	})
+	if err != nil {
+		return fmt.Errorf("init opentelemetry: %w", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tel.Shutdown(ctx)
+	}()
+
+	logger := tel.Logger
 
 	var sessionStore state.SessionStore
 	var memoryStore state.MemoryStore
@@ -93,7 +111,11 @@ func run() error {
 		return providers.StageSkill(ctx, handsExec, sessionID, sk)
 	}
 
-	mcpServer, err := hands.StartMCPServer(handsExec, hands.WithSkillStager(skillStager))
+	mcpServer, err := hands.StartMCPServer(
+		handsExec,
+		hands.WithSkillStager(skillStager),
+		hands.WithGenAITelemetry(tel.GenAI),
+	)
 	if err != nil {
 		return fmt.Errorf("start hands MCP server: %w", err)
 	}
@@ -108,10 +130,11 @@ func run() error {
 		harness = brain.StubHarness{}
 	} else {
 		harness = agy.NewAdapter(agy.Options{
-			Binary:     cfg.HarnessBin,
-			Args:       cfg.HarnessArgs,
-			AuthMethod: cfg.HarnessAuthMethod,
-			Logger:     logger,
+			Binary:       cfg.HarnessBin,
+			Args:         cfg.HarnessArgs,
+			AuthMethod:   cfg.HarnessAuthMethod,
+			DefaultModel: cfg.HarnessModel,
+			Logger:       logger,
 		})
 	}
 	if err := harness.Start(context.Background()); err != nil {
@@ -139,9 +162,12 @@ func run() error {
 		StaticTools:   staticTools,
 		DynamicTools:  dynamicTools,
 		RegistryMCP:   registryMCP,
+		Telemetry:     tel,
 		ContextHints:  contextHints,
+		DefaultModel:  cfg.HarnessModel,
 		HandsMode:     cfg.HandsMode,
 		StateMode:     cfg.StateStoreMode,
+		OTelMode:      cfg.OTelMode,
 	})
 
 	httpServer := &http.Server{
@@ -152,7 +178,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name())
+		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

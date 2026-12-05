@@ -7,7 +7,8 @@ This document covers how Antigravity Harness is structured, which Go interfaces 
 | Layer | Choice | ADR |
 |---|---|---|
 | Control plane & API server | Go (`net/http`, SSE, `log/slog`) | [ADR-0001](../adr/0001-go-server-with-acp-cli-harness.md), [ADR-0006](../adr/0006-structured-logging-and-least-privilege-identities.md) |
-| Brain (agent harness) | ACP over stdio; `agy acp` default adapter | [ADR-0001](../adr/0001-go-server-with-acp-cli-harness.md) |
+| Observability | OpenTelemetry Go SDK (logs, metrics, traces) with GenAI semantic conventions (`gen_ai.*`) exported over OTLP/HTTP | [ADR-0007](../adr/0007-opentelemetry-genai-semantic-conventions.md) |
+| Brain (agent harness) | ACP over stdio; `agy acp` default adapter with configurable `HARNESS_MODEL` (`auto` default) | [ADR-0001](../adr/0001-go-server-with-acp-cli-harness.md) |
 | Hands (execution sandbox) | Cloud Run Sandbox (`sandboxLauncher: true`, sandbox templates, per-session `subPath` volume) | [ADR-0002](../adr/0002-brain-and-hands-cloud-run-sandbox.md) |
 | Brain-to-Hands bridge | Local Hands MCP server managed by Go control plane plus ACP permission denial of host shell | [ADR-0002](../adr/0002-brain-and-hands-cloud-run-sandbox.md) |
 | Tool & skill discovery | Pluggable `ToolProvider` and `SkillProvider` seams: static/local + lazy Agent Registry MCP + `stage_skill` | [ADR-0003](../adr/0003-pluggable-tool-and-skill-providers.md) |

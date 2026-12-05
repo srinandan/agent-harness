@@ -1,9 +1,10 @@
 GOOGLE_CLOUD_LOCATION ?= us-central1
 AGENT_REGISTRY_LOCATION ?= global
 SERVICE_NAME ?= antigravity-harness
+HARNESS_MODEL ?= auto
 _COMMIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 
-export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME _COMMIT_SHA
+export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL _COMMIT_SHA
 
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 

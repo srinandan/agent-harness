@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/srinandan/antigravity/internal/telemetry"
 )
 
 // StagedSkillResult describes a skill materialized into a session workspace
@@ -37,12 +39,21 @@ func WithSkillStager(stager SkillStager) MCPServerOption {
 	}
 }
 
+// WithGenAITelemetry attaches OpenTelemetry GenAI instrumentation for sandbox
+// executions invoked through the loopback Hands MCP server.
+func WithGenAITelemetry(genAI *telemetry.GenAI) MCPServerOption {
+	return func(s *MCPServer) {
+		s.genAI = genAI
+	}
+}
+
 // MCPServer exposes sandbox_exec, sandbox_read_file, sandbox_write_file, and
 // (when configured) stage_skill over loopback Streamable HTTP on 127.0.0.1
 // with an ephemeral bearer token.
 type MCPServer struct {
 	executor Executor
 	stager   SkillStager
+	genAI    *telemetry.GenAI
 	token    string
 	listener net.Listener
 	server   *http.Server
@@ -204,10 +215,17 @@ func (s *MCPServer) callSandboxExec(ctx context.Context, sessionID string, id an
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErrorResponse(id, "invalid sandbox_exec arguments")
 	}
+	var endSpan func(int, bool, error)
+	if s.genAI != nil {
+		ctx, endSpan = s.genAI.StartSandboxExec(ctx, sessionID, "hands", args.Command)
+	}
 	res, err := s.executor.Exec(ctx, sessionID, ExecRequest{
 		Command: args.Command,
 		Timeout: time.Duration(args.TimeoutSeconds) * time.Second,
 	})
+	if endSpan != nil {
+		endSpan(res.ExitCode, res.TimedOut, err)
+	}
 	if err != nil {
 		return toolErrorResponse(id, err.Error())
 	}

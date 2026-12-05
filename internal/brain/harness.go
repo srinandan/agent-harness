@@ -36,6 +36,7 @@ type TurnRequest struct {
 	SessionID      string
 	WorkDir        string
 	Message        string
+	Model          string
 	History        []state.TurnEvent
 	Memories       []state.Memory
 	Skills         []string
@@ -47,6 +48,7 @@ type TurnRequest struct {
 // TurnResult captures the final assistant response of a completed turn.
 type TurnResult struct {
 	FinalText string
+	Model     string
 }
 
 // Harness is the swappable Brain interface (agy acp default; Pi or other ACP
@@ -74,7 +76,11 @@ func (StubHarness) RunTurn(_ context.Context, req TurnRequest, emit func(Event))
 	if emit != nil {
 		emit(Event{Type: EventTextDelta, Data: map[string]any{"delta": reply}})
 	}
-	return TurnResult{FinalText: reply}, nil
+	model := req.Model
+	if model == "" {
+		model = "stub"
+	}
+	return TurnResult{FinalText: reply, Model: model}, nil
 }
 
 // Close is a no-op for StubHarness.
