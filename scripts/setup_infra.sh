@@ -41,7 +41,7 @@ if ! gcloud artifacts repositories describe "${AR_REPO}" \
 fi
 
 echo "==> [3/4] Provisioning passive GEAP Agent Runtime (identityType=AGENT_IDENTITY) in ${REGION}"
-TOKEN="$(gcloud auth print-access-token)"
+TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)"
 BASE_URL="https://${REGION}-aiplatform.googleapis.com/v1beta1/projects/${PROJECT_ID}/locations/${REGION}"
 
 EXISTING_ENGINE_NAME="$(curl -fsSL \

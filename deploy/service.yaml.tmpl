@@ -4,13 +4,15 @@ metadata:
   name: ${SERVICE_NAME}
   annotations:
     run.googleapis.com/launch-stage: BETA
-    apphub.cloud.google.com/functional-type: AGENT
+    apphub.cloud.google.com/functional-type: agent
+    run.googleapis.com/maxScale: "1"
 spec:
   template:
     metadata:
       annotations:
         run.googleapis.com/execution-environment: gen2
         run.googleapis.com/identity-type: agent-identity
+        run.googleapis.com/identity-certificate-enabled: "true"
         autoscaling.knative.dev/minScale: "0"
         autoscaling.knative.dev/maxScale: "1"
     spec:
