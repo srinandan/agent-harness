@@ -14,6 +14,8 @@ import (
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/brain/agy"
 	"github.com/srinandan/agent-harness/internal/config"
+	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/guardrails/modelarmor"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
@@ -150,24 +152,40 @@ func run() error {
 		)
 	}
 
+	var guardrail guardrails.Guardrail = guardrails.Noop{}
+	if cfg.ModelArmorEnabled && cfg.ModelArmorTemplate != "" {
+		maClient, err := modelarmor.NewClient(modelarmor.Config{
+			PromptTemplate:   cfg.ModelArmorTemplate,
+			ResponseTemplate: cfg.ModelArmorResponseTemplate,
+			BaseURL:          cfg.ModelArmorBaseURL,
+			QuotaProject:     cfg.GoogleCloudProject,
+		})
+		if err != nil {
+			return fmt.Errorf("init model armor guardrail: %w", err)
+		}
+		guardrail = maClient
+	}
+
 	apiServer := api.NewServer(api.Dependencies{
-		Logger:        logger,
-		Sessions:      sessionStore,
-		Memories:      memoryStore,
-		Hands:         handsExec,
-		HandsMCP:      mcpServer,
-		Harness:       harness,
-		StaticSkills:  staticSkills,
-		DynamicSkills: dynamicSkills,
-		StaticTools:   staticTools,
-		DynamicTools:  dynamicTools,
-		RegistryMCP:   registryMCP,
-		Telemetry:     tel,
-		ContextHints:  contextHints,
-		DefaultModel:  cfg.HarnessModel,
-		HandsMode:     cfg.HandsMode,
-		StateMode:     cfg.StateStoreMode,
-		OTelMode:      cfg.OTelMode,
+		Logger:            logger,
+		Sessions:          sessionStore,
+		Memories:          memoryStore,
+		Hands:             handsExec,
+		HandsMCP:          mcpServer,
+		Harness:           harness,
+		StaticSkills:      staticSkills,
+		DynamicSkills:     dynamicSkills,
+		StaticTools:       staticTools,
+		DynamicTools:      dynamicTools,
+		RegistryMCP:       registryMCP,
+		Guardrail:         guardrail,
+		GuardrailFailOpen: !cfg.ModelArmorFailClosed,
+		Telemetry:         tel,
+		ContextHints:      contextHints,
+		DefaultModel:      cfg.HarnessModel,
+		HandsMode:         cfg.HandsMode,
+		StateMode:         cfg.StateStoreMode,
+		OTelMode:          cfg.OTelMode,
 	})
 
 	httpServer := &http.Server{
@@ -178,7 +196,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode)
+		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", guardrail.Enabled())
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

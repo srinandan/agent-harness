@@ -32,6 +32,9 @@ func TestLoadFromEnv(t *testing.T) {
 				if cfg.HarnessAuthMethod != "" {
 					t.Fatalf("HarnessAuthMethod = %q, want empty", cfg.HarnessAuthMethod)
 				}
+				if !cfg.ModelArmorEnabled || !cfg.ModelArmorFailClosed || cfg.ModelArmorTemplate != "" || cfg.ModelArmorLocation != "us-central1" {
+					t.Fatalf("unexpected model armor defaults: enabled=%v failClosed=%v tmpl=%q loc=%q", cfg.ModelArmorEnabled, cfg.ModelArmorFailClosed, cfg.ModelArmorTemplate, cfg.ModelArmorLocation)
+				}
 			},
 		},
 		{
@@ -135,6 +138,53 @@ func TestLoadFromEnv(t *testing.T) {
 					t.Fatalf("LogLevel = %v, want error", cfg.LogLevel)
 				}
 			},
+		},
+		{
+			name: "model armor template synthesized from project and regional location",
+			env: map[string]string{
+				"GOOGLE_CLOUD_PROJECT":    "demo-proj",
+				"GOOGLE_CLOUD_LOCATION":   "global",
+				"GEAP_LOCATION":           "europe-west4",
+				"MODEL_ARMOR_TEMPLATE_ID": "agent-harness",
+			},
+			check: func(t *testing.T, cfg Config) {
+				want := "projects/demo-proj/locations/europe-west4/templates/agent-harness"
+				if cfg.ModelArmorTemplate != want || cfg.ModelArmorLocation != "europe-west4" {
+					t.Fatalf("got tmpl=%q loc=%q, want %q", cfg.ModelArmorTemplate, cfg.ModelArmorLocation, want)
+				}
+			},
+		},
+		{
+			name: "model armor explicit template, fail open, and disabled toggle",
+			env: map[string]string{
+				"MODEL_ARMOR_ENABLED":           "false",
+				"MODEL_ARMOR_FAIL_CLOSED":       "false",
+				"MODEL_ARMOR_TEMPLATE":          "projects/p/locations/us-central1/templates/t1",
+				"MODEL_ARMOR_RESPONSE_TEMPLATE": "projects/p/locations/us-central1/templates/t2",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.ModelArmorEnabled || cfg.ModelArmorFailClosed {
+					t.Fatalf("expected disabled and fail-open, got enabled=%v failClosed=%v", cfg.ModelArmorEnabled, cfg.ModelArmorFailClosed)
+				}
+				if cfg.ModelArmorTemplate != "projects/p/locations/us-central1/templates/t1" || cfg.ModelArmorResponseTemplate != "projects/p/locations/us-central1/templates/t2" {
+					t.Fatalf("unexpected templates: %q / %q", cfg.ModelArmorTemplate, cfg.ModelArmorResponseTemplate)
+				}
+			},
+		},
+		{
+			name:    "model armor template id requires project when enabled",
+			env:     map[string]string{"MODEL_ARMOR_TEMPLATE_ID": "agent-harness"},
+			wantErr: "GOOGLE_CLOUD_PROJECT is required when MODEL_ARMOR_TEMPLATE_ID is set",
+		},
+		{
+			name:    "invalid model armor enabled bool",
+			env:     map[string]string{"MODEL_ARMOR_ENABLED": "maybe"},
+			wantErr: "invalid MODEL_ARMOR_ENABLED",
+		},
+		{
+			name:    "invalid model armor fail closed bool",
+			env:     map[string]string{"MODEL_ARMOR_FAIL_CLOSED": "nope"},
+			wantErr: "invalid MODEL_ARMOR_FAIL_CLOSED",
 		},
 	}
 

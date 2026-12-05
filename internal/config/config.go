@@ -10,33 +10,39 @@ import (
 
 // Config holds validated runtime settings for the control plane.
 type Config struct {
-	Port                  int
-	LogLevel              slog.Level
-	HarnessBin            string
-	HarnessArgs           []string
-	HarnessAuthMethod     string
-	HarnessModel          string
-	HandsMode             string
-	SandboxBin            string
-	SandboxTemplate       string
-	SandboxAllowEgress    bool
-	WorkspaceRoot         string
-	StateStoreMode        string
-	GEAPAgentEngineID     string
-	GEAPLocation          string
-	GEAPBaseURL           string
-	StaticSkillsDir       string
-	StaticMCPConfig       string
-	AgentRegistryEnabled  bool
-	AgentRegistryBaseURL  string
-	AgentRegistryMCPURL   string
-	AgentRegistryLocation string
-	GoogleCloudProject    string
-	GoogleCloudLocation   string
-	OTelMode              string
-	OTelEndpoint          string
-	OTelServiceName       string
-	OTelCaptureContent    bool
+	Port                       int
+	LogLevel                   slog.Level
+	HarnessBin                 string
+	HarnessArgs                []string
+	HarnessAuthMethod          string
+	HarnessModel               string
+	HandsMode                  string
+	SandboxBin                 string
+	SandboxTemplate            string
+	SandboxAllowEgress         bool
+	WorkspaceRoot              string
+	StateStoreMode             string
+	GEAPAgentEngineID          string
+	GEAPLocation               string
+	GEAPBaseURL                string
+	StaticSkillsDir            string
+	StaticMCPConfig            string
+	AgentRegistryEnabled       bool
+	AgentRegistryBaseURL       string
+	AgentRegistryMCPURL        string
+	AgentRegistryLocation      string
+	GoogleCloudProject         string
+	GoogleCloudLocation        string
+	OTelMode                   string
+	OTelEndpoint               string
+	OTelServiceName            string
+	OTelCaptureContent         bool
+	ModelArmorEnabled          bool
+	ModelArmorTemplate         string
+	ModelArmorResponseTemplate string
+	ModelArmorLocation         string
+	ModelArmorBaseURL          string
+	ModelArmorFailClosed       bool
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -93,34 +99,61 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 
 	serviceName := envOrDefault(getenv, "OTEL_SERVICE_NAME", envOrDefault(getenv, "K_SERVICE", "agent-harness"))
 
+	maEnabled, err := parseBoolEnv(getenv, "MODEL_ARMOR_ENABLED", true)
+	if err != nil {
+		return Config{}, err
+	}
+	maFailClosed, err := parseBoolEnv(getenv, "MODEL_ARMOR_FAIL_CLOSED", true)
+	if err != nil {
+		return Config{}, err
+	}
+	maLocation := resolveModelArmorLocation(getenv)
+	maTemplate := strings.TrimSpace(getenv("MODEL_ARMOR_TEMPLATE"))
+	if maTemplate == "" {
+		if tmplID := strings.TrimSpace(getenv("MODEL_ARMOR_TEMPLATE_ID")); tmplID != "" {
+			if maEnabled && gcpProject == "" {
+				return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT is required when MODEL_ARMOR_TEMPLATE_ID is set")
+			}
+			if gcpProject != "" {
+				maTemplate = fmt.Sprintf("projects/%s/locations/%s/templates/%s", gcpProject, maLocation, tmplID)
+			}
+		}
+	}
+
 	return Config{
-		Port:                  port,
-		LogLevel:              level,
-		HarnessBin:            envOrDefault(getenv, "HARNESS_BIN", "agy"),
-		HarnessArgs:           strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
-		HarnessAuthMethod:     detectAuthMethod(getenv),
-		HarnessModel:          envOrDefault(getenv, "HARNESS_MODEL", "auto"),
-		HandsMode:             handsMode,
-		SandboxBin:            envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
-		SandboxTemplate:       sandboxTemplate,
-		SandboxAllowEgress:    strings.EqualFold(strings.TrimSpace(getenv("SANDBOX_ALLOW_EGRESS")), "true"),
-		WorkspaceRoot:         workspaceRoot,
-		StateStoreMode:        stateMode,
-		GEAPAgentEngineID:     geapEngineID,
-		GEAPLocation:          envOrDefault(getenv, "GEAP_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1")),
-		GEAPBaseURL:           strings.TrimSpace(getenv("GEAP_BASE_URL")),
-		StaticSkillsDir:       envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
-		StaticMCPConfig:       strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
-		AgentRegistryEnabled:  arEnabled,
-		AgentRegistryBaseURL:  strings.TrimSpace(getenv("AGENT_REGISTRY_BASE_URL")),
-		AgentRegistryMCPURL:   envOrDefault(getenv, "AGENT_REGISTRY_MCP_URL", "https://agentregistry.googleapis.com/mcp"),
-		AgentRegistryLocation: envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
-		GoogleCloudProject:    gcpProject,
-		GoogleCloudLocation:   envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1"),
-		OTelMode:              otelMode,
-		OTelEndpoint:          envOrDefault(getenv, "OTEL_EXPORTER_OTLP_ENDPOINT", "https://telemetry.googleapis.com"),
-		OTelServiceName:       serviceName,
-		OTelCaptureContent:    strings.EqualFold(strings.TrimSpace(getenv("OTEL_GENAI_CAPTURE_CONTENT")), "true"),
+		Port:                       port,
+		LogLevel:                   level,
+		HarnessBin:                 envOrDefault(getenv, "HARNESS_BIN", "agy"),
+		HarnessArgs:                strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
+		HarnessAuthMethod:          detectAuthMethod(getenv),
+		HarnessModel:               envOrDefault(getenv, "HARNESS_MODEL", "auto"),
+		HandsMode:                  handsMode,
+		SandboxBin:                 envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
+		SandboxTemplate:            sandboxTemplate,
+		SandboxAllowEgress:         strings.EqualFold(strings.TrimSpace(getenv("SANDBOX_ALLOW_EGRESS")), "true"),
+		WorkspaceRoot:              workspaceRoot,
+		StateStoreMode:             stateMode,
+		GEAPAgentEngineID:          geapEngineID,
+		GEAPLocation:               envOrDefault(getenv, "GEAP_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1")),
+		GEAPBaseURL:                strings.TrimSpace(getenv("GEAP_BASE_URL")),
+		StaticSkillsDir:            envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
+		StaticMCPConfig:            strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
+		AgentRegistryEnabled:       arEnabled,
+		AgentRegistryBaseURL:       strings.TrimSpace(getenv("AGENT_REGISTRY_BASE_URL")),
+		AgentRegistryMCPURL:        envOrDefault(getenv, "AGENT_REGISTRY_MCP_URL", "https://agentregistry.googleapis.com/mcp"),
+		AgentRegistryLocation:      envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
+		GoogleCloudProject:         gcpProject,
+		GoogleCloudLocation:        envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1"),
+		OTelMode:                   otelMode,
+		OTelEndpoint:               envOrDefault(getenv, "OTEL_EXPORTER_OTLP_ENDPOINT", "https://telemetry.googleapis.com"),
+		OTelServiceName:            serviceName,
+		OTelCaptureContent:         strings.EqualFold(strings.TrimSpace(getenv("OTEL_GENAI_CAPTURE_CONTENT")), "true"),
+		ModelArmorEnabled:          maEnabled,
+		ModelArmorTemplate:         maTemplate,
+		ModelArmorResponseTemplate: strings.TrimSpace(getenv("MODEL_ARMOR_RESPONSE_TEMPLATE")),
+		ModelArmorLocation:         maLocation,
+		ModelArmorBaseURL:          strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL")),
+		ModelArmorFailClosed:       maFailClosed,
 	}, nil
 }
 
@@ -144,6 +177,31 @@ func envOrDefault(getenv func(string) string, key, fallback string) string {
 		return val
 	}
 	return fallback
+}
+
+func parseBoolEnv(getenv func(string) string, key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	val, err := strconv.ParseBool(strings.ToLower(raw))
+	if err != nil {
+		return false, fmt.Errorf("invalid %s %q: must be true or false", key, raw)
+	}
+	return val, nil
+}
+
+func resolveModelArmorLocation(getenv func(string) string) string {
+	if loc := strings.TrimSpace(getenv("MODEL_ARMOR_LOCATION")); loc != "" {
+		return loc
+	}
+	if loc := strings.TrimSpace(getenv("GEAP_LOCATION")); loc != "" {
+		return loc
+	}
+	if loc := strings.TrimSpace(getenv("GOOGLE_CLOUD_LOCATION")); loc != "" && !strings.EqualFold(loc, "global") {
+		return loc
+	}
+	return "us-central1"
 }
 
 func parsePort(raw string) (int, error) {
