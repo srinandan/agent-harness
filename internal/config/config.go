@@ -10,15 +10,16 @@ import (
 
 // Config holds validated runtime settings for the control plane.
 type Config struct {
-	Port            int
-	LogLevel        slog.Level
-	HarnessBin      string
-	HarnessArgs     []string
-	HandsMode       string
-	SandboxBin      string
-	SandboxTemplate string
-	WorkspaceRoot   string
-	StateStoreMode  string
+	Port              int
+	LogLevel          slog.Level
+	HarnessBin        string
+	HarnessArgs       []string
+	HarnessAuthMethod string
+	HandsMode         string
+	SandboxBin        string
+	SandboxTemplate   string
+	WorkspaceRoot     string
+	StateStoreMode    string
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -59,16 +60,32 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	}
 
 	return Config{
-		Port:            port,
-		LogLevel:        level,
-		HarnessBin:      envOrDefault(getenv, "HARNESS_BIN", "agy"),
-		HarnessArgs:     strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp")),
-		HandsMode:       handsMode,
-		SandboxBin:      envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
-		SandboxTemplate: sandboxTemplate,
-		WorkspaceRoot:   workspaceRoot,
-		StateStoreMode:  stateMode,
+		Port:              port,
+		LogLevel:          level,
+		HarnessBin:        envOrDefault(getenv, "HARNESS_BIN", "agy"),
+		HarnessArgs:       strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
+		HarnessAuthMethod: detectAuthMethod(getenv),
+		HandsMode:         handsMode,
+		SandboxBin:        envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
+		SandboxTemplate:   sandboxTemplate,
+		WorkspaceRoot:     workspaceRoot,
+		StateStoreMode:    stateMode,
 	}, nil
+}
+
+func detectAuthMethod(getenv func(string) string) string {
+	if explicit := strings.TrimSpace(getenv("HARNESS_AUTH_METHOD")); explicit != "" {
+		return explicit
+	}
+	if strings.EqualFold(strings.TrimSpace(getenv("AGY_ADC_AUTH")), "true") &&
+		strings.TrimSpace(getenv("GOOGLE_CLOUD_PROJECT")) != "" &&
+		strings.TrimSpace(getenv("GOOGLE_CLOUD_LOCATION")) != "" {
+		return "agent-platform"
+	}
+	if strings.TrimSpace(getenv("GEMINI_API_KEY")) != "" {
+		return "gemini-api-key"
+	}
+	return ""
 }
 
 func envOrDefault(getenv func(string) string, key, fallback string) string {

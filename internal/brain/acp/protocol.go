@@ -1,0 +1,154 @@
+package acp
+
+import "encoding/json"
+
+const protocolVersion = 1
+
+// RPCMessage represents any JSON-RPC 2.0 request, notification, or response.
+type RPCMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *RPCError       `json:"error,omitempty"`
+}
+
+// RPCError carries a JSON-RPC 2.0 error object.
+type RPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *RPCError) Error() string {
+	return e.Message
+}
+
+// InitializeParams is sent as the first client->agent handshake message.
+type InitializeParams struct {
+	ProtocolVersion    int            `json:"protocolVersion"`
+	ClientCapabilities map[string]any `json:"clientCapabilities"`
+	ClientInfo         ClientInfo     `json:"clientInfo"`
+}
+
+// ClientInfo identifies the Go control plane to the ACP harness.
+type ClientInfo struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// AuthMethod describes one authentication mechanism advertised by an ACP agent.
+type AuthMethod struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+// InitializeResult captures relevant fields from the agent's initialize reply.
+type InitializeResult struct {
+	ProtocolVersion int          `json:"protocolVersion"`
+	AuthMethods     []AuthMethod `json:"authMethods,omitempty"`
+}
+
+// AuthenticateParams selects a headless auth method (e.g., agent-platform).
+type AuthenticateParams struct {
+	MethodID string `json:"methodId"`
+}
+
+// HTTPHeader is an ACP key/value header entry for HTTP MCP servers.
+type HTTPHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// MCPServer matches the ACP v1 HTTP MCP server descriptor.
+type MCPServer struct {
+	Type    string       `json:"type"`
+	Name    string       `json:"name"`
+	URL     string       `json:"url"`
+	Headers []HTTPHeader `json:"headers,omitempty"`
+}
+
+// SessionNewParams creates a new ACP session rooted at CWD with attached MCPs.
+type SessionNewParams struct {
+	CWD        string      `json:"cwd"`
+	MCPServers []MCPServer `json:"mcpServers"`
+}
+
+// SessionNewResult carries the agent-assigned ACP session identifier.
+type SessionNewResult struct {
+	SessionID string `json:"sessionId"`
+}
+
+// ContentBlock represents one prompt content block sent to session/prompt.
+type ContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text,omitempty"`
+}
+
+// PromptParams submits a user turn to an active ACP session.
+type PromptParams struct {
+	SessionID string         `json:"sessionId"`
+	Prompt    []ContentBlock `json:"prompt"`
+}
+
+// PromptResult is returned when a session/prompt turn completes.
+type PromptResult struct {
+	StopReason string `json:"stopReason"`
+}
+
+// SessionCancelParams requests cancellation of an in-flight prompt turn.
+type SessionCancelParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+// SessionUpdateParams wraps streaming agent->client turn notifications.
+type SessionUpdateParams struct {
+	SessionID string        `json:"sessionId"`
+	Update    SessionUpdate `json:"update"`
+}
+
+// SessionUpdate covers the canonical ACP update notification shapes.
+type SessionUpdate struct {
+	SessionUpdate string          `json:"sessionUpdate"`
+	Content       *ContentBlock   `json:"content,omitempty"`
+	ToolCallID    string          `json:"toolCallId,omitempty"`
+	Title         string          `json:"title,omitempty"`
+	Kind          string          `json:"kind,omitempty"`
+	Status        string          `json:"status,omitempty"`
+	RawInput      json.RawMessage `json:"rawInput,omitempty"`
+	RawOutput     json.RawMessage `json:"rawOutput,omitempty"`
+}
+
+// PermissionOption is one choice presented by session/request_permission.
+type PermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
+
+// PermissionToolCall identifies the action the agent is asking to perform.
+type PermissionToolCall struct {
+	ToolCallID string          `json:"toolCallId"`
+	Title      string          `json:"title"`
+	Kind       string          `json:"kind"`
+	RawInput   json.RawMessage `json:"rawInput,omitempty"`
+}
+
+// PermissionRequestParams is sent agent->client before sensitive tool actions.
+type PermissionRequestParams struct {
+	SessionID string             `json:"sessionId"`
+	ToolCall  PermissionToolCall `json:"toolCall"`
+	Options   []PermissionOption `json:"options"`
+}
+
+// PermissionResponse encodes the client's allow/deny decision for ACP.
+type PermissionResponse struct {
+	Outcome PermissionOutcome `json:"outcome"`
+}
+
+// PermissionOutcome holds either a selected optionId or a cancelled outcome.
+type PermissionOutcome struct {
+	Outcome  string `json:"outcome"`
+	OptionID string `json:"optionId,omitempty"`
+}

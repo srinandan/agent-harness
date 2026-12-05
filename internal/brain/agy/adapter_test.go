@@ -1,0 +1,127 @@
+package agy
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/srinandan/antigravity/internal/brain"
+	"github.com/srinandan/antigravity/internal/brain/acp"
+	"github.com/srinandan/antigravity/internal/state"
+)
+
+func TestHelperAgyAdapterProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_AGY_HELPER") != "1" {
+		return
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	write := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = fmt.Fprintln(os.Stdout, string(b))
+	}
+	turn := 0
+	for scanner.Scan() {
+		var msg acp.RPCMessage
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{
+					"protocolVersion": 1,
+					"authMethods":     []map[string]any{{"id": "agent-platform", "name": "GEAP"}},
+				},
+			})
+		case "authenticate":
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+		case "session/new":
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "acp_s1"}})
+		case "session/prompt":
+			turn++
+			var p acp.PromptParams
+			_ = json.Unmarshal(msg.Params, &p)
+			reply := fmt.Sprintf("turn-%d: %s", turn, p.Prompt[0].Text)
+			write(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{
+					"sessionId": p.SessionID,
+					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": reply}},
+				},
+			})
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+		}
+	}
+	os.Exit(0)
+}
+
+func TestAdapterLifecycleAndWarmSessionReuse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	adapter := NewAdapter(Options{
+		Binary:     os.Args[0],
+		Args:       []string{"-test.run=TestHelperAgyAdapterProcess"},
+		AuthMethod: "agent-platform",
+		Env:        append(os.Environ(), "GO_WANT_AGY_HELPER=1"),
+	})
+	defer func() { _ = adapter.Close() }()
+
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	req1 := brain.TurnRequest{
+		SessionID: "sess_adapter_01",
+		WorkDir:   t.TempDir(),
+		Message:   "10-day forecast for Tokyo",
+		Skills:    []string{"weather-briefing"},
+		Memories:  []state.Memory{{Fact: "Prefers Celsius"}},
+		History:   []state.TurnEvent{{Role: "user", Text: "earlier question"}},
+		MCPServers: []brain.MCPServerSpec{
+			{Name: "hands", URL: "http://127.0.0.1:9/mcp/sess_adapter_01", Headers: map[string]string{"Authorization": "Bearer secret"}},
+		},
+	}
+
+	var streamed []brain.Event
+	res1, err := adapter.RunTurn(ctx, req1, func(ev brain.Event) { streamed = append(streamed, ev) })
+	if err != nil {
+		t.Fatalf("first RunTurn failed: %v", err)
+	}
+	if !strings.Contains(res1.FinalText, "Prefers Celsius") || !strings.Contains(res1.FinalText, "earlier question") {
+		t.Fatalf("expected hydrated cold-start context in turn 1, got %q", res1.FinalText)
+	}
+	if len(streamed) != 1 || streamed[0].Type != brain.EventTextDelta {
+		t.Fatalf("unexpected streamed events: %+v", streamed)
+	}
+
+	// Second turn on same logical session reuses warm ACP session (no duplicate prior history header).
+	req2 := req1
+	req2.Message = "what about rain?"
+	res2, err := adapter.RunTurn(ctx, req2, nil)
+	if err != nil {
+		t.Fatalf("second RunTurn failed: %v", err)
+	}
+	if strings.Contains(res2.FinalText, "[Prior Conversation Context]") {
+		t.Fatalf("warm turn should not re-inject cold history: %q", res2.FinalText)
+	}
+	if !strings.Contains(res2.FinalText, "turn-2:") || !strings.Contains(res2.FinalText, "what about rain?") {
+		t.Fatalf("unexpected warm turn response: %q", res2.FinalText)
+	}
+}
+
+func TestNewAdapterDefaults(t *testing.T) {
+	a := NewAdapter(Options{})
+	if a.Name() != "agy" {
+		t.Fatalf("Name() = %q, want agy", a.Name())
+	}
+	if len(a.opts.Args) < 2 || a.opts.Args[0] != "acp" {
+		t.Fatalf("unexpected default agy args: %v", a.opts.Args)
+	}
+}

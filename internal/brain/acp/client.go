@@ -1,0 +1,479 @@
+package acp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os/exec"
+	"strconv"
+	"sync"
+	"sync/atomic"
+
+	"github.com/srinandan/antigravity/internal/brain"
+)
+
+const maxScannerBytes = 4 << 20 // 4 MiB max single JSON-RPC line
+
+// ClientConfig defines how to launch and talk to an ACP stdio subprocess.
+type ClientConfig struct {
+	Binary string
+	Args   []string
+	Env    []string
+	Logger *slog.Logger
+}
+
+// Client manages a single bidirectional JSON-RPC 2.0 ACP subprocess over stdio.
+type Client struct {
+	cfg     ClientConfig
+	logger  *slog.Logger
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	writeMu sync.Mutex
+
+	nextID  atomic.Int64
+	pendMu  sync.Mutex
+	pending map[string]chan RPCMessage
+
+	turnMu     sync.RWMutex
+	updateSink map[string]func(brain.Event)
+	policies   map[string]*PermissionPolicy
+
+	done   chan struct{}
+	runErr error
+	errMu  sync.RWMutex
+}
+
+// Start spawns the ACP subprocess and starts its background stdio reader.
+func Start(ctx context.Context, cfg ClientConfig) (*Client, error) {
+	if cfg.Binary == "" {
+		return nil, fmt.Errorf("acp client: binary is required")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	cmd := exec.Command(cfg.Binary, cfg.Args...)
+	if len(cfg.Env) > 0 {
+		cmd.Env = cfg.Env
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("acp stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("acp stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, fmt.Errorf("acp stderr pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start acp subprocess %q: %w", cfg.Binary, err)
+	}
+
+	c := &Client{
+		cfg:        cfg,
+		logger:     logger,
+		cmd:        cmd,
+		stdin:      stdin,
+		pending:    make(map[string]chan RPCMessage),
+		updateSink: make(map[string]func(brain.Event)),
+		policies:   make(map[string]*PermissionPolicy),
+		done:       make(chan struct{}),
+	}
+
+	go c.drainStderr(stderr)
+	go c.readLoop(stdout)
+
+	if ctx.Err() != nil {
+		_ = c.Close()
+		return nil, ctx.Err()
+	}
+	return c, nil
+}
+
+// Initialize performs the ACP protocol version and capability handshake.
+func (c *Client) Initialize(ctx context.Context) (InitializeResult, error) {
+	params := InitializeParams{
+		ProtocolVersion:    protocolVersion,
+		ClientCapabilities: map[string]any{},
+		ClientInfo:         ClientInfo{Name: "antigravity-harness", Version: "0.1.0"},
+	}
+	var res InitializeResult
+	if err := c.call(ctx, "initialize", params, &res); err != nil {
+		return InitializeResult{}, fmt.Errorf("acp initialize: %w", err)
+	}
+	return res, nil
+}
+
+// Authenticate invokes the ACP authenticate method with the chosen method ID.
+func (c *Client) Authenticate(ctx context.Context, methodID string) error {
+	if err := c.call(ctx, "authenticate", AuthenticateParams{MethodID: methodID}, nil); err != nil {
+		return fmt.Errorf("acp authenticate(%s): %w", methodID, err)
+	}
+	return nil
+}
+
+// NewSession creates an ACP session rooted at cwd with the given MCP servers
+// and registers its fail-closed permission policy.
+func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPServer) (string, error) {
+	if mcpServers == nil {
+		mcpServers = []MCPServer{}
+	}
+	var res SessionNewResult
+	if err := c.call(ctx, "session/new", SessionNewParams{CWD: cwd, MCPServers: mcpServers}, &res); err != nil {
+		return "", fmt.Errorf("acp session/new: %w", err)
+	}
+	if res.SessionID == "" {
+		return "", fmt.Errorf("acp session/new: empty sessionId in response")
+	}
+
+	names := make([]string, 0, len(mcpServers))
+	for _, s := range mcpServers {
+		names = append(names, s.Name)
+	}
+	c.turnMu.Lock()
+	c.policies[res.SessionID] = NewPermissionPolicy(names)
+	c.turnMu.Unlock()
+	return res.SessionID, nil
+}
+
+// Prompt sends a user prompt to sessionID, streaming mapped updates to emit.
+func (c *Client) Prompt(ctx context.Context, sessionID, text string, emit func(brain.Event)) (PromptResult, error) {
+	if emit != nil {
+		c.turnMu.Lock()
+		c.updateSink[sessionID] = emit
+		c.turnMu.Unlock()
+		defer func() {
+			c.turnMu.Lock()
+			delete(c.updateSink, sessionID)
+			c.turnMu.Unlock()
+		}()
+	}
+
+	params := PromptParams{
+		SessionID: sessionID,
+		Prompt:    []ContentBlock{{Type: "text", Text: text}},
+	}
+	var res PromptResult
+	err := c.call(ctx, "session/prompt", params, &res)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			_ = c.notify("session/cancel", SessionCancelParams{SessionID: sessionID})
+		}
+		return PromptResult{}, fmt.Errorf("acp session/prompt: %w", err)
+	}
+	return res, nil
+}
+
+// Alive reports whether the underlying ACP subprocess is still running.
+func (c *Client) Alive() bool {
+	select {
+	case <-c.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// Close terminates the ACP subprocess cleanly.
+func (c *Client) Close() error {
+	_ = c.stdin.Close()
+	if c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+	<-c.done
+	return nil
+}
+
+func (c *Client) call(ctx context.Context, method string, params any, out any) error {
+	id := c.nextID.Add(1)
+	idKey := strconv.FormatInt(id, 10)
+	ch := make(chan RPCMessage, 1)
+
+	c.pendMu.Lock()
+	if !c.Alive() {
+		c.pendMu.Unlock()
+		return c.subprocessErr()
+	}
+	c.pending[idKey] = ch
+	c.pendMu.Unlock()
+
+	defer func() {
+		c.pendMu.Lock()
+		delete(c.pending, idKey)
+		c.pendMu.Unlock()
+	}()
+
+	rawParams, err := json.Marshal(params)
+	if err != nil {
+		return fmt.Errorf("marshal %s params: %w", method, err)
+	}
+	msg := RPCMessage{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(idKey),
+		Method:  method,
+		Params:  rawParams,
+	}
+	if err := c.writeMessage(msg); err != nil {
+		return err
+	}
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return c.subprocessErr()
+		}
+		if resp.Error != nil {
+			return resp.Error
+		}
+		if out != nil && len(resp.Result) > 0 {
+			if err := json.Unmarshal(resp.Result, out); err != nil {
+				return fmt.Errorf("decode %s result: %w", method, err)
+			}
+		}
+		return nil
+	case <-c.done:
+		return c.subprocessErr()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) notify(method string, params any) error {
+	rawParams, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	return c.writeMessage(RPCMessage{JSONRPC: "2.0", Method: method, Params: rawParams})
+}
+
+func (c *Client) writeMessage(msg RPCMessage) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("marshal rpc message: %w", err)
+	}
+	data = append(data, '\n')
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if _, err := c.stdin.Write(data); err != nil {
+		return fmt.Errorf("write rpc message: %w", err)
+	}
+	return nil
+}
+
+func (c *Client) readLoop(stdout io.Reader) {
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), maxScannerBytes)
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var msg RPCMessage
+		if err := json.Unmarshal(line, &msg); err != nil {
+			c.logger.Warn("acp malformed json line", "error", err)
+			continue
+		}
+		c.handleIncoming(msg)
+	}
+
+	waitErr := c.cmd.Wait()
+	if scanErr := scanner.Err(); scanErr != nil && waitErr == nil {
+		waitErr = scanErr
+	}
+	if waitErr == nil {
+		waitErr = errors.New("acp subprocess exited")
+	}
+
+	c.errMu.Lock()
+	c.runErr = waitErr
+	c.errMu.Unlock()
+
+	close(c.done)
+	c.pendMu.Lock()
+	for k, ch := range c.pending {
+		close(ch)
+		delete(c.pending, k)
+	}
+	c.pendMu.Unlock()
+}
+
+func (c *Client) handleIncoming(msg RPCMessage) {
+	// Incoming agent->client request (has both method and id).
+	if msg.Method != "" && len(msg.ID) > 0 {
+		go c.handleAgentRequest(msg)
+		return
+	}
+	// Incoming notification (method, no id).
+	if msg.Method != "" {
+		c.handleNotification(msg)
+		return
+	}
+	// Response to a client->agent request.
+	if len(msg.ID) > 0 {
+		key := string(msg.ID)
+		c.pendMu.Lock()
+		ch, ok := c.pending[key]
+		c.pendMu.Unlock()
+		if ok {
+			ch <- msg
+		}
+	}
+}
+
+func (c *Client) handleAgentRequest(msg RPCMessage) {
+	if msg.Method != "session/request_permission" {
+		_ = c.writeMessage(RPCMessage{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Error:   &RPCError{Code: -32601, Message: "client method not supported: " + msg.Method},
+		})
+		return
+	}
+
+	var params PermissionRequestParams
+	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		_ = c.writeMessage(RPCMessage{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Error:   &RPCError{Code: -32602, Message: "invalid permission request params"},
+		})
+		return
+	}
+
+	c.turnMu.RLock()
+	policy := c.policies[params.SessionID]
+	c.turnMu.RUnlock()
+	if policy == nil {
+		policy = NewPermissionPolicy(nil)
+	}
+
+	decision := policy.Evaluate(params)
+	c.logger.Info("acp_permission_decision",
+		"acp_session_id", params.SessionID,
+		"tool", params.ToolCall.Title,
+		"kind", params.ToolCall.Kind,
+		"allowed", decision.Allowed,
+		"reason", decision.Reason,
+	)
+
+	resBytes, err := json.Marshal(decision.Response)
+	if err != nil {
+		return
+	}
+	_ = c.writeMessage(RPCMessage{
+		JSONRPC: "2.0",
+		ID:      msg.ID,
+		Result:  resBytes,
+	})
+}
+
+func (c *Client) handleNotification(msg RPCMessage) {
+	if msg.Method != "session/update" {
+		return
+	}
+	var params SessionUpdateParams
+	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		c.logger.Warn("acp invalid session/update", "error", err)
+		return
+	}
+	ev, ok := MapUpdate(params)
+	if !ok {
+		return
+	}
+	c.turnMu.RLock()
+	sink := c.updateSink[params.SessionID]
+	c.turnMu.RUnlock()
+	if sink != nil {
+		sink(ev)
+	}
+}
+
+func (c *Client) drainStderr(stderr io.Reader) {
+	scanner := bufio.NewScanner(stderr)
+	for scanner.Scan() {
+		c.logger.Debug("acp_stderr", "line", scanner.Text())
+	}
+}
+
+func (c *Client) subprocessErr() error {
+	c.errMu.RLock()
+	defer c.errMu.RUnlock()
+	if c.runErr != nil {
+		return fmt.Errorf("acp subprocess unavailable: %w", c.runErr)
+	}
+	return errors.New("acp subprocess unavailable")
+}
+
+// MapUpdate converts an ACP session/update notification into a canonical
+// brain.Event aligned with docs/spec/03-contracts.md.
+func MapUpdate(params SessionUpdateParams) (brain.Event, bool) {
+	u := params.Update
+	switch u.SessionUpdate {
+	case "agent_thought_chunk":
+		if u.Content == nil || u.Content.Text == "" {
+			return brain.Event{}, false
+		}
+		return brain.Event{
+			Type: brain.EventThought,
+			Data: map[string]any{"delta": u.Content.Text},
+		}, true
+	case "agent_message_chunk":
+		if u.Content == nil || u.Content.Text == "" {
+			return brain.Event{}, false
+		}
+		return brain.Event{
+			Type: brain.EventTextDelta,
+			Data: map[string]any{"delta": u.Content.Text},
+		}, true
+	case "tool_call":
+		return brain.Event{
+			Type: brain.EventToolCall,
+			Data: map[string]any{
+				"call_id": u.ToolCallID,
+				"name":    u.Title,
+				"args":    decodeRawOrString(u.RawInput),
+			},
+		}, true
+	case "tool_call_update":
+		if u.Status != "completed" && u.Status != "failed" {
+			return brain.Event{}, false
+		}
+		out := decodeRawOrString(u.RawOutput)
+		if out == nil && u.Content != nil {
+			out = u.Content.Text
+		}
+		return brain.Event{
+			Type: brain.EventToolResult,
+			Data: map[string]any{
+				"call_id": u.ToolCallID,
+				"name":    u.Title,
+				"status":  u.Status,
+				"output":  out,
+			},
+		}, true
+	default:
+		return brain.Event{}, false
+	}
+}
+
+func decodeRawOrString(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return string(raw)
+	}
+	return v
+}
