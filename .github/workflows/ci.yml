@@ -25,7 +25,7 @@ jobs:
           if [ -n "$(find . -name '*.go' -not -path './.git/*')" ]; then
             make lint
             make coverage
-            make build
+            make local-build
           else
             echo "No Go source files yet — skipping build and tests."
           fi

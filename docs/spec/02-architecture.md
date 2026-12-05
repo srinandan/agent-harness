@@ -99,7 +99,11 @@ The Cloud Run service YAML (`deploy/service.yaml`) configures:
 3. **Path confinement:** `HandsExecutor` normalizes all file paths and rejects
    any relative escape (`..`) or symlink escape outside the session's
    `subPath`.
-4. **Least-privilege service account:** The Cloud Run service uses a dedicated
-   service account granted only Vertex AI / GEAP user access, Agent Registry
-   viewer access, and log writer permissions. See
+4. **Cloud Run Agent Identity and scaling limits:** The Cloud Run service is
+   deployed with `--functional-type=agent` and `--identity-type=agent-identity`
+   (immutable once set), automatically registering the harness as an Agent in
+   Agent Registry and assigning a system-managed SPIFFE Agent Identity granted
+   only GEAP user access, Agent Registry viewer access, and log writer
+   permissions. Scaling is explicitly capped at `min=0` to `max=1` instance
+   (avoiding the default `max=100`). See
    [ADR-0006](../adr/0006-structured-logging-and-least-privilege-identities.md).

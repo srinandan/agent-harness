@@ -7,38 +7,73 @@ export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME _COMMIT_SHA
 
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 
-.PHONY: help build local lint test coverage check setup-all register-skills deploy smoke-test clean
+.PHONY: help build deploy clean setup-all register-skills smoke-test \
+        local-build local-run local-clean lint test coverage check
 
 help:
 	@echo "Antigravity Harness Makefile"
 	@echo "----------------------------"
+	@echo "Cloud Operations (GCP / Cloud Run):"
+	@echo "  make setup-all        - Enable APIs, IAM for Agent Identity, and GEAP state backend"
+	@echo "  make build            - Build & push Brain and Hands container images to Artifact Registry"
+	@echo "  make deploy           - Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1)"
+	@echo "  make register-skills  - Register sample runtime skills in Agent Registry"
+	@echo "  make smoke-test       - Run end-to-end API curl smoke test"
+	@echo "  make clean            - Delete deployed Cloud Run service in GCP"
+	@echo ""
 	@echo "Local Development:"
-	@echo "  make build            - Build Go server binary to ./bin/server"
-	@echo "  make local            - Run harness locally (in-memory state + local hands)"
+	@echo "  make local-build      - Build Go server binary locally to ./bin/server"
+	@echo "  make local-run        - Run harness locally (in-memory state + local hands)"
+	@echo "  make local-clean      - Remove local build artifacts and coverage files"
 	@echo ""
 	@echo "Testing & Linting:"
 	@echo "  make lint             - Run gofmt check and go vet ./..."
 	@echo "  make test             - Run Go unit tests with race detector"
 	@echo "  make coverage         - Run tests with coverage profile and summary"
 	@echo "  make check            - Run lint + test (mandatory before git push)"
-	@echo ""
-	@echo "Cloud Deployment & Ops:"
-	@echo "  make setup-all        - Enable APIs, service account, IAM, and GEAP state backend"
-	@echo "  make register-skills  - Register sample runtime skills in Agent Registry"
-	@echo "  make deploy           - Build brain/sandbox images and deploy Cloud Run service"
-	@echo "  make smoke-test       - Run API curl smoke test against the deployed/local server"
-	@echo "  make clean            - Remove local build artifacts and coverage files"
+
+# --- Cloud Operations ---
+
+setup-all:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/setup_all.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
 
 build:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/build.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+
+deploy:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/deploy.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+
+register-skills:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/register_skills.sh "$$proj" "$(AGENT_REGISTRY_LOCATION)"
+
+smoke-test:
+	./scripts/smoke_test.sh
+
+clean:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/clean.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+
+# --- Local Development ---
+
+local-build:
 	@if [ -z "$(GO_FILES)" ]; then \
-		echo "No Go source files yet; skipping build."; \
+		echo "No Go source files yet; skipping local-build."; \
 	else \
 		mkdir -p bin && go build -o bin/server ./cmd/server; \
 	fi
 
-local:
+local-run:
 	@test -d cmd/server || (echo "cmd/server not implemented yet." && exit 1)
 	HANDS_MODE=local STATE_STORE_MODE=memory AGENT_REGISTRY_ENABLED=false go run ./cmd/server
+
+local-clean:
+	rm -rf bin/ coverage.out coverage.html
+
+# --- Testing & Linting ---
 
 lint:
 	@if [ -z "$(GO_FILES)" ]; then \
@@ -66,21 +101,3 @@ coverage:
 	fi
 
 check: lint test
-
-setup-all:
-	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
-	./scripts/setup_all.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)"
-
-register-skills:
-	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
-	./scripts/register_skills.sh "$$proj" "$(AGENT_REGISTRY_LOCATION)"
-
-deploy:
-	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
-	./scripts/deploy.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
-
-smoke-test:
-	./scripts/smoke_test.sh
-
-clean:
-	rm -rf bin/ coverage.out coverage.html

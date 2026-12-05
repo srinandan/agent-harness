@@ -68,7 +68,8 @@ make test          # go test -race ./...
 make coverage      # generates coverage.out and prints per-function coverage
 
 # Run locally (local in-memory state + local hands fallback)
-make local
+make local-build
+make local-run
 ```
 
 ## Branching and PR workflow (Mandatory)
@@ -97,10 +98,12 @@ make check
 run ad-hoc `gcloud run deploy` or `gcloud builds submit` commands directly.
 
 ```bash
-make setup-all        # Enable APIs, service account, IAM, and empty GEAP Agent Runtime backend
+make setup-all        # Enable APIs, grant Agent Identity IAM, and provision GEAP state backend
+make build            # Build and push Brain & Hands images to Artifact Registry
+make deploy           # Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1 scale)
 make register-skills  # Register sample runtime skills in Agent Registry
-make deploy           # Build brain & sandbox images and replace Cloud Run service YAML
 make smoke-test       # Run end-to-end API curl smoke test (10-day weather sample)
+make clean            # Delete deployed Cloud Run service in GCP
 ```
 
 ## Before writing code
