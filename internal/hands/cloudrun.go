@@ -16,15 +16,18 @@ type CloudRunSandboxExecutor struct {
 	workspaceRoot string
 	sandboxBin    string
 	template      string
+	allowEgress   bool
 	runner        CommandRunner
 }
 
 // NewCloudRunSandboxExecutor creates an executor backed by Cloud Run Sandbox.
-func NewCloudRunSandboxExecutor(workspaceRoot, sandboxBin, template string) *CloudRunSandboxExecutor {
+func NewCloudRunSandboxExecutor(workspaceRoot, sandboxBin, template string, allowEgress ...bool) *CloudRunSandboxExecutor {
+	egress := len(allowEgress) > 0 && allowEgress[0]
 	return &CloudRunSandboxExecutor{
 		workspaceRoot: workspaceRoot,
 		sandboxBin:    sandboxBin,
 		template:      template,
+		allowEgress:   egress,
 		runner:        defaultSandboxRunner(template),
 	}
 }
@@ -45,7 +48,7 @@ func (e *CloudRunSandboxExecutor) Exec(ctx context.Context, sessionID string, re
 		return ExecResult{}, err
 	}
 
-	args := buildSandboxArgs(e.template, sessionID, req.Command)
+	args := buildSandboxArgs(e.template, sessionID, e.allowEgress, req.Command)
 	timeout := clampTimeout(req.Timeout)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -70,14 +73,18 @@ func (e *CloudRunSandboxExecutor) WriteFile(_ context.Context, sessionID string,
 	return writeWorkspaceFile(e.workspaceRoot, sessionID, relPath, data)
 }
 
-func buildSandboxArgs(template, sessionID string, command []string) []string {
-	args := make([]string, 0, 6+len(command))
+func buildSandboxArgs(template, sessionID string, allowEgress bool, command []string) []string {
+	args := make([]string, 0, 8+len(command))
 	args = append(args,
 		"do",
+		"--stdin=false",
 		"--template", template,
 		"--template-var", "SESSION_DIR="+sessionID,
-		"--",
 	)
+	if allowEgress {
+		args = append(args, "--allow-egress")
+	}
+	args = append(args, "--")
 	return append(args, command...)
 }
 

@@ -18,6 +18,7 @@ type Config struct {
 	HandsMode             string
 	SandboxBin            string
 	SandboxTemplate       string
+	SandboxAllowEgress    bool
 	WorkspaceRoot         string
 	StateStoreMode        string
 	GEAPAgentEngineID     string
@@ -89,6 +90,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		HandsMode:             handsMode,
 		SandboxBin:            envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
 		SandboxTemplate:       sandboxTemplate,
+		SandboxAllowEgress:    strings.EqualFold(strings.TrimSpace(getenv("SANDBOX_ALLOW_EGRESS")), "true"),
 		WorkspaceRoot:         workspaceRoot,
 		StateStoreMode:        stateMode,
 		GEAPAgentEngineID:     geapEngineID,

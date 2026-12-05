@@ -59,7 +59,7 @@ func run() error {
 	var handsExec hands.Executor
 	switch cfg.HandsMode {
 	case "cloudrun":
-		handsExec = hands.NewCloudRunSandboxExecutor(cfg.WorkspaceRoot, cfg.SandboxBin, cfg.SandboxTemplate)
+		handsExec = hands.NewCloudRunSandboxExecutor(cfg.WorkspaceRoot, cfg.SandboxBin, cfg.SandboxTemplate, cfg.SandboxAllowEgress)
 	default:
 		handsExec = hands.NewLocalExecutor(cfg.WorkspaceRoot)
 	}

@@ -184,9 +184,24 @@ func TestCloudRunSandboxExecutorInvocation(t *testing.T) {
 	if gotBin != "/usr/local/gcp/bin/sandbox" {
 		t.Fatalf("bin = %q, want /usr/local/gcp/bin/sandbox", gotBin)
 	}
-	wantArgs := []string{"do", "--template", "hands-python", "--template-var", "SESSION_DIR=sess_cloudrun_01", "--", "python3", "scripts/fetch.py", "Tokyo"}
+	wantArgs := []string{"do", "--stdin=false", "--template", "hands-python", "--template-var", "SESSION_DIR=sess_cloudrun_01", "--", "python3", "scripts/fetch.py", "Tokyo"}
 	if strings.Join(gotArgs, "|") != strings.Join(wantArgs, "|") {
 		t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
+	}
+
+	// Verify opt-in --allow-egress flag when enabled.
+	egressExec := NewCloudRunSandboxExecutor(root, "/usr/local/gcp/bin/sandbox", "hands-python", true)
+	var egressArgs []string
+	egressExec.runner = func(_ context.Context, _ string, args []string, _ []string) (ExecResult, error) {
+		egressArgs = args
+		return ExecResult{ExitCode: 0}, nil
+	}
+	if _, err := egressExec.Exec(context.Background(), sessionID, ExecRequest{Command: []string{"python3", "a.py"}}); err != nil {
+		t.Fatalf("egress Exec failed: %v", err)
+	}
+	wantEgress := []string{"do", "--stdin=false", "--template", "hands-python", "--template-var", "SESSION_DIR=sess_cloudrun_01", "--allow-egress", "--", "python3", "a.py"}
+	if strings.Join(egressArgs, "|") != strings.Join(wantEgress, "|") {
+		t.Fatalf("egress args = %v, want %v", egressArgs, wantEgress)
 	}
 
 	// Verify session subPath directory was pre-created on the shared volume.
