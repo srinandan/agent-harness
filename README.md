@@ -61,6 +61,18 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 | Dual-layer Model Armor guardrails | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt and response screening behind a pluggable `Guardrail` seam (`MODEL_ARMOR_ENABLED=false` disables it cleanly). |
 | API-first proving sample | Ships a 10-day weather forecast scenario with no web UI, exercising every layer over `curl` and SSE. |
 
+## Security posture
+
+Agent Harness enforces defense-in-depth across the Brain, Hands, and model I/O boundaries:
+
+- **No host coding tools declared**: [`agents/default.md`](agents/default.md) sets `tools: []`, removing built-in shell and file-editing tools (`run_command`, `read_file`, `write_file`, `edit_file`) from the model's function-calling schema so prompt injection cannot invoke them. Each active session runs in an isolated `agy` worker (`--process-per-session`) bounded by LRU `session/close` eviction.
+- **ACP permission gate + distroless Brain**: The Go ACP client denies host shell and filesystem execution requests as a second backstop, and the Brain container runs on `gcr.io/distroless/base-debian12:nonroot` with no shell binary.
+- **Credential-free sandboxed Hands**: Untrusted scripts and commands run inside ephemeral Cloud Run Sandboxes mounted only to an isolated per-session `subPath` workspace (rejecting `..` traversal), with zero model API keys or GCP credentials in the sandbox environment.
+- **Dual-layer Model Armor guardrails**: Project-wide Floor Settings (`AI_PLATFORM`, `GOOGLE_MCP_SERVER`) pair with a regional Model Armor template backed by Cloud DLP inspect templates to screen prompts and responses (buffering `text_delta` for zero-leak output blocking and failing closed by default; opt out with `MODEL_ARMOR_ENABLED=false`).
+- **Least-privilege SPIFFE Agent Identity**: Cloud Run deploys with `--functional-type=agent` and `--identity-type=agent-identity` (no static service-account keys), granted only scoped IAM roles (`aiplatform.user`, `agentregistry.viewer`, `mcp.toolUser`, `modelarmor.user`, `logging.logWriter`, `telemetry.writer`, `serviceusage.serviceUsageConsumer`).
+
+*Trade-offs*: `--process-per-session` adds a small one-time worker startup delay on the first turn of a cold session (warm follow-up turns reuse the worker and benefit from smaller prompts and cleaner tool selection), and strict zero-leak response screening buffers answer `text_delta` chunks until Model Armor approves the response while `thought` and `tool_call` events stream live.
+
 ## Documentation and repository map
 
 Start with the specifications under [`docs/spec/`](docs/spec/):
