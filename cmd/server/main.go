@@ -1,0 +1,99 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/srinandan/antigravity/internal/api"
+	"github.com/srinandan/antigravity/internal/brain"
+	"github.com/srinandan/antigravity/internal/config"
+	"github.com/srinandan/antigravity/internal/hands"
+	"github.com/srinandan/antigravity/internal/state"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "server exited with error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+
+	store := state.NewInMemoryStore()
+
+	var handsExec hands.Executor
+	switch cfg.HandsMode {
+	case "cloudrun":
+		handsExec = hands.NewCloudRunSandboxExecutor(cfg.WorkspaceRoot, cfg.SandboxBin, cfg.SandboxTemplate)
+	default:
+		handsExec = hands.NewLocalExecutor(cfg.WorkspaceRoot)
+	}
+
+	mcpServer, err := hands.StartMCPServer(handsExec)
+	if err != nil {
+		return fmt.Errorf("start hands MCP server: %w", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = mcpServer.Close(ctx)
+	}()
+
+	harness := brain.StubHarness{}
+	if err := harness.Start(context.Background()); err != nil {
+		return fmt.Errorf("start harness: %w", err)
+	}
+	defer func() { _ = harness.Close() }()
+
+	apiServer := api.NewServer(api.Dependencies{
+		Logger:    logger,
+		Sessions:  store,
+		Memories:  store,
+		Hands:     handsExec,
+		HandsMCP:  mcpServer,
+		Harness:   harness,
+		HandsMode: cfg.HandsMode,
+		StateMode: cfg.StateStoreMode,
+	})
+
+	httpServer := &http.Server{
+		Addr:              fmt.Sprintf(":%d", cfg.Port),
+		Handler:           apiServer.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name())
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case sig := <-sigCh:
+		logger.Info("shutdown signal received", "signal", sig.String())
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return httpServer.Shutdown(ctx)
+	case err := <-errCh:
+		return fmt.Errorf("http server: %w", err)
+	}
+}

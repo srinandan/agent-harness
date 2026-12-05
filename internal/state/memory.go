@@ -1,0 +1,190 @@
+package state
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// InMemoryStore implements SessionStore and MemoryStore in memory for local
+// development and unit tests.
+type InMemoryStore struct {
+	mu       sync.RWMutex
+	sessions map[string]Session
+	memories map[string][]Memory
+	nextMem  int
+}
+
+// NewInMemoryStore creates an empty in-memory session and memory store.
+func NewInMemoryStore() *InMemoryStore {
+	return &InMemoryStore{
+		sessions: make(map[string]Session),
+		memories: make(map[string][]Memory),
+	}
+}
+
+// CreateSession stores a new session record.
+func (s *InMemoryStore) CreateSession(_ context.Context, session Session) error {
+	if session.SessionID == "" {
+		return fmt.Errorf("create session: session_id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.sessions[session.SessionID]; exists {
+		return fmt.Errorf("create session %q: already exists", session.SessionID)
+	}
+	if session.CreatedAt.IsZero() {
+		session.CreatedAt = time.Now().UTC()
+	}
+	if session.Events == nil {
+		session.Events = []TurnEvent{}
+	}
+	s.sessions[session.SessionID] = cloneSession(session)
+	return nil
+}
+
+// GetSession retrieves a session snapshot by ID.
+func (s *InMemoryStore) GetSession(_ context.Context, sessionID string) (Session, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	sess, ok := s.sessions[sessionID]
+	if !ok {
+		return Session{}, fmt.Errorf("get session %q: %w", sessionID, ErrNotFound)
+	}
+	return cloneSession(sess), nil
+}
+
+// AppendEvent appends a chronological turn event to an existing session.
+func (s *InMemoryStore) AppendEvent(_ context.Context, sessionID string, event TurnEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sess, ok := s.sessions[sessionID]
+	if !ok {
+		return fmt.Errorf("append event to %q: %w", sessionID, ErrNotFound)
+	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now().UTC()
+	}
+	sess.Events = append(sess.Events, event)
+	s.sessions[sessionID] = sess
+	return nil
+}
+
+// RetrieveMemories returns up to limit relevant memories for the scope, ranked
+// by token overlap with query (or recency when query is empty).
+func (s *InMemoryStore) RetrieveMemories(_ context.Context, scope string, query string, limit int) ([]Memory, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+
+	s.mu.RLock()
+	items := append([]Memory(nil), s.memories[scope]...)
+	s.mu.RUnlock()
+
+	if len(items) == 0 {
+		return []Memory{}, nil
+	}
+
+	queryTokens := tokenize(query)
+	type scored struct {
+		mem   Memory
+		score int
+		idx   int
+	}
+	ranked := make([]scored, len(items))
+	for i, m := range items {
+		ranked[i] = scored{mem: m, score: overlapScore(queryTokens, tokenize(m.Fact)), idx: i}
+	}
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].idx > ranked[j].idx
+	})
+
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	out := make([]Memory, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.mem
+	}
+	return out, nil
+}
+
+// GenerateMemories records distilled user statements from turn events as
+// deduplicated facts under scope.
+func (s *InMemoryStore) GenerateMemories(_ context.Context, scope string, events []TurnEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing := s.memories[scope]
+	seen := make(map[string]struct{}, len(existing))
+	for _, m := range existing {
+		seen[strings.ToLower(m.Fact)] = struct{}{}
+	}
+
+	for _, ev := range events {
+		if ev.Role != "user" {
+			continue
+		}
+		fact := strings.TrimSpace(ev.Text)
+		if fact == "" {
+			continue
+		}
+		key := strings.ToLower(fact)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		s.nextMem++
+		seen[key] = struct{}{}
+		existing = append(existing, Memory{
+			ID:        fmt.Sprintf("mem_%04d", s.nextMem),
+			Scope:     scope,
+			Fact:      fact,
+			CreatedAt: time.Now().UTC(),
+		})
+	}
+	s.memories[scope] = existing
+	return nil
+}
+
+func cloneSession(src Session) Session {
+	dst := src
+	dst.LoadedSkills = append([]string(nil), src.LoadedSkills...)
+	dst.LoadedMCPServers = append([]string(nil), src.LoadedMCPServers...)
+	dst.Events = append([]TurnEvent(nil), src.Events...)
+	return dst
+}
+
+func tokenize(text string) map[string]struct{} {
+	tokens := make(map[string]struct{})
+	for _, f := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		if len(f) > 1 {
+			tokens[f] = struct{}{}
+		}
+	}
+	return tokens
+}
+
+func overlapScore(queryTokens, factTokens map[string]struct{}) int {
+	if len(queryTokens) == 0 {
+		return 0
+	}
+	score := 0
+	for tok := range queryTokens {
+		if _, ok := factTokens[tok]; ok {
+			score++
+		}
+	}
+	return score
+}
