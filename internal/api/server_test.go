@@ -658,3 +658,147 @@ func TestPostMessageIncludesTokenUsageInDoneAndTelemetry(t *testing.T) {
 		}
 	}
 }
+
+type closableFakeHarness struct {
+	fakeHarness
+	closed []string
+}
+
+func (c *closableFakeHarness) CloseSession(_ context.Context, sessionID string) error {
+	c.closed = append(c.closed, sessionID)
+	return nil
+}
+
+func TestDeleteSessionCleansStateHarnessAndWorkspace(t *testing.T) {
+	store := state.NewInMemoryStore()
+	wsRoot := t.TempDir()
+	exec := hands.NewLocalExecutor(wsRoot)
+	mcpSrv, err := hands.StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
+
+	ch := &closableFakeHarness{
+		fakeHarness: fakeHarness{
+			runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+				return brain.TurnResult{FinalText: "ok"}, nil
+			},
+		},
+	}
+	srv := NewServer(Dependencies{
+		Sessions:  store,
+		Memories:  store,
+		Hands:     exec,
+		HandsMCP:  mcpSrv,
+		Harness:   ch,
+		HandsMode: "local",
+		StateMode: "memory",
+	})
+	handler := srv.Handler()
+
+	sessID := createTestSession(t, handler)
+	if err := exec.WriteFile(context.Background(), sessID, "artifact.txt", []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bad session ID -> 400.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v1/sessions/bad", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("delete bad id = %d, want 400", rec.Code)
+	}
+
+	// Valid delete -> 204, ACP session closed, workspace deleted, state removed.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v1/sessions/"+sessID, nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete session = %d %s, want 204", rec.Code, rec.Body.String())
+	}
+	if len(ch.closed) != 1 || ch.closed[0] != sessID {
+		t.Fatalf("closed sessions = %v, want [%s]", ch.closed, sessID)
+	}
+	if _, err := store.GetSession(context.Background(), sessID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected session removed from store, err = %v", err)
+	}
+	if _, err := exec.ReadFile(context.Background(), sessID, "artifact.txt"); err == nil {
+		t.Fatal("expected workspace artifact to be deleted")
+	}
+
+	// Repeat delete -> 404.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v1/sessions/"+sessID, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("repeat delete = %d, want 404", rec.Code)
+	}
+}
+
+type blockingMemoryStore struct {
+	*state.InMemoryStore
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingMemoryStore) GenerateMemories(ctx context.Context, scope string, events []state.TurnEvent) error {
+	close(b.started)
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.InMemoryStore.GenerateMemories(ctx, scope, events)
+}
+
+func TestAsyncMemoryGenerationDoesNotBlockDoneAndDrainsOnClose(t *testing.T) {
+	baseStore := state.NewInMemoryStore()
+	memStore := &blockingMemoryStore{
+		InMemoryStore: baseStore,
+		started:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	exec := hands.NewLocalExecutor(t.TempDir())
+	mcpSrv, err := hands.StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
+
+	srv := NewServer(Dependencies{
+		Sessions:              baseStore,
+		Memories:              memStore,
+		Hands:                 exec,
+		HandsMCP:              mcpSrv,
+		Harness:               brain.StubHarness{},
+		AsyncMemoryGeneration: true,
+		HandsMode:             "local",
+		StateMode:             "memory",
+	})
+	handler := srv.Handler()
+	sessID := createTestSession(t, handler)
+
+	// POST /messages must complete SSE stream immediately even while GenerateMemories is blocked.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages", strings.NewReader(`{"message":"I prefer Celsius"}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "event: done") {
+		t.Fatalf("expected immediate SSE done, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case <-memStore.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected async GenerateMemories goroutine to start")
+	}
+
+	// Release background worker and verify Server.Close drains cleanly.
+	close(memStore.release)
+	drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Close(drainCtx); err != nil {
+		t.Fatalf("Server.Close failed: %v", err)
+	}
+
+	mems, err := baseStore.RetrieveMemories(context.Background(), "guardrail-test", "Celsius", 5)
+	if err != nil || len(mems) != 1 {
+		t.Fatalf("expected persisted async memory after drain, got (%+v, %v)", mems, err)
+	}
+}

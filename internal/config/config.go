@@ -47,6 +47,7 @@ type Config struct {
 	ModelArmorLocation         string
 	ModelArmorBaseURL          string
 	ModelArmorFailClosed       bool
+	AsyncMemoryGeneration      bool
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -115,6 +116,10 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	asyncMemory, err := parseBoolEnv(getenv, "ASYNC_MEMORY_GENERATION", true)
+	if err != nil {
+		return Config{}, err
+	}
 	maxActiveSessions, err := parsePositiveInt(envOrDefault(getenv, "HARNESS_MAX_ACTIVE_SESSIONS", "2"), "HARNESS_MAX_ACTIVE_SESSIONS")
 	if err != nil {
 		return Config{}, err
@@ -171,6 +176,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		ModelArmorLocation:         maLocation,
 		ModelArmorBaseURL:          strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL")),
 		ModelArmorFailClosed:       maFailClosed,
+		AsyncMemoryGeneration:      asyncMemory,
 	}, nil
 }
 

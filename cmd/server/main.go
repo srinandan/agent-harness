@@ -187,26 +187,27 @@ func run() error {
 	}
 
 	apiServer := api.NewServer(api.Dependencies{
-		Logger:            logger,
-		Sessions:          sessionStore,
-		Memories:          memoryStore,
-		Hands:             handsExec,
-		HandsMCP:          mcpServer,
-		Harness:           harness,
-		StaticSkills:      staticSkills,
-		DynamicSkills:     dynamicSkills,
-		StaticTools:       staticTools,
-		DynamicTools:      dynamicTools,
-		RegistryMCP:       registryMCP,
-		Guardrail:         guardrail,
-		GuardrailFailOpen: !cfg.ModelArmorFailClosed,
-		Telemetry:         tel,
-		ContextHints:      contextHints,
-		AgentName:         agentName,
-		DefaultModel:      cfg.HarnessModel,
-		HandsMode:         cfg.HandsMode,
-		StateMode:         cfg.StateStoreMode,
-		OTelMode:          cfg.OTelMode,
+		Logger:                logger,
+		Sessions:              sessionStore,
+		Memories:              memoryStore,
+		Hands:                 handsExec,
+		HandsMCP:              mcpServer,
+		Harness:               harness,
+		StaticSkills:          staticSkills,
+		DynamicSkills:         dynamicSkills,
+		StaticTools:           staticTools,
+		DynamicTools:          dynamicTools,
+		RegistryMCP:           registryMCP,
+		Guardrail:             guardrail,
+		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
+		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
+		Telemetry:             tel,
+		ContextHints:          contextHints,
+		AgentName:             agentName,
+		DefaultModel:          cfg.HarnessModel,
+		HandsMode:             cfg.HandsMode,
+		StateMode:             cfg.StateStoreMode,
+		OTelMode:              cfg.OTelMode,
 	})
 
 	httpServer := &http.Server{
@@ -231,7 +232,11 @@ func run() error {
 		logger.Info("shutdown signal received", "signal", sig.String())
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return httpServer.Shutdown(ctx)
+		httpErr := httpServer.Shutdown(ctx)
+		if closeErr := apiServer.Close(ctx); closeErr != nil {
+			logger.Warn("async memory worker drain timed out", "error", closeErr)
+		}
+		return httpErr
 	case err := <-errCh:
 		return fmt.Errorf("http server: %w", err)
 	}

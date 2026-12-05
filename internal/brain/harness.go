@@ -86,6 +86,13 @@ type Harness interface {
 	Close() error
 }
 
+// SessionCloser is optionally implemented by harnesses that maintain
+// per-session worker state (such as `agy acp --process-per-session`) so
+// deleting a session releases its worker immediately.
+type SessionCloser interface {
+	CloseSession(ctx context.Context, sessionID string) error
+}
+
 // StubHarness is a minimal deterministic Harness used for offline scaffolding
 // verification before the ACP subprocess adapter is enabled.
 type StubHarness struct{}

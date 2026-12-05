@@ -53,6 +53,44 @@ func EnsureSessionDir(root, sessionID string) (string, error) {
 	return realDir, nil
 }
 
+// RemoveSessionDir safely removes the per-session workspace directory strictly
+// under root. It is idempotent when the workspace does not exist and refuses
+// symlink or traversal targets outside root.
+func RemoveSessionDir(root, sessionID string) error {
+	if err := ValidateSessionID(sessionID); err != nil {
+		return err
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve workspace root: %w", err)
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("eval workspace root symlinks: %w", err)
+	}
+	dir := filepath.Join(realRoot, sessionID)
+	if !isWithin(realRoot, dir) || dir == realRoot {
+		return fmt.Errorf("%w: session dir %q", ErrPathEscape, sessionID)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat session workspace: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: symlink session dir %q", ErrPathEscape, sessionID)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("remove session workspace: %w", err)
+	}
+	return nil
+}
+
 // ResolvePath resolves relPath strictly inside sessionDir, rejecting empty
 // paths, absolute paths, ".." traversal, null bytes, and symlink escapes.
 func ResolvePath(sessionDir, relPath string) (string, error) {

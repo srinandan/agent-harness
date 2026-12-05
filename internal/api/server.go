@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
@@ -29,32 +30,40 @@ type RegistryMCPProvider interface {
 
 // Dependencies bundles the seams required by the HTTP/SSE control plane.
 type Dependencies struct {
-	Logger            *slog.Logger
-	Sessions          state.SessionStore
-	Memories          state.MemoryStore
-	Hands             hands.Executor
-	HandsMCP          *hands.MCPServer
-	Harness           brain.Harness
-	StaticSkills      providers.SkillProvider
-	DynamicSkills     providers.SkillProvider
-	StaticTools       providers.ToolProvider
-	DynamicTools      providers.ToolProvider
-	RegistryMCP       RegistryMCPProvider
-	Guardrail         guardrails.Guardrail
-	GuardrailFailOpen bool
-	Telemetry         *telemetry.Provider
-	ContextHints      []string
-	AgentName         string
-	DefaultModel      string
-	HandsMode         string
-	StateMode         string
-	OTelMode          string
+	Logger                *slog.Logger
+	Sessions              state.SessionStore
+	Memories              state.MemoryStore
+	Hands                 hands.Executor
+	HandsMCP              *hands.MCPServer
+	Harness               brain.Harness
+	StaticSkills          providers.SkillProvider
+	DynamicSkills         providers.SkillProvider
+	StaticTools           providers.ToolProvider
+	DynamicTools          providers.ToolProvider
+	RegistryMCP           RegistryMCPProvider
+	Guardrail             guardrails.Guardrail
+	GuardrailFailOpen     bool
+	AsyncMemoryGeneration bool
+	Telemetry             *telemetry.Provider
+	ContextHints          []string
+	AgentName             string
+	DefaultModel          string
+	HandsMode             string
+	StateMode             string
+	OTelMode              string
 }
+
+const (
+	maxConcurrentMemoryJobs = 4
+	asyncMemoryTimeout      = 15 * time.Second
+)
 
 // Server serves the headless REST + SSE control plane API.
 type Server struct {
-	deps Dependencies
-	mux  *http.ServeMux
+	deps   Dependencies
+	mux    *http.ServeMux
+	memSem chan struct{}
+	memWG  sync.WaitGroup
 }
 
 // NewServer constructs an HTTP/SSE API server over the injected seams.
@@ -65,13 +74,34 @@ func NewServer(deps Dependencies) *Server {
 	if deps.Guardrail == nil {
 		deps.Guardrail = guardrails.Noop{}
 	}
-	s := &Server{deps: deps, mux: http.NewServeMux()}
+	s := &Server{
+		deps:   deps,
+		mux:    http.NewServeMux(),
+		memSem: make(chan struct{}, maxConcurrentMemoryJobs),
+	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
 	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("GET /v1/sessions/{session_id}", s.handleGetSession)
+	s.mux.HandleFunc("DELETE /v1/sessions/{session_id}", s.handleDeleteSession)
 	s.mux.HandleFunc("POST /v1/sessions/{session_id}/messages", s.handlePostMessage)
 	return s
+}
+
+// Close waits for any in-flight asynchronous memory generation jobs to finish
+// or returns early when ctx expires.
+func (s *Server) Close(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.memWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Handler returns the root http.Handler wrapped with OpenTelemetry tracing and
@@ -218,6 +248,33 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("session_id")
+	if err := hands.ValidateSessionID(sessionID); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
+		return
+	}
+	if err := s.deps.Sessions.DeleteSession(r.Context(), sessionID); err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		s.deps.Logger.ErrorContext(r.Context(), "delete session failed", "session_id", sessionID, "error", err)
+		writeError(w, http.StatusInternalServerError, "state_error", "failed to delete session")
+		return
+	}
+
+	if closer, ok := s.deps.Harness.(brain.SessionCloser); ok {
+		if err := closer.CloseSession(r.Context(), sessionID); err != nil {
+			s.deps.Logger.WarnContext(r.Context(), "close harness session failed", "session_id", sessionID, "error", err)
+		}
+	}
+	if err := s.deps.Hands.RemoveWorkspace(r.Context(), sessionID); err != nil {
+		s.deps.Logger.WarnContext(r.Context(), "remove session workspace failed", "session_id", sessionID, "error", err)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type postMessageRequest struct {
@@ -454,11 +511,7 @@ func (s *Server) streamTurn(
 		s.deps.Logger.WarnContext(ctx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
 	}
 
-	memUpdated := true
-	if err := s.deps.Memories.GenerateMemories(ctx, sess.Scope, []state.TurnEvent{userEvent, assistantEvent}); err != nil {
-		s.deps.Logger.WarnContext(ctx, "memory generation failed", "session_id", sess.SessionID, "error", err)
-		memUpdated = false
-	}
+	memUpdated := s.scheduleMemoryGeneration(ctx, sess.SessionID, sess.Scope, []state.TurnEvent{userEvent, assistantEvent})
 
 	donePayload := map[string]any{
 		"session_id":       sess.SessionID,
@@ -470,6 +523,38 @@ func (s *Server) streamTurn(
 		donePayload["usage"] = result.Usage
 	}
 	emitSSE("done", donePayload)
+}
+
+func (s *Server) scheduleMemoryGeneration(ctx context.Context, sessionID, scope string, events []state.TurnEvent) bool {
+	if !s.deps.AsyncMemoryGeneration {
+		if err := s.deps.Memories.GenerateMemories(ctx, scope, events); err != nil {
+			s.deps.Logger.WarnContext(ctx, "memory generation failed", "session_id", sessionID, "error", err)
+			return false
+		}
+		return true
+	}
+
+	// Acquire a bounded slot without blocking the response stream; fall back
+	// to dropping with a warning only if all background workers are saturated.
+	select {
+	case s.memSem <- struct{}{}:
+	default:
+		s.deps.Logger.WarnContext(ctx, "async memory generation queue full; skipping turn", "session_id", sessionID)
+		return false
+	}
+
+	bgCtx := context.WithoutCancel(ctx)
+	s.memWG.Add(1)
+	go func() {
+		defer s.memWG.Done()
+		defer func() { <-s.memSem }()
+		runCtx, cancel := context.WithTimeout(bgCtx, asyncMemoryTimeout)
+		defer cancel()
+		if err := s.deps.Memories.GenerateMemories(runCtx, scope, events); err != nil {
+			s.deps.Logger.WarnContext(runCtx, "async memory generation failed", "session_id", sessionID, "error", err)
+		}
+	}()
+	return true
 }
 
 func (s *Server) screenTurnContent(

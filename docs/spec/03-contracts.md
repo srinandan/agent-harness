@@ -66,6 +66,14 @@ Response (`200 OK`):
 }
 ```
 
+### `DELETE /v1/sessions/{session_id}`
+
+Closes any active ACP session worker for `session_id`, removes its isolated per-session workspace directory, and deletes the session record from `SessionStore`.
+
+- Returns `204 No Content` on success.
+- Returns `400 Bad Request` on invalid `session_id` format.
+- Returns `404 Not Found` if the session does not exist.
+
 ### `POST /v1/sessions/{session_id}/messages`
 
 Submits a user prompt and streams turn progress as Server-Sent Events (`text/event-stream`).
@@ -103,8 +111,15 @@ type Harness interface {
     Close() error
 }
 
+// Optional interface implemented by harnesses that hold per-session workers.
+type SessionCloser interface {
+    CloseSession(ctx context.Context, sessionID string) error
+}
+
 // internal/hands
 type Executor interface {
+    PrepareWorkspace(ctx context.Context, sessionID string) (string, error)
+    RemoveWorkspace(ctx context.Context, sessionID string) error
     Exec(ctx context.Context, sessionID string, req ExecRequest) (ExecResult, error)
     ReadFile(ctx context.Context, sessionID string, relPath string) ([]byte, error)
     WriteFile(ctx context.Context, sessionID string, relPath string, data []byte) error
@@ -125,6 +140,7 @@ type SessionStore interface {
     CreateSession(ctx context.Context, session Session) error
     GetSession(ctx context.Context, sessionID string) (Session, error)
     AppendEvent(ctx context.Context, sessionID string, event TurnEvent) error
+    DeleteSession(ctx context.Context, sessionID string) error
 }
 
 type MemoryStore interface {

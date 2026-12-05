@@ -270,6 +270,25 @@ func (c *Client) AppendEvent(ctx context.Context, sessionID string, event state.
 	return nil
 }
 
+// DeleteSession deletes a GEAP Session resource and waits for any returned LRO.
+func (c *Client) DeleteSession(ctx context.Context, sessionID string) error {
+	endpoint := fmt.Sprintf("%s/%s/sessions/%s", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
+	raw, err := c.doJSON(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("geap delete session %q: %w", sessionID, state.ErrNotFound)
+		}
+		return fmt.Errorf("geap delete session %q: %w", sessionID, err)
+	}
+	var op lroResponse
+	if json.Unmarshal(raw, &op) == nil && strings.Contains(op.Name, "/operations/") {
+		if err := c.waitLRO(ctx, op); err != nil {
+			return fmt.Errorf("geap delete session %q operation: %w", sessionID, err)
+		}
+	}
+	return nil
+}
+
 type retrieveMemoriesResponse struct {
 	RetrievedMemories []struct {
 		Memory struct {

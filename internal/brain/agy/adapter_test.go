@@ -274,4 +274,19 @@ func TestAdapterProfileStagingAndLRUEviction(t *testing.T) {
 	if !strings.Contains(resRefresh.FinalText, "closed=acp_s2,acp_s1,acp_s4") {
 		t.Fatalf("expected RefreshSession to close acp_s4, got %q", resRefresh.FinalText)
 	}
+
+	// Explicit CloseSession releases the active worker and is a no-op for unknown IDs.
+	if err := adapter.CloseSession(ctx, "s2"); err != nil {
+		t.Fatalf("CloseSession(s2) failed: %v", err)
+	}
+	if err := adapter.CloseSession(ctx, "never-opened"); err != nil {
+		t.Fatalf("CloseSession(never-opened) failed: %v", err)
+	}
+	resAfterClose, err := adapter.RunTurn(ctx, brain.TurnRequest{SessionID: "s3", WorkDir: t.TempDir(), Message: "m3-check"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resAfterClose.FinalText, "acp_s5") {
+		t.Fatalf("expected closed list to include acp_s5 after CloseSession(s2), got %q", resAfterClose.FinalText)
+	}
 }

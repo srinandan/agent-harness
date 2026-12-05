@@ -148,6 +148,25 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 	}, nil
 }
 
+// CloseSession releases any active ACP worker associated with logical
+// sessionID. It is a no-op if sessionID is not currently warm.
+func (a *Adapter) CloseSession(ctx context.Context, sessionID string) error {
+	a.mu.Lock()
+	client := a.client
+	acpID, ok := a.sessions[sessionID]
+	if ok {
+		delete(a.sessions, sessionID)
+		delete(a.sessionModels, sessionID)
+		a.removeOrderLocked(sessionID)
+	}
+	a.mu.Unlock()
+
+	if !ok || client == nil || !client.Alive() {
+		return nil
+	}
+	return client.CloseSession(ctx, acpID)
+}
+
 // Close terminates the underlying ACP subprocess if running.
 func (a *Adapter) Close() error {
 	a.mu.Lock()
