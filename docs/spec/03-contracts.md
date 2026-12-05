@@ -1,17 +1,14 @@
 # Contracts
 
-This document specifies the HTTP/SSE API, Go seam interfaces, and Hands MCP
-tool schemas for the Antigravity Harness. Update this document before altering
-wire formats or cross-package interfaces.
+This document specifies the HTTP and SSE wire formats, Go seam interfaces, and local Hands MCP tools for Antigravity Harness. Update these contracts before changing endpoints or cross-package interfaces.
 
 ## 1. HTTP API
 
-Base URL: `http://localhost:8080` (local) or Cloud Run service URL.
-All JSON bodies use `application/json` and snake_case field names.
+The API listens on `http://localhost:8080` locally or the Cloud Run service URL in GCP. All JSON payloads use `application/json` with snake_case field names.
 
 ### `GET /healthz`
 
-Returns `200 OK` when the HTTP server is ready.
+Returns `200 OK` once the HTTP server is ready to accept traffic.
 
 ```json
 {
@@ -24,7 +21,7 @@ Returns `200 OK` when the HTTP server is ready.
 
 ### `POST /v1/sessions`
 
-Creates a new session and prepares its isolated workspace directory.
+Creates a session record, stages any requested skills, and initializes an isolated workspace directory.
 
 Request:
 ```json
@@ -38,10 +35,10 @@ Request:
 Response (`201 Created`):
 ```json
 {
-  "session_id": "sess_01J...",
+  "session_id": "sess-01J...",
   "scope": "default",
-  "loaded_skills": ["weather-briefing", "open-meteo-forecast"],
-  "loaded_mcp_servers": ["hands"],
+  "loaded_skills": ["weather-briefing"],
+  "loaded_mcp_servers": ["hands", "agentregistry"],
   "created_at": "2026-12-05T18:00:00Z"
 }
 ```
@@ -53,7 +50,7 @@ Returns session metadata and recorded turn history from `SessionStore`.
 Response (`200 OK`):
 ```json
 {
-  "session_id": "sess_01J...",
+  "session_id": "sess-01J...",
   "scope": "default",
   "created_at": "2026-12-05T18:00:00Z",
   "events": [
@@ -65,8 +62,7 @@ Response (`200 OK`):
 
 ### `POST /v1/sessions/{session_id}/messages`
 
-Sends a message to the session and streams turn execution over **Server-Sent
-Events (`text/event-stream`)**.
+Submits a user prompt and streams turn progress as Server-Sent Events (`text/event-stream`).
 
 Request:
 ```json
@@ -76,7 +72,7 @@ Request:
 }
 ```
 
-SSE Event Envelope (`event: <type>\ndata: <json>\n\n`):
+Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 
 | Event `type` | Payload fields | Description |
 |---|---|---|
@@ -89,7 +85,7 @@ SSE Event Envelope (`event: <type>\ndata: <json>\n\n`):
 | `done` | `session_id`, `final_text`, `memories_updated` | Turn finished cleanly |
 | `error` | `code`, `message` | Terminal or recoverable turn error |
 
-## 2. Core Go Seam Interfaces
+## 2. Core Go seam interfaces
 
 ```go
 // internal/brain
@@ -129,26 +125,13 @@ type MemoryStore interface {
 }
 ```
 
-## 3. Local Hands MCP Server Tools
+## 3. Local Hands MCP server tools
 
-Exposed by the Go control plane over loopback HTTP/stdio to the Brain ACP
-session (`mcpServers` entry named `hands`):
+The Go control plane exposes a loopback Streamable HTTP MCP server (`mcpServers` entry named `hands`) authenticated with a per-process bearer token and bound per session at `/mcp/{session_id}`:
 
-- **`sandbox_exec`**
-  - Input: `{ "command": ["python3", "scripts/summarize.py"], "timeout_seconds": 30 }`
-  - Behavior: Executes inside the session's Cloud Run Sandbox (`subPath`
-    mounted at `/workspace`) with zero control-plane secrets.
-  - Output: `{ "exit_code": 0, "stdout": "...", "stderr": "...", "timed_out": false }`
-- **`sandbox_read_file`**
-  - Input: `{ "path": "output/forecast.json" }`
-  - Behavior: Reads a file relative to `/workspace` (rejects `..` escapes).
-- **`sandbox_write_file`**
-  - Input: `{ "path": "input/data.json", "content": "..." }`
-  - Behavior: Writes a file relative to `/workspace` (rejects `..` escapes).
-- **`stage_skill`**
-  - Input: `{ "skill_id": "open-meteo-forecast" }`
-  - Behavior: Control-plane bridge that fetches the skill from the configured
-    `SkillProvider` (Agent Registry or static), validates and unzips its bundle
-    into `/workspace/.agents/skills/<skill_id>/`, and returns `SKILL.md` and
-    the list of staged relative paths so Hands can execute its scripts with
-    zero GCP credentials.
+| Tool | Input | Behavior |
+|---|---|---|
+| `sandbox_exec` | `{"command": ["python3", "scripts/summarize.py"], "timeout_seconds": 30}` | Runs the command inside the session's Cloud Run Sandbox (`/workspace`) with zero control-plane secrets and returns `exit_code`, `stdout`, `stderr`, and `timed_out`. |
+| `sandbox_read_file` | `{"path": "output/forecast.json"}` | Reads a file relative to `/workspace`, rejecting `..` path escapes. |
+| `sandbox_write_file` | `{"path": "input/data.json", "content": "..."}` | Writes a file relative to `/workspace`, rejecting `..` path escapes. |
+| `stage_skill` | `{"skill_id": "open-meteo-forecast"}` | Fetches the skill in the Go control plane via `SkillProvider`, validates and unzips its bundle into `/workspace/.agents/skills/<skill_id>/`, and returns `SKILL.md` plus the staged paths so Hands can run scripts without GCP credentials. |

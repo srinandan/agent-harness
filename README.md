@@ -1,18 +1,10 @@
 # Antigravity Harness (Cloud Run)
 
-A minimal, headless Go REST + SSE agent harness running on Cloud Run. It serves
-as a reusable foundational lego block for agent demos and prototypes, pairing a
-swappable **ACP (Agent Client Protocol)** Brain (`agy acp` by default) with
-isolated **Cloud Run Sandbox** Hands, pluggable **Agent Registry** skill/tool
-discovery, and **GEAP Sessions & Memory Bank** persistence.
+Antigravity Harness is a small, headless Go REST and SSE agent server built for Cloud Run. It gives demos and prototypes a reusable foundation: a swappable Agent Client Protocol (ACP) Brain (`agy acp` by default), isolated Cloud Run Sandbox Hands, pluggable Agent Registry discovery, and GEAP Sessions and Memory Bank persistence.
 
-> **Disclaimer:** This repository is an experimental reference implementation
-> and personal prototyping foundation. It is not an official Google or Google
-> Cloud product.
+> Disclaimer: This repository is an experimental reference implementation and personal prototyping foundation. It is not an official Google or Google Cloud product.
 
----
-
-## Architecture: Brain and Hands
+## Architecture
 
 ```text
   API Caller (curl / downstream app)
@@ -45,43 +37,32 @@ discovery, and **GEAP Sessions & Memory Bank** persistence.
   +----------------+
 ```
 
----
+## Capabilities
 
-## Key Capabilities
+| Capability | How it works |
+|---|---|
+| Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface, so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
+| Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Scripts, shell commands, and code run inside ephemeral Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
+| Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy discovery through the hosted Agent Registry MCP server and a control-plane `stage_skill` bridge. |
+| Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run, and switches to an in-memory store for offline development and unit tests. |
+| API-first proving sample | Ships a 10-day weather forecast scenario with no web UI, exercising every layer over `curl` and SSE. |
 
-- **Swappable Brain over ACP:** Drives `agy acp` over JSON-RPC stdio behind a
-  clean Go `Harness` interface so alternative ACP harnesses (such as Pi) can be
-  plugged in without rewriting the API server or sandbox layer.
-- **Brain and Hands Isolation:** The Brain plans, tracks sessions, and invokes
-  models in the main container with host shell execution disabled. Predictable
-  execution (skill scripts, shell commands, code) is delegated to ephemeral
-  Cloud Run Sandboxes with zero model or cloud-admin secrets.
-- **Pluggable Static and Dynamic Tools/Skills:** Supports predetermined local
-  `SKILL.md` bundles and MCP servers alongside dynamic discovery from Agent
-  Registry behind decoupled Go interfaces.
-- **Managed State with Local Fallback:** Persists conversation history and
-  extracted long-term memories in GEAP Sessions & Memory Bank on Cloud Run,
-  with a zero-dependency in-memory fallback for local development and tests.
-- **Minimal Proving Sample:** Validated end-to-end via API (no frontend UI)
-  with a simple 10-day weather forecast scenario exercising every layer.
+## Documentation and repository map
 
----
+Start with the specifications under [`docs/spec/`](docs/spec/):
 
-## Documentation and Repository Map
+- [`00-overview.md`](docs/spec/00-overview.md) covers purpose, v1 scope, and explicit non-goals.
+- [`01-functional.md`](docs/spec/01-functional.md) defines the API flows and the 10-day weather proving scenario.
+- [`02-architecture.md`](docs/spec/02-architecture.md) outlines the stack, Go seams, and Cloud Run Sandbox topology.
+- [`03-contracts.md`](docs/spec/03-contracts.md) specifies the HTTP/SSE schemas, Go interfaces, and Hands MCP tools.
 
-- **Specifications:** [`docs/spec/`](docs/spec/)
-  - [`00-overview.md`](docs/spec/00-overview.md): Purpose, scope, and non-goals
-  - [`01-functional.md`](docs/spec/01-functional.md): Functional behavior and minimal 10-day weather proving flow
-  - [`02-architecture.md`](docs/spec/02-architecture.md): Stack summary, seams, and Cloud Run Sandbox topology
-  - [`03-contracts.md`](docs/spec/03-contracts.md): HTTP/SSE API, Go interfaces, and Hands MCP tool contracts
-- **Architecture Decision Records:** [`docs/adr/`](docs/adr/)
-- **Coding-Agent SDLC Guidelines:** [`AGENTS.md`](AGENTS.md) and [`.agent/skills/`](.agent/skills/)
-
----
+Design decisions live in [`docs/adr/`](docs/adr/). Coding-agent workflows and engineering rules live in [`AGENTS.md`](AGENTS.md) and [`.agent/skills/`](.agent/skills/).
 
 ## Quickstart
 
-### Local Development (Offline / In-Memory)
+### Local development
+
+Run the full HTTP and SSE stack offline using in-memory state and the local Hands runner:
 
 ```bash
 make check         # Run gofmt, go vet, and race-enabled unit tests
@@ -90,7 +71,9 @@ make local-run     # Start server locally (in-memory state + local hands)
 make smoke-test    # Run two-session 10-day weather SSE smoke test
 ```
 
-### Cloud Run Deployment (Foundational Infra -> Build -> Deploy)
+### Cloud Run deployment
+
+Use the Makefile targets to provision foundational infrastructure, build images, register the dynamic sample skill, and deploy to Cloud Run:
 
 ```bash
 # 1. Provision APIs, Artifact Registry, GEAP Agent Runtime (AGENT_IDENTITY), and Agent Identity IAM
@@ -112,10 +95,6 @@ BASE_URL="$(gcloud run services describe antigravity-harness --region=us-central
 make clean
 ```
 
----
+## Contributing and security
 
-## Contributing and Security
-
-- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution guidelines.
-- See [`SECURITY.md`](SECURITY.md) for vulnerability reporting.
-- Licensed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE).
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution steps and [`SECURITY.md`](SECURITY.md) for vulnerability reporting. This repository is licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE)).

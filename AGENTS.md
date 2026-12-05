@@ -1,49 +1,32 @@
 # AGENTS.md
 
-Instructions for any AI coding agent (Antigravity, Claude Code, or similar)
-working in this repository. Human contributors should read this too.
+Working instructions for AI coding agents and human contributors in this repository.
 
 ## What this repo is
 
-A minimal, headless Go REST + SSE agent harness deployed on Cloud Run. It
-implements a **Brain and Hands** architecture:
+Antigravity Harness is a headless Go REST and SSE agent server for Cloud Run built around a Brain and Hands split.
 
-- **Brain:** A Go HTTP/SSE control plane in the main Cloud Run container
-  (`sandboxLauncher: true`) driving an **ACP (Agent Client Protocol)** agent
-  harness over stdio (`agy acp` by default, behind a swappable interface so
-  harnesses like Pi can plug in later). The Brain manages model calls,
-  planning, sessions, and memory. Host shell execution is blocked on the Brain.
-- **Hands:** Ephemeral **Cloud Run Sandboxes** executing skill scripts, shell
-  commands, and code in isolated per-session `subPath` workspaces with zero
-  model or cloud-admin credentials.
-- **Pluggable Providers & State:** Clean Go interfaces decouple the core from
-  `agy`, **Agent Registry** (dynamic tools and skills alongside static/local
-  configs), and **GEAP Sessions & Memory Bank** (with local in-memory fallback
-  for offline dev and testing).
+The Brain runs in the main Cloud Run container (`sandboxLauncher: true`). It is a Go HTTP/SSE control plane driving an Agent Client Protocol (ACP) harness over stdio (`agy acp` by default, behind a swappable interface so harnesses like Pi can plug in later). The Brain handles model calls, planning, sessions, and memory while blocking host shell execution.
 
-Read [`docs/spec/00-overview.md`](docs/spec/00-overview.md),
-[`docs/spec/02-architecture.md`](docs/spec/02-architecture.md), and
-[`docs/adr/`](docs/adr/) before making non-trivial changes.
+Hands run inside ephemeral Cloud Run Sandboxes. Each sandbox executes skill scripts, shell commands, and code inside an isolated per-session `subPath` workspace with zero model or cloud-admin credentials.
 
-## Two different "skills" folders
+Go interfaces decouple the core packages from `agy`, Agent Registry (dynamic tools and skills alongside local static configs), and GEAP Sessions and Memory Bank (with an in-memory fallback for local development and tests). Read [`docs/spec/00-overview.md`](docs/spec/00-overview.md), [`docs/spec/02-architecture.md`](docs/spec/02-architecture.md), and [`docs/adr/`](docs/adr/) before making larger changes.
 
-- **`/skills`** holds runtime skills for the *deployed agent harness itself*
-  (for example, the minimal 10-day weather proving sample). These are loaded
-  locally as predetermined skills or registered with Agent Registry for dynamic
-  discovery. Changes here affect product behavior and must trace back to
-  `docs/spec/01-functional.md`.
-- **`/.agent/skills`** holds engineering-practice skills for *you*, the coding
-  agent working on this repo. Read these before writing code. They cover
-  concise Go code, module design, unit testing, coverage expectations, and
-  two-axis code review.
+## Two skills folders
 
-## Target repo map
+This repository has two separate `skills` directories with different audiences:
+
+- `/skills` holds runtime skills for the deployed agent harness, such as the 10-day weather proving sample. These load locally or register in Agent Registry for dynamic discovery. Any change here changes product behavior and should trace back to `docs/spec/01-functional.md`.
+- `/.agent/skills` holds engineering guidelines for coding agents working in this repo. Read them before writing code; they cover concise Go style, module design, unit testing, coverage expectations, and two-axis code review.
+
+## Repository map
 
 ```text
 cmd/server/        Go entrypoint and dependency wiring (no business logic)
 internal/
   api/             HTTP/SSE handlers and request/response DTOs
   brain/           ACP JSON-RPC stdio client, Brain/Hands loop, harness adapters
+  gcpauth/         ADC token source helper for GCP REST and MCP calls
   hands/           HandsExecutor seam (Cloud Run Sandbox CLI + local fallback) + Hands MCP server
   providers/       SkillProvider & ToolProvider seams (static/local + Agent Registry)
   state/           SessionStore & MemoryStore seams (GEAP Sessions/Memory Bank + in-memory)
@@ -54,7 +37,7 @@ docs/{spec,adr}/   Spec-driven design and Architecture Decision Records
 .agent/skills/     Engineering-practice skills for coding agents
 ```
 
-## Build, lint, and test
+## Build and test
 
 ```bash
 # Full verification (format check, go vet, race-enabled tests) - MUST pass before push
@@ -72,21 +55,15 @@ make local-build
 make local-run
 ```
 
-## Branching and PR workflow (Mandatory)
+## Branching and PR workflow
 
-- **Never commit or push directly to `main`** once the repository is
-  initialized. All changes go through a feature or fix branch and a Pull
-  Request.
-- **For large changes or architectural features:** Create a GitHub issue first
-  outlining scope, rationale, and design decisions, then open a linked Pull
-  Request.
-- **For smaller changes or bug fixes:** Create a feature branch and open a Pull
-  Request directly.
+Do not commit or push directly to `main`. Route every change through a feature or fix branch and a Pull Request.
 
-## Pre-push checklist (Mandatory)
+For larger changes or architectural work, open a GitHub issue first outlining the scope, rationale, and design choices, then link the PR to it. For smaller fixes or chores, branch directly and open a PR.
 
-**Never push a branch or open/update a PR until all linters and tests pass
-locally.** Before running `git push`, always execute:
+## Pre-push checklist
+
+Run `make check` before pushing a branch or updating a PR, and wait until formatting, `go vet`, and all race-enabled tests pass locally:
 
 ```bash
 make check
@@ -94,11 +71,11 @@ make check
 
 ## Deployment rules
 
-**Always use the Makefile for deployments and infrastructure setup.** Do not
-run ad-hoc `gcloud run deploy` or `gcloud builds submit` commands directly.
+Use the Makefile targets for cloud infrastructure setup and deployments instead of running ad-hoc `gcloud run deploy` or `gcloud builds submit` commands directly:
 
 ```bash
-make setup-all        # Enable APIs, grant Agent Identity IAM, and provision GEAP state backend
+make setup-infra      # Enable APIs, create Artifact Registry & GEAP Agent Runtime, grant Agent Identity IAM
+make setup-all        # Alias for make setup-infra
 make build            # Build and push Brain & Hands images to Artifact Registry
 make deploy           # Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1 scale)
 make register-skills  # Register sample runtime skills in Agent Registry
@@ -108,38 +85,20 @@ make clean            # Delete deployed Cloud Run service in GCP
 
 ## Before writing code
 
-1. Read `.agent/skills/concise-code/SKILL.md`,
-   `.agent/skills/codebase-design/SKILL.md`,
-   `.agent/skills/unit-testing/SKILL.md`, and
-   `.agent/skills/code-coverage/SKILL.md`.
-2. Check `docs/spec/01-functional.md` and `docs/spec/03-contracts.md` before
-   changing external API behavior, SSE event envelopes, or Go seam interfaces.
-   Update the spec first; do not let code drift from specs silently.
-3. For any architectural decision (new dependency, storage backend, security
-   boundary change, or tradeoff with real alternatives), add an ADR under
-   `docs/adr/` rather than leaving the rationale only in a PR description.
+1. Read `.agent/skills/concise-code/SKILL.md`, `.agent/skills/codebase-design/SKILL.md`, `.agent/skills/unit-testing/SKILL.md`, and `.agent/skills/code-coverage/SKILL.md`.
+2. Review `docs/spec/01-functional.md` and `docs/spec/03-contracts.md` before changing HTTP endpoints, SSE event envelopes, or Go seam interfaces. Update the spec first so code and docs stay aligned.
+3. Add an ADR under `docs/adr/` whenever you introduce a new dependency, change a storage backend, alter a security boundary, or pick between real design alternatives.
 
-## Core security and architectural invariants
+## Security and architectural invariants
 
-1. **Strict Brain/Hands separation:** The Brain container (`agy acp` + Go API)
-   must deny host shell execution from the ACP harness. All untrusted command
-   and script execution must flow through the `HandsExecutor` boundary into
-   Cloud Run Sandbox.
-2. **Zero secrets in Hands:** Never pass model API keys, ADC credentials, or
-   cloud-admin tokens into Cloud Run Sandbox containers or sandbox environment
-   variables.
-3. **Per-session workspace confinement:** Each session writes only to its own
-   resolved `subPath` directory under the shared memory volume. Reject any path
-   traversal (`..`) at the Hands boundary.
-4. **No vendor lock-in in core packages:** `internal/brain` must not import
-   Agent Registry or GEAP REST clients directly. Depend only on Go interfaces
-   defined at the seam.
-5. **No secrets in git:** Never commit tokens, service-account JSON keys, or
-   `.env` files. Use environment injection or Secret Manager.
+1. Keep Brain and Hands strictly separate. The Brain container (`agy acp` plus the Go control plane) denies host shell execution from the ACP harness. Untrusted commands and scripts run only through `HandsExecutor` inside Cloud Run Sandbox.
+2. Keep Hands credential-free. Never pass model API keys, ADC credentials, or cloud-admin tokens into Cloud Run Sandbox containers or their environment variables.
+3. Confine per-session workspaces. Each session writes only inside its own resolved `subPath` directory under the shared memory volume, and Hands rejects any `..` path traversal.
+4. Keep vendor clients out of core packages. `internal/brain` must not import Agent Registry or GEAP REST clients directly; depend only on seam interfaces.
+5. Keep secrets out of git. Never commit tokens, service-account JSON keys, or `.env` files; inject them at runtime or through Secret Manager.
 
 ## Conventions
 
-- Conventional commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`)
-- Structured JSON logging via Go `log/slog` with `session_id` and `request_id`
-- Every runtime skill in `/skills` must have a complete `SKILL.md` (no TODOs)
-  before registration in Agent Registry
+- Write conventional commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
+- Emit structured JSON logs with Go's `log/slog`, attaching `session_id` and `request_id`.
+- Finish every `SKILL.md` under `/skills` (no TODO placeholders) before registering it in Agent Registry.

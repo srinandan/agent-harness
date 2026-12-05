@@ -1,9 +1,9 @@
 ---
 name: concise-code
 description: >-
-  Engineering conventions for concise, maintainable Go and shell code —
-  avoiding premature abstraction, dead code, and swallowed errors. Use when
-  writing or reviewing any code in this repository.
+  Engineering conventions for concise, maintainable Go and shell code: avoiding
+  premature abstraction, dead code, and swallowed errors. Use when writing or
+  reviewing any code in this repository.
 metadata:
   audience: coding-agent
   version: "0.1.0"
@@ -11,47 +11,23 @@ metadata:
 
 # Concise code
 
-Applies to all code in this repository (`cmd/`, `internal/`, `scripts/`, and
-sandbox helper scripts under `skills/`).
+These conventions apply to all Go and script code in `cmd/`, `internal/`, `scripts/`, and helper scripts under `skills/`.
 
 ## Rules
 
-1. **Prefer the straightforward implementation.** Don't introduce an interface,
-   abstraction layer, or generic type unless there are at least two concrete
-   cases that need it (for example, the documented architectural seams in
-   `docs/adr/` — ACP harness, Hands executor, skill/tool providers, and
-   session/memory stores). A single implementation doesn't need an interface
-   in front of it "just in case."
-
-2. **One function, one job.** If a function needs a comment to explain what
-   its middle section does, that section is probably a function. Flag (don't
-   silently accept) any function over ~50 lines or file over ~400 lines —
-   either is a signal to split, not a hard rule to enforce blindly.
-
-3. **No dead code.** No commented-out code, no unused functions "in case we
-   need them later," no speculative config fields without a caller. Delete
-   it; git history is the archive.
-
-4. **Errors are handled, never swallowed.**
-   - Go: every error is either returned (wrapped with
-     `fmt.Errorf("doing X: %w", err)` for context) or explicitly handled —
-     never `_ = err` or a bare ignored return.
-   - Shell: start scripts with `set -euo pipefail`.
-
-5. **Standard library over dependency, dependency over hand-rolled.** In that
-   order of preference. Prefer Go's `net/http`, `encoding/json`, `log/slog`,
-   `context`, and `os/exec` over third-party frameworks unless a dependency
-   removes real complexity.
-
-6. **Naming says what, types say shape.** Avoid redundant naming (`stringID`,
-   `dataObj`). A name plus its type signature should make comments
-   unnecessary for straightforward code.
+1. Prefer the straightforward implementation. Wait until at least two concrete implementations exist before adding an interface or abstraction layer (like the seams documented in `docs/adr/`: ACP harness, Hands executor, skill and tool providers, and session and memory stores). A single implementation does not need an interface in front of it "just in case."
+2. Give each function one job. If a function needs a comment explaining what its middle section does, pull that section into its own function. Treat functions over ~50 lines or files over ~400 lines as a signal to review and split, not a rigid rule.
+3. Delete dead code. Skip commented-out blocks, unused helpers saved for later, and config fields with no caller. Git history keeps anything you might want back.
+4. Handle errors explicitly.
+   - In Go, either return the error wrapped with context (`fmt.Errorf("doing X: %w", err)`) or handle it on the spot. Never discard an error with `_ = err` or an unchecked return.
+   - In shell scripts, start with `set -euo pipefail`.
+5. Pick the standard library first, a focused dependency second, and hand-rolled code last. Reach for Go's `net/http`, `encoding/json`, `log/slog`, `context`, and `os/exec` before pulling in third-party frameworks.
+6. Let names describe purpose and types describe shape. Skip redundant suffixes like `stringID` or `dataObj` so straightforward code reads cleanly without extra comments.
 
 ## Anti-patterns to flag in review
 
-- A new interface with one implementation and no architectural seam or test
-  double justifying it
+- A new interface with one implementation and no architectural seam or test double justifying it
 - A config struct with fields nothing reads yet
 - A generic `utils.go` or `helpers.go` grab-bag file
-- Deep nesting (>3 levels) instead of early returns / guard clauses
-- Leaking Brain credentials or host environment variables into sandbox commands
+- Deep nesting beyond three levels where early returns or guard clauses would flatten the flow
+- Brain credentials or host environment variables leaking into sandbox commands
