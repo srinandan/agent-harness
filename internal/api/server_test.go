@@ -13,6 +13,7 @@ import (
 
 	"github.com/srinandan/antigravity/internal/brain"
 	"github.com/srinandan/antigravity/internal/hands"
+	"github.com/srinandan/antigravity/internal/providers"
 	"github.com/srinandan/antigravity/internal/state"
 )
 
@@ -200,5 +201,78 @@ func TestAPIErrorPaths(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"hi"}`)))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "event: error") || !strings.Contains(rec.Body.String(), "acp subprocess crashed") {
 		t.Fatalf("expected SSE error event, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+type stubSkillProvider struct{ skills []providers.Skill }
+
+func (s stubSkillProvider) ListSkills(_ context.Context) ([]providers.Skill, error) {
+	return s.skills, nil
+}
+
+type stubToolProvider struct{ specs []brain.MCPServerSpec }
+
+func (s stubToolProvider) ListMCPServers(_ context.Context) ([]brain.MCPServerSpec, error) {
+	return s.specs, nil
+}
+
+func TestProviderStagingAndRefresh(t *testing.T) {
+	var seenRefresh bool
+	var seenMCPCount int
+
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	mcpSrv, err := hands.StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
+
+	dynSkills := &stubSkillProvider{skills: []providers.Skill{
+		{Name: "open-meteo-forecast", Source: "agent-registry", Files: map[string][]byte{"SKILL.md": []byte("# Open Meteo")}},
+	}}
+	srv := NewServer(Dependencies{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		HandsMCP: mcpSrv,
+		StaticSkills: stubSkillProvider{skills: []providers.Skill{
+			{Name: "weather-briefing", Source: "static", Files: map[string][]byte{"SKILL.md": []byte("# Weather")}},
+		}},
+		DynamicSkills: dynSkills,
+		DynamicTools:  stubToolProvider{specs: []brain.MCPServerSpec{{Name: "weather-mcp", URL: "https://weather.example/mcp"}}},
+		Harness: fakeHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			seenRefresh = req.RefreshSession
+			seenMCPCount = len(req.MCPServers)
+			return brain.TurnResult{FinalText: "ok"}, nil
+		}},
+		HandsMode: "local",
+		StateMode: "memory",
+	})
+	handler := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"use_registry":true}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		SessionID        string   `json:"session_id"`
+		LoadedSkills     []string `json:"loaded_skills"`
+		LoadedMCPServers []string `json:"loaded_mcp_servers"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	if len(created.LoadedSkills) != 2 || len(created.LoadedMCPServers) != 2 {
+		t.Fatalf("expected 2 skills and 2 MCP servers, got %+v", created)
+	}
+
+	// Simulate mid-session registry refresh picking up updated skills.
+	dynSkills.skills = append(dynSkills.skills, providers.Skill{
+		Name: "new-skill", Source: "agent-registry", Files: map[string][]byte{"SKILL.md": []byte("# New")},
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"hi","refresh_providers":true}`)))
+	if !seenRefresh || seenMCPCount != 2 || !strings.Contains(rec.Body.String(), "new-skill") {
+		t.Fatalf("refresh failed: seenRefresh=%v mcpCount=%d body=%s", seenRefresh, seenMCPCount, rec.Body.String())
 	}
 }

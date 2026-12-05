@@ -120,6 +120,9 @@ func (a *Adapter) prepareSession(ctx context.Context, req brain.TurnRequest) (*a
 		return nil, "", false, err
 	}
 
+	if req.RefreshSession {
+		delete(a.sessions, req.SessionID)
+	}
 	if acpID, ok := a.sessions[req.SessionID]; ok {
 		return client, acpID, false, nil
 	}

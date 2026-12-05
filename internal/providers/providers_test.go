@@ -1,0 +1,267 @@
+package providers
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/srinandan/antigravity/internal/brain"
+	"github.com/srinandan/antigravity/internal/gcpauth"
+	"github.com/srinandan/antigravity/internal/hands"
+)
+
+func buildTestZip(t *testing.T, entries map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestStaticProvidersAndStaging(t *testing.T) {
+	ctx := context.Background()
+	skillsRoot := t.TempDir()
+
+	// Valid skill directory with SKILL.md + script.
+	weatherDir := filepath.Join(skillsRoot, "weather-briefing")
+	if err := os.MkdirAll(filepath.Join(weatherDir, "scripts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(weatherDir, "SKILL.md"), []byte("# Weather Briefing"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(weatherDir, "scripts", "fmt.py"), []byte("print('ok')"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// Directory without SKILL.md should be ignored.
+	if err := os.MkdirAll(filepath.Join(skillsRoot, "not-a-skill"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := NewStaticSkillProvider(skillsRoot)
+	skills, err := sp.ListSkills(ctx)
+	if err != nil {
+		t.Fatalf("ListSkills failed: %v", err)
+	}
+	if len(skills) != 1 || skills[0].Name != "weather-briefing" || len(skills[0].Files) != 2 {
+		t.Fatalf("unexpected static skills: %+v", skills)
+	}
+
+	// Missing dir returns empty cleanly.
+	missing, err := NewStaticSkillProvider(filepath.Join(t.TempDir(), "absent")).ListSkills(ctx)
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("missing dir = (%v, %v)", missing, err)
+	}
+
+	// Static MCP config loading and validation.
+	mcpFile := filepath.Join(t.TempDir(), "mcp.json")
+	if err := os.WriteFile(mcpFile, []byte(`[{"name":"docs","url":"https://docs.example/mcp"}]`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	tools, err := NewStaticToolProvider(mcpFile).ListMCPServers(ctx)
+	if err != nil || len(tools) != 1 || tools[0].Name != "docs" {
+		t.Fatalf("ListMCPServers = (%+v, %v)", tools, err)
+	}
+
+	badMCP := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badMCP, []byte(`[{"name":""}]`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStaticToolProvider(badMCP).ListMCPServers(ctx); err == nil {
+		t.Fatal("expected error for MCP entry missing name/url")
+	}
+
+	// Stage skills into isolated session workspace.
+	exec := hands.NewLocalExecutor(t.TempDir())
+	staged, err := StageSkills(ctx, exec, "sess_stage_001", skills)
+	if err != nil || len(staged) != 1 || staged[0] != "weather-briefing" {
+		t.Fatalf("StageSkills = (%v, %v)", staged, err)
+	}
+	gotMD, err := exec.ReadFile(ctx, "sess_stage_001", ".agents/skills/weather-briefing/SKILL.md")
+	if err != nil || string(gotMD) != "# Weather Briefing" {
+		t.Fatalf("staged SKILL.md = (%q, %v)", string(gotMD), err)
+	}
+
+	// Reject malicious skill name and traversal path during staging.
+	if _, err := StageSkills(ctx, exec, "sess_stage_001", []Skill{{Name: "../evil"}}); err == nil {
+		t.Fatal("expected invalid skill name error")
+	}
+	if _, err := StageSkills(ctx, exec, "sess_stage_001", []Skill{{Name: "good", Files: map[string][]byte{"../../pwn": []byte("x")}}}); err == nil {
+		t.Fatal("expected traversal error during staging")
+	}
+}
+
+func TestCompositeProvidersOverridePrecedence(t *testing.T) {
+	ctx := context.Background()
+	p1 := fakeSkillProvider{skills: []Skill{
+		{Name: "alpha", Source: "static", Files: map[string][]byte{"SKILL.md": []byte("static-alpha")}},
+		{Name: "beta", Source: "static", Files: map[string][]byte{"SKILL.md": []byte("static-beta")}},
+	}}
+	p2 := fakeSkillProvider{skills: []Skill{
+		{Name: "alpha", Source: "agent-registry", Files: map[string][]byte{"SKILL.md": []byte("dynamic-alpha")}},
+	}}
+
+	comp := NewCompositeSkillProvider(nil, p1, p2)
+	got, err := comp.ListSkills(ctx)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("Composite ListSkills = (%+v, %v)", got, err)
+	}
+	if got[0].Name != "alpha" || got[0].Source != "agent-registry" {
+		t.Fatalf("expected dynamic override for alpha, got %+v", got[0])
+	}
+
+	tComp := NewCompositeToolProvider(nil,
+		fakeToolProvider{servers: []brain.MCPServerSpec{{Name: "mcp1", URL: "https://old"}}},
+		fakeToolProvider{servers: []brain.MCPServerSpec{{Name: "mcp1", URL: "https://new"}, {Name: "mcp2", URL: "https://two"}}},
+	)
+	gotTools, err := tComp.ListMCPServers(ctx)
+	if err != nil || len(gotTools) != 2 || gotTools[0].URL != "https://new" {
+		t.Fatalf("Composite ListMCPServers = (%+v, %v)", gotTools, err)
+	}
+}
+
+func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
+	var zipDownloads atomic.Int32
+	goodZip := buildTestZip(t, map[string]string{
+		"open-meteo-forecast/SKILL.md":                  "# Open Meteo",
+		"open-meteo-forecast/scripts/fetch_forecast.py": "print('sunny')",
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-adc-tok" {
+			http.Error(w, "missing auth", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("x-goog-user-project") != "demo-proj" {
+			http.Error(w, "missing quota project", http.StatusBadRequest)
+			return
+		}
+		switch {
+		case r.URL.Path == "/v1alpha/projects/demo-proj/locations/global/skills" && r.URL.Query().Get("pageToken") == "":
+			_ = json.NewEncoder(w).Encode(arListSkillsResponse{
+				Skills: []arSkill{
+					{Name: "projects/demo-proj/locations/global/skills/private-open-meteo-forecast", DisplayName: "Open Meteo", TargetState: "TARGET_STATE_ACTIVE", DefaultRevision: "projects/demo-proj/locations/global/skills/private-open-meteo-forecast/revisions/rev1"},
+					{Name: "projects/demo-proj/locations/global/skills/disabled-skill", TargetState: "TARGET_STATE_DISABLED", DefaultRevision: "projects/demo-proj/locations/global/skills/disabled-skill/revisions/rev1"},
+				},
+				NextPageToken: "p2",
+			})
+		case r.URL.Path == "/v1alpha/projects/demo-proj/locations/global/skills" && r.URL.Query().Get("pageToken") == "p2":
+			_ = json.NewEncoder(w).Encode(arListSkillsResponse{Skills: []arSkill{}})
+		case r.URL.Path == "/v1alpha/projects/demo-proj/locations/global/skills/private-open-meteo-forecast/revisions/rev1" && r.URL.Query().Get("alt") == "media":
+			zipDownloads.Add(1)
+			_, _ = w.Write(goodZip)
+		case r.URL.Path == "/v1alpha/projects/demo-proj/locations/global/mcpServers":
+			_ = json.NewEncoder(w).Encode(arListMCPServersResponse{
+				MCPServers: []arMCPServer{
+					{
+						Name:       "projects/demo-proj/locations/global/mcpServers/weather-mcp",
+						Interfaces: []arInterface{{URL: "https://weather.run.app/mcp", ProtocolBinding: "jsonrpc"}},
+					},
+					{
+						Name:       "projects/demo-proj/locations/global/mcpServers/no-http",
+						Interfaces: []arInterface{{URL: "stdio://local"}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:  "demo-proj",
+		Location:   "global",
+		BaseURL:    srv.URL + "/v1alpha",
+		HTTPClient: srv.Client(),
+		Tokens:     gcpauth.StaticTokenProvider("test-adc-tok"),
+	})
+	if err != nil {
+		t.Fatalf("NewAgentRegistryProvider failed: %v", err)
+	}
+
+	ctx := context.Background()
+	skills, err := p.ListSkills(ctx)
+	if err != nil {
+		t.Fatalf("ListSkills failed: %v", err)
+	}
+	if len(skills) != 1 || skills[0].Name != "open-meteo-forecast" {
+		t.Fatalf("unexpected skills: %+v", skills)
+	}
+	if string(skills[0].Files["SKILL.md"]) != "# Open Meteo" || string(skills[0].Files["scripts/fetch_forecast.py"]) != "print('sunny')" {
+		t.Fatalf("unexpected extracted files: %+v", skills[0].Files)
+	}
+
+	// Second call reuses immutable revision ZIP cache.
+	if _, err := p.ListSkills(ctx); err != nil {
+		t.Fatalf("second ListSkills failed: %v", err)
+	}
+	if got := zipDownloads.Load(); got != 1 {
+		t.Fatalf("zip downloads = %d, want 1 (cached)", got)
+	}
+
+	mcpServers, err := p.ListMCPServers(ctx)
+	if err != nil || len(mcpServers) != 1 || mcpServers[0].Name != "weather-mcp" || mcpServers[0].URL != "https://weather.run.app/mcp" {
+		t.Fatalf("ListMCPServers = (%+v, %v)", mcpServers, err)
+	}
+
+	// Zip Slip rejection test.
+	evilZip := buildTestZip(t, map[string]string{"../../etc/passwd": "pwned"})
+	if _, err := extractZipSafely(evilZip); err == nil || !strings.Contains(err.Error(), "unsafe path") {
+		t.Fatalf("expected Zip Slip rejection, got %v", err)
+	}
+
+	// Missing project ID error.
+	if _, err := NewAgentRegistryProvider(AgentRegistryConfig{}); err == nil {
+		t.Fatal("expected error for missing project_id")
+	}
+}
+
+func TestAgentRegistryHTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "permission denied", http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	p, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:  "demo-proj",
+		BaseURL:    srv.URL + "/v1alpha",
+		HTTPClient: srv.Client(),
+		Tokens:     gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ListSkills(context.Background()); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected HTTP 403 error, got %v", err)
+	}
+}
+
+type fakeSkillProvider struct{ skills []Skill }
+
+func (f fakeSkillProvider) ListSkills(_ context.Context) ([]Skill, error) { return f.skills, nil }
+
+type fakeToolProvider struct{ servers []brain.MCPServerSpec }
+
+func (f fakeToolProvider) ListMCPServers(_ context.Context) ([]brain.MCPServerSpec, error) {
+	return f.servers, nil
+}

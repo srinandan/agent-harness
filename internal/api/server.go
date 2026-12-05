@@ -14,19 +14,24 @@ import (
 
 	"github.com/srinandan/antigravity/internal/brain"
 	"github.com/srinandan/antigravity/internal/hands"
+	"github.com/srinandan/antigravity/internal/providers"
 	"github.com/srinandan/antigravity/internal/state"
 )
 
 // Dependencies bundles the seams required by the HTTP/SSE control plane.
 type Dependencies struct {
-	Logger    *slog.Logger
-	Sessions  state.SessionStore
-	Memories  state.MemoryStore
-	Hands     hands.Executor
-	HandsMCP  *hands.MCPServer
-	Harness   brain.Harness
-	HandsMode string
-	StateMode string
+	Logger        *slog.Logger
+	Sessions      state.SessionStore
+	Memories      state.MemoryStore
+	Hands         hands.Executor
+	HandsMCP      *hands.MCPServer
+	Harness       brain.Harness
+	StaticSkills  providers.SkillProvider
+	DynamicSkills providers.SkillProvider
+	StaticTools   providers.ToolProvider
+	DynamicTools  providers.ToolProvider
+	HandsMode     string
+	StateMode     string
 }
 
 // Server serves the headless REST + SSE control plane API.
@@ -106,15 +111,18 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mcpServers := []string{}
-	if s.deps.HandsMCP != nil {
-		mcpServers = append(mcpServers, "hands")
+	loadedSkills, mcpNames, err := s.resolveAndStageProviders(r.Context(), sessionID, req.Skills, req.UseRegistry)
+	if err != nil {
+		s.deps.Logger.Error("resolve providers failed", "session_id", sessionID, "error", err)
+		writeError(w, http.StatusBadGateway, "provider_error", "failed to load tools or skills")
+		return
 	}
+
 	sess := state.Session{
 		SessionID:        sessionID,
 		Scope:            scope,
-		LoadedSkills:     append([]string{}, req.Skills...),
-		LoadedMCPServers: mcpServers,
+		LoadedSkills:     loadedSkills,
+		LoadedMCPServers: mcpNames,
 		CreatedAt:        time.Now().UTC(),
 		Events:           []state.TurnEvent{},
 	}
@@ -201,7 +209,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		memories = nil
 	}
 
-	s.streamTurn(r.Context(), w, flusher, sess, workDir, req.Message, memories)
+	s.streamTurn(r.Context(), w, flusher, sess, workDir, req.Message, req.RefreshProviders, memories)
 }
 
 func (s *Server) streamTurn(
@@ -211,6 +219,7 @@ func (s *Server) streamTurn(
 	sess state.Session,
 	workDir string,
 	message string,
+	refreshProviders bool,
 	memories []state.Memory,
 ) {
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -227,9 +236,20 @@ func (s *Server) streamTurn(
 		flusher.Flush()
 	}
 
+	mcpSpecs := s.buildSessionMCPSpecs(ctx, sess.SessionID, true)
+	loadedSkills := sess.LoadedSkills
+	if refreshProviders {
+		refreshedSkills, _, err := s.resolveAndStageProviders(ctx, sess.SessionID, nil, true)
+		if err != nil {
+			s.deps.Logger.Warn("refresh providers failed", "session_id", sess.SessionID, "error", err)
+		} else {
+			loadedSkills = refreshedSkills
+		}
+	}
+
 	emitSSE("session_ready", map[string]any{
 		"session_id":        sess.SessionID,
-		"loaded_skills":     sess.LoadedSkills,
+		"loaded_skills":     loadedSkills,
 		"memories_injected": len(memories),
 	})
 
@@ -239,20 +259,15 @@ func (s *Server) streamTurn(
 		return
 	}
 
-	mcpSpecs := []brain.MCPServerSpec{}
-	if s.deps.HandsMCP != nil {
-		url, headers := s.deps.HandsMCP.EndpointForSession(sess.SessionID)
-		mcpSpecs = append(mcpSpecs, brain.MCPServerSpec{Name: "hands", URL: url, Headers: headers})
-	}
-
 	result, err := s.deps.Harness.RunTurn(ctx, brain.TurnRequest{
-		SessionID:  sess.SessionID,
-		WorkDir:    workDir,
-		Message:    message,
-		History:    sess.Events,
-		Memories:   memories,
-		Skills:     sess.LoadedSkills,
-		MCPServers: mcpSpecs,
+		SessionID:      sess.SessionID,
+		WorkDir:        workDir,
+		Message:        message,
+		History:        sess.Events,
+		Memories:       memories,
+		Skills:         loadedSkills,
+		MCPServers:     mcpSpecs,
+		RefreshSession: refreshProviders,
 	}, func(ev brain.Event) {
 		emitSSE(string(ev.Type), ev.Data)
 	})
@@ -278,6 +293,73 @@ func (s *Server) streamTurn(
 		"final_text":       result.FinalText,
 		"memories_updated": memUpdated,
 	})
+}
+
+func (s *Server) resolveAndStageProviders(
+	ctx context.Context,
+	sessionID string,
+	requestedSkills []string,
+	useRegistry bool,
+) ([]string, []string, error) {
+	skillProviders := []providers.SkillProvider{s.deps.StaticSkills}
+	if useRegistry && s.deps.DynamicSkills != nil {
+		skillProviders = append(skillProviders, s.deps.DynamicSkills)
+	}
+	allSkills, err := providers.NewCompositeSkillProvider(s.deps.Logger, skillProviders...).ListSkills(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	selected := filterSkills(allSkills, requestedSkills)
+	stagedNames, err := providers.StageSkills(ctx, s.deps.Hands, sessionID, selected)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(stagedNames) == 0 && len(requestedSkills) > 0 {
+		stagedNames = append([]string{}, requestedSkills...)
+	}
+
+	mcpSpecs := s.buildSessionMCPSpecs(ctx, sessionID, useRegistry)
+	mcpNames := make([]string, 0, len(mcpSpecs))
+	for _, spec := range mcpSpecs {
+		mcpNames = append(mcpNames, spec.Name)
+	}
+	return stagedNames, mcpNames, nil
+}
+
+func (s *Server) buildSessionMCPSpecs(ctx context.Context, sessionID string, useRegistry bool) []brain.MCPServerSpec {
+	specs := []brain.MCPServerSpec{}
+	if s.deps.HandsMCP != nil {
+		url, headers := s.deps.HandsMCP.EndpointForSession(sessionID)
+		specs = append(specs, brain.MCPServerSpec{Name: "hands", URL: url, Headers: headers})
+	}
+	toolProviders := []providers.ToolProvider{s.deps.StaticTools}
+	if useRegistry && s.deps.DynamicTools != nil {
+		toolProviders = append(toolProviders, s.deps.DynamicTools)
+	}
+	discovered, err := providers.NewCompositeToolProvider(s.deps.Logger, toolProviders...).ListMCPServers(ctx)
+	if err != nil {
+		s.deps.Logger.Warn("tool provider discovery failed", "session_id", sessionID, "error", err)
+		return specs
+	}
+	return append(specs, discovered...)
+}
+
+func filterSkills(all []providers.Skill, requested []string) []providers.Skill {
+	if len(requested) == 0 {
+		return all
+	}
+	want := make(map[string]struct{}, len(requested))
+	for _, name := range requested {
+		want[name] = struct{}{}
+	}
+	var out []providers.Skill
+	for _, sk := range all {
+		if _, ok := want[sk.Name]; ok {
+			out = append(out, sk)
+		}
+	}
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

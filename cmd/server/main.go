@@ -16,6 +16,7 @@ import (
 	"github.com/srinandan/antigravity/internal/brain/agy"
 	"github.com/srinandan/antigravity/internal/config"
 	"github.com/srinandan/antigravity/internal/hands"
+	"github.com/srinandan/antigravity/internal/providers"
 	"github.com/srinandan/antigravity/internal/state"
 )
 
@@ -70,15 +71,36 @@ func run() error {
 	}
 	defer func() { _ = harness.Close() }()
 
+	staticSkills := providers.NewStaticSkillProvider(cfg.StaticSkillsDir)
+	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
+	var dynamicSkills providers.SkillProvider
+	var dynamicTools providers.ToolProvider
+	if cfg.AgentRegistryEnabled {
+		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
+			ProjectID: cfg.GoogleCloudProject,
+			Location:  cfg.AgentRegistryLocation,
+			BaseURL:   cfg.AgentRegistryBaseURL,
+		})
+		if err != nil {
+			return fmt.Errorf("init agent registry provider: %w", err)
+		}
+		dynamicSkills = arProvider
+		dynamicTools = arProvider
+	}
+
 	apiServer := api.NewServer(api.Dependencies{
-		Logger:    logger,
-		Sessions:  store,
-		Memories:  store,
-		Hands:     handsExec,
-		HandsMCP:  mcpServer,
-		Harness:   harness,
-		HandsMode: cfg.HandsMode,
-		StateMode: cfg.StateStoreMode,
+		Logger:        logger,
+		Sessions:      store,
+		Memories:      store,
+		Hands:         handsExec,
+		HandsMCP:      mcpServer,
+		Harness:       harness,
+		StaticSkills:  staticSkills,
+		DynamicSkills: dynamicSkills,
+		StaticTools:   staticTools,
+		DynamicTools:  dynamicTools,
+		HandsMode:     cfg.HandsMode,
+		StateMode:     cfg.StateStoreMode,
 	})
 
 	httpServer := &http.Server{

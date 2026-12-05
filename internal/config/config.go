@@ -10,16 +10,23 @@ import (
 
 // Config holds validated runtime settings for the control plane.
 type Config struct {
-	Port              int
-	LogLevel          slog.Level
-	HarnessBin        string
-	HarnessArgs       []string
-	HarnessAuthMethod string
-	HandsMode         string
-	SandboxBin        string
-	SandboxTemplate   string
-	WorkspaceRoot     string
-	StateStoreMode    string
+	Port                  int
+	LogLevel              slog.Level
+	HarnessBin            string
+	HarnessArgs           []string
+	HarnessAuthMethod     string
+	HandsMode             string
+	SandboxBin            string
+	SandboxTemplate       string
+	WorkspaceRoot         string
+	StateStoreMode        string
+	StaticSkillsDir       string
+	StaticMCPConfig       string
+	AgentRegistryEnabled  bool
+	AgentRegistryBaseURL  string
+	AgentRegistryLocation string
+	GoogleCloudProject    string
+	GoogleCloudLocation   string
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -59,17 +66,30 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("SANDBOX_TEMPLATE is required when HANDS_MODE=cloudrun")
 	}
 
+	arEnabled := strings.EqualFold(strings.TrimSpace(getenv("AGENT_REGISTRY_ENABLED")), "true")
+	gcpProject := strings.TrimSpace(getenv("GOOGLE_CLOUD_PROJECT"))
+	if arEnabled && gcpProject == "" {
+		return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT is required when AGENT_REGISTRY_ENABLED=true")
+	}
+
 	return Config{
-		Port:              port,
-		LogLevel:          level,
-		HarnessBin:        envOrDefault(getenv, "HARNESS_BIN", "agy"),
-		HarnessArgs:       strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
-		HarnessAuthMethod: detectAuthMethod(getenv),
-		HandsMode:         handsMode,
-		SandboxBin:        envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
-		SandboxTemplate:   sandboxTemplate,
-		WorkspaceRoot:     workspaceRoot,
-		StateStoreMode:    stateMode,
+		Port:                  port,
+		LogLevel:              level,
+		HarnessBin:            envOrDefault(getenv, "HARNESS_BIN", "agy"),
+		HarnessArgs:           strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
+		HarnessAuthMethod:     detectAuthMethod(getenv),
+		HandsMode:             handsMode,
+		SandboxBin:            envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
+		SandboxTemplate:       sandboxTemplate,
+		WorkspaceRoot:         workspaceRoot,
+		StateStoreMode:        stateMode,
+		StaticSkillsDir:       envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
+		StaticMCPConfig:       strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
+		AgentRegistryEnabled:  arEnabled,
+		AgentRegistryBaseURL:  strings.TrimSpace(getenv("AGENT_REGISTRY_BASE_URL")),
+		AgentRegistryLocation: envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
+		GoogleCloudProject:    gcpProject,
+		GoogleCloudLocation:   envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1"),
 	}, nil
 }
 
