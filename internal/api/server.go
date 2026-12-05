@@ -112,7 +112,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		scope = "default"
 	}
 
-	sessionID := newPrefixedID("sess_")
+	sessionID := newPrefixedID("sess-")
 	if _, err := s.deps.Hands.PrepareWorkspace(r.Context(), sessionID); err != nil {
 		s.deps.Logger.Error("prepare workspace failed", "session_id", sessionID, "error", err)
 		writeError(w, http.StatusInternalServerError, "workspace_error", "failed to prepare session workspace")

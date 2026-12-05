@@ -20,6 +20,8 @@ type Config struct {
 	SandboxTemplate       string
 	WorkspaceRoot         string
 	StateStoreMode        string
+	GEAPAgentEngineID     string
+	GEAPBaseURL           string
 	StaticSkillsDir       string
 	StaticMCPConfig       string
 	AgentRegistryEnabled  bool
@@ -69,8 +71,12 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 
 	arEnabled := strings.EqualFold(strings.TrimSpace(getenv("AGENT_REGISTRY_ENABLED")), "true")
 	gcpProject := strings.TrimSpace(getenv("GOOGLE_CLOUD_PROJECT"))
+	geapEngineID := strings.TrimSpace(getenv("GEAP_AGENT_ENGINE_ID"))
 	if arEnabled && gcpProject == "" {
 		return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT is required when AGENT_REGISTRY_ENABLED=true")
+	}
+	if stateMode == "geap" && (gcpProject == "" || geapEngineID == "") {
+		return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT and GEAP_AGENT_ENGINE_ID are required when STATE_STORE_MODE=geap")
 	}
 
 	return Config{
@@ -84,6 +90,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		SandboxTemplate:       sandboxTemplate,
 		WorkspaceRoot:         workspaceRoot,
 		StateStoreMode:        stateMode,
+		GEAPAgentEngineID:     geapEngineID,
+		GEAPBaseURL:           strings.TrimSpace(getenv("GEAP_BASE_URL")),
 		StaticSkillsDir:       envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
 		StaticMCPConfig:       strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
 		AgentRegistryEnabled:  arEnabled,
