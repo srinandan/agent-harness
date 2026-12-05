@@ -210,6 +210,21 @@ func (s stubSkillProvider) ListSkills(_ context.Context) ([]providers.Skill, err
 	return s.skills, nil
 }
 
+func (s stubSkillProvider) GetSkill(_ context.Context, skillID string) (providers.Skill, error) {
+	for _, sk := range s.skills {
+		if sk.Name == skillID {
+			return sk, nil
+		}
+	}
+	return providers.Skill{}, providers.ErrSkillNotFound
+}
+
+type stubRegistryMCP struct{}
+
+func (stubRegistryMCP) MCPServerSpec(_ context.Context) (brain.MCPServerSpec, error) {
+	return brain.MCPServerSpec{Name: "agentregistry", URL: "https://agentregistry.googleapis.com/mcp"}, nil
+}
+
 type stubToolProvider struct{ specs []brain.MCPServerSpec }
 
 func (s stubToolProvider) ListMCPServers(_ context.Context) ([]brain.MCPServerSpec, error) {
@@ -274,5 +289,39 @@ func TestProviderStagingAndRefresh(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"hi","refresh_providers":true}`)))
 	if !seenRefresh || seenMCPCount != 2 || !strings.Contains(rec.Body.String(), "new-skill") {
 		t.Fatalf("refresh failed: seenRefresh=%v mcpCount=%d body=%s", seenRefresh, seenMCPCount, rec.Body.String())
+	}
+
+	// Verify lazy RegistryMCP mode stages only static skills up front while attaching agentregistry MCP.
+	lazySrv := NewServer(Dependencies{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		HandsMCP: mcpSrv,
+		StaticSkills: stubSkillProvider{skills: []providers.Skill{
+			{Name: "weather-briefing", Source: "static", Files: map[string][]byte{"SKILL.md": []byte("# Weather")}},
+		}},
+		DynamicSkills: dynSkills,
+		RegistryMCP:   stubRegistryMCP{},
+		Harness: fakeHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			return brain.TurnResult{FinalText: "ok"}, nil
+		}},
+		HandsMode: "local",
+		StateMode: "memory",
+	})
+	rec = httptest.NewRecorder()
+	lazySrv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"use_registry":true}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("lazy create = %d %s", rec.Code, rec.Body.String())
+	}
+	var lazyCreated struct {
+		LoadedSkills     []string `json:"loaded_skills"`
+		LoadedMCPServers []string `json:"loaded_mcp_servers"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &lazyCreated)
+	if len(lazyCreated.LoadedSkills) != 1 || lazyCreated.LoadedSkills[0] != "weather-briefing" {
+		t.Fatalf("expected only static skill pre-staged in lazy mode, got %+v", lazyCreated.LoadedSkills)
+	}
+	if len(lazyCreated.LoadedMCPServers) != 2 || lazyCreated.LoadedMCPServers[1] != "agentregistry" {
+		t.Fatalf("expected hands + agentregistry MCP servers, got %+v", lazyCreated.LoadedMCPServers)
 	}
 }

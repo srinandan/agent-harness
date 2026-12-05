@@ -45,7 +45,36 @@ func run() error {
 		handsExec = hands.NewLocalExecutor(cfg.WorkspaceRoot)
 	}
 
-	mcpServer, err := hands.StartMCPServer(handsExec)
+	staticSkills := providers.NewStaticSkillProvider(cfg.StaticSkillsDir)
+	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
+	var dynamicSkills providers.SkillProvider
+	var dynamicTools providers.ToolProvider
+	var registryMCP api.RegistryMCPProvider
+	if cfg.AgentRegistryEnabled {
+		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
+			ProjectID: cfg.GoogleCloudProject,
+			Location:  cfg.AgentRegistryLocation,
+			BaseURL:   cfg.AgentRegistryBaseURL,
+			MCPURL:    cfg.AgentRegistryMCPURL,
+		})
+		if err != nil {
+			return fmt.Errorf("init agent registry provider: %w", err)
+		}
+		dynamicSkills = arProvider
+		dynamicTools = arProvider
+		registryMCP = arProvider
+	}
+
+	compositeSkills := providers.NewCompositeSkillProvider(logger, staticSkills, dynamicSkills)
+	skillStager := func(ctx context.Context, sessionID, skillID string) (hands.StagedSkillResult, error) {
+		sk, err := compositeSkills.GetSkill(ctx, skillID)
+		if err != nil {
+			return hands.StagedSkillResult{}, err
+		}
+		return providers.StageSkill(ctx, handsExec, sessionID, sk)
+	}
+
+	mcpServer, err := hands.StartMCPServer(handsExec, hands.WithSkillStager(skillStager))
 	if err != nil {
 		return fmt.Errorf("start hands MCP server: %w", err)
 	}
@@ -71,23 +100,6 @@ func run() error {
 	}
 	defer func() { _ = harness.Close() }()
 
-	staticSkills := providers.NewStaticSkillProvider(cfg.StaticSkillsDir)
-	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
-	var dynamicSkills providers.SkillProvider
-	var dynamicTools providers.ToolProvider
-	if cfg.AgentRegistryEnabled {
-		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
-			ProjectID: cfg.GoogleCloudProject,
-			Location:  cfg.AgentRegistryLocation,
-			BaseURL:   cfg.AgentRegistryBaseURL,
-		})
-		if err != nil {
-			return fmt.Errorf("init agent registry provider: %w", err)
-		}
-		dynamicSkills = arProvider
-		dynamicTools = arProvider
-	}
-
 	apiServer := api.NewServer(api.Dependencies{
 		Logger:        logger,
 		Sessions:      store,
@@ -99,6 +111,7 @@ func run() error {
 		DynamicSkills: dynamicSkills,
 		StaticTools:   staticTools,
 		DynamicTools:  dynamicTools,
+		RegistryMCP:   registryMCP,
 		HandsMode:     cfg.HandsMode,
 		StateMode:     cfg.StateStoreMode,
 	})

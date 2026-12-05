@@ -61,6 +61,26 @@ func (p *StaticSkillProvider) ListSkills(_ context.Context) ([]Skill, error) {
 	return skills, nil
 }
 
+// GetSkill loads a single predetermined skill directory by name.
+func (p *StaticSkillProvider) GetSkill(_ context.Context, skillID string) (Skill, error) {
+	id := strings.TrimSpace(skillID)
+	if !skillNamePattern.MatchString(id) || strings.TrimSpace(p.rootDir) == "" {
+		return Skill{}, fmt.Errorf("static skill %q: %w", skillID, ErrSkillNotFound)
+	}
+	skillDir := filepath.Join(p.rootDir, id)
+	if _, err := os.Stat(filepath.Join(skillDir, "SKILL.md")); err != nil {
+		if os.IsNotExist(err) {
+			return Skill{}, fmt.Errorf("static skill %q: %w", skillID, ErrSkillNotFound)
+		}
+		return Skill{}, fmt.Errorf("stat static skill %q: %w", skillID, err)
+	}
+	files, err := loadSkillDirFiles(skillDir)
+	if err != nil {
+		return Skill{}, fmt.Errorf("load static skill %q: %w", id, err)
+	}
+	return Skill{Name: id, Source: "static", Files: files}, nil
+}
+
 func loadSkillDirFiles(dir string) (map[string][]byte, error) {
 	files := make(map[string][]byte)
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {

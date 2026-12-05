@@ -90,6 +90,15 @@ func TestStaticProvidersAndStaging(t *testing.T) {
 		t.Fatal("expected error for MCP entry missing name/url")
 	}
 
+	// GetSkill resolves static skill and returns ErrSkillNotFound for absent skill.
+	gotSkill, err := sp.GetSkill(ctx, "weather-briefing")
+	if err != nil || gotSkill.Name != "weather-briefing" {
+		t.Fatalf("GetSkill = (%+v, %v)", gotSkill, err)
+	}
+	if _, err := sp.GetSkill(ctx, "absent"); err == nil {
+		t.Fatal("expected ErrSkillNotFound for absent static skill")
+	}
+
 	// Stage skills into isolated session workspace.
 	exec := hands.NewLocalExecutor(t.TempDir())
 	staged, err := StageSkills(ctx, exec, "sess_stage_001", skills)
@@ -127,6 +136,14 @@ func TestCompositeProvidersOverridePrecedence(t *testing.T) {
 	}
 	if got[0].Name != "alpha" || got[0].Source != "agent-registry" {
 		t.Fatalf("expected dynamic override for alpha, got %+v", got[0])
+	}
+	gotAlpha, err := comp.GetSkill(ctx, "alpha")
+	if err != nil || gotAlpha.Source != "agent-registry" {
+		t.Fatalf("Composite GetSkill(alpha) = (%+v, %v)", gotAlpha, err)
+	}
+	gotBeta, err := comp.GetSkill(ctx, "beta")
+	if err != nil || gotBeta.Source != "static" {
+		t.Fatalf("Composite GetSkill(beta) = (%+v, %v)", gotBeta, err)
 	}
 
 	tComp := NewCompositeToolProvider(nil,
@@ -166,6 +183,13 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 			})
 		case r.URL.Path == "/v1alpha/projects/demo-proj/locations/global/skills" && r.URL.Query().Get("pageToken") == "p2":
 			_ = json.NewEncoder(w).Encode(arListSkillsResponse{Skills: []arSkill{}})
+		case r.URL.Path == "/v1alpha/projects/demo-proj/locations/global/skills/private-open-meteo-forecast" && r.URL.Query().Get("alt") == "":
+			_ = json.NewEncoder(w).Encode(arSkill{
+				Name:            "projects/demo-proj/locations/global/skills/private-open-meteo-forecast",
+				DisplayName:     "Open Meteo",
+				TargetState:     "TARGET_STATE_ACTIVE",
+				DefaultRevision: "projects/demo-proj/locations/global/skills/private-open-meteo-forecast/revisions/rev1",
+			})
 		case r.URL.Path == "/v1alpha/projects/demo-proj/locations/global/skills/private-open-meteo-forecast/revisions/rev1" && r.URL.Query().Get("alt") == "media":
 			zipDownloads.Add(1)
 			_, _ = w.Write(goodZip)
@@ -224,6 +248,21 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 		t.Fatalf("ListMCPServers = (%+v, %v)", mcpServers, err)
 	}
 
+	// GetSkill resolves plain ID via private-<id> fallback and reuses cached revision ZIP.
+	oneSkill, err := p.GetSkill(ctx, "open-meteo-forecast")
+	if err != nil || oneSkill.Name != "open-meteo-forecast" {
+		t.Fatalf("GetSkill(open-meteo-forecast) = (%+v, %v)", oneSkill, err)
+	}
+	if _, err := p.GetSkill(ctx, "does-not-exist"); err == nil {
+		t.Fatal("expected ErrSkillNotFound for unknown skill")
+	}
+
+	// MCPServerSpec attaches hosted Agent Registry MCP with ADC bearer token.
+	mcpSpec, err := p.MCPServerSpec(ctx)
+	if err != nil || mcpSpec.Name != "agentregistry" || mcpSpec.URL != defaultAgentRegistryMCPURL || mcpSpec.Headers["Authorization"] != "Bearer test-adc-tok" {
+		t.Fatalf("MCPServerSpec = (%+v, %v)", mcpSpec, err)
+	}
+
 	// Zip Slip rejection test.
 	evilZip := buildTestZip(t, map[string]string{"../../etc/passwd": "pwned"})
 	if _, err := extractZipSafely(evilZip); err == nil || !strings.Contains(err.Error(), "unsafe path") {
@@ -259,6 +298,15 @@ func TestAgentRegistryHTTPError(t *testing.T) {
 type fakeSkillProvider struct{ skills []Skill }
 
 func (f fakeSkillProvider) ListSkills(_ context.Context) ([]Skill, error) { return f.skills, nil }
+
+func (f fakeSkillProvider) GetSkill(_ context.Context, skillID string) (Skill, error) {
+	for _, sk := range f.skills {
+		if sk.Name == skillID {
+			return sk, nil
+		}
+	}
+	return Skill{}, ErrSkillNotFound
+}
 
 type fakeToolProvider struct{ servers []brain.MCPServerSpec }
 

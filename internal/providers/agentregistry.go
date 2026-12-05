@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,25 +22,29 @@ import (
 
 const (
 	defaultAgentRegistryBaseURL = "https://agentregistry.googleapis.com/v1alpha"
+	defaultAgentRegistryMCPURL  = "https://agentregistry.googleapis.com/mcp"
 	maxArchiveBytes             = 16 << 20 // 16 MiB archive cap
 	maxExtractedFileBytes       = 4 << 20  // 4 MiB per file cap
 )
 
-// AgentRegistryConfig configures the Agent Registry REST provider.
+// AgentRegistryConfig configures the Agent Registry REST and MCP provider.
 type AgentRegistryConfig struct {
 	ProjectID  string
 	Location   string
 	BaseURL    string
+	MCPURL     string
 	HTTPClient *http.Client
 	Tokens     gcpauth.TokenProvider
 }
 
 // AgentRegistryProvider dynamically discovers skills and MCP servers from
-// Google Cloud Agent Registry over REST.
+// Google Cloud Agent Registry over REST and exposes the hosted Agent Registry
+// MCP server spec for lazy Brain-driven catalog search.
 type AgentRegistryProvider struct {
 	projectID  string
 	location   string
 	baseURL    string
+	mcpURL     string
 	httpClient *http.Client
 	tokens     gcpauth.TokenProvider
 
@@ -60,6 +65,10 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 	if baseURL == "" {
 		baseURL = defaultAgentRegistryBaseURL
 	}
+	mcpURL := strings.TrimSpace(cfg.MCPURL)
+	if mcpURL == "" {
+		mcpURL = defaultAgentRegistryMCPURL
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
@@ -72,9 +81,29 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 		projectID:  cfg.ProjectID,
 		location:   loc,
 		baseURL:    baseURL,
+		mcpURL:     mcpURL,
 		httpClient: client,
 		tokens:     tokens,
 		cache:      make(map[string]map[string][]byte),
+	}, nil
+}
+
+// MCPServerSpec returns an ADC-authenticated MCPServerSpec for the hosted
+// Agent Registry MCP server so the Brain can search skills and MCP servers
+// lazily on demand.
+func (p *AgentRegistryProvider) MCPServerSpec(ctx context.Context) (brain.MCPServerSpec, error) {
+	tok, err := p.tokens.AccessToken(ctx)
+	if err != nil {
+		return brain.MCPServerSpec{}, fmt.Errorf("agent registry mcp auth token: %w", err)
+	}
+	headers := map[string]string{
+		"Authorization":       "Bearer " + tok,
+		"x-goog-user-project": p.projectID,
+	}
+	return brain.MCPServerSpec{
+		Name:    "agentregistry",
+		URL:     p.mcpURL,
+		Headers: headers,
 	}, nil
 }
 
@@ -124,6 +153,68 @@ func (p *AgentRegistryProvider) ListSkills(ctx context.Context) ([]Skill, error)
 		pageToken = page.NextPageToken
 	}
 	return out, nil
+}
+
+// GetSkill resolves a single skill by short ID, private-<id>, or full resource
+// name, verifies it is not disabled, and downloads/caches its revision ZIP.
+func (p *AgentRegistryProvider) GetSkill(ctx context.Context, skillID string) (Skill, error) {
+	id := strings.TrimSpace(skillID)
+	if id == "" {
+		return Skill{}, fmt.Errorf("agent registry skill %q: %w", skillID, ErrSkillNotFound)
+	}
+
+	candidates := p.skillResourceCandidates(id)
+	var item arSkill
+	var found bool
+	for _, resName := range candidates {
+		endpoint := fmt.Sprintf("%s/%s", p.baseURL, strings.TrimLeft(resName, "/"))
+		err := p.getJSON(ctx, endpoint, "", &item)
+		if err == nil {
+			found = true
+			break
+		}
+		var httpErr *httpStatusError
+		if errors.As(err, &httpErr) && httpErr.status == http.StatusNotFound {
+			continue
+		}
+		return Skill{}, fmt.Errorf("agent registry get skill %q: %w", skillID, err)
+	}
+	if !found || item.TargetState == "TARGET_STATE_DISABLED" || item.DefaultRevision == "" {
+		return Skill{}, fmt.Errorf("agent registry skill %q: %w", skillID, ErrSkillNotFound)
+	}
+
+	files, err := p.fetchRevisionFiles(ctx, item.DefaultRevision)
+	if err != nil {
+		return Skill{}, fmt.Errorf("fetch skill revision %q: %w", item.DefaultRevision, err)
+	}
+	return Skill{
+		Name:        normalizeSkillName(shortResourceID(item.Name)),
+		DisplayName: item.DisplayName,
+		Revision:    item.DefaultRevision,
+		Source:      "agent-registry",
+		Files:       files,
+	}, nil
+}
+
+func (p *AgentRegistryProvider) skillResourceCandidates(id string) []string {
+	if strings.HasPrefix(id, "projects/") {
+		return []string{id}
+	}
+	prefix := fmt.Sprintf("projects/%s/locations/%s/skills/", p.projectID, p.location)
+	if strings.HasPrefix(id, "private-") {
+		return []string{prefix + id}
+	}
+	return []string{prefix + id, prefix + "private-" + id}
+}
+
+type httpStatusError struct {
+	status int
+	url    string
+	body   string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("GET %s returned HTTP %d: %s", e.url, e.status, e.body)
 }
 
 type arListMCPServersResponse struct {
@@ -235,7 +326,11 @@ func (p *AgentRegistryProvider) doGet(ctx context.Context, reqURL string) ([]byt
 		return nil, fmt.Errorf("response from %s exceeds %d bytes", reqURL, maxArchiveBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s returned HTTP %d: %s", reqURL, resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, &httpStatusError{
+			status: resp.StatusCode,
+			url:    reqURL,
+			body:   strings.TrimSpace(string(body)),
+		}
 	}
 	return body, nil
 }

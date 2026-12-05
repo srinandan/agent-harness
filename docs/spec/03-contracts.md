@@ -109,6 +109,7 @@ type Executor interface {
 // internal/providers
 type SkillProvider interface {
     ListSkills(ctx context.Context) ([]Skill, error)
+    GetSkill(ctx context.Context, skillID string) (Skill, error)
 }
 
 type ToolProvider interface {
@@ -144,3 +145,10 @@ session (`mcpServers` entry named `hands`):
 - **`sandbox_write_file`**
   - Input: `{ "path": "input/data.json", "content": "..." }`
   - Behavior: Writes a file relative to `/workspace` (rejects `..` escapes).
+- **`stage_skill`**
+  - Input: `{ "skill_id": "open-meteo-forecast" }`
+  - Behavior: Control-plane bridge that fetches the skill from the configured
+    `SkillProvider` (Agent Registry or static), validates and unzips its bundle
+    into `/workspace/.agents/skills/<skill_id>/`, and returns `SKILL.md` and
+    the list of staged relative paths so Hands can execute its scripts with
+    zero GCP credentials.

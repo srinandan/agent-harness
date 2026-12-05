@@ -163,6 +163,65 @@ func TestMCPServerAuthAndTools(t *testing.T) {
 	}
 }
 
+func TestMCPServerStageSkillTool(t *testing.T) {
+	exec := NewLocalExecutor(t.TempDir())
+	stager := func(_ context.Context, sessionID, skillID string) (StagedSkillResult, error) {
+		if skillID == "missing" {
+			return StagedSkillResult{}, ErrPathEscape
+		}
+		return StagedSkillResult{
+			Name:    skillID,
+			Source:  "agent-registry",
+			Files:   []string{".agents/skills/" + skillID + "/SKILL.md"},
+			SkillMD: "# " + skillID + " for " + sessionID,
+		}, nil
+	}
+	srv, err := StartMCPServer(exec, WithSkillStager(stager))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	url, headers := srv.EndpointForSession("sess_stage_mcp_01")
+	client := &http.Client{Timeout: 5 * time.Second}
+	call := func(body map[string]any) rpcResponse {
+		b, _ := json.Marshal(body)
+		r, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		res, err := client.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		var out rpcResponse
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return out
+	}
+
+	listResp := call(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	if !strings.Contains(mustMarshal(listResp.Result), `"stage_skill"`) {
+		t.Fatalf("tools/list missing stage_skill: %s", mustMarshal(listResp.Result))
+	}
+
+	okResp := call(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": "stage_skill", "arguments": map[string]any{"skill_id": "open-meteo"}},
+	})
+	if !strings.Contains(mustMarshal(okResp.Result), "open-meteo for sess_stage_mcp_01") {
+		t.Fatalf("unexpected stage_skill result: %s", mustMarshal(okResp.Result))
+	}
+
+	errResp := call(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": "stage_skill", "arguments": map[string]any{"skill_id": "missing"}},
+	})
+	if !strings.Contains(mustMarshal(errResp.Result), `"isError":true`) {
+		t.Fatalf("expected isError=true for missing skill: %s", mustMarshal(errResp.Result))
+	}
+}
+
 func mustMarshal(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)

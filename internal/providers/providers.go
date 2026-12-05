@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -12,6 +13,9 @@ import (
 	"github.com/srinandan/antigravity/internal/brain"
 	"github.com/srinandan/antigravity/internal/hands"
 )
+
+// ErrSkillNotFound indicates a requested skill ID could not be resolved.
+var ErrSkillNotFound = errors.New("skill not found")
 
 var skillNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
@@ -25,10 +29,11 @@ type Skill struct {
 	Files       map[string][]byte `json:"-"`
 }
 
-// SkillProvider lists available skills from a backing source (local disk,
-// Agent Registry, etc.).
+// SkillProvider lists and resolves available skills from a backing source
+// (local disk, Agent Registry, etc.).
 type SkillProvider interface {
 	ListSkills(ctx context.Context) ([]Skill, error)
+	GetSkill(ctx context.Context, skillID string) (Skill, error)
 }
 
 // ToolProvider lists available external MCP servers from a backing source.
@@ -82,6 +87,25 @@ func (c *CompositeSkillProvider) ListSkills(ctx context.Context) ([]Skill, error
 	return out, nil
 }
 
+// GetSkill resolves skillID checking providers in reverse order so dynamic
+// providers take precedence over static ones.
+func (c *CompositeSkillProvider) GetSkill(ctx context.Context, skillID string) (Skill, error) {
+	for i := len(c.providers) - 1; i >= 0; i-- {
+		p := c.providers[i]
+		if p == nil {
+			continue
+		}
+		sk, err := p.GetSkill(ctx, skillID)
+		if err == nil {
+			return sk, nil
+		}
+		if !errors.Is(err, ErrSkillNotFound) {
+			return Skill{}, err
+		}
+	}
+	return Skill{}, fmt.Errorf("skill %q: %w", skillID, ErrSkillNotFound)
+}
+
 // CompositeToolProvider merges multiple ToolProviders in order; later
 // providers override earlier ones on name collision.
 type CompositeToolProvider struct {
@@ -127,31 +151,54 @@ func (c *CompositeToolProvider) ListMCPServers(ctx context.Context) ([]brain.MCP
 	return out, nil
 }
 
-// StageSkills writes skill bundles into `.agents/skills/<skill_name>/` inside
-// the session's confined workspace via hands.Executor.
+// StageSkill writes a single skill bundle into `.agents/skills/<skill_name>/`
+// inside the session's confined workspace and returns its staged metadata and
+// SKILL.md content for the Brain.
+func StageSkill(ctx context.Context, exec hands.Executor, sessionID string, sk Skill) (hands.StagedSkillResult, error) {
+	if !skillNamePattern.MatchString(sk.Name) {
+		return hands.StagedSkillResult{}, fmt.Errorf("invalid skill name %q", sk.Name)
+	}
+	paths := make([]string, 0, len(sk.Files))
+	for rel := range sk.Files {
+		paths = append(paths, rel)
+	}
+	sort.Strings(paths)
+
+	stagedFiles := make([]string, 0, len(paths))
+	var skillMD string
+	for _, rel := range paths {
+		cleanRel := filepath.ToSlash(filepath.Clean(rel))
+		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
+			return hands.StagedSkillResult{}, fmt.Errorf("skill %q contains invalid file path %q", sk.Name, rel)
+		}
+		dest := filepath.ToSlash(filepath.Join(".agents", "skills", sk.Name, cleanRel))
+		if err := exec.WriteFile(ctx, sessionID, dest, sk.Files[rel]); err != nil {
+			return hands.StagedSkillResult{}, fmt.Errorf("stage skill %q file %q: %w", sk.Name, rel, err)
+		}
+		stagedFiles = append(stagedFiles, dest)
+		if cleanRel == "SKILL.md" {
+			skillMD = string(sk.Files[rel])
+		}
+	}
+	return hands.StagedSkillResult{
+		Name:     sk.Name,
+		Revision: sk.Revision,
+		Source:   sk.Source,
+		Files:    stagedFiles,
+		SkillMD:  skillMD,
+	}, nil
+}
+
+// StageSkills writes multiple skill bundles into `.agents/skills/<skill_name>/`
+// inside the session's confined workspace via hands.Executor.
 func StageSkills(ctx context.Context, exec hands.Executor, sessionID string, skills []Skill) ([]string, error) {
 	staged := make([]string, 0, len(skills))
 	for _, sk := range skills {
-		if !skillNamePattern.MatchString(sk.Name) {
-			return nil, fmt.Errorf("invalid skill name %q", sk.Name)
+		res, err := StageSkill(ctx, exec, sessionID, sk)
+		if err != nil {
+			return nil, err
 		}
-		paths := make([]string, 0, len(sk.Files))
-		for rel := range sk.Files {
-			paths = append(paths, rel)
-		}
-		sort.Strings(paths)
-
-		for _, rel := range paths {
-			cleanRel := filepath.ToSlash(filepath.Clean(rel))
-			if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
-				return nil, fmt.Errorf("skill %q contains invalid file path %q", sk.Name, rel)
-			}
-			dest := filepath.ToSlash(filepath.Join(".agents", "skills", sk.Name, cleanRel))
-			if err := exec.WriteFile(ctx, sessionID, dest, sk.Files[rel]); err != nil {
-				return nil, fmt.Errorf("stage skill %q file %q: %w", sk.Name, rel, err)
-			}
-		}
-		staged = append(staged, sk.Name)
+		staged = append(staged, res.Name)
 	}
 	return staged, nil
 }

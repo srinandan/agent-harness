@@ -18,6 +18,13 @@ import (
 	"github.com/srinandan/antigravity/internal/state"
 )
 
+// RegistryMCPProvider builds an authenticated MCPServerSpec for a remote
+// discovery registry (such as Agent Registry MCP) attached lazily to Brain
+// sessions.
+type RegistryMCPProvider interface {
+	MCPServerSpec(ctx context.Context) (brain.MCPServerSpec, error)
+}
+
 // Dependencies bundles the seams required by the HTTP/SSE control plane.
 type Dependencies struct {
 	Logger        *slog.Logger
@@ -30,6 +37,7 @@ type Dependencies struct {
 	DynamicSkills providers.SkillProvider
 	StaticTools   providers.ToolProvider
 	DynamicTools  providers.ToolProvider
+	RegistryMCP   RegistryMCPProvider
 	HandsMode     string
 	StateMode     string
 }
@@ -301,16 +309,45 @@ func (s *Server) resolveAndStageProviders(
 	requestedSkills []string,
 	useRegistry bool,
 ) ([]string, []string, error) {
-	skillProviders := []providers.SkillProvider{s.deps.StaticSkills}
-	if useRegistry && s.deps.DynamicSkills != nil {
-		skillProviders = append(skillProviders, s.deps.DynamicSkills)
-	}
-	allSkills, err := providers.NewCompositeSkillProvider(s.deps.Logger, skillProviders...).ListSkills(ctx)
-	if err != nil {
-		return nil, nil, err
+	var selected []providers.Skill
+	if len(requestedSkills) > 0 {
+		// Pre-stage specifically named skills from static or dynamic providers.
+		skillProviders := []providers.SkillProvider{s.deps.StaticSkills}
+		if useRegistry && s.deps.DynamicSkills != nil {
+			skillProviders = append(skillProviders, s.deps.DynamicSkills)
+		}
+		comp := providers.NewCompositeSkillProvider(s.deps.Logger, skillProviders...)
+		for _, id := range requestedSkills {
+			sk, err := comp.GetSkill(ctx, id)
+			if err != nil {
+				if errors.Is(err, providers.ErrSkillNotFound) {
+					continue
+				}
+				return nil, nil, err
+			}
+			selected = append(selected, sk)
+		}
+	} else {
+		// Lazy discovery (ADR-0003): stage only predetermined static skills on
+		// session start; dynamic catalog skills are discovered via Agent
+		// Registry MCP and materialized on demand with `stage_skill`.
+		if s.deps.StaticSkills != nil {
+			staticList, err := s.deps.StaticSkills.ListSkills(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			selected = append(selected, staticList...)
+		}
+		// Fallback to eager dynamic listing only when no lazy RegistryMCP is attached.
+		if useRegistry && s.deps.DynamicSkills != nil && s.deps.RegistryMCP == nil {
+			dynList, err := s.deps.DynamicSkills.ListSkills(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			selected = append(selected, dynList...)
+		}
 	}
 
-	selected := filterSkills(allSkills, requestedSkills)
 	stagedNames, err := providers.StageSkills(ctx, s.deps.Hands, sessionID, selected)
 	if err != nil {
 		return nil, nil, err
@@ -333,6 +370,14 @@ func (s *Server) buildSessionMCPSpecs(ctx context.Context, sessionID string, use
 		url, headers := s.deps.HandsMCP.EndpointForSession(sessionID)
 		specs = append(specs, brain.MCPServerSpec{Name: "hands", URL: url, Headers: headers})
 	}
+	if useRegistry && s.deps.RegistryMCP != nil {
+		spec, err := s.deps.RegistryMCP.MCPServerSpec(ctx)
+		if err != nil {
+			s.deps.Logger.Warn("agent registry MCP spec failed", "session_id", sessionID, "error", err)
+		} else {
+			specs = append(specs, spec)
+		}
+	}
 	toolProviders := []providers.ToolProvider{s.deps.StaticTools}
 	if useRegistry && s.deps.DynamicTools != nil {
 		toolProviders = append(toolProviders, s.deps.DynamicTools)
@@ -343,23 +388,6 @@ func (s *Server) buildSessionMCPSpecs(ctx context.Context, sessionID string, use
 		return specs
 	}
 	return append(specs, discovered...)
-}
-
-func filterSkills(all []providers.Skill, requested []string) []providers.Skill {
-	if len(requested) == 0 {
-		return all
-	}
-	want := make(map[string]struct{}, len(requested))
-	for _, name := range requested {
-		want[name] = struct{}{}
-	}
-	var out []providers.Skill
-	for _, sk := range all {
-		if _, ok := want[sk.Name]; ok {
-			out = append(out, sk)
-		}
-	}
-	return out
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

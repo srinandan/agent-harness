@@ -83,7 +83,7 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 		return false
 	}
 	// Match Hands tool names directly (exact or prefixed).
-	for _, handsTool := range []string{"sandbox_exec", "sandbox_read_file", "sandbox_write_file"} {
+	for _, handsTool := range []string{"sandbox_exec", "sandbox_read_file", "sandbox_write_file", "stage_skill"} {
 		if title == handsTool || strings.HasSuffix(title, ":"+handsTool) || strings.HasSuffix(title, "/"+handsTool) || strings.HasSuffix(title, "_"+handsTool) {
 			return true
 		}
@@ -98,8 +98,21 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 		}
 		for _, pref := range prefixes {
 			if strings.HasPrefix(title, pref) {
+				if server == "agentregistry" {
+					toolName := strings.TrimPrefix(title, pref)
+					return isReadOnlyRegistryTool(toolName)
+				}
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func isReadOnlyRegistryTool(toolName string) bool {
+	for _, verb := range []string{"list_", "get_", "search_", "fetch_"} {
+		if strings.HasPrefix(toolName, verb) {
+			return true
 		}
 	}
 	return false

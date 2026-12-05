@@ -24,6 +24,7 @@ type Config struct {
 	StaticMCPConfig       string
 	AgentRegistryEnabled  bool
 	AgentRegistryBaseURL  string
+	AgentRegistryMCPURL   string
 	AgentRegistryLocation string
 	GoogleCloudProject    string
 	GoogleCloudLocation   string
@@ -87,6 +88,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		StaticMCPConfig:       strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
 		AgentRegistryEnabled:  arEnabled,
 		AgentRegistryBaseURL:  strings.TrimSpace(getenv("AGENT_REGISTRY_BASE_URL")),
+		AgentRegistryMCPURL:   envOrDefault(getenv, "AGENT_REGISTRY_MCP_URL", "https://agentregistry.googleapis.com/mcp"),
 		AgentRegistryLocation: envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
 		GoogleCloudProject:    gcpProject,
 		GoogleCloudLocation:   envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1"),
