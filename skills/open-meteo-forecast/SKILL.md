@@ -8,14 +8,11 @@ description: >-
 
 # Open-Meteo Forecast
 
-This skill provides a zero-dependency Python 3 script that queries the public
-Open-Meteo geocoding and forecast endpoints and prints structured JSON summary
-statistics.
+This skill bundles a zero-dependency Python 3 script that calls the public Open-Meteo geocoding and forecast APIs and prints a structured JSON summary.
 
 ## Execution
 
-Run the script inside the isolated Cloud Run Sandbox using `sandbox_exec` on
-the `hands` MCP server:
+Run the script inside the isolated Cloud Run Sandbox by calling `sandbox_exec` on the `hands` MCP server:
 
 ```json
 {
@@ -30,9 +27,10 @@ the `hands` MCP server:
 }
 ```
 
-## Output Schema
+## Output schema
 
-Returns a JSON object containing:
-- `city`, `country`, `latitude`, `longitude`, `unit`
-- `summary`: `min_temp`, `max_temp`, `total_precip_mm`, `rainy_days`
-- `days`: array of `{date, temp_min, temp_max, precip_mm}` entries
+The script writes a JSON object to stdout containing:
+
+- `city`, `country`, `latitude`, `longitude`, and `unit`
+- `summary` with `min_temp`, `max_temp`, `total_precip_mm`, and `rainy_days`
+- `days` as an array of `{date, temp_min, temp_max, precip_mm}` entries

@@ -1,41 +1,32 @@
-# ADR-0005: Headless API-only harness with minimal 10-day weather sample
+# ADR-0005: Headless API-only harness with 10-day weather proving sample
 
 ## Status
+
 Accepted.
 
 ## Context
-This repository is intended as a reusable foundational lego block for personal
-demos and future agent applications (like `portfolio-copilot`). Building a
-complex domain scenario (such as support ticket management or a web UI) into
-the foundation repo would bloat the template, obscure the core Brain/Hands
-mechanics, and create maintenance overhead unrelated to the harness itself.
+
+This repository is a reusable foundation for personal demos and downstream agent applications such as `portfolio-copilot`. Packing a complex domain workflow or web UI into the base repository would obscure the Brain and Hands mechanics and add maintenance overhead unrelated to the harness itself.
 
 ## Decision
-Keep v1 strictly **headless and API-first** (REST + SSE, tested via `curl` and
-automated Go tests) with **no web frontend UI** and **no per-user auth or
-multi-tenancy**.
 
-Use a minimal **10-day weather forecast** scenario as the single end-to-end
-proving sample:
-- Exercises Brain planning (`agy acp`),
-- Loads a predetermined local formatting skill plus a dynamically discovered
-  Agent Registry skill/tool (or built-in search/Open-Meteo lookup with zero
-  third-party API keys),
-- Delegates forecast summary computation to Hands inside Cloud Run Sandbox,
-- Demonstrates cross-session preference recall (for example, Celsius and bullet
-  format) through GEAP Sessions & Memory Bank.
+Keep v1 headless and API-first (REST and SSE, verified through `curl` and Go tests) with no web UI, per-user authentication, or multi-tenancy.
 
-## Alternatives Considered
-- **Support ticket triage workflow:** Familiar domain, but pulls in ticket CRUD
-  state, mock CRM tooling, and domain schemas that distract from the harness
-  lego block.
-- **Include a thin web chat UI:** Adds Node/frontend build pipelines and CI
-  overhead without testing any backend harness capability that SSE `curl` tests
-  do not already verify.
+Validate every layer with a single 10-day weather forecast scenario:
+
+- The Brain plans turns over `agy acp`.
+- A predetermined local formatting skill (`weather-briefing`) pairs with a dynamically discovered Agent Registry skill (`open-meteo-forecast`) that uses the free Open-Meteo API with zero third-party API keys.
+- Hands runs the Python forecast script inside Cloud Run Sandbox.
+- GEAP Sessions and Memory Bank recall user preferences (such as Celsius and bullet summaries) in a second session.
+
+## Alternatives considered
+
+A support-ticket triage sample is familiar, yet pulls in ticket CRUD state, mock CRM endpoints, and domain schemas that distract from the harness itself.
+
+Shipping a thin web chat UI adds Node and frontend build pipelines without exercising any backend harness path that SSE `curl` checks do not already verify.
 
 ## Consequences
-- **Positive:** Small, fast, single-language (Go) repository that can be forked
-  or imported cleanly into future projects.
-- **Positive:** End-to-end validation requires zero paid third-party API keys.
-- **Trade-off:** Visual demos require either a terminal SSE script or a
-  downstream frontend app built in a separate repository.
+
+The repository stays small, fast to test, and single-language (Go), making it easy to fork or embed into future projects. End-to-end validation runs without paid third-party API keys.
+
+Visual demos require either a terminal SSE script or a separate downstream frontend repository.

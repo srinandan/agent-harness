@@ -1,49 +1,30 @@
 # ADR-0001: Go HTTP/SSE control plane driving `agy` over ACP
 
 ## Status
+
 Accepted.
 
 ## Context
-We want a reusable Cloud Run agent harness lego block powered by Antigravity
-(`agy`) that can later be reused across demo and prototype applications. Two
-primary integration options exist:
 
-1. **Python server with `google-antigravity` SDK:** The public Antigravity SDK
-   (`pip install google-antigravity`) is Python-only. It offers rich in-process
-   hooks and native GEAP/ADC auth, but tightly couples the server to the Python
-   SDK and Antigravity's SDK abstractions.
-2. **Go server wrapping `agy` CLI over ACP (Agent Client Protocol):** Go runs a
-   lightweight HTTP/SSE server and drives `agy acp` as a JSON-RPC stdio
-   subprocess behind a `brain.Harness` Go interface.
+We need a reusable Cloud Run agent harness powered by Antigravity (`agy`) that future demos and prototype apps can build on. Two main integration approaches exist:
 
-A secondary requirement is **harness swappability**: being able to swap `agy`
-for another agent harness (such as Pi via `pi-acp`, or other ACP-compatible
-agents) without rewriting the HTTP API, session orchestration, registry loader,
-or sandbox layer.
+1. A Python server built on the `google-antigravity` SDK. The public Antigravity SDK (`pip install google-antigravity`) is Python-only. It provides in-process hooks and native GEAP/ADC auth, at the cost of coupling the entire server to one Python SDK.
+2. A Go server driving the `agy` CLI over Agent Client Protocol (ACP). Go serves HTTP and SSE traffic while speaking JSON-RPC over stdio to an `agy acp` subprocess behind a `brain.Harness` interface.
+
+Harness swappability matters too. We want to swap `agy` for another ACP-compatible agent (such as Pi via `pi-acp`) later without rewriting the HTTP API, session coordinator, provider layer, or sandbox runner.
 
 ## Decision
-Build the control plane in **Go** (`net/http`, SSE, `log/slog`) and speak
-**ACP (Agent Client Protocol)** over stdio to `agy acp` behind a narrow
-`brain.Harness` interface.
 
-## Alternatives Considered
-- **Python + `google-antigravity` SDK:** Stronger in-process hook ergonomics,
-  but Python-only and locks the harness layer to a single SDK rather than an
-  open protocol.
-- **Go wrapping `agy -p --output-format stream-json`:** Works for one-shot
-  prompts, but couples parsing and session flags to `agy`-specific CLI syntax
-  instead of a cross-harness protocol like ACP.
+Build the control plane in Go (`net/http`, SSE, `log/slog`) and speak ACP over stdio to `agy acp` behind a narrow `brain.Harness` interface.
+
+## Alternatives considered
+
+A Python server with `google-antigravity` offers tighter in-process hook ergonomics, but it ties the server to Python and a single vendor SDK rather than an open wire protocol.
+
+Wrapping `agy -p --output-format stream-json` from Go works for one-shot prompts, yet it couples parsing and session flags to `agy`-specific CLI syntax instead of a cross-harness protocol.
 
 ## Consequences
-- **Positive:** Swapping `agy acp` for `pi-acp` or another ACP harness requires
-  only a thin adapter (command/flags, auth env vars, and skill staging path).
-- **Positive:** Single compiled Go server binary with strong concurrency
-  primitives for multiplexing SSE streams, ACP stdio JSON-RPC, and sandbox
-  process execution.
-- **Trade-off:** Subprocess lifecycle management (crash recovery, cancellation,
-  stdio framing) and headless `agy` auth (`AGY_ADC_AUTH=true` / `GEMINI_API_KEY`)
-  must be handled cleanly in Go.
-- **Trade-off:** Because ACP v2 is moving away from editor-delegated
-  `terminal/*` and `fs/*` callbacks (and adapters like `pi-acp` execute locally
-  by default), sandbox enforcement cannot rely solely on ACP terminal callbacks
-  (see [ADR-0002](0002-brain-and-hands-cloud-run-sandbox.md)).
+
+Swapping `agy acp` for `pi-acp` or another ACP harness takes only a thin adapter covering command flags, auth environment variables, and skill staging paths. Compiling to a single Go binary also simplifies concurrency across SSE streams, ACP stdio framing, and sandbox subprocesses.
+
+On the other hand, Go has to manage subprocess lifecycle cleanly: crash recovery, context cancellation, JSON-RPC framing, and headless `agy` authentication (`AGY_ADC_AUTH=true` or `GEMINI_API_KEY`). Because ACP v2 is moving away from client-owned `terminal/*` and `fs/*` callbacks (and adapters such as `pi-acp` run commands locally by default), sandbox isolation cannot depend on ACP terminal callbacks alone. See [ADR-0002](0002-brain-and-hands-cloud-run-sandbox.md).

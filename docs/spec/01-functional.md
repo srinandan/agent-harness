@@ -1,89 +1,50 @@
 # Functional Specification
 
-This document defines the user-visible and API-visible behavior of the
-Antigravity Harness. All code changes affecting external behavior must trace
-back to this specification.
+This document defines the API-visible behavior of Antigravity Harness. Update this specification before changing external behavior so code and docs stay aligned.
 
-## Callers and Tenancy Model
+## Callers and tenancy
 
-- The service exposes a headless REST + SSE HTTP API on Cloud Run.
-- In v1, the service is **not user-specific**: one or more callers can create
-  sessions and send messages to the harness using a caller-supplied or
-  server-generated `session_id` and optional `scope` tag (for memory grouping).
+The service exposes a headless REST and SSE HTTP API on Cloud Run.
 
-## Core Flows
+In v1, the service is not user-scoped. One or more callers can create sessions and send messages using a server-generated `session_id` and an optional `scope` tag for grouping memories.
 
-### 1. Session Creation and Resumption
+## Core flows
 
-1. A caller creates a session via `POST /v1/sessions` (optionally passing an
-   initial scope, static skill names, or dynamic discovery hints).
-2. The server allocates a `session_id`, creates a corresponding record in the
-   configured `SessionStore`, and prepares an isolated per-session workspace
-   directory under the shared memory volume.
-3. Callers can inspect session metadata and recorded turns via
-   `GET /v1/sessions/{id}`.
-4. If a Cloud Run instance restarts or scales out between turns, the server
-   hydrates a fresh Brain ACP session using recent history from `SessionStore`
-   and relevant facts from `MemoryStore`.
+### 1. Session creation and resumption
 
-### 2. Turn Execution and Streaming (`POST /v1/sessions/{id}/messages`)
+1. A caller creates a session with `POST /v1/sessions`, optionally passing a memory `scope`, static skill names to pre-stage, or a `use_registry` flag.
+2. The server allocates a `session_id`, writes a session record to `SessionStore`, stages any requested predetermined skills, and creates an isolated per-session workspace directory under the shared memory volume.
+3. Callers inspect session metadata and recorded turns with `GET /v1/sessions/{id}`.
+4. If a Cloud Run instance restarts or scales out between turns, the server hydrates a fresh Brain ACP session using recent turns from `SessionStore` and relevant facts from `MemoryStore`.
 
-1. A caller sends a user prompt to `POST /v1/sessions/{id}/messages`.
-2. The server performs pre-turn preparation:
-   - Loads predetermined static skills and MCP tool definitions.
-   - Queries the configured dynamic `SkillProvider` / `ToolProvider` (Agent
-     Registry when enabled) for authorized skills and MCP servers, staging
-     skill bundles (`SKILL.md` and scripts) into the session's workspace.
-   - Retrieves relevant long-term memories from `MemoryStore` for the session's
-     scope and injects them as context.
-3. The server dispatches the turn to the Brain (`agy acp` over stdio) and
-   streams structured Server-Sent Events (SSE) back to the caller in real time:
-   thoughts, tool calls, sandbox execution events, text deltas, and final turn
-   completion.
-4. Any request by the Brain to execute host shell commands directly is denied.
-   All command, code, and skill-script execution flows through the Hands
-   sandbox tools into Cloud Run Sandbox.
-5. On turn completion, the server appends the turn to `SessionStore` and
-   triggers asynchronous or post-turn memory extraction in `MemoryStore`.
+### 2. Turn execution and streaming
 
-### 3. Dynamic Skill and Tool Loading
+Callers send prompts to `POST /v1/sessions/{id}/messages`:
 
-- **Predetermined (static):** Skills placed under `STATIC_SKILLS_DIR` (default
-  `./skills`) and MCP endpoints configured via `STATIC_MCP_CONFIG` are
-  available without external registry calls.
-- **Dynamic (Agent Registry):** When `AGENT_REGISTRY_ENABLED=true`, the server
-  queries Agent Registry for registered skills and MCP servers, materializes
-  discovered skill files into the session workspace, and passes discovered MCP
-  server specs to the ACP session.
-- **Live refresh:** Because discovery runs at session setup or refresh time
-  without restarting the container, adding or removing a skill/tool in Agent
-  Registry takes effect on subsequent sessions or refresh calls.
+1. Before running the turn, the server prepares session context: it loads predetermined static skills and MCP definitions, attaches the hosted Agent Registry MCP server when dynamic discovery is enabled, and injects matching long-term memories from `MemoryStore` for the session's scope.
+2. The server dispatches the prompt to the Brain (`agy acp` over stdio) and streams structured Server-Sent Events (SSE) in real time: thoughts, tool calls, sandbox runs, text deltas, and turn completion.
+3. If the Brain asks to run a host shell command directly, the Go ACP permission gate denies the request. All commands, code, and skill scripts execute through the Hands MCP tools inside Cloud Run Sandbox.
+4. Once the turn completes, the server appends the user and assistant events to `SessionStore` and triggers memory extraction in `MemoryStore`.
 
-### 4. Minimal Proving Scenario: 10-Day Weather Forecast
+### 3. Static and dynamic skill loading
 
-To keep the repository focused on the harness lego block rather than domain
-complexity, v1 ships one minimal end-to-end sample:
+Predetermined skills placed under `STATIC_SKILLS_DIR` (default `./skills`) and MCP endpoints listed in `STATIC_MCP_CONFIG` work without external registry calls.
 
-1. **Prompt 1 (Preferences + Forecast):** Caller asks for the 10-day weather
-   forecast for a city (for example, Tokyo) and states a preference (for
-   example, Celsius and concise bullet summaries).
-2. **Brain + Providers:** The Brain loads a predetermined local formatting
-   skill (`skills/weather-briefing/SKILL.md`) and dynamically discovers a
-   weather lookup capability (from Agent Registry or built-in web/Open-Meteo
-   tool, requiring zero third-party API keys).
-3. **Hands (Cloud Run Sandbox):** The Brain delegates forecast processing
-   (fetching or computing 10-day high/low/precipitation statistics via a small
-   Python script) to the Hands MCP tool, which executes inside an ephemeral
-   Cloud Run Sandbox against the session's isolated `subPath` workspace.
-4. **Memory Recall (Prompt 2, new session):** In a second session, the caller
-   asks for the 10-day weather in another city without repeating unit or format
-   preferences. The Brain recalls the saved preference from `MemoryStore` and
-   applies it automatically.
+When `AGENT_REGISTRY_ENABLED=true`, the control plane attaches the hosted Agent Registry MCP server (`https://agentregistry.googleapis.com/mcp`) to the ACP session with read-only permission guardrails. The Brain searches the catalog lazily via `search_skills` or `search_mcp_servers`, then calls `stage_skill` on the local Hands MCP server so the Go control plane downloads, validates, and unzips the chosen skill into the credential-less Hands workspace.
 
-## Local Development and Offline Testing
+Because discovery runs per session without restarting the container, adding or removing a skill in Agent Registry takes effect on subsequent sessions.
 
-- Setting `HANDS_MODE=local`, `STATE_STORE_MODE=memory`, and
-  `AGENT_REGISTRY_ENABLED=false` allows running and testing the entire HTTP/SSE
-  control plane locally with zero GCP dependencies.
-- Unit tests use deterministic fakes for ACP, Hands, Agent Registry, and GEAP
-  Sessions & Memory Bank.
+### 4. Proving scenario: 10-day weather forecast
+
+To keep the repository focused on the reusable harness rather than application logic, v1 ships one end-to-end sample:
+
+1. In session 1, the caller asks for a 10-day weather forecast for a city (such as Tokyo) and states a preference (Celsius and concise bullet summaries).
+2. The Brain uses the predetermined `skills/weather-briefing/SKILL.md` skill and discovers `open-meteo-forecast` lazily via Agent Registry MCP (or uses a pre-staged local copy offline). Open-Meteo requires no third-party API key.
+3. The Brain calls `stage_skill` if needed, then invokes `sandbox_exec` on the Hands MCP server to run the Python forecast script inside an ephemeral Cloud Run Sandbox mounted to the session's `subPath` workspace.
+4. In session 2, the caller asks for the 10-day forecast for another city without repeating preferences. The Brain recalls the saved unit and formatting preference from `MemoryStore` and applies it automatically.
+
+## Local development and offline testing
+
+Setting `HANDS_MODE=local`, `STATE_STORE_MODE=memory`, and `AGENT_REGISTRY_ENABLED=false` runs the entire HTTP and SSE control plane locally with zero GCP dependencies.
+
+Unit tests use deterministic fakes for ACP, Hands, Agent Registry, and GEAP Sessions and Memory Bank.
