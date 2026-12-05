@@ -21,3 +21,6 @@ steps:
 images:
   - ${_BRAIN_IMAGE}
   - ${_HANDS_IMAGE}
+
+options:
+  requestedVerifyOption: VERIFIED

@@ -15,6 +15,7 @@ SERVICE_NAME="${3:-${SERVICE_NAME:-agent-harness}}"
 AR_REPO="${AR_REPO:-agent-harness}"
 ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME:-agent-harness-state}"
 SETUP_MODEL_ARMOR="${SETUP_MODEL_ARMOR:-true}"
+SETUP_SUPPLY_CHAIN="${SETUP_SUPPLY_CHAIN:-true}"
 MODEL_ARMOR_FLOOR_MODE="${MODEL_ARMOR_FLOOR_MODE:-inspect_and_block}"
 MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-agent-harness}"
 DLP_INSPECT_TEMPLATE_ID="${DLP_INSPECT_TEMPLATE_ID:-agent-harness-secrets}"
@@ -25,20 +26,24 @@ if [[ -z "${PROJECT_ID}" ]]; then
 fi
 
 echo "==> [1/5] Enabling required Google Cloud APIs in ${PROJECT_ID}"
-gcloud services enable \
-  run.googleapis.com \
-  artifactregistry.googleapis.com \
-  cloudbuild.googleapis.com \
-  aiplatform.googleapis.com \
-  agentregistry.googleapis.com \
-  apphub.googleapis.com \
-  iam.googleapis.com \
-  telemetry.googleapis.com \
-  cloudtrace.googleapis.com \
-  monitoring.googleapis.com \
-  modelarmor.googleapis.com \
-  dlp.googleapis.com \
-  --project="${PROJECT_ID}"
+APIS=(
+  run.googleapis.com
+  artifactregistry.googleapis.com
+  cloudbuild.googleapis.com
+  aiplatform.googleapis.com
+  agentregistry.googleapis.com
+  apphub.googleapis.com
+  iam.googleapis.com
+  telemetry.googleapis.com
+  cloudtrace.googleapis.com
+  monitoring.googleapis.com
+  modelarmor.googleapis.com
+  dlp.googleapis.com
+)
+if [[ "${SETUP_SUPPLY_CHAIN}" == "true" ]]; then
+  APIS+=(containerscanning.googleapis.com)
+fi
+gcloud services enable "${APIS[@]}" --project="${PROJECT_ID}"
 
 echo "==> [2/5] Ensuring Artifact Registry repository ${AR_REPO} in ${REGION}"
 if ! gcloud artifacts repositories describe "${AR_REPO}" \
