@@ -222,6 +222,14 @@ func BuildHydratedPrompt(req brain.TurnRequest, coldStart bool) string {
 		fmt.Fprintf(&b, "[Available Skills]: %s\n\n", strings.Join(req.Skills, ", "))
 	}
 
+	if coldStart && len(req.ContextHints) > 0 {
+		b.WriteString("[Runtime Context]\n")
+		for _, hint := range req.ContextHints {
+			fmt.Fprintf(&b, "- %s\n", hint)
+		}
+		b.WriteString("\n")
+	}
+
 	if coldStart && len(req.History) > 0 {
 		b.WriteString("[Prior Conversation Context]\n")
 		for _, ev := range req.History {

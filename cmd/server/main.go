@@ -41,7 +41,7 @@ func run() error {
 	if cfg.StateStoreMode == "geap" {
 		geapStore, err := geap.NewClient(geap.Config{
 			ProjectID:     cfg.GoogleCloudProject,
-			Location:      cfg.GoogleCloudLocation,
+			Location:      cfg.GEAPLocation,
 			AgentEngineID: cfg.GEAPAgentEngineID,
 			BaseURL:       cfg.GEAPBaseURL,
 		})
@@ -119,6 +119,14 @@ func run() error {
 	}
 	defer func() { _ = harness.Close() }()
 
+	var contextHints []string
+	if registryMCP != nil {
+		contextHints = append(contextHints,
+			fmt.Sprintf("When using the agentregistry MCP server to search skills, pass parent=%q.", fmt.Sprintf("projects/%s/locations/%s", cfg.GoogleCloudProject, cfg.AgentRegistryLocation)),
+			"Never run host shell commands. Use `stage_skill` and `sandbox_exec` on the `hands` MCP server.",
+		)
+	}
+
 	apiServer := api.NewServer(api.Dependencies{
 		Logger:        logger,
 		Sessions:      sessionStore,
@@ -131,6 +139,7 @@ func run() error {
 		StaticTools:   staticTools,
 		DynamicTools:  dynamicTools,
 		RegistryMCP:   registryMCP,
+		ContextHints:  contextHints,
 		HandsMode:     cfg.HandsMode,
 		StateMode:     cfg.StateStoreMode,
 	})

@@ -21,6 +21,7 @@ type Config struct {
 	WorkspaceRoot         string
 	StateStoreMode        string
 	GEAPAgentEngineID     string
+	GEAPLocation          string
 	GEAPBaseURL           string
 	StaticSkillsDir       string
 	StaticMCPConfig       string
@@ -91,6 +92,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		WorkspaceRoot:         workspaceRoot,
 		StateStoreMode:        stateMode,
 		GEAPAgentEngineID:     geapEngineID,
+		GEAPLocation:          envOrDefault(getenv, "GEAP_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1")),
 		GEAPBaseURL:           strings.TrimSpace(getenv("GEAP_BASE_URL")),
 		StaticSkillsDir:       envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
 		StaticMCPConfig:       strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),

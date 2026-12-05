@@ -29,8 +29,6 @@ spec:
               cpu: "2"
               memory: 2Gi
           env:
-            - name: PORT
-              value: "8080"
             - name: LOG_LEVEL
               value: "info"
             - name: HARNESS_BIN
@@ -58,6 +56,8 @@ spec:
             - name: GOOGLE_CLOUD_PROJECT
               value: "${PROJECT_ID}"
             - name: GOOGLE_CLOUD_LOCATION
+              value: "global"
+            - name: GEAP_LOCATION
               value: "${REGION}"
             - name: GEAP_AGENT_ENGINE_ID
               value: "${GEAP_AGENT_ENGINE_ID}"

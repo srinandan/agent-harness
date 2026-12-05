@@ -60,7 +60,7 @@ if ! gcloud beta run services describe "${SERVICE_NAME}" \
     --concurrency=1 \
     --cpu=2 \
     --memory=2Gi \
-    --set-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=${REGION},GEAP_AGENT_ENGINE_ID=${GEAP_AGENT_ENGINE_ID},AGENT_REGISTRY_LOCATION=${AGENT_REGISTRY_LOCATION}" \
+    --set-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=global,GEAP_LOCATION=${REGION},GEAP_AGENT_ENGINE_ID=${GEAP_AGENT_ENGINE_ID},AGENT_REGISTRY_LOCATION=${AGENT_REGISTRY_LOCATION}" \
     --no-allow-unauthenticated \
     --quiet
 fi

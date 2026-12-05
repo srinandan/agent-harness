@@ -6,9 +6,9 @@ This document specifies the HTTP and SSE wire formats, Go seam interfaces, and l
 
 The API listens on `http://localhost:8080` locally or the Cloud Run service URL in GCP. All JSON payloads use `application/json` with snake_case field names.
 
-### `GET /healthz`
+### `GET /v1/health` (and `GET /healthz` locally)
 
-Returns `200 OK` once the HTTP server is ready to accept traffic.
+Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/health` on Cloud Run since Google Frontend reserves `/healthz`.
 
 ```json
 {
