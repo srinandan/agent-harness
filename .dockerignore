@@ -1,0 +1,15 @@
+.git
+.github
+.agent
+.agent-harness-local
+bin
+coverage.out
+coverage.html
+docs
+scripts
+tmp
+workspaces
+*.log
+*.out
+*.swp
+.DS_Store

@@ -22,7 +22,10 @@ PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
 REGION="${2:-${GOOGLE_CLOUD_LOCATION:-us-central1}}"
 SERVICE_NAME="${3:-${SERVICE_NAME:-agent-harness}}"
 AR_REPO="${AR_REPO:-agent-harness}"
-TAG="${_COMMIT_SHA:-latest}"
+TAG="${_COMMIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}"
+if [[ "${TAG}" == "latest" ]]; then
+  TAG="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
+fi
 EXPORT_SBOM="${EXPORT_SBOM:-true}"
 SBOM_STRICT="${SBOM_STRICT:-false}"
 
@@ -36,15 +39,15 @@ HANDS_REPO_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NA
 BRAIN_IMAGE="${BRAIN_REPO_IMAGE}:${TAG}"
 HANDS_IMAGE="${HANDS_REPO_IMAGE}:${TAG}"
 
-echo "==> Building and pushing Brain and Hands images via Cloud Build (SLSA provenance VERIFIED)"
-echo "    Brain: ${BRAIN_IMAGE}"
-echo "    Hands: ${HANDS_IMAGE}"
+echo "==> Building and pushing Brain and Hands images via Cloud Build (SLSA provenance VERIFIED, layer-cached)"
+echo "    Brain: ${BRAIN_IMAGE} (+ :latest, :builder cache)"
+echo "    Hands: ${HANDS_IMAGE} (+ :latest)"
 
 gcloud builds submit \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
   --config=deploy/cloudbuild.yaml \
-  --substitutions="_BRAIN_IMAGE=${BRAIN_IMAGE},_HANDS_IMAGE=${HANDS_IMAGE}" \
+  --substitutions="_BRAIN_REPO=${BRAIN_REPO_IMAGE},_HANDS_REPO=${HANDS_REPO_IMAGE},_TAG=${TAG}" \
   .
 
 if [[ "${EXPORT_SBOM}" == "true" ]]; then

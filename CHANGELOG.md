@@ -4,6 +4,9 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+- Optimized Cloud Build container builds with BuildKit inline layer caching (`--cache-from` + `:latest` and a dedicated Brain `:builder` dependency stage), parallel Brain/Hands image builds, improved `Dockerfile.brain` layer ordering so Go code edits never invalidate `agy` CLI or `go mod download`, and a `.dockerignore` file.
+
 ## [v0.3] - 2026-12-05
 
 ### Added

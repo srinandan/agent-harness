@@ -1,13 +1,7 @@
-# Stage 1: Build Go control plane binary and fetch agy ACP CLI
-FROM golang:1.27.4 AS builder
+# Stage 1: Go toolchain, agy ACP CLI, and Go module dependencies (cached across builds)
+FROM golang:1.27.4 AS builder-deps
 ARG INSTALL_AGY=true
 WORKDIR /src
-
-COPY go.mod go.sum ./
-RUN go mod download
-COPY cmd/ ./cmd/
-COPY internal/ ./internal/
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
 
 RUN mkdir -p /out/bin /out/workspaces \
     && if [ "${INSTALL_AGY}" = "true" ]; then \
@@ -17,18 +11,27 @@ RUN mkdir -p /out/bin /out/workspaces \
          touch /out/bin/.placeholder; \
        fi
 
-# Stage 2: Minimal distroless Brain container (glibc for agy + Go static binary, zero shell)
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Stage 2: Build Go control plane binary
+FROM builder-deps AS builder
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
+
+# Stage 3: Minimal distroless Brain container (glibc for agy + Go static binary, zero shell)
 FROM gcr.io/distroless/base-debian12:nonroot
 WORKDIR /app
 
-COPY --from=builder /out/server /app/server
-COPY --from=builder /out/bin/ /usr/local/bin/
+COPY --from=builder-deps /out/bin/ /usr/local/bin/
+COPY --from=builder-deps --chown=65532:65532 /out/workspaces /workspaces
 # Bake only predetermined static skills into the Brain image. Dynamic skills
 # (such as open-meteo-forecast) are discovered lazily via Agent Registry MCP
 # and materialized on demand with `stage_skill`.
 COPY --chown=65532:65532 agents/ /app/agents/
 COPY --chown=65532:65532 skills/weather-briefing/ /app/skills/weather-briefing/
-COPY --from=builder --chown=65532:65532 /out/workspaces /workspaces
+COPY --from=builder /out/server /app/server
 
 USER nonroot:nonroot
 EXPOSE 8080
