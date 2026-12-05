@@ -114,13 +114,17 @@ func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
 		scope = "default"
 	}
 	endpoint := fmt.Sprintf("%s/%s/sessions?sessionId=%s", c.baseURL, c.engineParent(), url.QueryEscape(sess.SessionID))
+	sessionState := map[string]any{
+		"scope":              scope,
+		"loaded_skills":      sess.LoadedSkills,
+		"loaded_mcp_servers": sess.LoadedMCPServers,
+	}
+	if model := strings.TrimSpace(sess.Model); model != "" {
+		sessionState["model"] = model
+	}
 	body := map[string]any{
-		"userId": scope,
-		"sessionState": map[string]any{
-			"scope":              scope,
-			"loaded_skills":      sess.LoadedSkills,
-			"loaded_mcp_servers": sess.LoadedMCPServers,
-		},
+		"userId":       scope,
+		"sessionState": sessionState,
 	}
 
 	raw, err := c.doJSON(ctx, http.MethodPost, endpoint, body)
@@ -194,6 +198,7 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Sessio
 	return state.Session{
 		SessionID:        sessionID,
 		Scope:            scope,
+		Model:            stringFromState(dto.SessionState, "model"),
 		LoadedSkills:     stringSliceFromState(dto.SessionState, "loaded_skills"),
 		LoadedMCPServers: stringSliceFromState(dto.SessionState, "loaded_mcp_servers"),
 		CreatedAt:        createdAt,

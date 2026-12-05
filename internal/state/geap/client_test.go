@@ -33,6 +33,7 @@ func TestNewClientValidation(t *testing.T) {
 
 func TestClientSessionsAndEvents(t *testing.T) {
 	var lroPolls atomic.Int32
+	var createdModel string
 	var appendedRole string
 	var appendedText string
 
@@ -45,6 +46,11 @@ func TestClientSessionsAndEvents(t *testing.T) {
 
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == base+"/sessions" && r.URL.Query().Get("sessionId") == "sess-abc12345":
+			var reqBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			if st, ok := reqBody["sessionState"].(map[string]any); ok {
+				createdModel, _ = st["model"].(string)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/op-1",
 				"done": false,
@@ -68,6 +74,7 @@ func TestClientSessionsAndEvents(t *testing.T) {
 				CreateTime: "2026-12-05T18:00:00Z",
 				SessionState: map[string]any{
 					"scope":              "weather",
+					"model":              "gemini-4-hydrogen-medium",
 					"loaded_skills":      []string{"weather-briefing"},
 					"loaded_mcp_servers": []string{"hands", "agentregistry"},
 				},
@@ -110,11 +117,15 @@ func TestClientSessionsAndEvents(t *testing.T) {
 	err = client.CreateSession(ctx, state.Session{
 		SessionID:        "sess-abc12345",
 		Scope:            "weather",
+		Model:            "gemini-4-hydrogen-medium",
 		LoadedSkills:     []string{"weather-briefing"},
 		LoadedMCPServers: []string{"hands", "agentregistry"},
 	})
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
+	}
+	if createdModel != "gemini-4-hydrogen-medium" {
+		t.Fatalf("CreateSession persisted model = %q, want gemini-4-hydrogen-medium", createdModel)
 	}
 	if lroPolls.Load() < 2 {
 		t.Fatalf("expected LRO polling, got %d polls", lroPolls.Load())
@@ -131,7 +142,7 @@ func TestClientSessionsAndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSession failed: %v", err)
 	}
-	if got.Scope != "weather" || len(got.LoadedSkills) != 1 || len(got.Events) != 2 {
+	if got.Scope != "weather" || got.Model != "gemini-4-hydrogen-medium" || len(got.LoadedSkills) != 1 || len(got.Events) != 2 {
 		t.Fatalf("unexpected fetched session: %+v", got)
 	}
 	if got.Events[1].Role != "assistant" || got.Events[1].Text != "Sunny 22C" {

@@ -251,7 +251,7 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 		attribute.String(AttrGenAIRequestModel, s.requestModel),
 		attribute.String(AttrGenAIResponseModel, respModel),
 		attribute.Float64("duration_seconds", dur),
-		attribute.String("status", status),
+		attribute.String("antigravity.status", status),
 	}
 	if err != nil {
 		eventAttrs = append(eventAttrs, attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))

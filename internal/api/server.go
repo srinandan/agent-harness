@@ -72,7 +72,15 @@ func NewServer(deps Dependencies) *Server {
 func (s *Server) Handler() http.Handler {
 	h := s.loggingMiddleware(s.mux)
 	if s.deps.Telemetry != nil && s.deps.Telemetry.Tracer != nil {
-		return telemetry.HTTPMiddleware(s.deps.Telemetry.Tracer, h)
+		traced := telemetry.HTTPMiddleware(s.deps.Telemetry.Tracer, h)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			traced.ServeHTTP(w, r)
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages") {
+				flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = s.deps.Telemetry.ForceFlush(flushCtx)
+			}
+		})
 	}
 	return h
 }

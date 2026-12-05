@@ -72,6 +72,7 @@ type Provider struct {
 	GenAI          *GenAI
 
 	shutdownFns []func(context.Context) error
+	flushFns    []func(context.Context) error
 }
 
 // Setup initializes OpenTelemetry traces, metrics, and logs according to cfg.
@@ -111,7 +112,7 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 		tp := tracenoop.NewTracerProvider()
 		mp := metricnoop.NewMeterProvider()
 		lp := lognoop.NewLoggerProvider()
-		return newProvider(cfg, tp, mp, lp, nil)
+		return newProvider(cfg, tp, mp, lp, nil, nil)
 
 	case "stdout":
 		tExp, err := stdouttrace.New(stdouttrace.WithWriter(cfg.LogWriter))
@@ -128,6 +129,7 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 		}
 		tp := sdktrace.NewTracerProvider(
 			sdktrace.WithResource(res),
+			sdktrace.WithSampler(sdktrace.AlwaysSample()),
 			sdktrace.WithBatcher(tExp),
 		)
 		mp := sdkmetric.NewMeterProvider(
@@ -138,7 +140,10 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 			sdklog.WithResource(res),
 			sdklog.WithProcessor(sdklog.NewBatchProcessor(lExp)),
 		)
-		return newProvider(cfg, tp, mp, lp, []func(context.Context) error{tp.Shutdown, mp.Shutdown, lp.Shutdown})
+		return newProvider(cfg, tp, mp, lp,
+			[]func(context.Context) error{tp.Shutdown, mp.Shutdown, lp.Shutdown},
+			[]func(context.Context) error{tp.ForceFlush, mp.ForceFlush, lp.ForceFlush},
+		)
 
 	case "otlp":
 		return setupOTLP(ctx, cfg, res)
@@ -165,6 +170,7 @@ func NewTestProvider(
 
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
 		sdktrace.WithSyncer(spanExporter),
 	)
 	mp := sdkmetric.NewMeterProvider(
@@ -175,7 +181,10 @@ func NewTestProvider(
 		sdklog.WithResource(res),
 		sdklog.WithProcessor(logProcessor),
 	)
-	return newProvider(cfg, tp, mp, lp, []func(context.Context) error{tp.Shutdown, mp.Shutdown, lp.Shutdown})
+	return newProvider(cfg, tp, mp, lp,
+		[]func(context.Context) error{tp.Shutdown, mp.Shutdown, lp.Shutdown},
+		[]func(context.Context) error{tp.ForceFlush, mp.ForceFlush, lp.ForceFlush},
+	)
 }
 
 func setupOTLP(ctx context.Context, cfg Config, res *resource.Resource) (*Provider, error) {
@@ -244,6 +253,7 @@ func setupOTLP(ctx context.Context, cfg Config, res *resource.Resource) (*Provid
 
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
 		sdktrace.WithBatcher(tExp, sdktrace.WithBatchTimeout(2*time.Second)),
 	)
 	mp := sdkmetric.NewMeterProvider(
@@ -255,7 +265,10 @@ func setupOTLP(ctx context.Context, cfg Config, res *resource.Resource) (*Provid
 		sdklog.WithProcessor(sdklog.NewBatchProcessor(lExp, sdklog.WithExportInterval(2*time.Second))),
 	)
 
-	return newProvider(cfg, tp, mp, lp, []func(context.Context) error{tp.Shutdown, mp.Shutdown, lp.Shutdown})
+	return newProvider(cfg, tp, mp, lp,
+		[]func(context.Context) error{tp.Shutdown, mp.Shutdown, lp.Shutdown},
+		[]func(context.Context) error{tp.ForceFlush, mp.ForceFlush, lp.ForceFlush},
+	)
 }
 
 func newProvider(
@@ -264,6 +277,7 @@ func newProvider(
 	mp metric.MeterProvider,
 	lp otellog.LoggerProvider,
 	shutdownFns []func(context.Context) error,
+	flushFns []func(context.Context) error,
 ) (*Provider, error) {
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
@@ -292,7 +306,26 @@ func newProvider(
 		Logger:         NewLogger(cfg.LogWriter, cfg.LogLevel, cfg.ProjectID, bridgeLP),
 		GenAI:          genAI,
 		shutdownFns:    shutdownFns,
+		flushFns:       flushFns,
 	}, nil
+}
+
+// ForceFlush flushes pending traces, metrics, and logs to their exporters.
+// Call this before returning from long-running Cloud Run handlers so buffered
+// telemetry exports before request-based CPU throttling freezes the container.
+func (p *Provider) ForceFlush(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	var errs []error
+	for _, fn := range p.flushFns {
+		if fn != nil {
+			if err := fn(ctx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Shutdown flushes and closes all registered OpenTelemetry providers.
