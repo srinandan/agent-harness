@@ -7,14 +7,15 @@ export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME _COMMIT_SHA
 
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 
-.PHONY: help build deploy clean setup-all register-skills smoke-test \
+.PHONY: help setup-infra setup-all build deploy clean register-skills smoke-test \
         local-build local-run local-clean lint test coverage check
 
 help:
 	@echo "Antigravity Harness Makefile"
 	@echo "----------------------------"
 	@echo "Cloud Operations (GCP / Cloud Run):"
-	@echo "  make setup-all        - Enable APIs, IAM for Agent Identity, and GEAP state backend"
+	@echo "  make setup-infra      - Provision APIs, Artifact Registry, GEAP Agent Runtime (AGENT_IDENTITY), and IAM"
+	@echo "  make setup-all        - Alias for setup-infra"
 	@echo "  make build            - Build & push Brain and Hands container images to Artifact Registry"
 	@echo "  make deploy           - Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1)"
 	@echo "  make register-skills  - Register sample runtime skills in Agent Registry"
@@ -34,9 +35,11 @@ help:
 
 # --- Cloud Operations ---
 
-setup-all:
+setup-infra:
 	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
-	./scripts/setup_all.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+	./scripts/setup_infra.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+
+setup-all: setup-infra
 
 build:
 	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \

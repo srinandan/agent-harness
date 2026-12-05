@@ -18,6 +18,8 @@ service-account*.json
 # --- Local runtime state ---
 .antigravity-local/
 workspaces/
+__pycache__/
+*.py[cod]
 
 # --- OS and editor ---
 .DS_Store

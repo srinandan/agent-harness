@@ -1,0 +1,13 @@
+# Minimal credential-free Hands execution sandbox template (Cloud Run Sandbox).
+# Contains zero model API keys, zero GCP SDKs, and zero Brain binaries.
+FROM python:3.12-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --shell /bin/sh sandboxuser
+RUN mkdir -p /workspace && chown sandboxuser:sandboxuser /workspace
+
+USER sandboxuser
+WORKDIR /workspace

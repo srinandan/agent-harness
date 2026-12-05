@@ -79,11 +79,37 @@ discovery, and **GEAP Sessions & Memory Bank** persistence.
 
 ---
 
-## Quick Verification
+## Quickstart
+
+### Local Development (Offline / In-Memory)
 
 ```bash
-make help    # List available local dev, test, lint, and deploy targets
-make check   # Run go vet, gofmt check, and race-enabled unit tests
+make check         # Run gofmt, go vet, and race-enabled unit tests
+make local-build   # Build ./bin/server
+make local-run     # Start server locally (in-memory state + local hands)
+make smoke-test    # Run two-session 10-day weather SSE smoke test
+```
+
+### Cloud Run Deployment (Foundational Infra -> Build -> Deploy)
+
+```bash
+# 1. Provision APIs, Artifact Registry, GEAP Agent Runtime (AGENT_IDENTITY), and Agent Identity IAM
+make setup-infra
+
+# 2. Build and push Brain & Hands container images via Cloud Build
+make build
+
+# 3. Register the dynamic open-meteo-forecast skill in Agent Registry
+make register-skills
+
+# 4. Deploy Cloud Run service (--functional-type=agent, --identity-type=agent-identity, 0..1 scale, Cloud Run Sandbox)
+make deploy
+
+# 5. Run end-to-end smoke test against the deployed Cloud Run service
+BASE_URL="$(gcloud run services describe antigravity-harness --region=us-central1 --format='value(status.url)')" make smoke-test
+
+# Teardown Cloud Run service
+make clean
 ```
 
 ---

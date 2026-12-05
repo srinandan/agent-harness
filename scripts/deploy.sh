@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Deploys Antigravity Harness to Cloud Run with:
+#   - --functional-type=agent & --identity-type=agent-identity (immutable on create)
+#   - sandboxLauncher: true + hands-python Cloud Run Sandbox template (subPath isolation)
+#   - scaling bounded to min=0 .. max=1 instance
+set -euo pipefail
+
+PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
+REGION="${2:-${GOOGLE_CLOUD_LOCATION:-us-central1}}"
+SERVICE_NAME="${3:-${SERVICE_NAME:-antigravity-harness}}"
+AR_REPO="${AR_REPO:-antigravity}"
+TAG="${_COMMIT_SHA:-latest}"
+AGENT_REGISTRY_LOCATION="${AGENT_REGISTRY_LOCATION:-global}"
+ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME:-antigravity-harness-state}"
+
+if [[ -z "${PROJECT_ID}" ]]; then
+  echo "Usage: $0 <PROJECT_ID> [REGION] [SERVICE_NAME]" >&2
+  exit 1
+fi
+
+BRAIN_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-brain:${TAG}"
+HANDS_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-hands:${TAG}"
+
+if [[ -z "${GEAP_AGENT_ENGINE_ID:-}" ]]; then
+  TOKEN="$(gcloud auth print-access-token)"
+  ENGINE_NAME="$(curl -fsSL \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "x-goog-user-project: ${PROJECT_ID}" \
+    "https://${REGION}-aiplatform.googleapis.com/v1beta1/projects/${PROJECT_ID}/locations/${REGION}/reasoningEngines" \
+    | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+for item in data.get('reasoningEngines', []):
+    if item.get('displayName') == '${ENGINE_DISPLAY_NAME}':
+        print(item.get('name', ''))
+        break
+")"
+  GEAP_AGENT_ENGINE_ID="${ENGINE_NAME##*/}"
+fi
+
+if [[ -z "${GEAP_AGENT_ENGINE_ID:-}" ]]; then
+  echo "GEAP_AGENT_ENGINE_ID not found. Run 'make setup-infra' first." >&2
+  exit 1
+fi
+
+# Bootstrap immutable --functional-type=agent & --identity-type=agent-identity on initial creation.
+if ! gcloud beta run services describe "${SERVICE_NAME}" \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" >/dev/null 2>&1; then
+  echo "==> Bootstrapping Cloud Run service ${SERVICE_NAME} with --functional-type=agent --identity-type=agent-identity (0..1 scale)"
+  gcloud beta run deploy "${SERVICE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --image="${BRAIN_IMAGE}" \
+    --functional-type=agent \
+    --identity-type=agent-identity \
+    --sandbox-launcher \
+    --min-instances=0 \
+    --max-instances=1 \
+    --concurrency=1 \
+    --cpu=2 \
+    --memory=2Gi \
+    --no-allow-unauthenticated \
+    --quiet
+fi
+
+RENDERED="$(mktemp -t antigravity-service-XXXXXX.yaml)"
+trap 'rm -f "${RENDERED}"' EXIT
+
+export PROJECT_ID REGION SERVICE_NAME BRAIN_IMAGE HANDS_IMAGE AGENT_REGISTRY_LOCATION GEAP_AGENT_ENGINE_ID
+python3 - <<'PY' > "${RENDERED}"
+import os
+with open("deploy/service.yaml.tmpl", "r", encoding="utf-8") as f:
+    text = f.read()
+for key in (
+    "PROJECT_ID",
+    "REGION",
+    "SERVICE_NAME",
+    "BRAIN_IMAGE",
+    "HANDS_IMAGE",
+    "AGENT_REGISTRY_LOCATION",
+    "GEAP_AGENT_ENGINE_ID",
+):
+    text = text.replace("${" + key + "}", os.environ[key])
+print(text, end="")
+PY
+
+echo "==> Applying Cloud Run Sandbox template configuration (min=0, max=1, functional-type=AGENT, agent-identity)"
+gcloud beta run services replace "${RENDERED}" \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --quiet
+
+SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --format='value(status.url)')"
+
+echo ""
+echo "Deployed ${SERVICE_NAME}:"
+echo "  URL: ${SERVICE_URL}"
+echo "  GEAP_AGENT_ENGINE_ID: ${GEAP_AGENT_ENGINE_ID}"
