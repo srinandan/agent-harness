@@ -13,6 +13,7 @@ import (
 
 	"github.com/srinandan/antigravity/internal/api"
 	"github.com/srinandan/antigravity/internal/brain"
+	"github.com/srinandan/antigravity/internal/brain/agy"
 	"github.com/srinandan/antigravity/internal/config"
 	"github.com/srinandan/antigravity/internal/hands"
 	"github.com/srinandan/antigravity/internal/state"
@@ -53,7 +54,17 @@ func run() error {
 		_ = mcpServer.Close(ctx)
 	}()
 
-	harness := brain.StubHarness{}
+	var harness brain.Harness
+	if cfg.HarnessBin == "stub" {
+		harness = brain.StubHarness{}
+	} else {
+		harness = agy.NewAdapter(agy.Options{
+			Binary:     cfg.HarnessBin,
+			Args:       cfg.HarnessArgs,
+			AuthMethod: cfg.HarnessAuthMethod,
+			Logger:     logger,
+		})
+	}
 	if err := harness.Start(context.Background()); err != nil {
 		return fmt.Errorf("start harness: %w", err)
 	}

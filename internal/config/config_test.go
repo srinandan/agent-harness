@@ -26,8 +26,33 @@ func TestLoadFromEnv(t *testing.T) {
 				if cfg.HandsMode != "local" || cfg.StateStoreMode != "memory" {
 					t.Fatalf("unexpected modes: hands=%q state=%q", cfg.HandsMode, cfg.StateStoreMode)
 				}
-				if cfg.HarnessBin != "agy" || len(cfg.HarnessArgs) != 1 || cfg.HarnessArgs[0] != "acp" {
+				if cfg.HarnessBin != "agy" || len(cfg.HarnessArgs) != 3 || cfg.HarnessArgs[0] != "acp" {
 					t.Fatalf("unexpected harness config: bin=%q args=%v", cfg.HarnessBin, cfg.HarnessArgs)
+				}
+				if cfg.HarnessAuthMethod != "" {
+					t.Fatalf("HarnessAuthMethod = %q, want empty", cfg.HarnessAuthMethod)
+				}
+			},
+		},
+		{
+			name: "agent-platform auth auto-detected",
+			env: map[string]string{
+				"AGY_ADC_AUTH":          "true",
+				"GOOGLE_CLOUD_PROJECT":  "demo-proj",
+				"GOOGLE_CLOUD_LOCATION": "us-central1",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessAuthMethod != "agent-platform" {
+					t.Fatalf("HarnessAuthMethod = %q, want agent-platform", cfg.HarnessAuthMethod)
+				}
+			},
+		},
+		{
+			name: "gemini api key auth auto-detected",
+			env:  map[string]string{"GEMINI_API_KEY": "test-key"},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessAuthMethod != "gemini-api-key" {
+					t.Fatalf("HarnessAuthMethod = %q, want gemini-api-key", cfg.HarnessAuthMethod)
 				}
 			},
 		},

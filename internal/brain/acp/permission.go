@@ -1,0 +1,154 @@
+package acp
+
+import "strings"
+
+// PermissionDecision captures the security verdict and ACP reply payload.
+type PermissionDecision struct {
+	Allowed  bool
+	Reason   string
+	Response PermissionResponse
+}
+
+// PermissionPolicy enforces the Brain/Hands security boundary (ADR-0002):
+// host shell execution and host file mutations on the Brain container are
+// unconditionally denied, while approved Hands/MCP tools and read-only lookups
+// are permitted.
+type PermissionPolicy struct {
+	allowedMCPServers map[string]struct{}
+}
+
+// NewPermissionPolicy constructs a fail-closed policy allowing the named MCP
+// servers (always including "hands").
+func NewPermissionPolicy(mcpServerNames []string) *PermissionPolicy {
+	allowed := map[string]struct{}{"hands": {}}
+	for _, name := range mcpServerNames {
+		if n := strings.ToLower(strings.TrimSpace(name)); n != "" {
+			allowed[n] = struct{}{}
+		}
+	}
+	return &PermissionPolicy{allowedMCPServers: allowed}
+}
+
+// Evaluate decides whether to permit or reject an agent permission request.
+func (p *PermissionPolicy) Evaluate(req PermissionRequestParams) PermissionDecision {
+	allowed, reason := p.isAllowed(req.ToolCall)
+	if allowed {
+		if optID, ok := selectOption(req.Options, "allow_once", "allow_always"); ok {
+			return PermissionDecision{
+				Allowed: true,
+				Reason:  reason,
+				Response: PermissionResponse{
+					Outcome: PermissionOutcome{Outcome: "selected", OptionID: optID},
+				},
+			}
+		}
+		// Fail closed if the agent supplied no allow option.
+		return denyDecision(req.Options, "no allow option supplied")
+	}
+	return denyDecision(req.Options, reason)
+}
+
+func (p *PermissionPolicy) isAllowed(tc PermissionToolCall) (bool, string) {
+	kind := strings.ToLower(strings.TrimSpace(tc.Kind))
+	title := strings.ToLower(strings.TrimSpace(tc.Title))
+
+	// Approved Hands or configured MCP tools take precedence before generic
+	// kind checks so Hands sandbox_exec (which runs inside Cloud Run Sandbox)
+	// is allowed even if an agent classifies it as "execute".
+	if p.matchesAllowedMCP(title) {
+		return true, "approved MCP tool"
+	}
+
+	// Strictly deny host shell/command execution on the Brain container.
+	if kind == "execute" || isHostShellTool(title) {
+		return false, "host shell execution denied on Brain container"
+	}
+
+	// Strictly deny direct host file edits/deletes outside Hands sandbox.
+	if kind == "edit" || kind == "delete" || isHostWriteTool(title) {
+		return false, "host filesystem mutation denied on Brain container"
+	}
+
+	// Allow read-only inspection (e.g., reading SKILL.md) and search/fetch.
+	if kind == "read" || kind == "search" || kind == "fetch" || kind == "think" {
+		return true, "read-only tool allowed"
+	}
+
+	// Fail closed for unrecognized or ambiguous tools.
+	return false, "unrecognized tool denied by fail-closed policy"
+}
+
+func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
+	if title == "" {
+		return false
+	}
+	// Match Hands tool names directly (exact or prefixed).
+	for _, handsTool := range []string{"sandbox_exec", "sandbox_read_file", "sandbox_write_file"} {
+		if title == handsTool || strings.HasSuffix(title, ":"+handsTool) || strings.HasSuffix(title, "/"+handsTool) || strings.HasSuffix(title, "_"+handsTool) {
+			return true
+		}
+	}
+	for server := range p.allowedMCPServers {
+		prefixes := []string{
+			"mcp_" + server + "_",
+			"mcp__" + server + "__",
+			"mcp(" + server + "/",
+			server + ":",
+			server + "/",
+		}
+		for _, pref := range prefixes {
+			if strings.HasPrefix(title, pref) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isHostShellTool(title string) bool {
+	for _, kw := range []string{"run_command", "bash", "shell", "terminal", "execute_command", "command_status"} {
+		if title == kw || strings.Contains(title, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHostWriteTool(title string) bool {
+	for _, kw := range []string{"write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "edit_file", "delete_file"} {
+		if title == kw || strings.Contains(title, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectOption(options []PermissionOption, preferredKinds ...string) (string, bool) {
+	for _, want := range preferredKinds {
+		for _, opt := range options {
+			if strings.EqualFold(opt.Kind, want) {
+				return opt.OptionID, true
+			}
+		}
+	}
+	return "", false
+}
+
+func denyDecision(options []PermissionOption, reason string) PermissionDecision {
+	if optID, ok := selectOption(options, "reject_once", "reject_always"); ok {
+		return PermissionDecision{
+			Allowed: false,
+			Reason:  reason,
+			Response: PermissionResponse{
+				Outcome: PermissionOutcome{Outcome: "selected", OptionID: optID},
+			},
+		}
+	}
+	return PermissionDecision{
+		Allowed: false,
+		Reason:  reason,
+		Response: PermissionResponse{
+			Outcome: PermissionOutcome{Outcome: "cancelled"},
+		},
+	}
+}

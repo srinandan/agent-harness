@@ -1,0 +1,244 @@
+package acp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/srinandan/antigravity/internal/brain"
+)
+
+// TestHelperACPProcess acts as a deterministic fake ACP stdio agent when
+// spawned by unit tests with GO_WANT_ACP_HELPER=1.
+func TestHelperACPProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_ACP_HELPER") != "1" {
+		return
+	}
+	mode := os.Getenv("ACP_HELPER_MODE")
+	scanner := bufio.NewScanner(os.Stdin)
+	write := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = fmt.Fprintln(os.Stdout, string(b))
+	}
+
+	for scanner.Scan() {
+		var msg RPCMessage
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{
+					"protocolVersion": 1,
+					"authMethods":     []map[string]any{{"id": "agent-platform", "name": "GEAP"}},
+				},
+			})
+		case "authenticate":
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+		case "session/new":
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "acp_fake_1"}})
+		case "session/prompt":
+			if mode == "crash" {
+				os.Exit(2)
+			}
+			if mode == "block" {
+				time.Sleep(5 * time.Second)
+				continue
+			}
+
+			// 1. Emit thought + tool_call notifications.
+			write(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{
+					"sessionId": "acp_fake_1",
+					"update":    map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "checking weather"}},
+				},
+			})
+			write(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{
+					"sessionId": "acp_fake_1",
+					"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "mcp_hands_sandbox_exec", "rawInput": map[string]any{"command": []string{"python3", "fetch.py"}}},
+				},
+			})
+
+			// 2. Ask client permission for host bash (must be DENIED) and hands MCP (must be ALLOWED).
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission",
+				"params": map[string]any{
+					"sessionId": "acp_fake_1",
+					"toolCall":  map[string]any{"toolCallId": "p_bash", "title": "bash", "kind": "execute"},
+					"options": []map[string]any{
+						{"optionId": "allow_opt", "kind": "allow_once"},
+						{"optionId": "deny_opt", "kind": "reject_once"},
+					},
+				},
+			})
+			if !scanner.Scan() {
+				os.Exit(1)
+			}
+			bashReply := scanner.Text()
+
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": 9002, "method": "session/request_permission",
+				"params": map[string]any{
+					"sessionId": "acp_fake_1",
+					"toolCall":  map[string]any{"toolCallId": "p_hands", "title": "mcp_hands_sandbox_exec", "kind": "execute"},
+					"options": []map[string]any{
+						{"optionId": "allow_opt", "kind": "allow_once"},
+						{"optionId": "deny_opt", "kind": "reject_once"},
+					},
+				},
+			})
+			if !scanner.Scan() {
+				os.Exit(1)
+			}
+			handsReply := scanner.Text()
+
+			// 3. Emit tool_call_update + agent_message_chunk reporting decisions.
+			write(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{
+					"sessionId": "acp_fake_1",
+					"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "title": "mcp_hands_sandbox_exec", "status": "completed", "rawOutput": map[string]any{"exit_code": 0}},
+				},
+			})
+			summary := fmt.Sprintf("bash=%v hands=%v", strings.Contains(bashReply, "deny_opt"), strings.Contains(handsReply, "allow_opt"))
+			write(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{
+					"sessionId": "acp_fake_1",
+					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": summary}},
+				},
+			})
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+		}
+	}
+	os.Exit(0)
+}
+
+func helperClientConfig(mode string) ClientConfig {
+	return ClientConfig{
+		Binary: os.Args[0],
+		Args:   []string{"-test.run=TestHelperACPProcess"},
+		Env:    append(os.Environ(), "GO_WANT_ACP_HELPER=1", "ACP_HELPER_MODE="+mode),
+	}
+}
+
+func TestClientEndToEndAndPermissionGate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Start(ctx, helperClientConfig("normal"))
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	initRes, err := client.Initialize(ctx)
+	if err != nil || initRes.ProtocolVersion != 1 {
+		t.Fatalf("Initialize = (%+v, %v)", initRes, err)
+	}
+	if err := client.Authenticate(ctx, "agent-platform"); err != nil {
+		t.Fatalf("Authenticate failed: %v", err)
+	}
+
+	sessID, err := client.NewSession(ctx, t.TempDir(), []MCPServer{
+		{Type: "http", Name: "hands", URL: "http://127.0.0.1:9999/mcp/sess_12345678"},
+	})
+	if err != nil || sessID != "acp_fake_1" {
+		t.Fatalf("NewSession = (%q, %v)", sessID, err)
+	}
+
+	var events []brain.Event
+	res, err := client.Prompt(ctx, sessID, "tokyo 10-day weather", func(ev brain.Event) {
+		events = append(events, ev)
+	})
+	if err != nil || res.StopReason != "end_turn" {
+		t.Fatalf("Prompt = (%+v, %v)", res, err)
+	}
+
+	var gotText string
+	seenTypes := map[brain.EventType]bool{}
+	for _, ev := range events {
+		seenTypes[ev.Type] = true
+		if ev.Type == brain.EventTextDelta {
+			gotText += ev.Data["delta"].(string)
+		}
+	}
+	for _, want := range []brain.EventType{brain.EventThought, brain.EventToolCall, brain.EventToolResult, brain.EventTextDelta} {
+		if !seenTypes[want] {
+			t.Fatalf("missing event type %q in %+v", want, events)
+		}
+	}
+	if gotText != "bash=true hands=true" {
+		t.Fatalf("permission verification text = %q, want %q", gotText, "bash=true hands=true")
+	}
+}
+
+func TestClientCrashAndCancellation(t *testing.T) {
+	t.Run("subprocess crash unblocks pending prompt", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		client, err := Start(ctx, helperClientConfig("crash"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = client.Close() }()
+
+		if _, err := client.Initialize(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sessID, err := client.NewSession(ctx, t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Prompt(ctx, sessID, "trigger crash", nil); err == nil {
+			t.Fatal("expected error when subprocess exits mid-prompt")
+		}
+	})
+
+	t.Run("context cancellation returns cleanly", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		client, err := Start(ctx, helperClientConfig("block"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = client.Close() }()
+
+		if _, err := client.Initialize(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sessID, err := client.NewSession(ctx, t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		promptCtx, promptCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer promptCancel()
+		if _, err := client.Prompt(promptCtx, sessID, "hang", nil); err == nil {
+			t.Fatal("expected timeout error")
+		}
+	})
+}
+
+func TestMapUpdateEdgeCases(t *testing.T) {
+	if _, ok := MapUpdate(SessionUpdateParams{Update: SessionUpdate{SessionUpdate: "agent_thought_chunk"}}); ok {
+		t.Fatal("expected empty thought chunk ignored")
+	}
+	if _, ok := MapUpdate(SessionUpdateParams{Update: SessionUpdate{SessionUpdate: "tool_call_update", Status: "in_progress"}}); ok {
+		t.Fatal("expected in_progress tool_call_update ignored")
+	}
+	if _, ok := MapUpdate(SessionUpdateParams{Update: SessionUpdate{SessionUpdate: "unknown_kind"}}); ok {
+		t.Fatal("expected unknown update kind ignored")
+	}
+}
