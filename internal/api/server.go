@@ -44,6 +44,7 @@ type Dependencies struct {
 	GuardrailFailOpen bool
 	Telemetry         *telemetry.Provider
 	ContextHints      []string
+	AgentName         string
 	DefaultModel      string
 	HandsMode         string
 	StateMode         string
@@ -114,6 +115,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	if model == "" {
 		model = "auto"
 	}
+	agentName := strings.TrimSpace(s.deps.AgentName)
+	if agentName == "" {
+		agentName = "default"
+	}
 	otelMode := strings.TrimSpace(s.deps.OTelMode)
 	if otelMode == "" {
 		otelMode = "noop"
@@ -121,6 +126,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":              "ok",
 		"harness":             s.deps.Harness.Name(),
+		"agent":               agentName,
 		"model":               model,
 		"hands_mode":          s.deps.HandsMode,
 		"state_mode":          s.deps.StateMode,

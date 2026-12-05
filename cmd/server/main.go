@@ -127,16 +127,29 @@ func run() error {
 		_ = mcpServer.Close(ctx)
 	}()
 
+	var agentProfile *brain.AgentProfile
+	agentName := "default"
+	if cfg.HarnessAgentFile != "" && cfg.HarnessBin != "stub" {
+		p, err := brain.LoadAgentProfile(cfg.HarnessAgentFile)
+		if err != nil {
+			return fmt.Errorf("load agent profile: %w", err)
+		}
+		agentProfile = &p
+		agentName = p.Name
+	}
+
 	var harness brain.Harness
 	if cfg.HarnessBin == "stub" {
 		harness = brain.StubHarness{}
 	} else {
 		harness = agy.NewAdapter(agy.Options{
-			Binary:       cfg.HarnessBin,
-			Args:         cfg.HarnessArgs,
-			AuthMethod:   cfg.HarnessAuthMethod,
-			DefaultModel: cfg.HarnessModel,
-			Logger:       logger,
+			Binary:            cfg.HarnessBin,
+			Args:              cfg.HarnessArgs,
+			AuthMethod:        cfg.HarnessAuthMethod,
+			DefaultModel:      cfg.HarnessModel,
+			AgentProfile:      agentProfile,
+			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
+			Logger:            logger,
 		})
 	}
 	if err := harness.Start(context.Background()); err != nil {
@@ -182,6 +195,7 @@ func run() error {
 		GuardrailFailOpen: !cfg.ModelArmorFailClosed,
 		Telemetry:         tel,
 		ContextHints:      contextHints,
+		AgentName:         agentName,
 		DefaultModel:      cfg.HarnessModel,
 		HandsMode:         cfg.HandsMode,
 		StateMode:         cfg.StateStoreMode,
@@ -196,7 +210,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", guardrail.Enabled())
+		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "agent", agentName, "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", guardrail.Enabled())
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

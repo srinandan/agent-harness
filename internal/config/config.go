@@ -16,6 +16,8 @@ type Config struct {
 	HarnessArgs                []string
 	HarnessAuthMethod          string
 	HarnessModel               string
+	HarnessAgentFile           string
+	HarnessMaxActiveSessions   int
 	HandsMode                  string
 	SandboxBin                 string
 	SandboxTemplate            string
@@ -107,6 +109,11 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maxActiveSessions, err := parsePositiveInt(envOrDefault(getenv, "HARNESS_MAX_ACTIVE_SESSIONS", "2"), "HARNESS_MAX_ACTIVE_SESSIONS")
+	if err != nil {
+		return Config{}, err
+	}
+	agentFile := resolveAgentFile(getenv)
 	maLocation := resolveModelArmorLocation(getenv)
 	maTemplate := strings.TrimSpace(getenv("MODEL_ARMOR_TEMPLATE"))
 	if maTemplate == "" {
@@ -127,6 +134,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		HarnessArgs:                strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
 		HarnessAuthMethod:          detectAuthMethod(getenv),
 		HarnessModel:               envOrDefault(getenv, "HARNESS_MODEL", "auto"),
+		HarnessAgentFile:           agentFile,
+		HarnessMaxActiveSessions:   maxActiveSessions,
 		HandsMode:                  handsMode,
 		SandboxBin:                 envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
 		SandboxTemplate:            sandboxTemplate,
@@ -210,6 +219,28 @@ func parsePort(raw string) (int, error) {
 		return 0, fmt.Errorf("invalid PORT %q: must be an integer between 1 and 65535", raw)
 	}
 	return port, nil
+}
+
+func parsePositiveInt(raw, key string) (int, error) {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("invalid %s %q: must be a positive integer", key, raw)
+	}
+	return n, nil
+}
+
+func resolveAgentFile(getenv func(string) string) string {
+	raw := strings.TrimSpace(getenv("HARNESS_AGENT_FILE"))
+	if strings.EqualFold(raw, "none") {
+		return ""
+	}
+	if raw != "" {
+		return raw
+	}
+	if _, err := os.Stat("./agents/default.md"); err == nil {
+		return "./agents/default.md"
+	}
+	return ""
 }
 
 func parseLogLevel(raw string) (slog.Level, error) {

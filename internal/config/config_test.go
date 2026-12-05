@@ -35,6 +35,9 @@ func TestLoadFromEnv(t *testing.T) {
 				if !cfg.ModelArmorEnabled || !cfg.ModelArmorFailClosed || cfg.ModelArmorTemplate != "" || cfg.ModelArmorLocation != "us-central1" {
 					t.Fatalf("unexpected model armor defaults: enabled=%v failClosed=%v tmpl=%q loc=%q", cfg.ModelArmorEnabled, cfg.ModelArmorFailClosed, cfg.ModelArmorTemplate, cfg.ModelArmorLocation)
 				}
+				if cfg.HarnessMaxActiveSessions != 2 {
+					t.Fatalf("HarnessMaxActiveSessions = %d, want 2", cfg.HarnessMaxActiveSessions)
+				}
 			},
 		},
 		{
@@ -185,6 +188,32 @@ func TestLoadFromEnv(t *testing.T) {
 			name:    "invalid model armor fail closed bool",
 			env:     map[string]string{"MODEL_ARMOR_FAIL_CLOSED": "nope"},
 			wantErr: "invalid MODEL_ARMOR_FAIL_CLOSED",
+		},
+		{
+			name: "agent file explicit and none toggle",
+			env: map[string]string{
+				"HARNESS_AGENT_FILE":          "/app/agents/custom.md",
+				"HARNESS_MAX_ACTIVE_SESSIONS": "4",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessAgentFile != "/app/agents/custom.md" || cfg.HarnessMaxActiveSessions != 4 {
+					t.Fatalf("got file=%q max=%d", cfg.HarnessAgentFile, cfg.HarnessMaxActiveSessions)
+				}
+			},
+		},
+		{
+			name: "agent file none disables profile",
+			env:  map[string]string{"HARNESS_AGENT_FILE": "none"},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessAgentFile != "" {
+					t.Fatalf("HarnessAgentFile = %q, want empty", cfg.HarnessAgentFile)
+				}
+			},
+		},
+		{
+			name:    "invalid max active sessions",
+			env:     map[string]string{"HARNESS_MAX_ACTIVE_SESSIONS": "0"},
+			wantErr: "invalid HARNESS_MAX_ACTIVE_SESSIONS",
 		},
 	}
 

@@ -49,7 +49,7 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 
 | Capability | How it works |
 |---|---|
-| Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface, so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
+| Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface with a declarative Markdown agent profile ([`agents/default.md`](agents/default.md)) that strips host coding tools and sets the domain system prompt, so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
 | Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Scripts, shell commands, and code run inside ephemeral Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
 | Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy discovery through the hosted Agent Registry MCP server and a control-plane `stage_skill` bridge. |
 | Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run, and switches to an in-memory store for offline development and unit tests. |
@@ -65,7 +65,7 @@ Start with the specifications under [`docs/spec/`](docs/spec/):
 - [`02-architecture.md`](docs/spec/02-architecture.md) outlines the stack, Go seams, and Cloud Run Sandbox topology.
 - [`03-contracts.md`](docs/spec/03-contracts.md) specifies the HTTP/SSE schemas, Go interfaces, and Hands MCP tools.
 
-Design decisions live in [`docs/adr/`](docs/adr/). Coding-agent workflows and engineering rules live in [`AGENTS.md`](AGENTS.md) and [`.agent/skills/`](.agent/skills/).
+Design decisions live in [`docs/adr/`](docs/adr/). To adapt a fork into your own custom domain agent, follow [`docs/forking.md`](docs/forking.md). Coding-agent workflows and engineering rules live in [`AGENTS.md`](AGENTS.md) and [`.agent/skills/`](.agent/skills/).
 
 ## Quickstart
 

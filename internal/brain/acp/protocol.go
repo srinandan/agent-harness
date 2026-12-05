@@ -115,6 +115,11 @@ type SessionCancelParams struct {
 	SessionID string `json:"sessionId"`
 }
 
+// SessionCloseParams closes an active ACP session and releases its worker.
+type SessionCloseParams struct {
+	SessionID string `json:"sessionId"`
+}
+
 // SessionUpdateParams wraps streaming agent->client turn notifications.
 type SessionUpdateParams struct {
 	SessionID string        `json:"sessionId"`

@@ -73,7 +73,7 @@ func TestHealthzAndSessionLifecycle(t *testing.T) {
 	// 1. GET /healthz
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"harness":"fake"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"harness":"fake"`) || !strings.Contains(rec.Body.String(), `"agent":"default"`) {
 		t.Fatalf("healthz = %d %s", rec.Code, rec.Body.String())
 	}
 
