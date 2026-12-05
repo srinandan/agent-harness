@@ -1,6 +1,6 @@
 # Functional Specification
 
-This document defines the API-visible behavior of Antigravity Harness. Update this specification before changing external behavior so code and docs stay aligned.
+This document defines the API-visible behavior of Agent Harness. Update this specification before changing external behavior so code and docs stay aligned.
 
 ## Callers and tenancy
 

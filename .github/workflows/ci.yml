@@ -33,7 +33,7 @@ jobs:
       - name: Verify Brain Docker build
         run: |
           if [ -f "deploy/Dockerfile.brain" ]; then
-            docker build -t antigravity-brain-ci -f deploy/Dockerfile.brain .
+            docker build -t agent-harness-brain-ci -f deploy/Dockerfile.brain .
           else
             echo "No deploy/Dockerfile.brain yet — skipping."
           fi
@@ -41,7 +41,7 @@ jobs:
       - name: Verify Hands Sandbox Docker build
         run: |
           if [ -f "deploy/Dockerfile.hands" ]; then
-            docker build -t antigravity-hands-ci -f deploy/Dockerfile.hands .
+            docker build -t agent-harness-hands-ci -f deploy/Dockerfile.hands .
           else
             echo "No deploy/Dockerfile.hands yet — skipping."
           fi

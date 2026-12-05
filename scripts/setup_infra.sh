@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provisions foundational GCP infrastructure for Antigravity Harness:
+# Provisions foundational GCP infrastructure for Agent Harness:
 #   1. Enables required Google Cloud APIs
 #   2. Creates the Artifact Registry Docker repository
 #   3. Provisions a passive GEAP Agent Runtime (ReasoningEngine) with
@@ -9,9 +9,9 @@ set -euo pipefail
 
 PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
 REGION="${2:-${GOOGLE_CLOUD_LOCATION:-us-central1}}"
-SERVICE_NAME="${3:-${SERVICE_NAME:-antigravity-harness}}"
-AR_REPO="${AR_REPO:-antigravity}"
-ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME:-antigravity-harness-state}"
+SERVICE_NAME="${3:-${SERVICE_NAME:-agent-harness}}"
+AR_REPO="${AR_REPO:-agent-harness}"
+ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME:-agent-harness-state}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
   echo "Usage: $0 <PROJECT_ID> [REGION] [SERVICE_NAME]" >&2
@@ -40,7 +40,7 @@ if ! gcloud artifacts repositories describe "${AR_REPO}" \
     --project="${PROJECT_ID}" \
     --location="${REGION}" \
     --repository-format=docker \
-    --description="Antigravity Harness Brain and Hands container images"
+    --description="Agent Harness Brain and Hands container images"
 fi
 
 echo "==> [3/4] Provisioning passive GEAP Agent Runtime (identityType=AGENT_IDENTITY) in ${REGION}"
@@ -71,7 +71,7 @@ else
     "${BASE_URL}/reasoningEngines" \
     -d "{
       \"displayName\": \"${ENGINE_DISPLAY_NAME}\",
-      \"description\": \"Passive GEAP Agent Runtime backing Sessions and Memory Bank for Antigravity Harness\",
+      \"description\": \"Passive GEAP Agent Runtime backing Sessions and Memory Bank for Agent Harness\",
       \"spec\": {
         \"identityType\": \"AGENT_IDENTITY\"
       }

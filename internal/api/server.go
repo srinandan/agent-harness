@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/srinandan/antigravity/internal/brain"
-	"github.com/srinandan/antigravity/internal/hands"
-	"github.com/srinandan/antigravity/internal/providers"
-	"github.com/srinandan/antigravity/internal/state"
-	"github.com/srinandan/antigravity/internal/telemetry"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/providers"
+	"github.com/srinandan/agent-harness/internal/state"
+	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
 // RegistryMCPProvider builds an authenticated MCPServerSpec for a remote

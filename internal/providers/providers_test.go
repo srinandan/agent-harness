@@ -13,9 +13,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/srinandan/antigravity/internal/brain"
-	"github.com/srinandan/antigravity/internal/gcpauth"
-	"github.com/srinandan/antigravity/internal/hands"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"github.com/srinandan/agent-harness/internal/hands"
 )
 
 func buildTestZip(t *testing.T, entries map[string]string) []byte {

@@ -66,7 +66,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("invalid STATE_STORE_MODE %q: must be \"memory\" or \"geap\"", stateMode)
 	}
 
-	workspaceRoot := envOrDefault(getenv, "SANDBOX_WORKSPACE_ROOT", "/tmp/antigravity-workspaces")
+	workspaceRoot := envOrDefault(getenv, "SANDBOX_WORKSPACE_ROOT", "/tmp/agent-harness-workspaces")
 	if strings.TrimSpace(workspaceRoot) == "" {
 		return Config{}, fmt.Errorf("SANDBOX_WORKSPACE_ROOT must not be empty")
 	}
@@ -91,7 +91,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("invalid OTEL_MODE %q: must be \"noop\", \"stdout\", or \"otlp\"", otelMode)
 	}
 
-	serviceName := envOrDefault(getenv, "OTEL_SERVICE_NAME", envOrDefault(getenv, "K_SERVICE", "antigravity-harness"))
+	serviceName := envOrDefault(getenv, "OTEL_SERVICE_NAME", envOrDefault(getenv, "K_SERVICE", "agent-harness"))
 
 	return Config{
 		Port:                  port,

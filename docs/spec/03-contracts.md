@@ -1,6 +1,6 @@
 # Contracts
 
-This document specifies the HTTP and SSE wire formats, Go seam interfaces, and local Hands MCP tools for Antigravity Harness. Update these contracts before changing endpoints or cross-package interfaces.
+This document specifies the HTTP and SSE wire formats, Go seam interfaces, and local Hands MCP tools for Agent Harness. Update these contracts before changing endpoints or cross-package interfaces.
 
 ## 1. HTTP API
 

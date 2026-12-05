@@ -4,7 +4,7 @@ set -euo pipefail
 
 PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
 REGION="${2:-${GOOGLE_CLOUD_LOCATION:-us-central1}}"
-SERVICE_NAME="${3:-${SERVICE_NAME:-antigravity-harness}}"
+SERVICE_NAME="${3:-${SERVICE_NAME:-agent-harness}}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
   echo "Usage: $0 <PROJECT_ID> [REGION] [SERVICE_NAME]" >&2

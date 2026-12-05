@@ -26,7 +26,7 @@ socket.getaddrinfo = _prefer_ipv4_getaddrinfo
 
 
 def fetch_json(url: str, timeout: int = 15) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "antigravity-harness/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "agent-harness/0.1"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

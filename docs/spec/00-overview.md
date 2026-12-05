@@ -2,7 +2,7 @@
 
 ## What this is
 
-Antigravity Harness is a headless Go HTTP and SSE agent server built for Cloud Run. It gives demos and prototypes (such as downstream apps like `portfolio-copilot`) a reusable, self-hosted foundation alongside managed agent APIs.
+Agent Harness is a headless Go HTTP and SSE agent server built for Cloud Run. It gives demos and prototypes (such as downstream apps like `portfolio-copilot`) a reusable, self-hosted foundation alongside managed agent APIs.
 
 The design splits reasoning from execution into a Brain and Hands model:
 

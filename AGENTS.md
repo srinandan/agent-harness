@@ -4,7 +4,7 @@ Working instructions for AI coding agents and human contributors in this reposit
 
 ## What this repo is
 
-Antigravity Harness is a headless Go REST and SSE agent server for Cloud Run built around a Brain and Hands split.
+Agent Harness is a headless Go REST and SSE agent server for Cloud Run built around a Brain and Hands split.
 
 The Brain runs in the main Cloud Run container (`sandboxLauncher: true`). It is a Go HTTP/SSE control plane driving an Agent Client Protocol (ACP) harness over stdio (`agy acp` by default, behind a swappable interface so harnesses like Pi can plug in later). The Brain handles model calls, planning, sessions, and memory while blocking host shell execution.
 

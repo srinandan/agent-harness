@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/srinandan/antigravity/internal/gcpauth"
-	"github.com/srinandan/antigravity/internal/state"
+	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"github.com/srinandan/agent-harness/internal/state"
 )
 
 func TestNewClientValidation(t *testing.T) {
