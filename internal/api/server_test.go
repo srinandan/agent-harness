@@ -618,3 +618,35 @@ func TestGuardrailFailClosedAndFailOpen(t *testing.T) {
 		}
 	})
 }
+
+func TestPostMessageIncludesTokenUsageInDoneAndTelemetry(t *testing.T) {
+	srv, _ := newGuardrailTestServer(t, fakeHarness{
+		runFn: func(_ context.Context, _ brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
+			emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "Sunny 20C"}})
+			return brain.TurnResult{
+				FinalText: "Sunny 20C",
+				Model:     "gemini-4-hydrogen-medium",
+				Usage: brain.TokenUsage{
+					InputTokens:      300,
+					OutputTokens:     42,
+					CachedReadTokens: 1000,
+					TotalTokens:      1342,
+					ContextUsed:      1342,
+					ContextSize:      1000000,
+				},
+			}, nil
+		},
+	}, guardrails.Noop{}, false)
+
+	handler := srv.Handler()
+	sessID := createTestSession(t, handler)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages", strings.NewReader(`{"message":"weather"}`)))
+
+	sse := rec.Body.String()
+	for _, want := range []string{`"input_tokens":300`, `"output_tokens":42`, `"cached_read_tokens":1000`, `"total_tokens":1342`} {
+		if !strings.Contains(sse, want) {
+			t.Fatalf("SSE done event missing %q:\n%s", want, sse)
+		}
+	}
+}

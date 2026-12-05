@@ -90,7 +90,7 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `tool_result` | `call_id`, `name`, `status`, `output` | Tool execution result returned to Brain |
 | `text_delta` | `delta` | Streaming assistant response text (buffered until response screening passes when Model Armor is enabled) |
 | `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (or fails closed on screening error) |
-| `done` | `session_id`, `final_text`, `memories_updated` | Turn finished cleanly |
+| `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional) | Turn finished cleanly (`usage` reports `input_tokens`, `output_tokens`, `cached_read_tokens`, `cached_write_tokens`, `thought_tokens`, `total_tokens`, `context_used`, `context_size` when provided by the ACP harness) |
 | `error` | `code`, `message` | Terminal or recoverable turn error |
 
 ## 2. Core Go seam interfaces

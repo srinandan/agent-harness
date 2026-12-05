@@ -100,6 +100,16 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 	})
 	endGuardrail("blocked", []string{"sdp:AGENT_HARNESS_CANARY_SECRET"}, nil)
 
+	turn.RecordUsage(TokenUsage{
+		InputTokens:       500,
+		OutputTokens:      150,
+		CachedReadTokens:  1200,
+		CachedWriteTokens: 100,
+		ThoughtTokens:     60,
+		TotalTokens:       1950,
+		ContextUsed:       3000,
+		ContextSize:       1000000,
+	})
 	turn.End("gemini-4-hydrogen-medium", "Sunny 15C", nil)
 
 	// 1. Verify GenAI spans and semantic attributes.
@@ -122,6 +132,12 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 	assertAttr(t, agentSpan.Attributes, AttrGenAIConversationID, "sess-otel1234")
 	assertAttr(t, agentSpan.Attributes, AttrGenAIRequestModel, "auto")
 	assertAttr(t, agentSpan.Attributes, AttrGenAIResponseModel, "gemini-4-hydrogen-medium")
+	assertInt64Attr(t, agentSpan.Attributes, AttrGenAIUsageInputTokens, 500)
+	assertInt64Attr(t, agentSpan.Attributes, AttrGenAIUsageOutputTokens, 150)
+	assertInt64Attr(t, agentSpan.Attributes, AttrGenAIUsageCacheReadTokens, 1200)
+	assertInt64Attr(t, agentSpan.Attributes, AttrGenAIUsageCacheCreationTokens, 100)
+	assertInt64Attr(t, agentSpan.Attributes, "harness.usage.thought_tokens", 60)
+	assertInt64Attr(t, agentSpan.Attributes, "harness.context.used_tokens", 3000)
 
 	toolSpan, ok := byName["execute_tool mcp_agentregistry_search_skills"]
 	if !ok {
@@ -164,6 +180,7 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 	}
 	for _, want := range []string{
 		"gen_ai.client.operation.duration",
+		"gen_ai.client.token.usage",
 		"gen_ai.agent.invocations",
 		"gen_ai.tool.executions",
 		"gen_ai.tool.duration",
@@ -352,4 +369,17 @@ func assertAttr(t *testing.T, attrs []attribute.KeyValue, key, want string) {
 		}
 	}
 	t.Fatalf("missing attribute %q in %+v", key, attrs)
+}
+
+func assertInt64Attr(t *testing.T, attrs []attribute.KeyValue, key string, want int64) {
+	t.Helper()
+	for _, a := range attrs {
+		if string(a.Key) == key {
+			if a.Value.AsInt64() != want {
+				t.Fatalf("attr %q = %d, want %d", key, a.Value.AsInt64(), want)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing int64 attribute %q in %+v", key, attrs)
 }

@@ -16,17 +16,22 @@ import (
 
 // OpenTelemetry GenAI Semantic Convention attribute keys (gen_ai.*).
 const (
-	AttrGenAIOperationName  = "gen_ai.operation.name"
-	AttrGenAIProviderName   = "gen_ai.provider.name"
-	AttrGenAISystem         = "gen_ai.system"
-	AttrGenAIAgentName      = "gen_ai.agent.name"
-	AttrGenAIConversationID = "gen_ai.conversation.id"
-	AttrGenAIRequestModel   = "gen_ai.request.model"
-	AttrGenAIResponseModel  = "gen_ai.response.model"
-	AttrGenAIToolName       = "gen_ai.tool.name"
-	AttrGenAIToolCallID     = "gen_ai.tool.call.id"
-	AttrGenAIToolType       = "gen_ai.tool.type"
-	AttrErrorType           = "error.type"
+	AttrGenAIOperationName            = "gen_ai.operation.name"
+	AttrGenAIProviderName             = "gen_ai.provider.name"
+	AttrGenAISystem                   = "gen_ai.system"
+	AttrGenAIAgentName                = "gen_ai.agent.name"
+	AttrGenAIConversationID           = "gen_ai.conversation.id"
+	AttrGenAIRequestModel             = "gen_ai.request.model"
+	AttrGenAIResponseModel            = "gen_ai.response.model"
+	AttrGenAIToolName                 = "gen_ai.tool.name"
+	AttrGenAIToolCallID               = "gen_ai.tool.call.id"
+	AttrGenAIToolType                 = "gen_ai.tool.type"
+	AttrGenAITokenType                = "gen_ai.token.type"
+	AttrGenAIUsageInputTokens         = "gen_ai.usage.input_tokens"
+	AttrGenAIUsageOutputTokens        = "gen_ai.usage.output_tokens"
+	AttrGenAIUsageCacheReadTokens     = "gen_ai.usage.cache_read.input_tokens"
+	AttrGenAIUsageCacheCreationTokens = "gen_ai.usage.cache_creation.input_tokens"
+	AttrErrorType                     = "error.type"
 
 	DefaultGenAIProvider = "gcp.vertex_ai"
 )
@@ -35,6 +40,25 @@ const (
 var genAIDurationBuckets = []float64{
 	0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64,
 	1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92,
+}
+
+// Standard OpenTelemetry GenAI client token usage buckets (tokens).
+var genAITokenBuckets = []float64{
+	1, 4, 16, 64, 256, 1024, 4096, 16384,
+	65536, 262144, 1048576, 4194304, 16777216, 67108864,
+}
+
+// TokenUsage carries per-turn token usage and context window metrics recorded
+// onto OpenTelemetry GenAI spans, histograms, and inference detail logs.
+type TokenUsage struct {
+	InputTokens       int64
+	OutputTokens      int64
+	CachedReadTokens  int64
+	CachedWriteTokens int64
+	ThoughtTokens     int64
+	TotalTokens       int64
+	ContextUsed       int64
+	ContextSize       int64
 }
 
 // GenAI records GenAI semantic spans, metrics, and log events across Brain
@@ -46,6 +70,7 @@ type GenAI struct {
 	captureContent bool
 
 	operationDuration metric.Float64Histogram
+	tokenUsage        metric.Int64Histogram
 	agentInvocations  metric.Int64Counter
 	toolExecutions    metric.Int64Counter
 	toolDuration      metric.Float64Histogram
@@ -75,6 +100,16 @@ func NewGenAI(
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create gen_ai.client.operation.duration histogram: %w", err)
+	}
+
+	tokUsage, err := meter.Int64Histogram(
+		"gen_ai.client.token.usage",
+		metric.WithDescription("Number of input and output tokens used per GenAI turn."),
+		metric.WithUnit("{token}"),
+		metric.WithExplicitBucketBoundaries(genAITokenBuckets...),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create gen_ai.client.token.usage histogram: %w", err)
 	}
 
 	agentInv, err := meter.Int64Counter(
@@ -149,6 +184,7 @@ func NewGenAI(
 		agentName:         agentName,
 		captureContent:    captureContent,
 		operationDuration: opDur,
+		tokenUsage:        tokUsage,
 		agentInvocations:  agentInv,
 		toolExecutions:    toolExec,
 		toolDuration:      toolDur,
@@ -178,6 +214,16 @@ type AgentTurnSpan struct {
 	start        time.Time
 	sessionID    string
 	requestModel string
+	usage        TokenUsage
+}
+
+// RecordUsage attaches per-turn token accounting to the active agent turn span.
+// Metrics and span attributes are finalized when End is called.
+func (s *AgentTurnSpan) RecordUsage(u TokenUsage) {
+	if s == nil {
+		return
+	}
+	s.usage = u
 }
 
 // StartAgentTurn opens a GenAI `invoke_agent` span and optionally emits a
@@ -247,6 +293,7 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 	}
 
 	s.span.SetAttributes(attribute.String(AttrGenAIResponseModel, respModel))
+	s.recordTokenUsage(respModel)
 	if err != nil {
 		status = "error"
 		errType := fmt.Sprintf("%T", err)
@@ -276,6 +323,21 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 		attribute.Float64("duration_seconds", dur),
 		attribute.String("harness.status", status),
 	}
+	if s.usage.InputTokens > 0 {
+		eventAttrs = append(eventAttrs, attribute.Int64(AttrGenAIUsageInputTokens, s.usage.InputTokens))
+	}
+	if s.usage.OutputTokens > 0 {
+		eventAttrs = append(eventAttrs, attribute.Int64(AttrGenAIUsageOutputTokens, s.usage.OutputTokens))
+	}
+	if s.usage.CachedReadTokens > 0 {
+		eventAttrs = append(eventAttrs, attribute.Int64(AttrGenAIUsageCacheReadTokens, s.usage.CachedReadTokens))
+	}
+	if s.usage.TotalTokens > 0 {
+		eventAttrs = append(eventAttrs, attribute.Int64("harness.usage.total_tokens", s.usage.TotalTokens))
+	}
+	if s.usage.ContextUsed > 0 {
+		eventAttrs = append(eventAttrs, attribute.Int64("harness.context.used_tokens", s.usage.ContextUsed))
+	}
 	if err != nil {
 		eventAttrs = append(eventAttrs, attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
 	}
@@ -291,6 +353,57 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 	}
 
 	s.span.End()
+}
+
+func (s *AgentTurnSpan) recordTokenUsage(respModel string) {
+	u := s.usage
+	var spanAttrs []attribute.KeyValue
+	recordBucket := func(tokenType string, count int64) {
+		if count <= 0 {
+			return
+		}
+		s.g.tokenUsage.Record(s.ctx, count, metric.WithAttributes(
+			attribute.String(AttrGenAIOperationName, "invoke_agent"),
+			attribute.String(AttrGenAIProviderName, DefaultGenAIProvider),
+			attribute.String(AttrGenAIAgentName, s.g.agentName),
+			attribute.String(AttrGenAIRequestModel, s.requestModel),
+			attribute.String(AttrGenAIResponseModel, respModel),
+			attribute.String(AttrGenAITokenType, tokenType),
+		))
+	}
+
+	if u.InputTokens > 0 {
+		spanAttrs = append(spanAttrs, attribute.Int64(AttrGenAIUsageInputTokens, u.InputTokens))
+		recordBucket("input", u.InputTokens)
+	}
+	if u.OutputTokens > 0 {
+		spanAttrs = append(spanAttrs, attribute.Int64(AttrGenAIUsageOutputTokens, u.OutputTokens))
+		recordBucket("output", u.OutputTokens)
+	}
+	if u.CachedReadTokens > 0 {
+		spanAttrs = append(spanAttrs, attribute.Int64(AttrGenAIUsageCacheReadTokens, u.CachedReadTokens))
+		recordBucket("cache_read", u.CachedReadTokens)
+	}
+	if u.CachedWriteTokens > 0 {
+		spanAttrs = append(spanAttrs, attribute.Int64(AttrGenAIUsageCacheCreationTokens, u.CachedWriteTokens))
+		recordBucket("cache_creation", u.CachedWriteTokens)
+	}
+	if u.ThoughtTokens > 0 {
+		spanAttrs = append(spanAttrs, attribute.Int64("harness.usage.thought_tokens", u.ThoughtTokens))
+		recordBucket("thought", u.ThoughtTokens)
+	}
+	if u.TotalTokens > 0 {
+		spanAttrs = append(spanAttrs, attribute.Int64("harness.usage.total_tokens", u.TotalTokens))
+	}
+	if u.ContextUsed > 0 {
+		spanAttrs = append(spanAttrs, attribute.Int64("harness.context.used_tokens", u.ContextUsed))
+	}
+	if u.ContextSize > 0 {
+		spanAttrs = append(spanAttrs, attribute.Int64("harness.context.window_tokens", u.ContextSize))
+	}
+	if len(spanAttrs) > 0 {
+		s.span.SetAttributes(spanAttrs...)
+	}
 }
 
 // ToolCallParams describes one agent tool invocation.

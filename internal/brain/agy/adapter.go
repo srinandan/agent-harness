@@ -123,15 +123,28 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 		}
 	}
 
-	if _, err := client.Prompt(ctx, acpSessionID, promptText, wrappedEmit); err != nil {
+	promptRes, err := client.Prompt(ctx, acpSessionID, promptText, wrappedEmit)
+	if err != nil {
 		if !client.Alive() {
 			a.invalidateClient()
 		}
 		return brain.TurnResult{}, fmt.Errorf("agy run turn: %w", err)
 	}
+	var usage brain.TokenUsage
+	if promptRes.Usage != nil {
+		usage.InputTokens = promptRes.Usage.InputTokens
+		usage.OutputTokens = promptRes.Usage.OutputTokens
+		usage.CachedReadTokens = promptRes.Usage.CachedReadTokens
+		usage.CachedWriteTokens = promptRes.Usage.CachedWriteTokens
+		usage.ThoughtTokens = promptRes.Usage.ThoughtTokens
+		usage.TotalTokens = promptRes.Usage.TotalTokens
+	}
+	usage.ContextUsed = promptRes.ContextUsed
+	usage.ContextSize = promptRes.ContextSize
 	return brain.TurnResult{
 		FinalText: strings.TrimSpace(textBuf.String()),
 		Model:     activeModel,
+		Usage:     usage,
 	}, nil
 }
 

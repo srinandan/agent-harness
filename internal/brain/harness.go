@@ -45,10 +45,36 @@ type TurnRequest struct {
 	RefreshSession bool
 }
 
+// TokenUsage captures per-turn token accounting and context window occupancy
+// reported by an ACP harness.
+type TokenUsage struct {
+	InputTokens       int64 `json:"input_tokens,omitempty"`
+	OutputTokens      int64 `json:"output_tokens,omitempty"`
+	CachedReadTokens  int64 `json:"cached_read_tokens,omitempty"`
+	CachedWriteTokens int64 `json:"cached_write_tokens,omitempty"`
+	ThoughtTokens     int64 `json:"thought_tokens,omitempty"`
+	TotalTokens       int64 `json:"total_tokens,omitempty"`
+	ContextUsed       int64 `json:"context_used,omitempty"`
+	ContextSize       int64 `json:"context_size,omitempty"`
+}
+
+// IsZero reports whether no token usage fields were populated.
+func (u TokenUsage) IsZero() bool {
+	return u.InputTokens == 0 &&
+		u.OutputTokens == 0 &&
+		u.CachedReadTokens == 0 &&
+		u.CachedWriteTokens == 0 &&
+		u.ThoughtTokens == 0 &&
+		u.TotalTokens == 0 &&
+		u.ContextUsed == 0 &&
+		u.ContextSize == 0
+}
+
 // TurnResult captures the final assistant response of a completed turn.
 type TurnResult struct {
 	FinalText string
 	Model     string
+	Usage     TokenUsage
 }
 
 // Harness is the swappable Brain interface (agy acp default; Pi or other ACP

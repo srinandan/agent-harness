@@ -41,6 +41,7 @@ type Client struct {
 
 	turnMu     sync.RWMutex
 	updateSink map[string]func(brain.Event)
+	usageSink  map[string]func(used, size int64)
 	policies   map[string]*PermissionPolicy
 
 	done   chan struct{}
@@ -86,6 +87,7 @@ func Start(ctx context.Context, cfg ClientConfig) (*Client, error) {
 		stdin:      stdin,
 		pending:    make(map[string]chan RPCMessage),
 		updateSink: make(map[string]func(brain.Event)),
+		usageSink:  make(map[string]func(used, size int64)),
 		policies:   make(map[string]*PermissionPolicy),
 		done:       make(chan struct{}),
 	}
@@ -172,6 +174,7 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 		c.turnMu.Lock()
 		delete(c.policies, sessionID)
 		delete(c.updateSink, sessionID)
+		delete(c.usageSink, sessionID)
 		c.turnMu.Unlock()
 	}()
 	if err := c.call(ctx, "session/close", SessionCloseParams{SessionID: sessionID}, nil); err != nil {
@@ -182,16 +185,28 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 
 // Prompt sends a user prompt to sessionID, streaming mapped updates to emit.
 func (c *Client) Prompt(ctx context.Context, sessionID, text string, emit func(brain.Event)) (PromptResult, error) {
+	var (
+		usageMu     sync.Mutex
+		contextUsed int64
+		contextSize int64
+	)
+	c.turnMu.Lock()
 	if emit != nil {
-		c.turnMu.Lock()
 		c.updateSink[sessionID] = emit
-		c.turnMu.Unlock()
-		defer func() {
-			c.turnMu.Lock()
-			delete(c.updateSink, sessionID)
-			c.turnMu.Unlock()
-		}()
 	}
+	c.usageSink[sessionID] = func(used, size int64) {
+		usageMu.Lock()
+		contextUsed = used
+		contextSize = size
+		usageMu.Unlock()
+	}
+	c.turnMu.Unlock()
+	defer func() {
+		c.turnMu.Lock()
+		delete(c.updateSink, sessionID)
+		delete(c.usageSink, sessionID)
+		c.turnMu.Unlock()
+	}()
 
 	params := PromptParams{
 		SessionID: sessionID,
@@ -205,6 +220,10 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string, emit func(b
 		}
 		return PromptResult{}, fmt.Errorf("acp session/prompt: %w", err)
 	}
+	usageMu.Lock()
+	res.ContextUsed = contextUsed
+	res.ContextSize = contextSize
+	usageMu.Unlock()
 	return res, nil
 }
 
@@ -420,6 +439,15 @@ func (c *Client) handleNotification(msg RPCMessage) {
 	var params SessionUpdateParams
 	if err := json.Unmarshal(msg.Params, &params); err != nil {
 		c.logger.Warn("acp invalid session/update", "error", err)
+		return
+	}
+	if params.Update.SessionUpdate == "usage_update" {
+		c.turnMu.RLock()
+		onUsage := c.usageSink[params.SessionID]
+		c.turnMu.RUnlock()
+		if onUsage != nil {
+			onUsage(params.Update.Used, params.Update.Size)
+		}
 		return
 	}
 	ev, ok := MapUpdate(params)

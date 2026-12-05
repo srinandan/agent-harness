@@ -414,6 +414,18 @@ func (s *Server) streamTurn(
 	if resolvedModel == "" {
 		resolvedModel = requestedModel
 	}
+	if !result.Usage.IsZero() {
+		turnSpan.RecordUsage(telemetry.TokenUsage{
+			InputTokens:       result.Usage.InputTokens,
+			OutputTokens:      result.Usage.OutputTokens,
+			CachedReadTokens:  result.Usage.CachedReadTokens,
+			CachedWriteTokens: result.Usage.CachedWriteTokens,
+			ThoughtTokens:     result.Usage.ThoughtTokens,
+			TotalTokens:       result.Usage.TotalTokens,
+			ContextUsed:       result.Usage.ContextUsed,
+			ContextSize:       result.Usage.ContextSize,
+		})
+	}
 
 	finalText := result.FinalText
 	if finalText == "" && len(bufferedTextDeltas) > 0 {
@@ -448,12 +460,16 @@ func (s *Server) streamTurn(
 		memUpdated = false
 	}
 
-	emitSSE("done", map[string]any{
+	donePayload := map[string]any{
 		"session_id":       sess.SessionID,
 		"model":            resolvedModel,
 		"final_text":       finalText,
 		"memories_updated": memUpdated,
-	})
+	}
+	if !result.Usage.IsZero() {
+		donePayload["usage"] = result.Usage
+	}
+	emitSSE("done", donePayload)
 }
 
 func (s *Server) screenTurnContent(
