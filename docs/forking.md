@@ -51,7 +51,7 @@ If your skill scripts require extra Python libraries or CLI tools inside the iso
 
 ## 6. Tune model, concurrency, and observability
 
-- **Model**: Set `HARNESS_MODEL` in [`Makefile`](../Makefile) or [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) (`auto` by default, or pin a specific model ID; callers can still override per session or per turn).
+- **Model**: Set `HARNESS_MODEL` in [`Makefile`](../Makefile) or [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) (`gemini-4-hydrogen-medium` by default on Cloud Run for fast everyday turns, or set `auto` / another model ID; callers can still override per session or per turn).
 - **Worker memory cap**: Adjust `HARNESS_MAX_ACTIVE_SESSIONS` (default `2`) to control how many `--process-per-session` ACP worker processes stay warm inside the 2 GiB Brain container before older idle sessions are closed via `session/close` and re-hydrated on demand from GEAP Sessions.
 - **Telemetry**: `OTEL_MODE=otlp` exports GenAI traces, metrics, and logs to Cloud Telemetry (`https://telemetry.googleapis.com`). Set `OTEL_GENAI_CAPTURE_CONTENT=true` only if you want prompt/response bodies logged to Cloud Logging (disabled by default for privacy). Set `OTEL_MODE=noop` to turn off OTLP export.
 
