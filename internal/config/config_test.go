@@ -32,8 +32,8 @@ func TestLoadFromEnv(t *testing.T) {
 				if cfg.HarnessAuthMethod != "" {
 					t.Fatalf("HarnessAuthMethod = %q, want empty", cfg.HarnessAuthMethod)
 				}
-				if !cfg.ModelArmorEnabled || !cfg.ModelArmorFailClosed || cfg.ModelArmorTemplate != "" || cfg.ModelArmorLocation != "us-central1" {
-					t.Fatalf("unexpected model armor defaults: enabled=%v failClosed=%v tmpl=%q loc=%q", cfg.ModelArmorEnabled, cfg.ModelArmorFailClosed, cfg.ModelArmorTemplate, cfg.ModelArmorLocation)
+				if !cfg.ModelArmorEnabled || !cfg.ModelArmorFailClosed || !cfg.ModelArmorScreenToolOutput || cfg.ModelArmorTemplate != "" || cfg.ModelArmorLocation != "us-central1" {
+					t.Fatalf("unexpected model armor defaults: enabled=%v failClosed=%v screenTool=%v tmpl=%q loc=%q", cfg.ModelArmorEnabled, cfg.ModelArmorFailClosed, cfg.ModelArmorScreenToolOutput, cfg.ModelArmorTemplate, cfg.ModelArmorLocation)
 				}
 				if cfg.HarnessMaxActiveSessions != 2 {
 					t.Fatalf("HarnessMaxActiveSessions = %d, want 2", cfg.HarnessMaxActiveSessions)

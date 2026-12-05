@@ -76,6 +76,19 @@ func (s *InMemoryStore) AppendEvent(_ context.Context, sessionID string, event T
 	return nil
 }
 
+// DeleteSession removes a session record from memory, returning ErrNotFound
+// when the session does not exist.
+func (s *InMemoryStore) DeleteSession(_ context.Context, sessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.sessions[sessionID]; !ok {
+		return fmt.Errorf("delete session %q: %w", sessionID, ErrNotFound)
+	}
+	delete(s.sessions, sessionID)
+	return nil
+}
+
 // RetrieveMemories returns up to limit relevant memories for the scope, ranked
 // by token overlap with query (or recency when query is empty).
 func (s *InMemoryStore) RetrieveMemories(_ context.Context, scope string, query string, limit int) ([]Memory, error) {

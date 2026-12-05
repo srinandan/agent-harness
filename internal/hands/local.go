@@ -27,6 +27,11 @@ func (e *LocalExecutor) PrepareWorkspace(_ context.Context, sessionID string) (s
 	return EnsureSessionDir(e.workspaceRoot, sessionID)
 }
 
+// RemoveWorkspace deletes the confined directory for sessionID.
+func (e *LocalExecutor) RemoveWorkspace(_ context.Context, sessionID string) error {
+	return RemoveSessionDir(e.workspaceRoot, sessionID)
+}
+
 // Exec runs req.Command inside the session directory with a sanitized env.
 func (e *LocalExecutor) Exec(ctx context.Context, sessionID string, req ExecRequest) (ExecResult, error) {
 	if len(req.Command) == 0 {

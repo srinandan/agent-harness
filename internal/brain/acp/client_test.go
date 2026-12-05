@@ -120,7 +120,27 @@ func TestHelperACPProcess(t *testing.T) {
 					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": summary}},
 				},
 			})
-			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			write(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{
+					"sessionId": "acp_fake_1",
+					"update":    map[string]any{"sessionUpdate": "usage_update", "used": 2048, "size": 1000000},
+				},
+			})
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{
+					"stopReason": "end_turn",
+					"usage": map[string]any{
+						"inputTokens":       512,
+						"outputTokens":      128,
+						"cachedReadTokens":  1024,
+						"cachedWriteTokens": 64,
+						"thoughtTokens":     48,
+						"totalTokens":       1728,
+					},
+				},
+			})
 		}
 	}
 	os.Exit(0)
@@ -165,6 +185,12 @@ func TestClientEndToEndAndPermissionGate(t *testing.T) {
 	})
 	if err != nil || res.StopReason != "end_turn" {
 		t.Fatalf("Prompt = (%+v, %v)", res, err)
+	}
+	if res.Usage == nil || res.Usage.InputTokens != 512 || res.Usage.OutputTokens != 128 || res.Usage.CachedReadTokens != 1024 || res.Usage.ThoughtTokens != 48 || res.Usage.TotalTokens != 1728 {
+		t.Fatalf("Prompt usage = %+v, want populated ACP usage", res.Usage)
+	}
+	if res.ContextUsed != 2048 || res.ContextSize != 1000000 {
+		t.Fatalf("Context usage = (%d, %d), want (2048, 1000000)", res.ContextUsed, res.ContextSize)
 	}
 
 	var gotText string

@@ -48,6 +48,16 @@ func TestInMemoryStoreSessions(t *testing.T) {
 	if _, err := store.GetSession(ctx, "missing_sess"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetSession missing err = %v, want ErrNotFound", err)
 	}
+
+	if err := store.DeleteSession(ctx, sess.SessionID); err != nil {
+		t.Fatalf("DeleteSession failed: %v", err)
+	}
+	if _, err := store.GetSession(ctx, sess.SessionID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSession after delete = %v, want ErrNotFound", err)
+	}
+	if err := store.DeleteSession(ctx, sess.SessionID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("repeat DeleteSession = %v, want ErrNotFound", err)
+	}
 }
 
 func TestInMemoryStoreMemories(t *testing.T) {

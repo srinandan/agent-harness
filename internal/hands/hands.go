@@ -42,6 +42,7 @@ type ExecResult struct {
 // inside a per-session workspace (Cloud Run Sandbox in prod, local dir in dev).
 type Executor interface {
 	PrepareWorkspace(ctx context.Context, sessionID string) (string, error)
+	RemoveWorkspace(ctx context.Context, sessionID string) error
 	Exec(ctx context.Context, sessionID string, req ExecRequest) (ExecResult, error)
 	ReadFile(ctx context.Context, sessionID string, relPath string) ([]byte, error)
 	WriteFile(ctx context.Context, sessionID string, relPath string, data []byte) error

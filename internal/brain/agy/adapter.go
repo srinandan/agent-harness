@@ -123,16 +123,48 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 		}
 	}
 
-	if _, err := client.Prompt(ctx, acpSessionID, promptText, wrappedEmit); err != nil {
+	promptRes, err := client.Prompt(ctx, acpSessionID, promptText, wrappedEmit)
+	if err != nil {
 		if !client.Alive() {
 			a.invalidateClient()
 		}
 		return brain.TurnResult{}, fmt.Errorf("agy run turn: %w", err)
 	}
+	var usage brain.TokenUsage
+	if promptRes.Usage != nil {
+		usage.InputTokens = promptRes.Usage.InputTokens
+		usage.OutputTokens = promptRes.Usage.OutputTokens
+		usage.CachedReadTokens = promptRes.Usage.CachedReadTokens
+		usage.CachedWriteTokens = promptRes.Usage.CachedWriteTokens
+		usage.ThoughtTokens = promptRes.Usage.ThoughtTokens
+		usage.TotalTokens = promptRes.Usage.TotalTokens
+	}
+	usage.ContextUsed = promptRes.ContextUsed
+	usage.ContextSize = promptRes.ContextSize
 	return brain.TurnResult{
 		FinalText: strings.TrimSpace(textBuf.String()),
 		Model:     activeModel,
+		Usage:     usage,
 	}, nil
+}
+
+// CloseSession releases any active ACP worker associated with logical
+// sessionID. It is a no-op if sessionID is not currently warm.
+func (a *Adapter) CloseSession(ctx context.Context, sessionID string) error {
+	a.mu.Lock()
+	client := a.client
+	acpID, ok := a.sessions[sessionID]
+	if ok {
+		delete(a.sessions, sessionID)
+		delete(a.sessionModels, sessionID)
+		a.removeOrderLocked(sessionID)
+	}
+	a.mu.Unlock()
+
+	if !ok || client == nil || !client.Alive() {
+		return nil
+	}
+	return client.CloseSession(ctx, acpID)
 }
 
 // Close terminates the underlying ACP subprocess if running.

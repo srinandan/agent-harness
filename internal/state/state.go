@@ -40,6 +40,7 @@ type SessionStore interface {
 	CreateSession(ctx context.Context, session Session) error
 	GetSession(ctx context.Context, sessionID string) (Session, error)
 	AppendEvent(ctx context.Context, sessionID string, event TurnEvent) error
+	DeleteSession(ctx context.Context, sessionID string) error
 }
 
 // MemoryStore retrieves and generates long-term cross-session memories.

@@ -1,0 +1,283 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/providers"
+	"github.com/srinandan/agent-harness/internal/state"
+)
+
+func TestAgentCardSchemaCompliance(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	mcpSrv, err := hands.StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
+
+	t.Run("static skills and forwarded host", func(t *testing.T) {
+		srv := NewServer(Dependencies{
+			Sessions:         store,
+			Memories:         store,
+			Hands:            exec,
+			HandsMCP:         mcpSrv,
+			Harness:          brain.StubHarness{},
+			StaticSkills:     providers.NewStaticSkillProvider("../../skills"),
+			AgentName:        "agent-harness-default",
+			AgentDescription: "Weather briefing agent",
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "http://agent-harness.example.com/.well-known/agent-card.json", nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+
+		// Verify strict A2A v1.0 Agent Registry schema: required fields present,
+		// deprecated v0.3-only top-level fields omitted.
+		var raw map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode agent card: %v", err)
+		}
+		for _, forbidden := range []string{"protocolVersion", "url", "preferredTransport", "additionalInterfaces", "supportsAuthenticatedExtendedCard", "security"} {
+			if _, present := raw[forbidden]; present {
+				t.Fatalf("v1.0 Agent Card must omit v0.3-only field %q: %s", forbidden, rec.Body.String())
+			}
+		}
+
+		var card a2aAgentCard
+		if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+			t.Fatalf("decode typed agent card: %v", err)
+		}
+		if card.Name != "agent-harness-default" || card.Description != "Weather briefing agent" {
+			t.Fatalf("unexpected card identity: %+v", card)
+		}
+		if len(card.SupportedInterfaces) != 1 ||
+			card.SupportedInterfaces[0].URL != "https://agent-harness.example.com/a2a" ||
+			card.SupportedInterfaces[0].ProtocolBinding != "JSONRPC" ||
+			card.SupportedInterfaces[0].ProtocolVersion != "1.0.0" {
+			t.Fatalf("unexpected supportedInterfaces: %+v", card.SupportedInterfaces)
+		}
+		if !card.Capabilities.Streaming {
+			t.Fatalf("expected streaming capability = true")
+		}
+		foundWeather := false
+		for _, sk := range card.Skills {
+			if sk.ID == "weather-briefing" {
+				foundWeather = true
+				if len(sk.Tags) == 0 || sk.Description == "" || strings.HasPrefix(sk.Description, ">") {
+					t.Fatalf("unexpected weather-briefing skill metadata: %+v", sk)
+				}
+			}
+		}
+		if !foundWeather {
+			t.Fatalf("expected weather-briefing skill in %+v", card.Skills)
+		}
+	})
+
+	t.Run("fallback skill and PublicBaseURL override", func(t *testing.T) {
+		srv := NewServer(Dependencies{
+			Sessions:      store,
+			Memories:      store,
+			Hands:         exec,
+			HandsMCP:      mcpSrv,
+			Harness:       brain.StubHarness{},
+			PublicBaseURL: "https://custom.run.app/",
+		})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil))
+		var card a2aAgentCard
+		if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+			t.Fatal(err)
+		}
+		if card.SupportedInterfaces[0].URL != "https://custom.run.app/a2a" {
+			t.Fatalf("interface URL = %q, want https://custom.run.app/a2a", card.SupportedInterfaces[0].URL)
+		}
+		if len(card.Skills) != 1 || card.Skills[0].ID != "agent-harness" {
+			t.Fatalf("expected fallback default skill, got %+v", card.Skills)
+		}
+	})
+}
+
+func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
+	postA2A := func(t *testing.T, handler http.Handler, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("message/send auto-creates session, persists turn, and tasks/get retrieves it", func(t *testing.T) {
+		srv, store := newGuardrailTestServer(t, fakeHarness{
+			runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+				return brain.TurnResult{
+					FinalText: "Tokyo 10-day: 20C",
+					Model:     "gemini-4-hydrogen-medium",
+					Usage:     brain.TokenUsage{InputTokens: 100, OutputTokens: 25, TotalTokens: 125},
+				}, nil
+			},
+		}, guardrails.Noop{}, false)
+		handler := srv.Handler()
+
+		rec := postA2A(t, handler, `{
+			"jsonrpc": "2.0",
+			"id": "rpc-1",
+			"method": "message/send",
+			"params": {
+				"message": {
+					"role": "user",
+					"contextId": "sess_a2a_demo01",
+					"parts": [{"kind": "text", "text": "Tokyo weather"}]
+				}
+			}
+		}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
+		}
+
+		var resp struct {
+			ID     string       `json:"id"`
+			Result a2aTask      `json:"result"`
+			Error  *a2aRPCError `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v %s", err, rec.Body.String())
+		}
+		if resp.Error != nil || resp.Result.Status.State != "completed" || resp.Result.ContextID != "sess_a2a_demo01" {
+			t.Fatalf("unexpected task response: %+v", resp)
+		}
+		if len(resp.Result.Artifacts) != 1 || resp.Result.Artifacts[0].Parts[0].Text != "Tokyo 10-day: 20C" {
+			t.Fatalf("unexpected task artifacts: %+v", resp.Result.Artifacts)
+		}
+
+		// Verify persisted in SessionStore.
+		sess, err := store.GetSession(context.Background(), "sess_a2a_demo01")
+		if err != nil || len(sess.Events) != 2 {
+			t.Fatalf("expected 2 persisted session events, got (%+v, %v)", sess.Events, err)
+		}
+
+		// Verify tasks/get (v0.3) and GetTask (v1.0) retrieve the task.
+		for _, method := range []string{"tasks/get", "GetTask"} {
+			getRec := postA2A(t, handler, `{"jsonrpc":"2.0","id":"g1","method":"`+method+`","params":{"id":"`+resp.Result.ID+`"}}`)
+			if !strings.Contains(getRec.Body.String(), `"state":"completed"`) {
+				t.Fatalf("%s failed: %s", method, getRec.Body.String())
+			}
+		}
+
+		// Unknown task returns -32001.
+		missRec := postA2A(t, handler, `{"jsonrpc":"2.0","id":"g2","method":"tasks/get","params":{"id":"task-missing"}}`)
+		if !strings.Contains(missRec.Body.String(), `-32001`) {
+			t.Fatalf("expected -32001 for missing task, got %s", missRec.Body.String())
+		}
+	})
+
+	t.Run("SendStreamingMessage streams SSE frames and respects zero-leak guardrail block", func(t *testing.T) {
+		srv, _ := newGuardrailTestServer(t, fakeHarness{
+			runFn: func(_ context.Context, _ brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
+				emit(brain.Event{Type: brain.EventToolCall, Data: map[string]any{"call_id": "c1", "name": "sandbox_exec"}})
+				emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "HARNESS-SECRET-A2ALEAK"}})
+				return brain.TurnResult{FinalText: "HARNESS-SECRET-A2ALEAK"}, nil
+			},
+		}, fakeGuardrail{
+			enabled: true,
+			respFn: func(_ context.Context, _, resp string) (guardrails.Decision, error) {
+				if strings.Contains(resp, "HARNESS-SECRET-") {
+					return guardrails.Decision{
+						Allowed:        false,
+						Stage:          guardrails.StageModelResponse,
+						Reason:         "matched filters: sdp:AGENT_HARNESS_CANARY_SECRET",
+						MatchedFilters: []string{"sdp:AGENT_HARNESS_CANARY_SECRET"},
+					}, nil
+				}
+				return guardrails.Decision{Allowed: true, Stage: guardrails.StageModelResponse}, nil
+			},
+		}, false)
+
+		rec := postA2A(t, srv.Handler(), `{
+			"jsonrpc": "2.0",
+			"id": "stream-1",
+			"method": "SendStreamingMessage",
+			"params": {
+				"message": {
+					"role": "user",
+					"parts": [{"text": "leak secret"}]
+				}
+			}
+		}`)
+		body := rec.Body.String()
+		if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+			t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+		}
+		if strings.Contains(body, "HARNESS-SECRET-A2ALEAK") {
+			t.Fatalf("unsafe response leaked into A2A SSE stream:\n%s", body)
+		}
+		for _, want := range []string{`"state":"working"`, `Executing tool: sandbox_exec`, `"state":"rejected"`, `"final":true`} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("A2A stream missing %q:\n%s", want, body)
+			}
+		}
+	})
+
+	t.Run("message/stream happy path emits artifact and completed status", func(t *testing.T) {
+		srv, _ := newGuardrailTestServer(t, brain.StubHarness{}, guardrails.Noop{}, false)
+		rec := postA2A(t, srv.Handler(), `{
+			"jsonrpc": "2.0",
+			"id": "stream-2",
+			"method": "message/stream",
+			"params": {
+				"message": {"role": "user", "parts": [{"kind": "text", "text": "hello a2a"}]}
+			}
+		}`)
+		body := rec.Body.String()
+		for _, want := range []string{`"kind":"artifact-update"`, `[stub harness] received: hello a2a`, `"state":"completed"`, `"final":true`} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("A2A happy stream missing %q:\n%s", want, body)
+			}
+		}
+	})
+
+	t.Run("validation, security boundaries, and harness error mapping", func(t *testing.T) {
+		srv, _ := newGuardrailTestServer(t, fakeHarness{
+			runFn: func(context.Context, brain.TurnRequest, func(brain.Event)) (brain.TurnResult, error) {
+				return brain.TurnResult{}, errors.New("acp crashed")
+			},
+		}, guardrails.Noop{}, false)
+		handler := srv.Handler()
+
+		// Malformed JSON -> -32700.
+		if rec := postA2A(t, handler, `{bad`); !strings.Contains(rec.Body.String(), `-32700`) {
+			t.Fatalf("malformed json = %s, want -32700", rec.Body.String())
+		}
+		// Unknown method -> -32601.
+		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":1,"method":"unknown"}`); !strings.Contains(rec.Body.String(), `-32601`) {
+			t.Fatalf("unknown method = %s, want -32601", rec.Body.String())
+		}
+		// Empty text parts -> -32602.
+		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"user","parts":[]}}}`); !strings.Contains(rec.Body.String(), `-32602`) {
+			t.Fatalf("empty text = %s, want -32602", rec.Body.String())
+		}
+		// Path-traversal contextId -> -32602.
+		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":3,"method":"SendMessage","params":{"message":{"role":"user","contextId":"../escape","parts":[{"text":"hi"}]}}}`); !strings.Contains(rec.Body.String(), `-32602`) {
+			t.Fatalf("traversal contextId = %s, want -32602", rec.Body.String())
+		}
+		// Harness failure -> task state "failed".
+		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":4,"method":"SendMessage","params":{"message":{"role":"user","parts":[{"text":"hi"}]}}}`); !strings.Contains(rec.Body.String(), `"state":"failed"`) {
+			t.Fatalf("harness error = %s, want state failed", rec.Body.String())
+		}
+	})
+}

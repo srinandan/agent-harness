@@ -38,6 +38,11 @@ func (e *CloudRunSandboxExecutor) PrepareWorkspace(_ context.Context, sessionID 
 	return EnsureSessionDir(e.workspaceRoot, sessionID)
 }
 
+// RemoveWorkspace deletes the session subPath directory on the shared volume.
+func (e *CloudRunSandboxExecutor) RemoveWorkspace(_ context.Context, sessionID string) error {
+	return RemoveSessionDir(e.workspaceRoot, sessionID)
+}
+
 // Exec prepares the per-session subPath directory and invokes the Cloud Run
 // Sandbox launcher with a sanitized environment.
 func (e *CloudRunSandboxExecutor) Exec(ctx context.Context, sessionID string, req ExecRequest) (ExecResult, error) {

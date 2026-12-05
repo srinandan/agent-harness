@@ -255,3 +255,45 @@ func TestLimitedBufferTruncation(t *testing.T) {
 		t.Fatalf("limitedBuffer = %q, want truncated", got)
 	}
 }
+
+func TestRemoveWorkspaceSecurityAndIdempotency(t *testing.T) {
+	root := t.TempDir()
+	exec := NewLocalExecutor(root)
+	const sessID = "sess_rm_test_01"
+
+	if err := exec.WriteFile(context.Background(), sessID, "notes.txt", []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.RemoveWorkspace(context.Background(), sessID); err != nil {
+		t.Fatalf("RemoveWorkspace failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, sessID)); !os.IsNotExist(err) {
+		t.Fatalf("expected session dir removed, stat err = %v", err)
+	}
+
+	// Idempotent on missing directory and missing root.
+	if err := exec.RemoveWorkspace(context.Background(), sessID); err != nil {
+		t.Fatalf("repeat RemoveWorkspace failed: %v", err)
+	}
+	if err := RemoveSessionDir(filepath.Join(root, "does-not-exist"), sessID); err != nil {
+		t.Fatalf("RemoveSessionDir missing root failed: %v", err)
+	}
+
+	// Rejects invalid session IDs / path traversal.
+	if err := exec.RemoveWorkspace(context.Background(), "../escape"); !errors.Is(err, ErrInvalidSessionID) {
+		t.Fatalf("traversal RemoveWorkspace err = %v, want ErrInvalidSessionID", err)
+	}
+
+	// Refuses to follow a symlinked session directory outside root.
+	outside := t.TempDir()
+	symSession := "sess_symlink_01"
+	if err := os.Symlink(outside, filepath.Join(root, symSession)); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.RemoveWorkspace(context.Background(), symSession); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("symlink RemoveWorkspace err = %v, want ErrPathEscape", err)
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside directory must remain intact: %v", err)
+	}
+}

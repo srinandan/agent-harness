@@ -77,7 +77,26 @@ func TestHelperAgyAdapterProcess(t *testing.T) {
 					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": reply}},
 				},
 			})
-			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			write(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{
+					"sessionId": p.SessionID,
+					"update":    map[string]any{"sessionUpdate": "usage_update", "used": 400, "size": 100000},
+				},
+			})
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{
+					"stopReason": "end_turn",
+					"usage": map[string]any{
+						"inputTokens":      120,
+						"outputTokens":     45,
+						"cachedReadTokens": 200,
+						"thoughtTokens":    15,
+						"totalTokens":      365,
+					},
+				},
+			})
 		}
 	}
 	os.Exit(0)
@@ -118,6 +137,9 @@ func TestAdapterLifecycleAndWarmSessionReuse(t *testing.T) {
 	}
 	if !strings.Contains(res1.FinalText, "Prefers Celsius") || !strings.Contains(res1.FinalText, "earlier question") {
 		t.Fatalf("expected hydrated cold-start context in turn 1, got %q", res1.FinalText)
+	}
+	if res1.Usage.InputTokens != 120 || res1.Usage.OutputTokens != 45 || res1.Usage.CachedReadTokens != 200 || res1.Usage.ContextUsed != 400 || res1.Usage.ContextSize != 100000 {
+		t.Fatalf("unexpected TurnResult.Usage: %+v", res1.Usage)
 	}
 	if res1.Model != "gemini-4-carbon-medium" {
 		t.Fatalf("auto default model = %q, want gemini-4-carbon-medium", res1.Model)
@@ -251,5 +273,20 @@ func TestAdapterProfileStagingAndLRUEviction(t *testing.T) {
 	}
 	if !strings.Contains(resRefresh.FinalText, "closed=acp_s2,acp_s1,acp_s4") {
 		t.Fatalf("expected RefreshSession to close acp_s4, got %q", resRefresh.FinalText)
+	}
+
+	// Explicit CloseSession releases the active worker and is a no-op for unknown IDs.
+	if err := adapter.CloseSession(ctx, "s2"); err != nil {
+		t.Fatalf("CloseSession(s2) failed: %v", err)
+	}
+	if err := adapter.CloseSession(ctx, "never-opened"); err != nil {
+		t.Fatalf("CloseSession(never-opened) failed: %v", err)
+	}
+	resAfterClose, err := adapter.RunTurn(ctx, brain.TurnRequest{SessionID: "s3", WorkDir: t.TempDir(), Message: "m3-check"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resAfterClose.FinalText, "acp_s5") {
+		t.Fatalf("expected closed list to include acp_s5 after CloseSession(s2), got %q", resAfterClose.FinalText)
 	}
 }

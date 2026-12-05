@@ -113,10 +113,31 @@ func run() error {
 		return providers.StageSkill(ctx, handsExec, sessionID, sk)
 	}
 
+	var guardrail guardrails.Guardrail = guardrails.Noop{}
+	if cfg.ModelArmorEnabled && cfg.ModelArmorTemplate != "" {
+		maClient, err := modelarmor.NewClient(modelarmor.Config{
+			PromptTemplate:   cfg.ModelArmorTemplate,
+			ResponseTemplate: cfg.ModelArmorResponseTemplate,
+			ToolTemplate:     cfg.ModelArmorToolTemplate,
+			BaseURL:          cfg.ModelArmorBaseURL,
+			QuotaProject:     cfg.GoogleCloudProject,
+		})
+		if err != nil {
+			return fmt.Errorf("init model armor guardrail: %w", err)
+		}
+		guardrail = maClient
+	}
+
+	var toolGuardrail guardrails.Guardrail = guardrails.Noop{}
+	if cfg.ModelArmorScreenToolOutput {
+		toolGuardrail = guardrail
+	}
+
 	mcpServer, err := hands.StartMCPServer(
 		handsExec,
 		hands.WithSkillStager(skillStager),
 		hands.WithGenAITelemetry(tel.GenAI),
+		hands.WithGuardrail(toolGuardrail, !cfg.ModelArmorFailClosed, logger),
 	)
 	if err != nil {
 		return fmt.Errorf("start hands MCP server: %w", err)
@@ -129,6 +150,7 @@ func run() error {
 
 	var agentProfile *brain.AgentProfile
 	agentName := "default"
+	agentDescription := "Headless Cloud Run agent harness with isolated sandboxed Hands."
 	if cfg.HarnessAgentFile != "" && cfg.HarnessBin != "stub" {
 		p, err := brain.LoadAgentProfile(cfg.HarnessAgentFile)
 		if err != nil {
@@ -136,6 +158,9 @@ func run() error {
 		}
 		agentProfile = &p
 		agentName = p.Name
+		if p.Description != "" {
+			agentDescription = p.Description
+		}
 	}
 
 	var harness brain.Harness
@@ -165,41 +190,30 @@ func run() error {
 		)
 	}
 
-	var guardrail guardrails.Guardrail = guardrails.Noop{}
-	if cfg.ModelArmorEnabled && cfg.ModelArmorTemplate != "" {
-		maClient, err := modelarmor.NewClient(modelarmor.Config{
-			PromptTemplate:   cfg.ModelArmorTemplate,
-			ResponseTemplate: cfg.ModelArmorResponseTemplate,
-			BaseURL:          cfg.ModelArmorBaseURL,
-			QuotaProject:     cfg.GoogleCloudProject,
-		})
-		if err != nil {
-			return fmt.Errorf("init model armor guardrail: %w", err)
-		}
-		guardrail = maClient
-	}
-
 	apiServer := api.NewServer(api.Dependencies{
-		Logger:            logger,
-		Sessions:          sessionStore,
-		Memories:          memoryStore,
-		Hands:             handsExec,
-		HandsMCP:          mcpServer,
-		Harness:           harness,
-		StaticSkills:      staticSkills,
-		DynamicSkills:     dynamicSkills,
-		StaticTools:       staticTools,
-		DynamicTools:      dynamicTools,
-		RegistryMCP:       registryMCP,
-		Guardrail:         guardrail,
-		GuardrailFailOpen: !cfg.ModelArmorFailClosed,
-		Telemetry:         tel,
-		ContextHints:      contextHints,
-		AgentName:         agentName,
-		DefaultModel:      cfg.HarnessModel,
-		HandsMode:         cfg.HandsMode,
-		StateMode:         cfg.StateStoreMode,
-		OTelMode:          cfg.OTelMode,
+		Logger:                logger,
+		Sessions:              sessionStore,
+		Memories:              memoryStore,
+		Hands:                 handsExec,
+		HandsMCP:              mcpServer,
+		Harness:               harness,
+		StaticSkills:          staticSkills,
+		DynamicSkills:         dynamicSkills,
+		StaticTools:           staticTools,
+		DynamicTools:          dynamicTools,
+		RegistryMCP:           registryMCP,
+		Guardrail:             guardrail,
+		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
+		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
+		Telemetry:             tel,
+		ContextHints:          contextHints,
+		AgentName:             agentName,
+		AgentDescription:      agentDescription,
+		PublicBaseURL:         cfg.PublicBaseURL,
+		DefaultModel:          cfg.HarnessModel,
+		HandsMode:             cfg.HandsMode,
+		StateMode:             cfg.StateStoreMode,
+		OTelMode:              cfg.OTelMode,
 	})
 
 	httpServer := &http.Server{
@@ -224,7 +238,11 @@ func run() error {
 		logger.Info("shutdown signal received", "signal", sig.String())
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return httpServer.Shutdown(ctx)
+		httpErr := httpServer.Shutdown(ctx)
+		if closeErr := apiServer.Close(ctx); closeErr != nil {
+			logger.Warn("async memory worker drain timed out", "error", closeErr)
+		}
+		return httpErr
 	case err := <-errCh:
 		return fmt.Errorf("http server: %w", err)
 	}

@@ -66,6 +66,14 @@ Response (`200 OK`):
 }
 ```
 
+### `DELETE /v1/sessions/{session_id}`
+
+Closes any active ACP session worker for `session_id`, removes its isolated per-session workspace directory, and deletes the session record from `SessionStore`.
+
+- Returns `204 No Content` on success.
+- Returns `400 Bad Request` on invalid `session_id` format.
+- Returns `404 Not Found` if the session does not exist.
+
 ### `POST /v1/sessions/{session_id}/messages`
 
 Submits a user prompt and streams turn progress as Server-Sent Events (`text/event-stream`).
@@ -90,8 +98,51 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `tool_result` | `call_id`, `name`, `status`, `output` | Tool execution result returned to Brain |
 | `text_delta` | `delta` | Streaming assistant response text (buffered until response screening passes when Model Armor is enabled) |
 | `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (or fails closed on screening error) |
-| `done` | `session_id`, `final_text`, `memories_updated` | Turn finished cleanly |
+| `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional) | Turn finished cleanly (`usage` reports `input_tokens`, `output_tokens`, `cached_read_tokens`, `cached_write_tokens`, `thought_tokens`, `total_tokens`, `context_used`, `context_size` when provided by the ACP harness) |
 | `error` | `code`, `message` | Terminal or recoverable turn error |
+
+### `GET /.well-known/agent-card.json`
+
+Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registry's schema validation:
+
+```json
+{
+  "name": "agent-harness-default",
+  "description": "Headless Cloud Run agent harness...",
+  "version": "0.3.0",
+  "supportedInterfaces": [
+    {
+      "url": "https://<service-url>/a2a",
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0.0"
+    }
+  ],
+  "capabilities": {
+    "streaming": true,
+    "pushNotifications": false,
+    "extendedAgentCard": false
+  },
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
+  "skills": [
+    {
+      "id": "weather-briefing",
+      "name": "weather-briefing",
+      "description": "...",
+      "tags": ["agent-harness", "weather-briefing"]
+    }
+  ]
+}
+```
+
+### `POST /a2a`
+
+JSON-RPC 2.0 A2A endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry.
+
+Supported methods:
+- `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `rejected` on guardrail block, or `failed`).
+- `message/stream` / `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames (`TaskStatusUpdateEvent` + `TaskArtifactUpdateEvent`, buffering final answer text until Model Armor approves the response).
+- `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` (or JSON-RPC `-32001` when unknown).
 
 ## 2. Core Go seam interfaces
 
@@ -103,8 +154,15 @@ type Harness interface {
     Close() error
 }
 
+// Optional interface implemented by harnesses that hold per-session workers.
+type SessionCloser interface {
+    CloseSession(ctx context.Context, sessionID string) error
+}
+
 // internal/hands
 type Executor interface {
+    PrepareWorkspace(ctx context.Context, sessionID string) (string, error)
+    RemoveWorkspace(ctx context.Context, sessionID string) error
     Exec(ctx context.Context, sessionID string, req ExecRequest) (ExecResult, error)
     ReadFile(ctx context.Context, sessionID string, relPath string) ([]byte, error)
     WriteFile(ctx context.Context, sessionID string, relPath string, data []byte) error
@@ -125,6 +183,7 @@ type SessionStore interface {
     CreateSession(ctx context.Context, session Session) error
     GetSession(ctx context.Context, sessionID string) (Session, error)
     AppendEvent(ctx context.Context, sessionID string, event TurnEvent) error
+    DeleteSession(ctx context.Context, sessionID string) error
 }
 
 type MemoryStore interface {
@@ -137,6 +196,7 @@ type Guardrail interface {
     Enabled() bool
     ScreenUserPrompt(ctx context.Context, prompt string) (Decision, error)
     ScreenModelResponse(ctx context.Context, prompt, response string) (Decision, error)
+    ScreenToolOutput(ctx context.Context, toolName, output string) (Decision, error)
 }
 ```
 
@@ -146,8 +206,8 @@ The Go control plane exposes a loopback Streamable HTTP MCP server (`mcpServers`
 
 | Tool | Input | Behavior |
 |---|---|---|
-| `sandbox_exec` | `{"command": ["python3", "scripts/summarize.py"], "timeout_seconds": 30}` | Runs the command inside the session's Cloud Run Sandbox (`/workspace`) with zero control-plane secrets and returns `exit_code`, `stdout`, `stderr`, and `timed_out`. |
-| `sandbox_read_file` | `{"path": "output/forecast.json"}` | Reads a file relative to `/workspace`, rejecting `..` path escapes. |
+| `sandbox_exec` | `{"command": ["python3", "scripts/summarize.py"], "timeout_seconds": 30}` | Runs the command inside the session's Cloud Run Sandbox (`/workspace`) with zero control-plane secrets, screens combined `stdout`/`stderr` through `Guardrail.ScreenToolOutput` when enabled (blocking with `isError: true` on policy hit or fail-closed error), and returns `exit_code`, `stdout`, `stderr`, and `timed_out`. |
+| `sandbox_read_file` | `{"path": "output/forecast.json"}` | Reads a file relative to `/workspace`, rejecting `..` path escapes, and screens file contents through `Guardrail.ScreenToolOutput` when enabled before returning to the Brain. |
 | `sandbox_write_file` | `{"path": "input/data.json", "content": "..."}` | Writes a file relative to `/workspace`, rejecting `..` path escapes. |
 | `stage_skill` | `{"skill_id": "open-meteo-forecast"}` | Fetches the skill in the Go control plane via `SkillProvider`, validates and unzips its bundle into `/workspace/.agents/skills/<skill_id>/`, and returns `SKILL.md` plus the staged paths so Hands can run scripts without GCP credentials. |
 

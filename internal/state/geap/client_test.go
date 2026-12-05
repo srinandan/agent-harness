@@ -236,3 +236,44 @@ func TestClientMemoriesRetrieveAndGenerate(t *testing.T) {
 		t.Fatalf("empty GenerateMemories err=%v", err)
 	}
 }
+
+func TestDeleteSession(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	deleted := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodDelete && r.URL.Path == base+"/sessions/sess-del-01":
+			deleted = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/del-1",
+				"done": true,
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == base+"/sessions/sess-missing":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"not found"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.DeleteSession(context.Background(), "sess-del-01"); err != nil || !deleted {
+		t.Fatalf("DeleteSession = (%v, deleted=%v), want nil, true", err, deleted)
+	}
+	if err := client.DeleteSession(context.Background(), "sess-missing"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("DeleteSession missing = %v, want state.ErrNotFound", err)
+	}
+}

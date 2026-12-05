@@ -105,9 +105,22 @@ type PromptParams struct {
 	Prompt    []ContentBlock `json:"prompt"`
 }
 
+// Usage carries per-turn token counts returned on ACP PromptResult.
+type Usage struct {
+	InputTokens       int64 `json:"inputTokens"`
+	OutputTokens      int64 `json:"outputTokens"`
+	CachedReadTokens  int64 `json:"cachedReadTokens"`
+	CachedWriteTokens int64 `json:"cachedWriteTokens"`
+	ThoughtTokens     int64 `json:"thoughtTokens"`
+	TotalTokens       int64 `json:"totalTokens"`
+}
+
 // PromptResult is returned when a session/prompt turn completes.
 type PromptResult struct {
-	StopReason string `json:"stopReason"`
+	StopReason  string `json:"stopReason"`
+	Usage       *Usage `json:"usage,omitempty"`
+	ContextUsed int64  `json:"-"`
+	ContextSize int64  `json:"-"`
 }
 
 // SessionCancelParams requests cancellation of an in-flight prompt turn.
@@ -138,6 +151,8 @@ type SessionUpdate struct {
 	Status        string          `json:"status,omitempty"`
 	RawInput      json.RawMessage `json:"rawInput,omitempty"`
 	RawOutput     json.RawMessage `json:"rawOutput,omitempty"`
+	Used          int64           `json:"used,omitempty"`
+	Size          int64           `json:"size,omitempty"`
 }
 
 // PermissionOption is one choice presented by session/request_permission.

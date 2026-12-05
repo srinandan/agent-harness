@@ -15,8 +15,8 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 ## Architecture
 
 ```text
-  API Caller (curl / downstream app)
-               | HTTP POST + SSE Stream (/v1/sessions, /v1/sessions/{id}/messages)
+  API Caller (curl / A2A client / downstream app)
+               | REST+SSE (/v1/sessions) & A2A (/a2a, /.well-known/agent-card.json)
                v
   +-------------------------------------------------------------------------------+
   |          Cloud Run Service: Main Container (sandboxLauncher: true)            |
@@ -57,8 +57,9 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 | Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface with a declarative Markdown agent profile ([`agents/default.md`](agents/default.md)) that strips host coding tools and sets the domain system prompt, so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
 | Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Scripts, shell commands, and code run inside ephemeral Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
 | Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy discovery through the hosted Agent Registry MCP server and a control-plane `stage_skill` bridge. |
-| Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run, and switches to an in-memory store for offline development and unit tests. |
-| Dual-layer Model Armor guardrails | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt and response screening behind a pluggable `Guardrail` seam (`MODEL_ARMOR_ENABLED=false` disables it cleanly). |
+| Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run (with non-blocking async memory generation and `DELETE /v1/sessions/{id}` cleanup), and switches to an in-memory store for offline development and unit tests. |
+| Dual-layer Model Armor guardrails | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt, tool-output, and response screening behind a pluggable `Guardrail` seam (`MODEL_ARMOR_ENABLED=false` disables it cleanly). |
+| A2A protocol & Agent Card | Publishes an Agent Registry-compliant A2A v1.0 Agent Card at `GET /.well-known/agent-card.json` and a JSON-RPC 2.0 endpoint at `POST /a2a` (`message/send`, `message/stream`, `tasks/get`) sharing the exact same guardrails, telemetry, and state seams. |
 | API-first proving sample | Ships a 10-day weather forecast scenario with no web UI, exercising every layer over `curl` and SSE. |
 
 ## Security posture
@@ -68,8 +69,9 @@ Agent Harness enforces defense-in-depth across the Brain, Hands, and model I/O b
 - **No host coding tools declared**: [`agents/default.md`](agents/default.md) sets `tools: []`, removing built-in shell and file-editing tools (`run_command`, `read_file`, `write_file`, `edit_file`) from the model's function-calling schema so prompt injection cannot invoke them. Each active session runs in an isolated `agy` worker (`--process-per-session`) bounded by LRU `session/close` eviction.
 - **ACP permission gate + distroless Brain**: The Go ACP client denies host shell and filesystem execution requests as a second backstop, and the Brain container runs on `gcr.io/distroless/base-debian12:nonroot` with no shell binary.
 - **Credential-free sandboxed Hands**: Untrusted scripts and commands run inside ephemeral Cloud Run Sandboxes mounted only to an isolated per-session `subPath` workspace (rejecting `..` traversal), with zero model API keys or GCP credentials in the sandbox environment.
-- **Dual-layer Model Armor guardrails**: Project-wide Floor Settings (`AI_PLATFORM`, `GOOGLE_MCP_SERVER`) pair with a regional Model Armor template backed by Cloud DLP inspect templates to screen prompts and responses (buffering `text_delta` for zero-leak output blocking and failing closed by default; opt out with `MODEL_ARMOR_ENABLED=false`).
+- **Dual-layer Model Armor guardrails**: Project-wide Floor Settings (`AI_PLATFORM`, `GOOGLE_MCP_SERVER`) pair with a regional Model Armor template backed by Cloud DLP inspect templates to screen prompts, untrusted Hands tool outputs (`sandbox_exec` and `sandbox_read_file` for indirect prompt injection), and responses (buffering `text_delta` for zero-leak output blocking and failing closed by default; opt out with `MODEL_ARMOR_ENABLED=false`).
 - **Least-privilege SPIFFE Agent Identity**: Cloud Run deploys with `--functional-type=agent` and `--identity-type=agent-identity` (no static service-account keys), granted only scoped IAM roles (`aiplatform.user`, `agentregistry.viewer`, `mcp.toolUser`, `modelarmor.user`, `logging.logWriter`, `telemetry.writer`, `serviceusage.serviceUsageConsumer`).
+- **Verified container supply chain**: [`deploy/cloudbuild.yaml`](deploy/cloudbuild.yaml) sets `options.requestedVerifyOption: VERIFIED` so Cloud Build attaches signed SLSA build provenance to both Brain and Hands images, and `make build` exports SPDX SBOMs via Artifact Analysis (`EXPORT_SBOM=true`).
 
 *Trade-offs*: `--process-per-session` adds a small one-time worker startup delay on the first turn of a cold session (warm follow-up turns reuse the worker and benefit from smaller prompts and cleaner tool selection), and strict zero-leak response screening buffers answer `text_delta` chunks until Model Armor approves the response while `thought` and `tool_call` events stream live.
 
