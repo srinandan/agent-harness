@@ -113,10 +113,31 @@ func run() error {
 		return providers.StageSkill(ctx, handsExec, sessionID, sk)
 	}
 
+	var guardrail guardrails.Guardrail = guardrails.Noop{}
+	if cfg.ModelArmorEnabled && cfg.ModelArmorTemplate != "" {
+		maClient, err := modelarmor.NewClient(modelarmor.Config{
+			PromptTemplate:   cfg.ModelArmorTemplate,
+			ResponseTemplate: cfg.ModelArmorResponseTemplate,
+			ToolTemplate:     cfg.ModelArmorToolTemplate,
+			BaseURL:          cfg.ModelArmorBaseURL,
+			QuotaProject:     cfg.GoogleCloudProject,
+		})
+		if err != nil {
+			return fmt.Errorf("init model armor guardrail: %w", err)
+		}
+		guardrail = maClient
+	}
+
+	var toolGuardrail guardrails.Guardrail = guardrails.Noop{}
+	if cfg.ModelArmorScreenToolOutput {
+		toolGuardrail = guardrail
+	}
+
 	mcpServer, err := hands.StartMCPServer(
 		handsExec,
 		hands.WithSkillStager(skillStager),
 		hands.WithGenAITelemetry(tel.GenAI),
+		hands.WithGuardrail(toolGuardrail, !cfg.ModelArmorFailClosed, logger),
 	)
 	if err != nil {
 		return fmt.Errorf("start hands MCP server: %w", err)
@@ -163,20 +184,6 @@ func run() error {
 			fmt.Sprintf("When using the agentregistry MCP server to search skills, pass parent=%q.", fmt.Sprintf("projects/%s/locations/%s", cfg.GoogleCloudProject, cfg.AgentRegistryLocation)),
 			"Never run host shell commands. Use `stage_skill` and `sandbox_exec` on the `hands` MCP server.",
 		)
-	}
-
-	var guardrail guardrails.Guardrail = guardrails.Noop{}
-	if cfg.ModelArmorEnabled && cfg.ModelArmorTemplate != "" {
-		maClient, err := modelarmor.NewClient(modelarmor.Config{
-			PromptTemplate:   cfg.ModelArmorTemplate,
-			ResponseTemplate: cfg.ModelArmorResponseTemplate,
-			BaseURL:          cfg.ModelArmorBaseURL,
-			QuotaProject:     cfg.GoogleCloudProject,
-		})
-		if err != nil {
-			return fmt.Errorf("init model armor guardrail: %w", err)
-		}
-		guardrail = maClient
 	}
 
 	apiServer := api.NewServer(api.Dependencies{

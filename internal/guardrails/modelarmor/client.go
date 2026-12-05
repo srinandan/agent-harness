@@ -28,6 +28,9 @@ type Config struct {
 	// ResponseTemplate optionally overrides the template used for model responses.
 	// Defaults to PromptTemplate when empty.
 	ResponseTemplate string
+	// ToolTemplate optionally overrides the template used to screen untrusted
+	// tool outputs for indirect prompt injection. Defaults to PromptTemplate.
+	ToolTemplate string
 	// BaseURL optionally overrides the regional Model Armor endpoint (for tests).
 	BaseURL string
 	// QuotaProject optionally overrides x-goog-user-project. Defaults to the
@@ -43,6 +46,8 @@ type Client struct {
 	promptLocation   string
 	responseTemplate string
 	responseLocation string
+	toolTemplate     string
+	toolLocation     string
 	baseURL          string
 	quotaProject     string
 	httpClient       *http.Client
@@ -68,6 +73,17 @@ func NewClient(cfg Config) (*Client, error) {
 		}
 	}
 
+	toolTmpl := strings.TrimSpace(cfg.ToolTemplate)
+	toolLoc := promptLoc
+	if toolTmpl == "" {
+		toolTmpl = promptTmpl
+	} else {
+		_, toolLoc, _, err = ParseTemplateName(toolTmpl)
+		if err != nil {
+			return nil, fmt.Errorf("modelarmor tool template: %w", err)
+		}
+	}
+
 	quotaProject := strings.TrimSpace(cfg.QuotaProject)
 	if quotaProject == "" {
 		quotaProject = project
@@ -87,6 +103,8 @@ func NewClient(cfg Config) (*Client, error) {
 		promptLocation:   promptLoc,
 		responseTemplate: respTmpl,
 		responseLocation: respLoc,
+		toolTemplate:     toolTmpl,
+		toolLocation:     toolLoc,
 		baseURL:          strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
 		quotaProject:     quotaProject,
 		httpClient:       httpClient,
@@ -142,6 +160,23 @@ func (c *Client) ScreenModelResponse(ctx context.Context, prompt, response strin
 		UserPrompt:        prompt,
 	}
 	return c.sanitize(ctx, guardrails.StageModelResponse, c.responseTemplate, c.responseLocation, "sanitizeModelResponse", body)
+}
+
+// ScreenToolOutput screens untrusted sandbox or tool outputs for indirect
+// prompt injection, malicious URIs, RAI, and SDP via :sanitizeUserPrompt
+// before returning them to the Brain's model context.
+func (c *Client) ScreenToolOutput(ctx context.Context, _ string, output string) (guardrails.Decision, error) {
+	if strings.TrimSpace(output) == "" {
+		return guardrails.Decision{
+			Allowed:  true,
+			Stage:    guardrails.StageToolOutput,
+			Template: c.toolTemplate,
+		}, nil
+	}
+	body := sanitizeUserPromptRequest{
+		UserPromptData: dataItem{Text: output},
+	}
+	return c.sanitize(ctx, guardrails.StageToolOutput, c.toolTemplate, c.toolLocation, "sanitizeUserPrompt", body)
 }
 
 func (c *Client) endpointBase(location string) string {

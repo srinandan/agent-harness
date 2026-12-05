@@ -10,6 +10,8 @@ const (
 	StageUserPrompt Stage = "user_prompt"
 	// StageModelResponse screens completed assistant text before streaming or persistence.
 	StageModelResponse Stage = "model_response"
+	// StageToolOutput screens untrusted sandbox command/file outputs before returning them to the Brain.
+	StageToolOutput Stage = "tool_output"
 )
 
 // Decision is the outcome of a guardrail screening check.
@@ -21,11 +23,13 @@ type Decision struct {
 	MatchedFilters []string `json:"matched_filters,omitempty"`
 }
 
-// Guardrail screens untrusted user prompts and model responses at the control-plane boundary.
+// Guardrail screens untrusted user prompts, tool outputs, and model responses
+// at the control-plane boundary.
 type Guardrail interface {
 	Enabled() bool
 	ScreenUserPrompt(ctx context.Context, prompt string) (Decision, error)
 	ScreenModelResponse(ctx context.Context, prompt, response string) (Decision, error)
+	ScreenToolOutput(ctx context.Context, toolName, output string) (Decision, error)
 }
 
 // Noop is a pass-through guardrail used when Model Armor is disabled or unconfigured.
@@ -42,4 +46,9 @@ func (Noop) ScreenUserPrompt(_ context.Context, _ string) (Decision, error) {
 // ScreenModelResponse always allows the response.
 func (Noop) ScreenModelResponse(_ context.Context, _, _ string) (Decision, error) {
 	return Decision{Allowed: true, Stage: StageModelResponse}, nil
+}
+
+// ScreenToolOutput always allows the tool output.
+func (Noop) ScreenToolOutput(_ context.Context, _, _ string) (Decision, error) {
+	return Decision{Allowed: true, Stage: StageToolOutput}, nil
 }

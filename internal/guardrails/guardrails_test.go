@@ -26,4 +26,12 @@ func TestNoopGuardrail(t *testing.T) {
 	if !d.Allowed || d.Stage != StageModelResponse {
 		t.Fatalf("unexpected response decision: %+v", d)
 	}
+
+	d, err = g.ScreenToolOutput(context.Background(), "sandbox_exec", "ok")
+	if err != nil {
+		t.Fatalf("ScreenToolOutput error: %v", err)
+	}
+	if !d.Allowed || d.Stage != StageToolOutput {
+		t.Fatalf("unexpected tool output decision: %+v", d)
+	}
 }

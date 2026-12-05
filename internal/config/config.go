@@ -42,6 +42,8 @@ type Config struct {
 	ModelArmorEnabled          bool
 	ModelArmorTemplate         string
 	ModelArmorResponseTemplate string
+	ModelArmorToolTemplate     string
+	ModelArmorScreenToolOutput bool
 	ModelArmorLocation         string
 	ModelArmorBaseURL          string
 	ModelArmorFailClosed       bool
@@ -109,6 +111,10 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maScreenToolOutput, err := parseBoolEnv(getenv, "MODEL_ARMOR_SCREEN_TOOL_OUTPUT", true)
+	if err != nil {
+		return Config{}, err
+	}
 	maxActiveSessions, err := parsePositiveInt(envOrDefault(getenv, "HARNESS_MAX_ACTIVE_SESSIONS", "2"), "HARNESS_MAX_ACTIVE_SESSIONS")
 	if err != nil {
 		return Config{}, err
@@ -160,6 +166,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		ModelArmorEnabled:          maEnabled,
 		ModelArmorTemplate:         maTemplate,
 		ModelArmorResponseTemplate: strings.TrimSpace(getenv("MODEL_ARMOR_RESPONSE_TEMPLATE")),
+		ModelArmorToolTemplate:     strings.TrimSpace(getenv("MODEL_ARMOR_TOOL_TEMPLATE")),
+		ModelArmorScreenToolOutput: maScreenToolOutput,
 		ModelArmorLocation:         maLocation,
 		ModelArmorBaseURL:          strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL")),
 		ModelArmorFailClosed:       maFailClosed,

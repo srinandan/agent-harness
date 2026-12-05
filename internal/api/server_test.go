@@ -331,6 +331,7 @@ type fakeGuardrail struct {
 	enabled  bool
 	promptFn func(ctx context.Context, prompt string) (guardrails.Decision, error)
 	respFn   func(ctx context.Context, prompt, response string) (guardrails.Decision, error)
+	toolFn   func(ctx context.Context, toolName, output string) (guardrails.Decision, error)
 }
 
 func (f fakeGuardrail) Enabled() bool { return f.enabled }
@@ -347,6 +348,13 @@ func (f fakeGuardrail) ScreenModelResponse(ctx context.Context, prompt, response
 		return f.respFn(ctx, prompt, response)
 	}
 	return guardrails.Decision{Allowed: true, Stage: guardrails.StageModelResponse}, nil
+}
+
+func (f fakeGuardrail) ScreenToolOutput(ctx context.Context, toolName, output string) (guardrails.Decision, error) {
+	if f.toolFn != nil {
+		return f.toolFn(ctx, toolName, output)
+	}
+	return guardrails.Decision{Allowed: true, Stage: guardrails.StageToolOutput}, nil
 }
 
 func newGuardrailTestServer(t *testing.T, h brain.Harness, g guardrails.Guardrail, failOpen bool) (*Server, *state.InMemoryStore) {

@@ -7,11 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
@@ -47,16 +49,32 @@ func WithGenAITelemetry(genAI *telemetry.GenAI) MCPServerOption {
 	}
 }
 
+// WithGuardrail attaches a Guardrail seam that screens untrusted sandbox
+// outputs (sandbox_exec and sandbox_read_file) for indirect prompt injection
+// and secret leakage before returning them to the Brain.
+func WithGuardrail(g guardrails.Guardrail, failOpen bool, logger *slog.Logger) MCPServerOption {
+	return func(s *MCPServer) {
+		s.guardrail = g
+		s.guardrailFailOpen = failOpen
+		if logger != nil {
+			s.logger = logger
+		}
+	}
+}
+
 // MCPServer exposes sandbox_exec, sandbox_read_file, sandbox_write_file, and
 // (when configured) stage_skill over loopback Streamable HTTP on 127.0.0.1
 // with an ephemeral bearer token.
 type MCPServer struct {
-	executor Executor
-	stager   SkillStager
-	genAI    *telemetry.GenAI
-	token    string
-	listener net.Listener
-	server   *http.Server
+	executor          Executor
+	stager            SkillStager
+	genAI             *telemetry.GenAI
+	guardrail         guardrails.Guardrail
+	guardrailFailOpen bool
+	logger            *slog.Logger
+	token             string
+	listener          net.Listener
+	server            *http.Server
 }
 
 // StartMCPServer binds an ephemeral loopback HTTP MCP server for Hands tools.
@@ -71,9 +89,11 @@ func StartMCPServer(executor Executor, opts ...MCPServerOption) (*MCPServer, err
 	}
 
 	s := &MCPServer{
-		executor: executor,
-		token:    token,
-		listener: ln,
+		executor:  executor,
+		guardrail: guardrails.Noop{},
+		logger:    slog.Default(),
+		token:     token,
+		listener:  ln,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -229,6 +249,10 @@ func (s *MCPServer) callSandboxExec(ctx context.Context, sessionID string, id an
 	if err != nil {
 		return toolErrorResponse(id, err.Error())
 	}
+	combined := strings.TrimSpace(strings.Join([]string{res.Stdout, res.Stderr}, "\n"))
+	if ok, blockMsg := s.screenToolOutput(ctx, sessionID, "sandbox_exec", combined); !ok {
+		return toolErrorResponse(id, blockMsg)
+	}
 	payload, _ := json.Marshal(res)
 	return toolTextResponse(id, string(payload), false)
 }
@@ -244,7 +268,52 @@ func (s *MCPServer) callSandboxReadFile(ctx context.Context, sessionID string, i
 	if err != nil {
 		return toolErrorResponse(id, err.Error())
 	}
-	return toolTextResponse(id, string(data), false)
+	text := string(data)
+	if ok, blockMsg := s.screenToolOutput(ctx, sessionID, "sandbox_read_file", text); !ok {
+		return toolErrorResponse(id, blockMsg)
+	}
+	return toolTextResponse(id, text, false)
+}
+
+func (s *MCPServer) screenToolOutput(ctx context.Context, sessionID, toolName, output string) (bool, string) {
+	if s.guardrail == nil || !s.guardrail.Enabled() || strings.TrimSpace(output) == "" {
+		return true, ""
+	}
+	checkCtx, endCheck := s.genAI.StartGuardrailCheck(ctx, telemetry.GuardrailCheckParams{
+		SessionID: sessionID,
+		Stage:     string(guardrails.StageToolOutput),
+	})
+	decision, err := s.guardrail.ScreenToolOutput(checkCtx, toolName, output)
+	if err != nil {
+		if s.guardrailFailOpen {
+			endCheck("fail_open", nil, err)
+			s.logger.WarnContext(ctx, "tool output guardrail screening failed; allowing (fail-open)",
+				"session_id", sessionID, "tool", toolName, "stage", string(guardrails.StageToolOutput), "error", err)
+			return true, ""
+		}
+		endCheck("error", nil, err)
+		s.logger.ErrorContext(ctx, "tool output guardrail screening failed; blocking (fail-closed)",
+			"session_id", sessionID, "tool", toolName, "stage", string(guardrails.StageToolOutput), "error", err)
+		return false, fmt.Sprintf("Tool output from %s blocked because Model Armor screening failed (fail-closed).", toolName)
+	}
+	if !decision.Allowed {
+		matched := decision.MatchedFilters
+		if matched == nil {
+			matched = []string{}
+		}
+		endCheck("blocked", matched, nil)
+		s.logger.WarnContext(ctx, "guardrail blocked tool output",
+			"session_id", sessionID,
+			"tool", toolName,
+			"stage", string(guardrails.StageToolOutput),
+			"template", decision.Template,
+			"matched_filters", matched,
+			"reason", decision.Reason,
+		)
+		return false, fmt.Sprintf("Tool output from %s was blocked by Model Armor guardrail (%s).", toolName, decision.Reason)
+	}
+	endCheck("allowed", nil, nil)
+	return true, ""
 }
 
 func (s *MCPServer) callSandboxWriteFile(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
