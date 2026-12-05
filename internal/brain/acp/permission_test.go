@@ -8,7 +8,7 @@ func TestPermissionPolicy(t *testing.T) {
 		{OptionID: "reject-1", Name: "Reject once", Kind: "reject_once"},
 	}
 
-	policy := NewPermissionPolicy([]string{"hands", "weather_mcp"})
+	policy := NewPermissionPolicy([]string{"hands", "weather_mcp", "agentregistry"})
 
 	tests := []struct {
 		name        string
@@ -25,6 +25,30 @@ func TestPermissionPolicy(t *testing.T) {
 			wantAllowed: true,
 			wantOutcome: "selected",
 			wantOptID:   "allow-1",
+		},
+		{
+			name:        "allow hands stage_skill",
+			toolCall:    PermissionToolCall{Title: "mcp_hands_stage_skill", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: true,
+			wantOutcome: "selected",
+			wantOptID:   "allow-1",
+		},
+		{
+			name:        "allow read-only agentregistry search_skills",
+			toolCall:    PermissionToolCall{Title: "mcp_agentregistry_search_skills", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: true,
+			wantOutcome: "selected",
+			wantOptID:   "allow-1",
+		},
+		{
+			name:        "deny mutating agentregistry delete_skill",
+			toolCall:    PermissionToolCall{Title: "mcp_agentregistry_delete_skill", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
 		},
 		{
 			name:        "allow bare sandbox_read_file",

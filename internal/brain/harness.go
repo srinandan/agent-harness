@@ -33,13 +33,14 @@ type MCPServerSpec struct {
 
 // TurnRequest holds all inputs needed by a Harness to execute one turn.
 type TurnRequest struct {
-	SessionID  string
-	WorkDir    string
-	Message    string
-	History    []state.TurnEvent
-	Memories   []state.Memory
-	Skills     []string
-	MCPServers []MCPServerSpec
+	SessionID      string
+	WorkDir        string
+	Message        string
+	History        []state.TurnEvent
+	Memories       []state.Memory
+	Skills         []string
+	MCPServers     []MCPServerSpec
+	RefreshSession bool
 }
 
 // TurnResult captures the final assistant response of a completed turn.

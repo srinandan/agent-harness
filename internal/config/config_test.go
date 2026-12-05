@@ -102,6 +102,11 @@ func TestLoadFromEnv(t *testing.T) {
 			wantErr: "invalid HANDS_MODE",
 		},
 		{
+			name:    "agent registry requires project",
+			env:     map[string]string{"AGENT_REGISTRY_ENABLED": "true"},
+			wantErr: "GOOGLE_CLOUD_PROJECT is required",
+		},
+		{
 			name:    "invalid state store mode",
 			env:     map[string]string{"STATE_STORE_MODE": "sqlite"},
 			wantErr: "invalid STATE_STORE_MODE",

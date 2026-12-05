@@ -13,17 +13,43 @@ import (
 	"time"
 )
 
-// MCPServer exposes sandbox_exec, sandbox_read_file, and sandbox_write_file
-// over loopback Streamable HTTP on 127.0.0.1 with an ephemeral bearer token.
+// StagedSkillResult describes a skill materialized into a session workspace
+// by the control plane so credential-less Hands can execute its scripts.
+type StagedSkillResult struct {
+	Name     string   `json:"name"`
+	Revision string   `json:"revision,omitempty"`
+	Source   string   `json:"source,omitempty"`
+	Files    []string `json:"files"`
+	SkillMD  string   `json:"skill_md"`
+}
+
+// SkillStager resolves and writes a skill bundle into a session workspace.
+type SkillStager func(ctx context.Context, sessionID, skillID string) (StagedSkillResult, error)
+
+// MCPServerOption configures optional behavior on MCPServer.
+type MCPServerOption func(*MCPServer)
+
+// WithSkillStager attaches the control-plane skill materializer behind the
+// `stage_skill` MCP tool.
+func WithSkillStager(stager SkillStager) MCPServerOption {
+	return func(s *MCPServer) {
+		s.stager = stager
+	}
+}
+
+// MCPServer exposes sandbox_exec, sandbox_read_file, sandbox_write_file, and
+// (when configured) stage_skill over loopback Streamable HTTP on 127.0.0.1
+// with an ephemeral bearer token.
 type MCPServer struct {
 	executor Executor
+	stager   SkillStager
 	token    string
 	listener net.Listener
 	server   *http.Server
 }
 
 // StartMCPServer binds an ephemeral loopback HTTP MCP server for Hands tools.
-func StartMCPServer(executor Executor) (*MCPServer, error) {
+func StartMCPServer(executor Executor, opts ...MCPServerOption) (*MCPServer, error) {
 	token, err := randomHexToken(32)
 	if err != nil {
 		return nil, fmt.Errorf("generate hands MCP bearer token: %w", err)
@@ -37,6 +63,11 @@ func StartMCPServer(executor Executor) (*MCPServer, error) {
 		executor: executor,
 		token:    token,
 		listener: ln,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /mcp/{session_id}", s.handleRPC)
@@ -129,7 +160,7 @@ func (s *MCPServer) dispatch(ctx context.Context, sessionID string, req rpcReque
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": handsToolSchemas()},
+			Result:  map[string]any{"tools": handsToolSchemas(s.stager != nil)},
 		}
 	case "tools/call":
 		return s.handleToolCall(ctx, sessionID, req.ID, req.Params)
@@ -158,6 +189,8 @@ func (s *MCPServer) handleToolCall(ctx context.Context, sessionID string, id any
 		return s.callSandboxReadFile(ctx, sessionID, id, params.Arguments)
 	case "sandbox_write_file":
 		return s.callSandboxWriteFile(ctx, sessionID, id, params.Arguments)
+	case "stage_skill":
+		return s.callStageSkill(ctx, sessionID, id, params.Arguments)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "unknown tool: " + params.Name}}
 	}
@@ -210,6 +243,24 @@ func (s *MCPServer) callSandboxWriteFile(ctx context.Context, sessionID string, 
 	return toolTextResponse(id, "ok", false)
 }
 
+func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
+	if s.stager == nil {
+		return toolErrorResponse(id, "stage_skill is not configured")
+	}
+	var args struct {
+		SkillID string `json:"skill_id"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.SkillID) == "" {
+		return toolErrorResponse(id, "invalid stage_skill arguments: skill_id is required")
+	}
+	res, err := s.stager(ctx, sessionID, strings.TrimSpace(args.SkillID))
+	if err != nil {
+		return toolErrorResponse(id, err.Error())
+	}
+	payload, _ := json.Marshal(res)
+	return toolTextResponse(id, string(payload), false)
+}
+
 func toolTextResponse(id any, text string, isErr bool) rpcResponse {
 	return rpcResponse{
 		JSONRPC: "2.0",
@@ -238,8 +289,8 @@ func randomHexToken(numBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func handsToolSchemas() []map[string]any {
-	return []map[string]any{
+func handsToolSchemas(includeStageSkill bool) []map[string]any {
+	tools := []map[string]any{
 		{
 			"name":        "sandbox_exec",
 			"description": "Execute a command inside the isolated Cloud Run Sandbox workspace.",
@@ -274,4 +325,16 @@ func handsToolSchemas() []map[string]any {
 			},
 		},
 	}
+	if includeStageSkill {
+		tools = append(tools, map[string]any{
+			"name":        "stage_skill",
+			"description": "Fetch a skill from the configured skill provider (e.g., Agent Registry or local static skills), safely unzip it into the isolated session sandbox workspace, and return its SKILL.md and staged file paths.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"required":   []string{"skill_id"},
+				"properties": map[string]any{"skill_id": map[string]any{"type": "string"}},
+			},
+		})
+	}
+	return tools
 }
