@@ -1,5 +1,13 @@
 # Antigravity Harness (Cloud Run)
 
+[![CI](https://github.com/srinandan/antigravity/actions/workflows/ci.yml/badge.svg)](https://github.com/srinandan/antigravity/actions/workflows/ci.yml)
+[![OSV-Scanner](https://github.com/srinandan/antigravity/actions/workflows/osv-scanner.yml/badge.svg)](https://github.com/srinandan/antigravity/actions/workflows/osv-scanner.yml)
+[![CodeQL](https://github.com/srinandan/antigravity/actions/workflows/codeql.yml/badge.svg)](https://github.com/srinandan/antigravity/actions/workflows/codeql.yml)
+[![Release](https://img.shields.io/github/v/tag/srinandan/antigravity?label=version)](https://github.com/srinandan/antigravity/tags)
+[![License](https://img.shields.io/github/license/srinandan/antigravity)](./LICENSE)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/srinandan/antigravity?filename=go.mod)](./go.mod)
+[![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](./deploy/Dockerfile.hands)
+
 Antigravity Harness is a small, headless Go REST and SSE agent server built for Cloud Run. It gives demos and prototypes a reusable foundation: a swappable Agent Client Protocol (ACP) Brain (`agy acp` by default), isolated Cloud Run Sandbox Hands, pluggable Agent Registry discovery, and GEAP Sessions and Memory Bank persistence.
 
 > Disclaimer: This repository is an experimental reference implementation and personal prototyping foundation. It is not an official Google or Google Cloud product.
