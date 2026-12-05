@@ -9,7 +9,7 @@ This document covers how Agent Harness is structured, which Go interfaces keep i
 | Control plane & API server | Go (`net/http`, SSE, `log/slog`) | [ADR-0001](../adr/0001-go-server-with-acp-cli-harness.md), [ADR-0006](../adr/0006-structured-logging-and-least-privilege-identities.md) |
 | Guardrails | Pluggable `Guardrail` seam: Model Armor dual-layer protection (project Floor Settings + regional REST template with DLP inspect) + `Noop` local fallback | [ADR-0008](../adr/0008-model-armor-dual-layer-guardrails.md) |
 | Observability | OpenTelemetry Go SDK (logs, metrics, traces) with GenAI semantic conventions (`gen_ai.*`) exported over OTLP/HTTP | [ADR-0007](../adr/0007-opentelemetry-genai-semantic-conventions.md) |
-| Brain (agent harness) | ACP over stdio; `agy acp` default adapter with configurable `HARNESS_MODEL` (`auto` default) | [ADR-0001](../adr/0001-go-server-with-acp-cli-harness.md) |
+| Brain (agent harness) | ACP over stdio; `agy acp` default adapter with forkable Markdown agent profile (`agents/default.md`, `--process-per-session --agent`) and configurable `HARNESS_MODEL` (`auto` default) | [ADR-0001](../adr/0001-go-server-with-acp-cli-harness.md), [ADR-0009](../adr/0009-forkable-agent-profiles-and-system-prompts.md) |
 | Hands (execution sandbox) | Cloud Run Sandbox (`sandboxLauncher: true`, sandbox templates, per-session `subPath` volume) | [ADR-0002](../adr/0002-brain-and-hands-cloud-run-sandbox.md) |
 | Brain-to-Hands bridge | Local Hands MCP server managed by Go control plane plus ACP permission denial of host shell | [ADR-0002](../adr/0002-brain-and-hands-cloud-run-sandbox.md) |
 | Tool & skill discovery | Pluggable `ToolProvider` and `SkillProvider` seams: static/local + lazy Agent Registry MCP + `stage_skill` | [ADR-0003](../adr/0003-pluggable-tool-and-skill-providers.md) |
@@ -29,7 +29,8 @@ flowchart TD
         Coord --> Providers["SkillProvider & ToolProvider"]
         Coord --> State["SessionStore & MemoryStore"]
         Coord --> ACP["ACP Client (JSON-RPC stdio)"]
-        ACP <-->|"stdio"| Brain["Brain Harness (agy acp)"]
+        Profile["Agent Profile (agents/default.md)"] -->|"system prompt + tools: []"| ACP
+        ACP <-->|"stdio (--process-per-session)"| Brain["Brain Harness (agy acp)"]
         Brain -->|"MCP (localhost)"| HandsMCP["Local Hands MCP Server"]
         HandsMCP --> HandsExec["HandsExecutor"]
         Brain -.->|"Host shell request"| PermDeny["ACP Permission Gate (DENY)"]
@@ -50,7 +51,7 @@ flowchart TD
 
 Every external or swappable dependency sits behind a small Go interface under `internal/`:
 
-1. `brain.Harness` (`internal/brain`) manages ACP subprocess lifecycle and turn execution (`Start`, `RunTurn`, `Close`). `AgyAdapter` drives `agy acp`; future adapters such as `PiAdapter` implement the same contract.
+1. `brain.Harness` (`internal/brain`) manages ACP subprocess lifecycle and turn execution (`Start`, `RunTurn`, `Close`). `AgyAdapter` stages the configured Markdown agent profile (`HARNESS_AGENT_FILE`), drives `agy acp --process-per-session --agent <name>`, and caps concurrent worker processes via `session/close` LRU eviction (`HARNESS_MAX_ACTIVE_SESSIONS`); future adapters such as `PiAdapter` implement the same contract and reuse the profile's Markdown body as their system prompt.
 2. `hands.Executor` (`internal/hands`) runs commands and file operations inside an isolated workspace (`Exec`, `ReadFile`, `WriteFile`). `CloudRunSandboxExecutor` invokes `sandbox run` with `--template` and `--template-var=SESSION_DIR=<session_id>`, while `LocalExecutor` runs against a confined local directory for offline development and tests.
 3. `providers.SkillProvider` and `providers.ToolProvider` (`internal/providers`) list and fetch skill bundles and MCP server specs. `StaticSkillProvider` and `StaticToolProvider` load local files, `AgentRegistryProvider` handles Agent Registry downloads and the hosted MCP endpoint, and `Composite*Provider` combines them.
 4. `state.SessionStore` and `state.MemoryStore` (`internal/state`) store session events and manage semantic memories. `geap.Store` calls GEAP Sessions and Memory Bank over REST against a passive Agent Runtime resource, while `MemoryStore` keeps everything in memory for local dev and CI.
@@ -65,7 +66,7 @@ The Cloud Run service template (`deploy/service.yaml.tmpl`) wires two container 
 
 ## Security and isolation invariants
 
-1. The Brain never runs untrusted shell commands locally. The Go ACP client denies host shell and filesystem execution requests, and runs `agy acp --sandbox` so execution goes through the local Hands MCP server.
+1. The Brain never runs untrusted shell commands locally. The declarative agent profile (`agents/default.md`, `tools: []`) strips built-in host coding tools from model declarations, the Go ACP client denies host shell and filesystem execution requests as defense-in-depth, and `agy acp --sandbox` routes execution through the local Hands MCP server.
 2. Hands hold zero control-plane secrets. Cloud Run Sandbox containers never receive `GEMINI_API_KEY`, ADC tokens, or cloud-admin scopes, and every call enforces a timeout.
 3. `HandsExecutor` normalizes every file path and rejects relative (`..`) or symlink escapes outside the session's `subPath` directory.
 4. The Cloud Run service deploys with `--functional-type=agent` and `--identity-type=agent-identity` (both immutable after creation). Cloud Run registers the service in Agent Registry automatically and binds a system-managed SPIFFE Agent Identity granted only GEAP user access, Agent Registry viewer and MCP tool user access, Model Armor user access, telemetry/log writer permissions, and service usage consumer permissions. Scaling stays bounded at `min=0` to `max=1` instance instead of Cloud Run's default of 100. See [ADR-0006](../adr/0006-structured-logging-and-least-privilege-identities.md) and [ADR-0008](../adr/0008-model-armor-dual-layer-guardrails.md).

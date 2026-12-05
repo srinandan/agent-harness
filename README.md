@@ -18,43 +18,60 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
   API Caller (curl / downstream app)
                | HTTP POST + SSE Stream (/v1/sessions, /v1/sessions/{id}/messages)
                v
-  +----------------------------------------------------------------------+
-  |        Cloud Run Service: Main Container (sandboxLauncher: true)     |
-  |                                                                      |
-  |   Go Control Plane Server (:8080)                                    |
-  |     - REST/SSE API & Session Coordinator                             |
-  |     - ACP Client (JSON-RPC over stdio; host shell denied)            |
-  |     - Local Hands MCP Server (bridges tool calls -> sandbox CLI)     |
-  |     - Pluggable Providers & State Adapters                           |
-  |         |                    |                      |                |
-  |   [ACP stdio]       [Tool/Skill Seams]      [Session/Memory Seams]   |
-  |         v                    |                      |                |
-  |   +-----------+              |                      |                |
-  |   |   Brain   |              |                      |                |
-  |   | (agy acp) |              |                      |                |
-  |   +-----------+              |                      |                |
-  +------|-----------------------|----------------------|----------------+
-         | sandbox run/do        |                      |
-         | (isolated subPath)    v                      v
-         v             +------------------+   +-------------------------+
-  +----------------+   |  Agent Registry  |   | GEAP Sessions &         |
-  |     Hands      |   |  (Dynamic Tools  |   | Memory Bank (REST)      |
-  | Cloud Run      |   |   & Skills)      |   | + Local In-Memory Dev   |
-  | Sandbox        |   | + Local Static   |   +-------------------------+
-  | (zero secrets) |   +------------------+
-  +----------------+
+  +-------------------------------------------------------------------------------+
+  |          Cloud Run Service: Main Container (sandboxLauncher: true)            |
+  |                                                                               |
+  |   Go Control Plane Server (:8080)                                             |
+  |     - REST/SSE API, Session Coordinator & OTel GenAI Telemetry                |
+  |     - Guardrail Seam (zero-leak prompt & response screening)                  |
+  |     - ACP Client (JSON-RPC stdio, --process-per-session, host shell denied)   |
+  |     - Local Hands MCP Server (bridges tool calls -> sandbox CLI)              |
+  |     - Pluggable Providers & State Adapters                                    |
+  |         |                  |                 |                      |         |
+  |   [ACP stdio]      [Guardrail Seam]  [Tool/Skill Seams]   [Session/Memory]    |
+  |         v                  |                 |                      |         |
+  |   +------------------+     |                 |                      |         |
+  |   |      Brain       |     |                 |                      |         |
+  |   |    (agy acp)     |     |                 |                      |         |
+  |   |  +------------+  |     |                 |                      |         |
+  |   |  |  Profile   |  |     |                 |                      |         |
+  |   |  | default.md |  |     |                 |                      |         |
+  |   |  +------------+  |     |                 |                      |         |
+  |   +--------|---------+     |                 |                      |         |
+  +------------|---------------|-----------------|----------------------|---------+
+               | sandbox run   |                 |                      |
+               | (subPath)     v                 v                      v
+               v        +--------------+  +---------------+  +--------------------+
+       +--------------+ | Model Armor  |  |Agent Registry |  | GEAP Sessions &    |
+       |    Hands     | | Template+DLP |  | Dynamic Tools |  | Memory Bank (REST) |
+       |  Cloud Run   | | + Floor Set. |  | & Skills      |  | + Local In-Memory  |
+       |   Sandbox    | | (+ Noop dev) |  | + Static      |  +--------------------+
+       |(zero secrets)| +--------------+  +---------------+
+       +--------------+
 ```
 
 ## Capabilities
 
 | Capability | How it works |
 |---|---|
-| Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface, so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
+| Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface with a declarative Markdown agent profile ([`agents/default.md`](agents/default.md)) that strips host coding tools and sets the domain system prompt, so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
 | Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Scripts, shell commands, and code run inside ephemeral Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
 | Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy discovery through the hosted Agent Registry MCP server and a control-plane `stage_skill` bridge. |
 | Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run, and switches to an in-memory store for offline development and unit tests. |
 | Dual-layer Model Armor guardrails | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt and response screening behind a pluggable `Guardrail` seam (`MODEL_ARMOR_ENABLED=false` disables it cleanly). |
 | API-first proving sample | Ships a 10-day weather forecast scenario with no web UI, exercising every layer over `curl` and SSE. |
+
+## Security posture
+
+Agent Harness enforces defense-in-depth across the Brain, Hands, and model I/O boundaries:
+
+- **No host coding tools declared**: [`agents/default.md`](agents/default.md) sets `tools: []`, removing built-in shell and file-editing tools (`run_command`, `read_file`, `write_file`, `edit_file`) from the model's function-calling schema so prompt injection cannot invoke them. Each active session runs in an isolated `agy` worker (`--process-per-session`) bounded by LRU `session/close` eviction.
+- **ACP permission gate + distroless Brain**: The Go ACP client denies host shell and filesystem execution requests as a second backstop, and the Brain container runs on `gcr.io/distroless/base-debian12:nonroot` with no shell binary.
+- **Credential-free sandboxed Hands**: Untrusted scripts and commands run inside ephemeral Cloud Run Sandboxes mounted only to an isolated per-session `subPath` workspace (rejecting `..` traversal), with zero model API keys or GCP credentials in the sandbox environment.
+- **Dual-layer Model Armor guardrails**: Project-wide Floor Settings (`AI_PLATFORM`, `GOOGLE_MCP_SERVER`) pair with a regional Model Armor template backed by Cloud DLP inspect templates to screen prompts and responses (buffering `text_delta` for zero-leak output blocking and failing closed by default; opt out with `MODEL_ARMOR_ENABLED=false`).
+- **Least-privilege SPIFFE Agent Identity**: Cloud Run deploys with `--functional-type=agent` and `--identity-type=agent-identity` (no static service-account keys), granted only scoped IAM roles (`aiplatform.user`, `agentregistry.viewer`, `mcp.toolUser`, `modelarmor.user`, `logging.logWriter`, `telemetry.writer`, `serviceusage.serviceUsageConsumer`).
+
+*Trade-offs*: `--process-per-session` adds a small one-time worker startup delay on the first turn of a cold session (warm follow-up turns reuse the worker and benefit from smaller prompts and cleaner tool selection), and strict zero-leak response screening buffers answer `text_delta` chunks until Model Armor approves the response while `thought` and `tool_call` events stream live.
 
 ## Documentation and repository map
 
@@ -65,7 +82,7 @@ Start with the specifications under [`docs/spec/`](docs/spec/):
 - [`02-architecture.md`](docs/spec/02-architecture.md) outlines the stack, Go seams, and Cloud Run Sandbox topology.
 - [`03-contracts.md`](docs/spec/03-contracts.md) specifies the HTTP/SSE schemas, Go interfaces, and Hands MCP tools.
 
-Design decisions live in [`docs/adr/`](docs/adr/). Coding-agent workflows and engineering rules live in [`AGENTS.md`](AGENTS.md) and [`.agent/skills/`](.agent/skills/).
+Design decisions live in [`docs/adr/`](docs/adr/). To adapt a fork into your own custom domain agent, follow [`docs/forking.md`](docs/forking.md). Coding-agent workflows and engineering rules live in [`AGENTS.md`](AGENTS.md) and [`.agent/skills/`](.agent/skills/).
 
 ## Quickstart
 

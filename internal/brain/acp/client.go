@@ -165,6 +165,21 @@ func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) error 
 	return nil
 }
 
+// CloseSession closes an active ACP session via `session/close` and removes
+// its local permission policy and update sink entries.
+func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
+	defer func() {
+		c.turnMu.Lock()
+		delete(c.policies, sessionID)
+		delete(c.updateSink, sessionID)
+		c.turnMu.Unlock()
+	}()
+	if err := c.call(ctx, "session/close", SessionCloseParams{SessionID: sessionID}, nil); err != nil {
+		return fmt.Errorf("acp session/close(%s): %w", sessionID, err)
+	}
+	return nil
+}
+
 // Prompt sends a user prompt to sessionID, streaming mapped updates to emit.
 func (c *Client) Prompt(ctx context.Context, sessionID, text string, emit func(brain.Event)) (PromptResult, error) {
 	if emit != nil {

@@ -26,6 +26,7 @@ COPY --from=builder /out/bin/ /usr/local/bin/
 # Bake only predetermined static skills into the Brain image. Dynamic skills
 # (such as open-meteo-forecast) are discovered lazily via Agent Registry MCP
 # and materialized on demand with `stage_skill`.
+COPY --chown=65532:65532 agents/ /app/agents/
 COPY --chown=65532:65532 skills/weather-briefing/ /app/skills/weather-briefing/
 COPY --from=builder --chown=65532:65532 /out/workspaces /workspaces
 
@@ -35,6 +36,7 @@ EXPOSE 8080
 ENV PORT=8080 \
     HOME=/tmp \
     PATH=/usr/local/bin:/usr/bin:/bin \
+    HARNESS_AGENT_FILE=/app/agents/default.md \
     STATIC_SKILLS_DIR=/app/skills \
     HANDS_MODE=cloudrun \
     SANDBOX_TEMPLATE=hands-python \

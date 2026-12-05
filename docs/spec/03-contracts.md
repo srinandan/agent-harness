@@ -14,6 +14,7 @@ Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/healt
 {
   "status": "ok",
   "harness": "agy",
+  "agent": "agent-harness-default",
   "model": "auto",
   "hands_mode": "cloudrun",
   "state_mode": "geap",
@@ -149,3 +150,26 @@ The Go control plane exposes a loopback Streamable HTTP MCP server (`mcpServers`
 | `sandbox_read_file` | `{"path": "output/forecast.json"}` | Reads a file relative to `/workspace`, rejecting `..` path escapes. |
 | `sandbox_write_file` | `{"path": "input/data.json", "content": "..."}` | Writes a file relative to `/workspace`, rejecting `..` path escapes. |
 | `stage_skill` | `{"skill_id": "open-meteo-forecast"}` | Fetches the skill in the Go control plane via `SkillProvider`, validates and unzips its bundle into `/workspace/.agents/skills/<skill_id>/`, and returns `SKILL.md` plus the staged paths so Hands can run scripts without GCP credentials. |
+
+## 4. Declarative agent profile (`agents/*.md`)
+
+`HARNESS_AGENT_FILE` (default `agents/default.md`, or `/app/agents/default.md` in the Brain container; set to `none` to fall back to `agy`'s built-in default agent) points to a Markdown file with YAML frontmatter and H1 (`#`) system prompt sections:
+
+```markdown
+---
+name: agent-harness-default
+description: "Short agent description"
+tools: []
+inheritMcp: true
+inheritCustomizations: true
+---
+
+# Role & Identity
+...
+
+# Execution Rules
+...
+```
+
+- `name` must match `^[a-z0-9][a-z0-9_-]{0,63}$` and is reported as `"agent"` in `GET /v1/health`.
+- `tools: []` omits built-in host coding tools while `inheritMcp: true` (paired with `agy acp --process-per-session --agent <name>`) attaches dynamic session MCP servers (`hands`, `agentregistry`, and static MCP servers).

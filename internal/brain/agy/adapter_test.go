@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +27,8 @@ func TestHelperAgyAdapterProcess(t *testing.T) {
 		_, _ = fmt.Fprintln(os.Stdout, string(b))
 	}
 	turn := 0
+	sessSeq := 0
+	var closedSessions []string
 	currentModel := "gemini-4-carbon-medium"
 	for scanner.Scan() {
 		var msg acp.RPCMessage
@@ -43,13 +47,19 @@ func TestHelperAgyAdapterProcess(t *testing.T) {
 		case "authenticate":
 			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/new":
+			sessSeq++
 			write(map[string]any{
 				"jsonrpc": "2.0", "id": msg.ID,
 				"result": map[string]any{
-					"sessionId": "acp_s1",
+					"sessionId": fmt.Sprintf("acp_s%d", sessSeq),
 					"models":    map[string]any{"currentModelId": currentModel},
 				},
 			})
+		case "session/close":
+			var p acp.SessionCloseParams
+			_ = json.Unmarshal(msg.Params, &p)
+			closedSessions = append(closedSessions, p.SessionID)
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/set_model":
 			var p acp.SetModelParams
 			_ = json.Unmarshal(msg.Params, &p)
@@ -59,7 +69,7 @@ func TestHelperAgyAdapterProcess(t *testing.T) {
 			turn++
 			var p acp.PromptParams
 			_ = json.Unmarshal(msg.Params, &p)
-			reply := fmt.Sprintf("turn-%d [%s]: %s", turn, currentModel, p.Prompt[0].Text)
+			reply := fmt.Sprintf("turn-%d [%s] (closed=%s): %s", turn, currentModel, strings.Join(closedSessions, ","), p.Prompt[0].Text)
 			write(map[string]any{
 				"jsonrpc": "2.0", "method": "session/update",
 				"params": map[string]any{
@@ -142,5 +152,104 @@ func TestNewAdapterDefaults(t *testing.T) {
 	}
 	if len(a.opts.Args) < 2 || a.opts.Args[0] != "acp" {
 		t.Fatalf("unexpected default agy args: %v", a.opts.Args)
+	}
+
+	profile := &brain.AgentProfile{Name: "weather-advisor", Raw: []byte("---\nname: weather-advisor\n---\n# Role\nHi\n")}
+	withProfile := NewAdapter(Options{AgentProfile: profile})
+	if !slices.Contains(withProfile.opts.Args, "--process-per-session") || !slices.Contains(withProfile.opts.Args, "--agent") || !slices.Contains(withProfile.opts.Args, "weather-advisor") {
+		t.Fatalf("expected --process-per-session and --agent weather-advisor, got %v", withProfile.opts.Args)
+	}
+	if withProfile.effectiveMaxSessions() != defaultProcessPerSessionLimit {
+		t.Fatalf("effectiveMaxSessions = %d, want %d", withProfile.effectiveMaxSessions(), defaultProcessPerSessionLimit)
+	}
+
+	// Explicit flags should not be duplicated.
+	explicit := NewAdapter(Options{
+		Args:         []string{"acp", "--process-per-session", "--agent=custom"},
+		AgentProfile: profile,
+	})
+	if len(explicit.opts.Args) != 3 {
+		t.Fatalf("expected no duplicate flags, got %v", explicit.opts.Args)
+	}
+}
+
+func TestAdapterProfileStagingAndLRUEviction(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	fakeHome := t.TempDir()
+	profile := &brain.AgentProfile{
+		Name: "agent-harness-default",
+		Raw:  []byte("---\nname: agent-harness-default\ntools: []\ninheritMcp: true\n---\n# Role\nHello.\n"),
+	}
+
+	adapter := NewAdapter(Options{
+		Binary:            os.Args[0],
+		Args:              []string{"-test.run=TestHelperAgyAdapterProcess"},
+		AuthMethod:        "agent-platform",
+		AgentProfile:      profile,
+		AgentHomeDir:      fakeHome,
+		MaxActiveSessions: 2,
+		Env:               append(os.Environ(), "GO_WANT_AGY_HELPER=1"),
+	})
+	defer func() { _ = adapter.Close() }()
+
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	stagedPath := filepath.Join(fakeHome, ".gemini", "config", "agents", "agent-harness-default.md")
+	gotRaw, err := os.ReadFile(stagedPath)
+	if err != nil || string(gotRaw) != string(profile.Raw) {
+		t.Fatalf("staged profile = (%q, %v), want %q", string(gotRaw), err, string(profile.Raw))
+	}
+
+	// Open session 1 (acp_s1) and session 2 (acp_s2).
+	if _, err := adapter.RunTurn(ctx, brain.TurnRequest{SessionID: "s1", WorkDir: t.TempDir(), Message: "m1"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.RunTurn(ctx, brain.TurnRequest{SessionID: "s2", WorkDir: t.TempDir(), Message: "m2"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Touch s1 so s2 becomes the least-recently-used session.
+	if _, err := adapter.RunTurn(ctx, brain.TurnRequest{SessionID: "s1", WorkDir: t.TempDir(), Message: "m1b"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Opening s3 should evict s2 (acp_s2) via session/close.
+	res3, err := adapter.RunTurn(ctx, brain.TurnRequest{SessionID: "s3", WorkDir: t.TempDir(), Message: "m3"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res3.FinalText, "closed=acp_s2") {
+		t.Fatalf("expected LRU eviction of acp_s2, got %q", res3.FinalText)
+	}
+
+	// Returning to s2 transparently re-hydrates (coldStart=true) and evicts s1 (acp_s1).
+	res2Again, err := adapter.RunTurn(ctx, brain.TurnRequest{
+		SessionID: "s2",
+		WorkDir:   t.TempDir(),
+		Message:   "m2-return",
+		History:   []state.TurnEvent{{Role: "user", Text: "m2"}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res2Again.FinalText, "closed=acp_s2,acp_s1") || !strings.Contains(res2Again.FinalText, "[Prior Conversation Context]") {
+		t.Fatalf("expected re-hydration of s2 and eviction of acp_s1, got %q", res2Again.FinalText)
+	}
+
+	// RefreshSession closes the current ACP session for s2 (acp_s4) before opening a fresh one.
+	resRefresh, err := adapter.RunTurn(ctx, brain.TurnRequest{
+		SessionID:      "s2",
+		WorkDir:        t.TempDir(),
+		Message:        "m2-refresh",
+		RefreshSession: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resRefresh.FinalText, "closed=acp_s2,acp_s1,acp_s4") {
+		t.Fatalf("expected RefreshSession to close acp_s4, got %q", resRefresh.FinalText)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -14,14 +15,19 @@ import (
 	"github.com/srinandan/agent-harness/internal/brain/acp"
 )
 
+const defaultProcessPerSessionLimit = 2
+
 // Options configures the ACP Brain adapter (defaults to `agy acp`).
 type Options struct {
-	Binary       string
-	Args         []string
-	AuthMethod   string
-	DefaultModel string
-	Env          []string
-	Logger       *slog.Logger
+	Binary            string
+	Args              []string
+	AuthMethod        string
+	DefaultModel      string
+	AgentProfile      *brain.AgentProfile
+	AgentHomeDir      string // optional override for tests; defaults to os.UserHomeDir()
+	MaxActiveSessions int    // defaults to 2 when --process-per-session is enabled
+	Env               []string
+	Logger            *slog.Logger
 }
 
 // Adapter implements brain.Harness over an ACP stdio subprocess (agy acp by
@@ -34,6 +40,7 @@ type Adapter struct {
 	client        *acp.Client
 	sessions      map[string]string // logical session_id -> ACP sessionId
 	sessionModels map[string]string // logical session_id -> resolved active model ID
+	sessionOrder  []string          // LRU order of active logical session IDs (oldest first)
 }
 
 // NewAdapter constructs an ACP Brain adapter with sane defaults.
@@ -41,9 +48,7 @@ func NewAdapter(opts Options) *Adapter {
 	if opts.Binary == "" {
 		opts.Binary = "agy"
 	}
-	if len(opts.Args) == 0 && filepath.Base(opts.Binary) == "agy" {
-		opts.Args = []string{"acp", "--disable-telemetry", "--sandbox"}
-	}
+	opts.Args = resolveAgyArgs(opts.Binary, opts.Args, opts.AgentProfile)
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -54,6 +59,33 @@ func NewAdapter(opts Options) *Adapter {
 		sessions:      make(map[string]string),
 		sessionModels: make(map[string]string),
 	}
+}
+
+func resolveAgyArgs(binary string, baseArgs []string, profile *brain.AgentProfile) []string {
+	args := append([]string(nil), baseArgs...)
+	isAgy := filepath.Base(binary) == "agy"
+	if len(args) == 0 && isAgy {
+		args = []string{"acp", "--disable-telemetry", "--sandbox"}
+	}
+	if !isAgy || profile == nil {
+		return args
+	}
+	if !slices.Contains(args, "--process-per-session") {
+		args = append(args, "--process-per-session")
+	}
+	if !hasAgentFlag(args) {
+		args = append(args, "--agent", profile.Name)
+	}
+	return args
+}
+
+func hasAgentFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--agent" || strings.HasPrefix(a, "--agent=") {
+			return true
+		}
+	}
+	return false
 }
 
 // Name returns the basename of the configured ACP harness binary.
@@ -110,12 +142,23 @@ func (a *Adapter) Close() error {
 	a.client = nil
 	clear(a.sessions)
 	clear(a.sessionModels)
+	a.sessionOrder = nil
 	a.mu.Unlock()
 
 	if client != nil {
 		return client.Close()
 	}
 	return nil
+}
+
+func (a *Adapter) effectiveMaxSessions() int {
+	if a.opts.MaxActiveSessions > 0 {
+		return a.opts.MaxActiveSessions
+	}
+	if slices.Contains(a.opts.Args, "--process-per-session") {
+		return defaultProcessPerSessionLimit
+	}
+	return 0
 }
 
 func (a *Adapter) prepareSession(ctx context.Context, req brain.TurnRequest) (*acp.Client, string, string, bool, error) {
@@ -128,22 +171,30 @@ func (a *Adapter) prepareSession(ctx context.Context, req brain.TurnRequest) (*a
 	}
 
 	if req.RefreshSession {
-		delete(a.sessions, req.SessionID)
-		delete(a.sessionModels, req.SessionID)
+		if oldACPID, ok := a.sessions[req.SessionID]; ok {
+			a.closeSessionBestEffort(ctx, client, oldACPID, req.SessionID)
+			delete(a.sessions, req.SessionID)
+			delete(a.sessionModels, req.SessionID)
+			a.removeOrderLocked(req.SessionID)
+		}
 	}
 
 	acpID, existing := a.sessions[req.SessionID]
 	coldStart := !existing
 	if !existing {
+		a.evictIfAtCapacityLocked(ctx, client)
 		res, err := client.NewSessionWithInfo(ctx, req.WorkDir, convertMCPServers(req.MCPServers))
 		if err != nil {
 			return nil, "", "", false, fmt.Errorf("create acp session: %w", err)
 		}
 		acpID = res.SessionID
 		a.sessions[req.SessionID] = acpID
+		a.touchOrderLocked(req.SessionID)
 		if res.Models != nil && res.Models.CurrentModelID != "" {
 			a.sessionModels[req.SessionID] = res.Models.CurrentModelID
 		}
+	} else {
+		a.touchOrderLocked(req.SessionID)
 	}
 
 	desired := strings.TrimSpace(req.Model)
@@ -164,11 +215,61 @@ func (a *Adapter) prepareSession(ctx context.Context, req brain.TurnRequest) (*a
 	return client, acpID, activeModel, coldStart, nil
 }
 
+func (a *Adapter) evictIfAtCapacityLocked(ctx context.Context, client *acp.Client) {
+	limit := a.effectiveMaxSessions()
+	if limit <= 0 {
+		return
+	}
+	for len(a.sessions) >= limit && len(a.sessionOrder) > 0 {
+		oldestLogical := a.sessionOrder[0]
+		a.sessionOrder = a.sessionOrder[1:]
+		if oldACPID, ok := a.sessions[oldestLogical]; ok {
+			a.closeSessionBestEffort(ctx, client, oldACPID, oldestLogical)
+			delete(a.sessions, oldestLogical)
+			delete(a.sessionModels, oldestLogical)
+		}
+	}
+}
+
+func (a *Adapter) closeSessionBestEffort(ctx context.Context, client *acp.Client, acpSessionID, logicalSessionID string) {
+	if err := client.CloseSession(ctx, acpSessionID); err != nil {
+		a.logger.WarnContext(ctx, "acp session close failed",
+			"session_id", logicalSessionID,
+			"acp_session_id", acpSessionID,
+			"error", err,
+		)
+	}
+}
+
+func (a *Adapter) touchOrderLocked(logicalID string) {
+	a.removeOrderLocked(logicalID)
+	a.sessionOrder = append(a.sessionOrder, logicalID)
+}
+
+func (a *Adapter) removeOrderLocked(logicalID string) {
+	for i, id := range a.sessionOrder {
+		if id == logicalID {
+			a.sessionOrder = append(a.sessionOrder[:i], a.sessionOrder[i+1:]...)
+			return
+		}
+	}
+}
+
 func (a *Adapter) ensureClientLocked(ctx context.Context) (*acp.Client, error) {
 	if a.client != nil && a.client.Alive() {
 		return a.client, nil
 	}
 	clear(a.sessions)
+	clear(a.sessionModels)
+	a.sessionOrder = nil
+
+	if a.opts.AgentProfile != nil {
+		stagedPath, err := stageAgentProfile(a.opts.AgentHomeDir, a.opts.AgentProfile)
+		if err != nil {
+			return nil, fmt.Errorf("stage agent profile: %w", err)
+		}
+		a.logger.InfoContext(ctx, "staged agy agent profile", "agent", a.opts.AgentProfile.Name, "path", stagedPath)
+	}
 
 	client, err := acp.Start(ctx, acp.ClientConfig{
 		Binary: a.opts.Binary,
@@ -197,12 +298,32 @@ func (a *Adapter) ensureClientLocked(ctx context.Context) (*acp.Client, error) {
 	return client, nil
 }
 
+func stageAgentProfile(homeDir string, profile *brain.AgentProfile) (string, error) {
+	if strings.TrimSpace(homeDir) == "" {
+		var err error
+		homeDir, err = os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve user home dir: %w", err)
+		}
+	}
+	agentsDir := filepath.Join(homeDir, ".gemini", "config", "agents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		return "", fmt.Errorf("create agents dir %q: %w", agentsDir, err)
+	}
+	dst := filepath.Join(agentsDir, profile.Name+".md")
+	if err := os.WriteFile(dst, profile.Raw, 0o644); err != nil {
+		return "", fmt.Errorf("write agent profile %q: %w", dst, err)
+	}
+	return dst, nil
+}
+
 func (a *Adapter) invalidateClient() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.client = nil
 	clear(a.sessions)
 	clear(a.sessionModels)
+	a.sessionOrder = nil
 }
 
 func supportsAuthMethod(methods []acp.AuthMethod, target string) bool {

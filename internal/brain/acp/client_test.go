@@ -44,6 +44,8 @@ func TestHelperACPProcess(t *testing.T) {
 			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/new":
 			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "acp_fake_1"}})
+		case "session/close":
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/prompt":
 			if mode == "crash" {
 				os.Exit(2)
@@ -180,6 +182,16 @@ func TestClientEndToEndAndPermissionGate(t *testing.T) {
 	}
 	if gotText != "bash=true hands=true" {
 		t.Fatalf("permission verification text = %q, want %q", gotText, "bash=true hands=true")
+	}
+
+	if err := client.CloseSession(ctx, sessID); err != nil {
+		t.Fatalf("CloseSession failed: %v", err)
+	}
+	client.turnMu.Lock()
+	_, policyStillPresent := client.policies[sessID]
+	client.turnMu.Unlock()
+	if policyStillPresent {
+		t.Fatal("expected CloseSession to remove session policy")
 	}
 }
 

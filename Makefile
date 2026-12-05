@@ -2,12 +2,14 @@ GOOGLE_CLOUD_LOCATION ?= us-central1
 AGENT_REGISTRY_LOCATION ?= global
 SERVICE_NAME ?= agent-harness
 HARNESS_MODEL ?= auto
+HARNESS_AGENT_FILE ?= /app/agents/default.md
+HARNESS_MAX_ACTIVE_SESSIONS ?= 2
 MODEL_ARMOR_ENABLED ?= true
 MODEL_ARMOR_TEMPLATE_ID ?= agent-harness
 MODEL_ARMOR_FAIL_CLOSED ?= true
 _COMMIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 
-export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL MODEL_ARMOR_ENABLED MODEL_ARMOR_TEMPLATE_ID MODEL_ARMOR_FAIL_CLOSED _COMMIT_SHA
+export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL HARNESS_AGENT_FILE HARNESS_MAX_ACTIVE_SESSIONS MODEL_ARMOR_ENABLED MODEL_ARMOR_TEMPLATE_ID MODEL_ARMOR_FAIL_CLOSED _COMMIT_SHA
 
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 
@@ -75,7 +77,7 @@ local-build:
 
 local-run:
 	@test -d cmd/server || (echo "cmd/server not implemented yet." && exit 1)
-	HANDS_MODE=local STATE_STORE_MODE=memory AGENT_REGISTRY_ENABLED=false go run ./cmd/server
+	HANDS_MODE=local STATE_STORE_MODE=memory AGENT_REGISTRY_ENABLED=false HARNESS_AGENT_FILE=./agents/default.md go run ./cmd/server
 
 local-clean:
 	rm -rf bin/ coverage.out coverage.html
