@@ -107,7 +107,6 @@ func run() error {
 	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
 	var dynamicSkills providers.SkillProvider
 	var boundTools providers.ToolProvider
-	var dynamicTools providers.ToolProvider
 	var registryMCP api.RegistryMCPProvider
 	if cfg.AgentRegistryEnabled {
 		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
@@ -125,7 +124,6 @@ func run() error {
 		}
 		dynamicSkills = arProvider
 		boundTools = arProvider.BoundToolProvider()
-		dynamicTools = arProvider
 		registryMCP = arProvider
 	}
 
@@ -324,7 +322,6 @@ func run() error {
 		DynamicSkills:         dynamicSkills,
 		StaticTools:           staticTools,
 		BoundTools:            boundTools,
-		DynamicTools:          dynamicTools,
 		RegistryMCP:           registryMCP,
 		Guardrail:             guardrail,
 		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
