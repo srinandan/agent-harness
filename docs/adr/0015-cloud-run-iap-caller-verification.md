@@ -19,7 +19,7 @@ We evaluated four options for combining edge protection with cryptographic calle
 ## Decision
 
 1. **Add a pure-Go ES256 IAP verifier (`internal/gcpauth/iap.go`):**
-   - `IAPVerifier` verifies `X-Goog-IAP-JWT-Assertion` tokens using ECDSA P-256 (`ES256`, raw 64-byte `r || s` signature), validating curve membership via `crypto/ecdh`, strict `alg == "ES256"`, `iss == "https://cloud.google.com/iap"`, configured `aud`, `exp`, optional `nbf`, and non-empty `sub`.
+   - `IAPVerifier` verifies `X-Goog-IAP-JWT-Assertion` tokens using ECDSA P-256 (`ES256`, raw 64-byte `r || s` signature), validating curve membership via `crypto/ecdh`, strict `ES256` algorithm enforcement, the Google Cloud IAP issuer (`https://cloud.google.com/iap`), configured `aud`, `exp`, optional `nbf`, and non-empty `sub`.
    - Fetches and caches keys from `https://www.gstatic.com/iap/verify/public_key-jwk` (overridable via `IAP_JWKS_URL` for tests) with singleflight refresh coalescing and `Cache-Control: max-age` TTL bounds.
    - Keeps zero external JWT dependencies and stays strictly separated from `GoogleOIDCVerifier` (RS256) to prevent algorithm confusion.
 2. **Wire opt-in IAP verification into config and HTTP/A2A handlers:**
@@ -42,5 +42,5 @@ We evaluated four options for combining edge protection with cryptographic calle
 
 ### Negative and Trade-offs
 - Under native Cloud Run IAP, CLI and CI programmatic callers (including `make smoke-test`) cannot use human `gcloud auth print-identity-token` credentials and must authenticate through a Service Account (or impersonation) with `roles/iap.httpsResourceAccessor`.
-- Cross-origin pure browser SPAs (without a BFF or shared Load Balancer/origin) cannot directly `fetch()` an IAP-protected `*.run.app` URL cleanly due to third-party cookie blocking and interactive login redirects.
+- Cross-origin pure browser SPAs (without a BFF or shared Load Balancer/origin) cannot call an IAP-protected `*.run.app` URL directly due to third-party cookie blocking and interactive login redirects.
 - External A2A orchestrators targeting an IAP-protected service must hold `roles/iap.httpsResourceAccessor` and mint OIDC tokens for the IAP audience.

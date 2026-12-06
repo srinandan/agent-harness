@@ -4,7 +4,7 @@ Agent Harness is designed as a reusable Cloud Run foundation. To turn a fork int
 
 ## 1. Rename deployment and GCP resource identifiers
 
-Pick a distinct service name, Artifact Registry repository, and GEAP Agent Runtime display name so your fork deploys cleanly alongside other agents in the same GCP project:
+Pick a distinct service name, Artifact Registry repository, and GEAP Agent Runtime display name so your fork deploys alongside other agents in the same GCP project:
 
 - Set `SERVICE_NAME`, `AR_REPO`, and `GEAP_ENGINE_DISPLAY_NAME` via environment variables or defaults in [`Makefile`](../Makefile), [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), [`scripts/build.sh`](../scripts/build.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh).
 - Update the Go module path in [`go.mod`](../go.mod) and import paths if you plan to import packages from this repo externally (optional for standalone deployments).
@@ -50,12 +50,12 @@ When `OBO_PROVIDER` is enabled (`auth_manager` or `sts`), the control plane requ
 | **Native Cloud Run IAP (`IAP_ENABLED=true`)** *(Recommended for multi-user, UI, and OBO)* | Enables IAP directly on Cloud Run (`run.googleapis.com/iap-enabled: "true"`). IAP authenticates callers at the edge and injects a freshly signed ES256 JWT in `X-Goog-IAP-JWT-Assertion`. The server verifies it via `IAP_VERIFY_JWT_AUDIENCE=/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE_NAME>`. | Edge protection plus full cryptographic verification inside the container; real human `sub`/`email` for browser UIs and `GET /v1/auth/callback` 3LO redirects; zero signature-stripping issues. | CLI/CI and `make smoke-test` cannot use human `gcloud auth print-identity-token` credentials and must authenticate via a Service Account (`roles/iap.httpsResourceAccessor`); cross-origin pure browser SPAs (without a BFF or shared LB) hit cookie and login-redirect friction; external A2A callers need IAP access. |
 | **Cloud Run IAM only (`IAP_ENABLED=false`, `OBO_PROVIDER=none`)** *(Default quickstart)* | Cloud Run IAM (`--no-allow-unauthenticated`) gates traffic at the edge using `roles/run.invoker`. No in-container JWT verifier is configured. | Fastest 5-minute setup; works directly with `gcloud auth print-identity-token` and `make smoke-test`. | No per-user `owner_subject` isolation or multi-user 3LO OBO; cannot run `OBO_PROVIDER=auth_manager` or `sts` without setting `OBO_ALLOW_UNVERIFIED_CALLER=true` (local dev only). |
 | **Container-only OIDC (`--allow-unauthenticated` + `CALLER_VERIFY_JWT_AUDIENCE`)** | Disables Cloud Run IAM at the edge so GFE forwards `Authorization: Bearer <jwt>` intact; the Go server verifies RS256 tokens directly against Google JWKS. | Standard `Authorization: Bearer` works for A2A clients, SPAs, and CLIs with full RS256 verification. | Removes edge IAM protection (often blocked by GCP org policies forbidding `allUsers`); unauthenticated traffic reaches the container. |
-| **BFF / Gateway + `X-User-Assertion`** | A trusted Backend-for-Frontend (BFF) authenticates to the agent (via IAP or container OIDC) using its Service Account, and forwards the end user's signed JWT in `X-User-Assertion` (allowlisted via `OBO_TRUSTED_ASSERTION_SUBJECTS`). | Cleanly decouples frontend UX and third-party IdPs from the agent backend; preserves per-user isolation and 3LO OBO across hops. | Requires running a BFF service in front of the agent. |
+| **BFF / Gateway + `X-User-Assertion`** | A trusted Backend-for-Frontend (BFF) authenticates to the agent (via IAP or container OIDC) using its Service Account, and forwards the end user's signed JWT in `X-User-Assertion` (allowlisted via `OBO_TRUSTED_ASSERTION_SUBJECTS`). | Decouples frontend UX and third-party IdPs from the agent backend; preserves per-user isolation and 3LO OBO across hops. | Requires running a BFF service in front of the agent. |
 
 #### Choosing a UI topology with IAP
 
-- **UI and agent behind the same Load Balancer or origin:** Works seamlessly. Users sign in once with Google, and every REST, SSE, and `/v1/auth/callback` request carries a verified `X-Goog-IAP-JWT-Assertion`.
-- **Separate UI with a BFF:** Works cleanly. Grant the BFF's Service Account `roles/iap.httpsResourceAccessor` on the agent, add the BFF Service Account to `OBO_TRUSTED_ASSERTION_SUBJECTS`, and forward the end user's JWT in `X-User-Assertion`.
+- **UI and agent behind the same Load Balancer or origin:** Works directly. Users sign in once with Google, and every REST, SSE, and `/v1/auth/callback` request carries a verified `X-Goog-IAP-JWT-Assertion`.
+- **Separate UI with a BFF:** Works without browser cookie conflicts. Grant the BFF's Service Account `roles/iap.httpsResourceAccessor` on the agent, add the BFF Service Account to `OBO_TRUSTED_ASSERTION_SUBJECTS`, and forward the end user's JWT in `X-User-Assertion`.
 - **Standalone cross-origin SPA (no BFF, no shared proxy):** Avoid pairing directly with IAP. Cross-origin `fetch()` and `EventSource` calls fail against IAP's third-party cookie rules and `302` Google Sign-In redirects; place a BFF or shared Load Balancer in front instead.
 
 #### Setting up native Cloud Run IAP and a smoke-test Service Account
@@ -145,8 +145,6 @@ If your skill scripts require extra Python libraries or CLI tools inside the iso
      make smoke-test
    ```
 
----
-
 ## Worked Example: Retail Data Analyst Agent (BigQuery 3LO OAuth 2.0 + Google Maps MCP)
 
 This end-to-end walkthrough forks Agent Harness into a **Retail Data Analyst** service (`retail-analyst`) that lets authenticated business analysts ask natural-language questions across two remote MCP servers with two distinct authentication modes:
@@ -169,7 +167,7 @@ name: retail-data-analyst
 description: "Headless retail data analyst combining per-user BigQuery 3LO SQL queries with Google Maps location intelligence."
 tools: []
 inheritMcp: true
-inheritCustomizations: true
+inheritCustomizations: false
 ---
 
 # Role & Identity
@@ -328,7 +326,7 @@ Notice how both MCP servers share the same loopback proxy with zero secrets in t
    - `SANDBOX_ALLOW_EGRESS=false`
    - `AGENT_REGISTRY_ENABLED=true` (bindings location defaults to `GOOGLE_CLOUD_LOCATION`)
 
-### Step 5: Build, deploy, and run a 3LO analyst turn
+### Step 5: Build and run a 3LO analyst turn
 
 ```bash
 # 1. Provision GCP infrastructure (Artifact Registry, GEAP, Model Armor, Agent Identity IAM)
@@ -396,6 +394,6 @@ curl -N -X POST "${SERVICE_URL}/v1/sessions/${SID}/messages" \
   -d '{"message":"Which West Coast stores dropped >10% YoY in Q4 in retail_ops.store_revenue, and what transit is near the bottom 3? Also save a CSV summary to outputs/q4_variance.csv."}'
 
 # 5. (Optional) Download the generated CSV artifact from the isolated session workspace
-curl -fsS -H "Authorization: Bearer ${ANALYST_JWT}" \
+curl -fsS -H "Authorization: Bearer ${CALLER_JWT}" \
   "${SERVICE_URL}/v1/sessions/${SID}/files/outputs/q4_variance.csv" -o q4_variance.csv
 ```

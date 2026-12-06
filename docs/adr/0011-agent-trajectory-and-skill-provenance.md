@@ -35,7 +35,7 @@ Extend the control plane, skill providers, Hands MCP server, and OpenTelemetry G
    - Map ACP `sessionUpdate: "plan"` notifications in `internal/brain/acp/client.go` into a canonical `brain.EventPlan` event (`event: plan`) rather than dropping them.
 
 3. **Loopback Hands MCP trace correlation**:
-   - Register the active turn's `trace.SpanContext` per `session_id` on `hands.MCPServer` for the duration of `executeTurn` (safe because PR #38 serializes turns per session). When a loopback `/mcp/{session_id}` request arrives without an inbound W3C `traceparent` header, attach the active turn's span context so `stage_skill`, `sandbox_exec`, and `tool_output` guardrail checks nest cleanly under `invoke_agent`.
+   - Register the active turn's `trace.SpanContext` per `session_id` on `hands.MCPServer` for the duration of `executeTurn` (safe because PR #38 serializes turns per session). When a loopback `/mcp/{session_id}` request arrives without an inbound W3C `traceparent` header, attach the active turn's span context so `stage_skill`, `sandbox_exec`, and `tool_output` guardrail checks nest under `invoke_agent`.
 
 4. **Canonical per-turn `Trajectory` record**:
    - Assemble an in-memory `Trajectory` struct inside `executeTurn` containing: `TraceID`, `SessionID`, `Scope`, `RequestModel`, `ResponseModel`, `UserMessage`, `MemoriesInjected`, `StagedSkills` (with `Name`, `UID`, `Revision`, `RevisionID`, `Source`), ordered `Steps` (`thought`, `plan`, `tool_call` with args, `tool_result` with status/output/latency, `guardrail`), `FinalText`, `Usage`, `Duration`, and terminal `Status`/`Error`.
@@ -52,4 +52,4 @@ Extend the control plane, skill providers, Hands MCP server, and OpenTelemetry G
 - Every trace, structured log, and online evaluation score can be sliced by exact Agent Registry skill `uid` and immutable `revision`, enabling immediate root-cause analysis when a skill revision introduces a regression or policy issue.
 - Cloud Trace displays `invoke_agent` -> `execute_tool` -> `stage_skill` / `sandbox_exec` -> `guardrail.check` in one unbroken hierarchy without orphaned loopback spans.
 - Tool arguments and message contents remain gated behind `OTEL_GENAI_CAPTURE_CONTENT=true`, while structural metadata (skill `uid`, skill `revision`, tool names, statuses, latencies, and guardrail verdicts) is always captured safely.
-- The canonical `Trajectory` struct unlocks ADR-0012 (online eval) and ADR-0013 (Plan-Execute-Review) with zero extra hot-path network calls.
+- The canonical `Trajectory` struct supports ADR-0012 (online eval) and ADR-0013 (Plan-Execute-Review) with zero extra hot-path network calls.

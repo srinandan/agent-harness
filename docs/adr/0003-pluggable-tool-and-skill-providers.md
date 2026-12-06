@@ -29,6 +29,6 @@ Giving Hands GCP credentials to pull skill archives directly would break `ADR-00
 
 ## Consequences
 
-This pattern demonstrates Agent Registry MCP (`search_skills`) working cleanly alongside Brain and Hands isolation (`stage_skill` into `sandbox_exec`). Only skills chosen by the Brain get downloaded and extracted into the session workspace, while offline tests and local development continue working through `StaticSkillProvider` with no GCP calls.
+This pattern pairs Agent Registry MCP (`search_skills`) with Brain and Hands isolation (`stage_skill` into `sandbox_exec`). Only skills chosen by the Brain get downloaded and extracted into the session workspace, while offline tests and local development continue working through `StaticSkillProvider` with no GCP calls.
 
 Lazy discovery adds one extra tool turn (`search_skills` followed by `stage_skill`) the first time a session uses a dynamic skill. Callers that want zero extra turns can still pre-stage named skills at session creation via `POST /v1/sessions` (`"skills": [...]`).

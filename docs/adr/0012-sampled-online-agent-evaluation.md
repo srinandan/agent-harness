@@ -35,7 +35,7 @@ Introduce a pluggable `eval.Evaluator` seam under `internal/eval` that evaluates
      - Guardrail block / fail-open indicators.
    - Tier 2: Sampled async LLM-as-judge (`EVAL_SAMPLE_RATE`, default `0.0` locally, recommended `0.05` to `0.10` in production):
      - Deterministically or probabilistically samples completed turns (plus optional forced sampling on deterministic anomalies such as tool errors or high latency).
-     - Calls Vertex AI / Gemini REST API directly via `internal/gcpauth.TokenProvider` (reusing the service's Agent Identity and zero new `go.mod` dependencies). Crucially, the judge does **not** invoke `agy acp`, so it consumes zero `HARNESS_MAX_ACTIVE_SESSIONS` worker slots and avoids self-grading inside the executor's session.
+     - Calls the GEAP Gemini REST API directly via `internal/gcpauth.TokenProvider` (reusing the service's Agent Identity and zero new `go.mod` dependencies). The judge does **not** invoke `agy acp`, so it consumes zero `HARNESS_MAX_ACTIVE_SESSIONS` worker slots and avoids self-grading inside the executor's session.
      - Scores four core rubrics against the `Trajectory`:
        1. `trajectory_tool_use`: Did the agent choose appropriate tools/skills and valid arguments?
        2. `groundedness`: Are claims in the final answer grounded in tool outputs rather than fabricated?
@@ -58,11 +58,11 @@ Introduce a pluggable `eval.Evaluator` seam under `internal/eval` that evaluates
 
 1. **Running online evaluation only via an external Cloud Logging / BigQuery batch pipeline**: Avoids in-process judge calls, but requires enabling `OTEL_GENAI_CAPTURE_CONTENT=true` for 100% of traffic, provisioning BigQuery sinks and scheduled Cloud Run Jobs, and loses real-time trace-correlated score emission on a single-service deployment. In-process sampled evaluation remains lightweight and optional while staying compatible with external BigQuery exports later.
 2. **Running the judge inside `agy acp`**: Would contend for the limited `HARNESS_MAX_ACTIVE_SESSIONS` (default `2`) worker pool inside the 2 GiB Brain container and incur unnecessary ACP subprocess and MCP startup overhead for a tool-free rubric call.
-3. **Evaluating 100% of turns with an LLM judge**: Adds unnecessary Vertex AI token cost and risks hitting quota or memory pressure under burst traffic. Combining 100% deterministic checks with 5 to 10% sampled LLM judging gives continuous signal at predictable cost.
+3. **Evaluating 100% of turns with an LLM judge**: Adds unnecessary GEAP model token cost and risks hitting quota or memory pressure under burst traffic. Combining 100% deterministic checks with 5 to 10% sampled LLM judging gives continuous signal at predictable cost.
 
 ## Consequences
 
 - Operators see tool-use quality, groundedness, and instruction-following metrics side by side with latency, token usage, and exact Agent Registry skill revisions.
-- Callers receive the SSE `done` event immediately; evaluation runs asynchronously after the turn completes and drops cleanly under load.
-- The `eval.Evaluator` contract and direct Vertex/Gemini judge implementation serve both asynchronous online monitoring (this ADR) and synchronous in-loop verification for Plan-Execute-Review mode (ADR-0013).
-- Enabling sampled LLM-as-judge adds modest background Vertex AI token spend proportional to `EVAL_SAMPLE_RATE` and requires `roles/aiplatform.user` (already granted to the Agent Identity for GEAP/Vertex access).
+- Callers receive the SSE `done` event immediately; evaluation runs asynchronously after the turn completes and drops under load.
+- The `eval.Evaluator` contract and direct GEAP Gemini judge implementation serve both asynchronous online monitoring (this ADR) and synchronous in-loop verification for Plan-Execute-Review mode (ADR-0013).
+- Enabling sampled LLM-as-judge adds modest background GEAP model token spend proportional to `EVAL_SAMPLE_RATE` and requires `roles/aiplatform.user` (already granted to the Agent Identity for GEAP access).

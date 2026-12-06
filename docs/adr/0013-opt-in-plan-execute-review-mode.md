@@ -34,7 +34,7 @@ Add an **opt-in** control-plane execution mode (`execution_mode: "plan_execute_r
      - Continue buffering final `text_delta` output while Model Armor guardrails or Review iterations are active so unverified or unsafe text is never leaked prematurely.
    - Phase 3 (Review):
      - Pass the original user goal, plan acceptance criteria, candidate answer, and assembled `Trajectory` to an **independent reviewer** implemented over the `eval.Evaluator` / verifier seam (ADR-0012).
-     - The reviewer runs via a direct Vertex AI / Gemini REST call (outside the executor's ACP context), eliminating self-grading bias and consuming zero additional `HARNESS_MAX_ACTIVE_SESSIONS` `agy` worker slots.
+     - The reviewer runs via a direct GEAP Gemini REST call (outside the executor's ACP context), eliminating self-grading bias and consuming zero additional `HARNESS_MAX_ACTIVE_SESSIONS` `agy` worker slots.
      - Emit an SSE `review` event (`iteration`, `verdict: "pass" | "revise"`, `score`, `critique`, `missing_items`).
    - Loop termination and guardrails:
      - When the reviewer returns a `"pass"` verdict, run Model Armor response screening (`StageModelResponse`), flush the verified final response, persist the turn to `SessionStore`, and emit `done`.
@@ -52,11 +52,11 @@ Add an **opt-in** control-plane execution mode (`execution_mode: "plan_execute_r
 
 1. **Prompt-only planning inside `agents/default.md`**: Zero Go control-plane code, but offers no independent review context (high self-grading bias), no hard iteration/time enforcement, no read-only planning permission boundary, and no `require_plan_approval` pause/resume hook.
 2. **Making Plan-Execute-Review the default mode**: Would degrade simple single-turn latency (~24s to ~60-90s) and token efficiency for use cases that do not need multi-pass verification.
-3. **Spawning a second `agy acp` session as the Reviewer**: Would double ACP worker memory usage inside the 2 GiB Cloud Run container and contend with `HARNESS_MAX_ACTIVE_SESSIONS` (default `2`). A tool-free direct Vertex/Gemini verifier call is faster, cheaper, and isolates memory.
+3. **Spawning a second `agy acp` session as the Reviewer**: Would double ACP worker memory usage inside the 2 GiB Cloud Run container and contend with `HARNESS_MAX_ACTIVE_SESSIONS` (default `2`). A tool-free direct GEAP Gemini verifier call is faster, cheaper, and isolates memory.
 
 ## Consequences
 
 - Separating planning, sandbox execution, and independent trajectory review catches missed constraints and tool errors before returning answers to callers.
 - `"direct"` remains the default mode with unchanged latency and token cost for standard traffic.
-- The loop reuses the exact `Trajectory` abstraction from ADR-0011 and the `eval.Evaluator` / Vertex verifier seam from ADR-0012, keeping the codebase concise and modular.
+- The loop reuses the exact `Trajectory` abstraction from ADR-0011 and the `eval.Evaluator` / GEAP verifier seam from ADR-0012, keeping the codebase concise and modular.
 - Multi-iteration loops consume more wall-clock time within Cloud Run's 300-second HTTP timeout; capping `max_iterations` at 3 and checking remaining deadline keeps synchronous SSE turns safe while longer autonomous runs can use A2A task polling (`tasks/get`).

@@ -30,7 +30,7 @@ internal/
   brain/           Harness seam + generic ACP adapter (acp/) + agy wrapper (agy/)
   config/          Validated env configuration loader
   coordinator/     Transport-agnostic session lifecycle, turn loop, Plan-Execute-Review, trajectories
-  eval/            Deterministic + sampled Vertex LLM-as-judge evaluators and reviewers
+  eval/            Deterministic + sampled GEAP LLM-as-judge evaluators and reviewers
   gcpauth/         ADC token source helper + pure-Go Google OIDC RS256 JWKS verifier
   guardrails/      Guardrail seam + Model Armor REST client
   hands/           HandsExecutor seam (Cloud Run Sandbox CLI + *os.Root local) + Hands MCP server
