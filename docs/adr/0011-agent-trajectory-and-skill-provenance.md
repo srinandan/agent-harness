@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (tracked in #44).
+Accepted (implemented in #48, closes #44).
 
 ## Context
 

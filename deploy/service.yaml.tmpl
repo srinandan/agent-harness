@@ -90,6 +90,12 @@ spec:
               value: "true"
             - name: ASYNC_MEMORY_GENERATION
               value: "true"
+            - name: EVAL_ENABLED
+              value: "${EVAL_ENABLED}"
+            - name: EVAL_SAMPLE_RATE
+              value: "${EVAL_SAMPLE_RATE}"
+            - name: EVAL_JUDGE_MODEL
+              value: "${EVAL_JUDGE_MODEL}"
           volumeMounts:
             - name: workspaces
               mountPath: /workspaces

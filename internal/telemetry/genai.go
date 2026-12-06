@@ -57,6 +57,11 @@ const (
 	AttrHarnessSkillSource       = "harness.skill.source"
 	AttrHarnessSkillStageTrigger = "harness.skill.stage_trigger"
 
+	AttrGenAIEvaluationName        = "gen_ai.evaluation.name"
+	AttrGenAIEvaluationScoreValue  = "gen_ai.evaluation.score.value"
+	AttrGenAIEvaluationScoreLabel  = "gen_ai.evaluation.score.label"
+	AttrGenAIEvaluationExplanation = "gen_ai.evaluation.explanation"
+
 	DefaultGenAIProvider = "gcp.vertex_ai"
 )
 
@@ -102,6 +107,7 @@ type GenAI struct {
 	sandboxDuration   metric.Float64Histogram
 	guardrailChecks   metric.Int64Counter
 	guardrailDuration metric.Float64Histogram
+	evaluationScore   metric.Float64Histogram
 }
 
 // NewGenAI creates GenAI semantic convention metric instruments and recorders.
@@ -202,6 +208,16 @@ func NewGenAI(
 		return nil, fmt.Errorf("create harness.guardrail.duration histogram: %w", err)
 	}
 
+	evalScore, err := meter.Float64Histogram(
+		"gen_ai.evaluation.score",
+		metric.WithDescription("Online agent evaluation rubric scores normalized to [0, 1]."),
+		metric.WithUnit("1"),
+		metric.WithExplicitBucketBoundaries(0.0, 0.25, 0.5, 0.75, 1.0),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create gen_ai.evaluation.score histogram: %w", err)
+	}
+
 	return &GenAI{
 		tracer:            tracer,
 		logger:            logger,
@@ -216,6 +232,7 @@ func NewGenAI(
 		sandboxDuration:   sbDur,
 		guardrailChecks:   grChecks,
 		guardrailDuration: grDur,
+		evaluationScore:   evalScore,
 	}, nil
 }
 
@@ -730,6 +747,70 @@ func (g *GenAI) StartSkillStage(ctx context.Context, sessionID, requestedSkillID
 		}
 		span.End()
 	}
+}
+
+// EvalResultParams describes one online evaluation score emitted via OTel GenAI
+// evaluation conventions (ADR-0012).
+type EvalResultParams struct {
+	SessionID     string
+	ResponseModel string
+	Evaluator     string
+	Category      string
+	Metric        string
+	Score         float64
+	Label         string
+	Explanation   string
+	SkillsUsed    []string
+	SkillUIDs     []string
+	SkillRevs     []string
+}
+
+// RecordEvaluation records a `gen_ai.evaluation.score` metric sample and emits
+// a trace-correlated `gen_ai.evaluation.result` OTel log event attributed to
+// the turn's model and staged skill revisions.
+func (g *GenAI) RecordEvaluation(ctx context.Context, p EvalResultParams) {
+	if g == nil || strings.TrimSpace(p.Metric) == "" {
+		return
+	}
+	metricAttrs := []attribute.KeyValue{
+		attribute.String(AttrGenAIAgentName, g.agentName),
+		attribute.String(AttrGenAIEvaluationName, p.Metric),
+		attribute.String(AttrGenAIEvaluationScoreLabel, p.Label),
+		attribute.String("harness.eval.category", p.Category),
+	}
+	if p.ResponseModel != "" {
+		metricAttrs = append(metricAttrs, attribute.String(AttrGenAIResponseModel, p.ResponseModel))
+	}
+	g.evaluationScore.Record(ctx, p.Score, metric.WithAttributes(metricAttrs...))
+
+	eventAttrs := []attribute.KeyValue{
+		attribute.String(AttrGenAIProviderName, DefaultGenAIProvider),
+		attribute.String(AttrGenAIAgentName, g.agentName),
+		attribute.String(AttrGenAIConversationID, p.SessionID),
+		attribute.String(AttrGenAIEvaluationName, p.Metric),
+		attribute.Float64(AttrGenAIEvaluationScoreValue, p.Score),
+		attribute.String(AttrGenAIEvaluationScoreLabel, p.Label),
+		attribute.String("harness.eval.category", p.Category),
+	}
+	if p.Evaluator != "" {
+		eventAttrs = append(eventAttrs, attribute.String("harness.eval.evaluator", p.Evaluator))
+	}
+	if p.ResponseModel != "" {
+		eventAttrs = append(eventAttrs, attribute.String(AttrGenAIResponseModel, p.ResponseModel))
+	}
+	if p.Explanation != "" {
+		eventAttrs = append(eventAttrs, attribute.String(AttrGenAIEvaluationExplanation, truncate(p.Explanation, 512)))
+	}
+	if len(p.SkillsUsed) > 0 {
+		eventAttrs = append(eventAttrs, attribute.StringSlice("harness.skills.used", p.SkillsUsed))
+	}
+	if len(p.SkillUIDs) > 0 {
+		eventAttrs = append(eventAttrs, attribute.StringSlice("harness.skills.uids", p.SkillUIDs))
+	}
+	if len(p.SkillRevs) > 0 {
+		eventAttrs = append(eventAttrs, attribute.StringSlice("harness.skills.revisions", p.SkillRevs))
+	}
+	g.emitEvent(ctx, "gen_ai.evaluation.result", eventAttrs...)
 }
 
 func (s *AgentTurnSpan) skillSummaryAttributes() []attribute.KeyValue {

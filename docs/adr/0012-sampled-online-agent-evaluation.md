@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (tracked in #45; builds on ADR-0011).
+Accepted (tracked in #45; builds on ADR-0011).
 
 ## Context
 

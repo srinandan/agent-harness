@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/providers"
@@ -63,6 +64,7 @@ type Dependencies struct {
 	RegistryMCP           RegistryMCPProvider
 	Guardrail             guardrails.Guardrail
 	GuardrailFailOpen     bool
+	Evaluator             eval.Evaluator
 	AsyncMemoryGeneration bool
 	A2ATokenVerifier      TokenVerifier
 	Telemetry             *telemetry.Provider
@@ -79,15 +81,19 @@ type Dependencies struct {
 const (
 	maxConcurrentMemoryJobs = 4
 	asyncMemoryTimeout      = 15 * time.Second
+	maxConcurrentEvalJobs   = 4
+	asyncEvalTimeout        = 20 * time.Second
 	maxTrackedA2ATasks      = 256
 )
 
 // Server serves the headless REST + SSE control plane API and A2A endpoint.
 type Server struct {
-	deps   Dependencies
-	mux    *http.ServeMux
-	memSem chan struct{}
-	memWG  sync.WaitGroup
+	deps    Dependencies
+	mux     *http.ServeMux
+	memSem  chan struct{}
+	memWG   sync.WaitGroup
+	evalSem chan struct{}
+	evalWG  sync.WaitGroup
 
 	turnLockMu  sync.Mutex
 	turnLockCh  chan struct{}
@@ -109,10 +115,14 @@ func NewServer(deps Dependencies) *Server {
 	if deps.Guardrail == nil {
 		deps.Guardrail = guardrails.Noop{}
 	}
+	if deps.Evaluator == nil {
+		deps.Evaluator = eval.Noop{}
+	}
 	s := &Server{
 		deps:          deps,
 		mux:           http.NewServeMux(),
 		memSem:        make(chan struct{}, maxConcurrentMemoryJobs),
+		evalSem:       make(chan struct{}, maxConcurrentEvalJobs),
 		turnLockCh:    make(chan struct{}),
 		activeTurns:   make(map[string]struct{}),
 		tasks:         make(map[string]a2aTask),
@@ -130,12 +140,13 @@ func NewServer(deps Dependencies) *Server {
 	return s
 }
 
-// Close waits for any in-flight asynchronous memory generation jobs to finish
-// or returns early when ctx expires.
+// Close waits for any in-flight asynchronous memory generation and evaluation
+// jobs to finish or returns early when ctx expires.
 func (s *Server) Close(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		s.memWG.Wait()
+		s.evalWG.Wait()
 		close(done)
 	}()
 	select {
@@ -204,6 +215,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"state_mode":          s.deps.StateMode,
 		"otel_mode":           otelMode,
 		"model_armor_enabled": s.deps.Guardrail.Enabled(),
+		"eval_enabled":        s.deps.Evaluator.Enabled(),
 	})
 }
 
@@ -503,7 +515,7 @@ func (s *Server) executeTurn(
 	refreshProviders bool,
 	memories []state.Memory,
 	cb turnCallbacks,
-) turnOutcome {
+) (outcome turnOutcome) {
 	requestedModel := strings.TrimSpace(overrideModel)
 	if requestedModel == "" {
 		requestedModel = strings.TrimSpace(sess.Model)
@@ -527,6 +539,11 @@ func (s *Server) executeTurn(
 		MemoriesInjected: len(memories),
 		UserMessage:      message,
 	})
+	defer func() {
+		if outcome.Trajectory.SessionID != "" {
+			s.scheduleEvaluation(ctx, outcome.Trajectory)
+		}
+	}()
 	recorder := newTrajectoryRecorder(ctx, sess.SessionID, sess.Scope, requestedModel, message, len(memories))
 
 	if block, blocked := s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, message, ""); blocked {
@@ -735,6 +752,111 @@ func (s *Server) scheduleMemoryGeneration(ctx context.Context, sessionID, scope 
 		}
 	}()
 	return true
+}
+
+func (s *Server) scheduleEvaluation(ctx context.Context, traj brain.Trajectory) {
+	if s.deps.Evaluator == nil || !s.deps.Evaluator.Enabled() {
+		return
+	}
+	select {
+	case s.evalSem <- struct{}{}:
+	default:
+		s.deps.Logger.WarnContext(ctx, "async evaluation queue full; skipping turn", "session_id", traj.SessionID)
+		return
+	}
+
+	bgCtx := context.WithoutCancel(ctx)
+	s.evalWG.Add(1)
+	go func() {
+		defer s.evalWG.Done()
+		defer func() { <-s.evalSem }()
+		runCtx, cancel := context.WithTimeout(bgCtx, asyncEvalTimeout)
+		defer cancel()
+
+		report, err := s.deps.Evaluator.Evaluate(runCtx, traj)
+		if err != nil {
+			s.deps.Logger.WarnContext(runCtx, "async evaluation failed",
+				"session_id", traj.SessionID,
+				"evaluator", s.deps.Evaluator.Name(),
+				"error", err,
+			)
+		}
+		if len(report.Results) == 0 {
+			return
+		}
+
+		var genAI *telemetry.GenAI
+		if s.deps.Telemetry != nil {
+			genAI = s.deps.Telemetry.GenAI
+		}
+		skillsUsed, skillUIDs, skillRevs := summarizeTrajectorySkills(traj.StagedSkills)
+		for _, res := range report.Results {
+			genAI.RecordEvaluation(runCtx, telemetry.EvalResultParams{
+				SessionID:     traj.SessionID,
+				ResponseModel: traj.ResponseModel,
+				Evaluator:     report.Evaluator,
+				Category:      string(res.Category),
+				Metric:        res.Metric,
+				Score:         res.Score,
+				Label:         res.Label,
+				Explanation:   res.Explanation,
+				SkillsUsed:    skillsUsed,
+				SkillUIDs:     skillUIDs,
+				SkillRevs:     skillRevs,
+			})
+			s.deps.Logger.InfoContext(runCtx, "eval_result",
+				"session_id", traj.SessionID,
+				"model", traj.ResponseModel,
+				"evaluator", report.Evaluator,
+				"category", string(res.Category),
+				"metric", res.Metric,
+				"score", res.Score,
+				"label", res.Label,
+				"explanation", res.Explanation,
+				"skills_used", skillsUsed,
+				"skill_uids", skillUIDs,
+				"skill_revisions", skillRevs,
+			)
+		}
+		if s.deps.Telemetry != nil {
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer flushCancel()
+			_ = s.deps.Telemetry.ForceFlush(flushCtx)
+		}
+	}()
+}
+
+func summarizeTrajectorySkills(skills []brain.SkillProvenance) (used, uids, revs []string) {
+	seenUsed := make(map[string]struct{}, len(skills))
+	seenUID := make(map[string]struct{}, len(skills))
+	seenRev := make(map[string]struct{}, len(skills))
+	for _, sk := range skills {
+		label := sk.Name
+		if sk.RevisionID != "" {
+			label = sk.Name + "@" + sk.RevisionID
+		} else if sk.Revision != "" {
+			label = sk.Name + "@" + sk.Revision
+		}
+		if label != "" {
+			if _, ok := seenUsed[label]; !ok {
+				seenUsed[label] = struct{}{}
+				used = append(used, label)
+			}
+		}
+		if sk.UID != "" {
+			if _, ok := seenUID[sk.UID]; !ok {
+				seenUID[sk.UID] = struct{}{}
+				uids = append(uids, sk.UID)
+			}
+		}
+		if sk.Revision != "" {
+			if _, ok := seenRev[sk.Revision]; !ok {
+				seenRev[sk.Revision] = struct{}{}
+				revs = append(revs, sk.Revision)
+			}
+		}
+	}
+	return used, uids, revs
 }
 
 func (s *Server) screenTurnContent(

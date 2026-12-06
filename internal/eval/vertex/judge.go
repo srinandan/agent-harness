@@ -1,0 +1,307 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package vertex
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/eval"
+	"github.com/srinandan/agent-harness/internal/gcpauth"
+)
+
+const (
+	defaultJudgeModel    = "gemini-2.5-flash"
+	defaultJudgeLocation = "us-central1"
+	maxPromptPayloadLen  = 16_000
+	maxResponseBodyBytes = 1 << 20
+)
+
+// Config configures the Vertex AI Gemini REST trajectory judge.
+type Config struct {
+	ProjectID  string
+	Location   string
+	Model      string
+	BaseURL    string // optional override for tests or private endpoints
+	HTTPClient *http.Client
+	Tokens     gcpauth.TokenProvider
+}
+
+// Judge implements eval.Evaluator over the Vertex AI Gemini generateContent REST
+// API using Application Default Credentials (zero extra SDK dependencies and
+// zero ACP worker slots consumed).
+type Judge struct {
+	projectID  string
+	location   string
+	model      string
+	endpoint   string
+	httpClient *http.Client
+	tokens     gcpauth.TokenProvider
+}
+
+// NewJudge creates a Vertex AI LLM-as-judge evaluator.
+func NewJudge(cfg Config) (*Judge, error) {
+	projectID := strings.TrimSpace(cfg.ProjectID)
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if projectID == "" && baseURL == "" {
+		return nil, fmt.Errorf("vertex eval judge: project_id is required")
+	}
+	location := strings.TrimSpace(cfg.Location)
+	if location == "" {
+		location = defaultJudgeLocation
+	}
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		model = defaultJudgeModel
+	}
+	endpoint := buildGenerateContentURL(baseURL, projectID, location, model)
+
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	tokens := cfg.Tokens
+	if tokens == nil {
+		tokens = gcpauth.NewADCTokenProvider()
+	}
+	return &Judge{
+		projectID:  projectID,
+		location:   location,
+		model:      model,
+		endpoint:   endpoint,
+		httpClient: client,
+		tokens:     tokens,
+	}, nil
+}
+
+// Name returns the judge evaluator identifier.
+func (j *Judge) Name() string {
+	if j == nil {
+		return "vertex-judge"
+	}
+	return "vertex:" + j.model
+}
+
+// Enabled reports whether this judge is configured.
+func (j *Judge) Enabled() bool { return j != nil && j.endpoint != "" }
+
+// Evaluate scores traj on core rubrics (trajectory_tool_use, groundedness,
+// instruction_following, and memory_adherence when memories were injected).
+func (j *Judge) Evaluate(ctx context.Context, traj brain.Trajectory) (eval.Report, error) {
+	prompt := buildJudgePrompt(traj)
+	reqBody := map[string]any{
+		"contents": []map[string]any{
+			{
+				"role":  "user",
+				"parts": []map[string]any{{"text": prompt}},
+			},
+		},
+		"generationConfig": map[string]any{
+			"temperature":      0.0,
+			"responseMimeType": "application/json",
+			"responseSchema": map[string]any{
+				"type":     "OBJECT",
+				"required": []string{"results"},
+				"properties": map[string]any{
+					"results": map[string]any{
+						"type": "ARRAY",
+						"items": map[string]any{
+							"type":     "OBJECT",
+							"required": []string{"metric", "score", "label", "explanation"},
+							"properties": map[string]any{
+								"metric":      map[string]any{"type": "STRING"},
+								"score":       map[string]any{"type": "NUMBER"},
+								"label":       map[string]any{"type": "STRING", "enum": []string{"pass", "fail", "warn"}},
+								"explanation": map[string]any{"type": "STRING"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	rawReq, err := json.Marshal(reqBody)
+	if err != nil {
+		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("marshal judge request: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, j.endpoint, bytes.NewReader(rawReq))
+	if err != nil {
+		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("build judge request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	tok, err := j.tokens.AccessToken(ctx)
+	if err != nil {
+		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("vertex judge auth token: %w", err)
+	}
+	gcpauth.ApplyAuthHeaders(httpReq, tok, j.projectID)
+
+	resp, err := j.httpClient.Do(httpReq)
+	if err != nil {
+		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("vertex judge HTTP request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
+	if err != nil {
+		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("read vertex judge response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("vertex judge returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	parsed, err := parseJudgeResponse(body)
+	if err != nil {
+		return eval.Report{Evaluator: j.Name()}, err
+	}
+	results := make([]eval.Result, 0, len(parsed))
+	for _, item := range parsed {
+		metric := strings.TrimSpace(item.Metric)
+		if metric == "" {
+			continue
+		}
+		score := clampScore(item.Score)
+		label := normalizeLabel(item.Label, score)
+		results = append(results, eval.Result{
+			Metric:      metric,
+			Score:       score,
+			Label:       label,
+			Explanation: truncateStr(strings.TrimSpace(item.Explanation), 512),
+			Category:    eval.CategoryLLMJudge,
+		})
+	}
+	return eval.Report{
+		Evaluator: j.Name(),
+		Results:   results,
+	}, nil
+}
+
+type generateContentResp struct {
+	Candidates []struct {
+		Content struct {
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"content"`
+	} `json:"candidates"`
+}
+
+type judgeJSON struct {
+	Results []struct {
+		Metric      string  `json:"metric"`
+		Score       float64 `json:"score"`
+		Label       string  `json:"label"`
+		Explanation string  `json:"explanation"`
+	} `json:"results"`
+}
+
+func parseJudgeResponse(body []byte) ([]struct {
+	Metric      string  `json:"metric"`
+	Score       float64 `json:"score"`
+	Label       string  `json:"label"`
+	Explanation string  `json:"explanation"`
+}, error) {
+	var apiResp generateContentResp
+	if err := json.Unmarshal(body, &apiResp); err != nil {
+		return nil, fmt.Errorf("decode vertex judge envelope: %w", err)
+	}
+	if len(apiResp.Candidates) == 0 || len(apiResp.Candidates[0].Content.Parts) == 0 {
+		return nil, fmt.Errorf("vertex judge returned empty candidates")
+	}
+	rawText := strings.TrimSpace(apiResp.Candidates[0].Content.Parts[0].Text)
+	rawText = strings.TrimPrefix(rawText, "```json")
+	rawText = strings.TrimPrefix(rawText, "```")
+	rawText = strings.TrimSuffix(rawText, "```")
+	rawText = strings.TrimSpace(rawText)
+
+	var out judgeJSON
+	if err := json.Unmarshal([]byte(rawText), &out); err != nil {
+		return nil, fmt.Errorf("decode vertex judge JSON payload: %w", err)
+	}
+	return out.Results, nil
+}
+
+func buildGenerateContentURL(baseURL, projectID, location, model string) string {
+	host := baseURL
+	if host == "" {
+		if strings.EqualFold(location, "global") {
+			host = "https://aiplatform.googleapis.com"
+		} else {
+			host = fmt.Sprintf("https://%s-aiplatform.googleapis.com", location)
+		}
+	}
+	return fmt.Sprintf("%s/v1/projects/%s/locations/%s/publishers/google/models/%s:generateContent",
+		host, projectID, location, model)
+}
+
+func buildJudgePrompt(traj brain.Trajectory) string {
+	rubrics := []string{
+		"- trajectory_tool_use: Did the agent pick appropriate skills/tools and valid arguments?",
+		"- groundedness: Are claims in the final answer grounded in tool outputs rather than fabricated?",
+		"- instruction_following: Did the final answer satisfy the user's request and constraints?",
+	}
+	if traj.MemoriesInjected > 0 {
+		rubrics = append(rubrics, "- memory_adherence: Did the agent respect recalled user preferences without asking the user to repeat them?")
+	}
+
+	payload, _ := json.Marshal(traj)
+	compact := truncateStr(string(payload), maxPromptPayloadLen)
+
+	return fmt.Sprintf(
+		"You are a strict, impartial AI agent trajectory evaluator.\n"+
+			"Evaluate the agent turn trajectory JSON below on these rubrics (score each from 0.0 to 1.0, label pass if >= 0.7 else fail, concise 1-sentence explanation):\n%s\n\n"+
+			"Return ONLY JSON matching the response schema.\n\n"+
+			"TRAJECTORY JSON:\n%s",
+		strings.Join(rubrics, "\n"),
+		compact,
+	)
+}
+
+func clampScore(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func normalizeLabel(label string, score float64) string {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "pass", "fail", "warn":
+		return strings.ToLower(strings.TrimSpace(label))
+	default:
+		if score >= 0.7 {
+			return "pass"
+		}
+		return "fail"
+	}
+}
+
+func truncateStr(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "...[truncated]"
+}

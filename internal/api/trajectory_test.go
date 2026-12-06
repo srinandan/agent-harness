@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/providers"
@@ -312,5 +313,104 @@ func TestExecuteTurnGuardrailBlockRecordsTrajectory(t *testing.T) {
 	}
 	if len(outcome.Trajectory.Steps) != 1 || outcome.Trajectory.Steps[0].Type != "guardrail" || outcome.Trajectory.Steps[0].Status != "blocked" {
 		t.Fatalf("expected guardrail step in trajectory, got %+v", outcome.Trajectory.Steps)
+	}
+}
+
+type stubAsyncEvaluator struct {
+	ch chan brain.Trajectory
+}
+
+func (e *stubAsyncEvaluator) Name() string  { return "stub-eval" }
+func (e *stubAsyncEvaluator) Enabled() bool { return true }
+func (e *stubAsyncEvaluator) Evaluate(_ context.Context, traj brain.Trajectory) (eval.Report, error) {
+	e.ch <- traj
+	return eval.Report{
+		Evaluator: e.Name(),
+		Results: []eval.Result{
+			{Metric: "answer_completeness", Score: 1.0, Label: "pass", Category: eval.CategoryDeterministic},
+			{Metric: "groundedness", Score: 0.9, Label: "pass", Explanation: "Grounded", Category: eval.CategoryLLMJudge},
+		},
+	}, nil
+}
+
+func TestExecuteTurnRunsAsyncOnlineEvaluationAndDrainsOnClose(t *testing.T) {
+	spanExp := tracetest.NewInMemoryExporter()
+	metricReader := sdkmetric.NewManualReader()
+	logProc := sdklog.NewSimpleProcessor(nopOTelLogExporter{})
+	var logBuf bytes.Buffer
+
+	tel, err := telemetry.NewTestProvider(telemetry.Config{
+		ServiceName: "agent-harness",
+		ProjectID:   "demo-proj",
+		LogWriter:   &logBuf,
+		LogLevel:    slog.LevelInfo,
+	}, spanExp, metricReader, logProc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
+
+	evalCh := make(chan brain.Trajectory, 1)
+	evaluator := &stubAsyncEvaluator{ch: evalCh}
+	memStore := state.NewInMemoryStore()
+	handsExec := hands.NewLocalExecutor(t.TempDir())
+
+	srv := NewServer(Dependencies{
+		Logger:    tel.Logger,
+		Sessions:  memStore,
+		Memories:  memStore,
+		Hands:     handsExec,
+		Harness:   brain.StubHarness{},
+		Evaluator: evaluator,
+		Telemetry: tel,
+	})
+
+	// Health endpoint surfaces eval_enabled=true.
+	healthReq := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	healthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(healthRec, healthReq)
+	if !strings.Contains(healthRec.Body.String(), `"eval_enabled":true`) {
+		t.Fatalf("expected eval_enabled=true in /v1/health, got %s", healthRec.Body.String())
+	}
+
+	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-eval-01", "default", nil, "", false)
+	if errCode != "" {
+		t.Fatalf("createSessionRecord failed: %s", errCode)
+	}
+	srv.setSessionSkills(sess.SessionID, []brain.SkillProvenance{{
+		Name:       "open-meteo-forecast",
+		UID:        "uid-eval-777",
+		Revision:   "projects/demo-proj/locations/global/skills/open-meteo-forecast/revisions/rev-8",
+		RevisionID: "rev-8",
+		Source:     "agent-registry",
+	}})
+	workDir, err := handsExec.PrepareWorkspace(context.Background(), sess.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outcome := srv.executeTurn(context.Background(), sess, workDir, "hello eval", "", false, nil, turnCallbacks{})
+	if outcome.Err != nil {
+		t.Fatalf("executeTurn error: %v", outcome.Err)
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Close(closeCtx); err != nil {
+		t.Fatalf("Server.Close failed draining async eval: %v", err)
+	}
+
+	select {
+	case got := <-evalCh:
+		if got.SessionID != sess.SessionID || got.TraceID == "" {
+			t.Fatalf("unexpected evaluated trajectory: %+v", got)
+		}
+	default:
+		t.Fatal("expected async evaluator to run before Server.Close returned")
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"msg":"eval_result"`) || !strings.Contains(logs, `"uid-eval-777"`) || !strings.Contains(logs, `"groundedness"`) {
+		t.Fatalf("expected structured eval_result logs with skill uid and metric, got %s", logs)
 	}
 }

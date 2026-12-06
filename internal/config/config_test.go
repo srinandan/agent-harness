@@ -269,6 +269,35 @@ func TestLoadFromEnv(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "online evaluation config valid with sampled vertex judge",
+			env: map[string]string{
+				"GOOGLE_CLOUD_PROJECT":   "demo-proj",
+				"GEAP_LOCATION":          "us-central1",
+				"EVAL_ENABLED":           "true",
+				"EVAL_SAMPLE_RATE":       "0.1",
+				"EVAL_SAMPLE_ON_ANOMALY": "false",
+				"EVAL_JUDGE_MODEL":       "gemini-2.5-flash",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if !cfg.EvalEnabled || cfg.EvalSampleRate != 0.1 || cfg.EvalSampleOnAnomaly || cfg.EvalJudgeModel != "gemini-2.5-flash" || cfg.EvalJudgeLocation != "us-central1" {
+					t.Fatalf("unexpected eval config: %+v", cfg)
+				}
+			},
+		},
+		{
+			name:    "invalid eval sample rate out of range",
+			env:     map[string]string{"EVAL_SAMPLE_RATE": "1.5"},
+			wantErr: "invalid EVAL_SAMPLE_RATE",
+		},
+		{
+			name: "sampled eval requires project when no base url override",
+			env: map[string]string{
+				"EVAL_ENABLED":     "true",
+				"EVAL_SAMPLE_RATE": "0.1",
+			},
+			wantErr: "GOOGLE_CLOUD_PROJECT is required when EVAL_ENABLED=true and EVAL_SAMPLE_RATE > 0",
+		},
 	}
 
 	for _, tc := range tests {

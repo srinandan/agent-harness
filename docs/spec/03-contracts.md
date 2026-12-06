@@ -19,7 +19,8 @@ Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/healt
   "hands_mode": "cloudrun",
   "state_mode": "geap",
   "otel_mode": "otlp",
-  "model_armor_enabled": true
+  "model_armor_enabled": true,
+  "eval_enabled": false
 }
 ```
 
@@ -228,6 +229,13 @@ type Guardrail interface {
     ScreenUserPrompt(ctx context.Context, prompt string) (Decision, error)
     ScreenModelResponse(ctx context.Context, prompt, response string) (Decision, error)
     ScreenToolOutput(ctx context.Context, toolName, output string) (Decision, error)
+}
+
+// internal/eval
+type Evaluator interface {
+    Name() string
+    Enabled() bool
+    Evaluate(ctx context.Context, traj brain.Trajectory) (Report, error)
 }
 ```
 

@@ -28,6 +28,8 @@ import (
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/brain/agy"
 	"github.com/srinandan/agent-harness/internal/config"
+	"github.com/srinandan/agent-harness/internal/eval"
+	evalvertex "github.com/srinandan/agent-harness/internal/eval/vertex"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/guardrails/modelarmor"
@@ -224,6 +226,30 @@ func run() error {
 		a2aTokenVerifier = verifier
 	}
 
+	var evaluator eval.Evaluator = eval.Noop{}
+	if cfg.EvalEnabled {
+		det := eval.NewDeterministicEvaluator(eval.DeterministicConfig{})
+		var judge eval.Evaluator
+		if cfg.EvalSampleRate > 0 {
+			j, err := evalvertex.NewJudge(evalvertex.Config{
+				ProjectID: cfg.GoogleCloudProject,
+				Location:  cfg.EvalJudgeLocation,
+				Model:     cfg.EvalJudgeModel,
+				BaseURL:   cfg.EvalJudgeBaseURL,
+			})
+			if err != nil {
+				return fmt.Errorf("init vertex eval judge: %w", err)
+			}
+			judge = j
+		}
+		evaluator = eval.NewSampledEvaluator(eval.SampledConfig{
+			Deterministic:   det,
+			Judge:           judge,
+			SampleRate:      cfg.EvalSampleRate,
+			SampleOnAnomaly: cfg.EvalSampleOnAnomaly,
+		})
+	}
+
 	apiServer := api.NewServer(api.Dependencies{
 		Logger:                logger,
 		Sessions:              sessionStore,
@@ -238,6 +264,7 @@ func run() error {
 		RegistryMCP:           registryMCP,
 		Guardrail:             guardrail,
 		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
+		Evaluator:             evaluator,
 		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
 		A2ATokenVerifier:      a2aTokenVerifier,
 		Telemetry:             tel,
@@ -259,7 +286,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "agent", agentName, "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", guardrail.Enabled())
+		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "agent", agentName, "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", guardrail.Enabled(), "eval_enabled", evaluator.Enabled(), "eval_sample_rate", cfg.EvalSampleRate)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

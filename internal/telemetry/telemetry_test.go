@@ -373,6 +373,45 @@ func TestSkillProvenanceSpansAndTurnSummary(t *testing.T) {
 	if !foundStagedLog {
 		t.Fatal("missing harness.skill.staged OTel log event")
 	}
+
+	prov.GenAI.RecordEvaluation(ctx, EvalResultParams{
+		SessionID:     "sess-skill123",
+		ResponseModel: "gemini-4-hydrogen-medium",
+		Evaluator:     "sampled:vertex:gemini-2.5-flash",
+		Category:      "llm_judge",
+		Metric:        "groundedness",
+		Score:         0.95,
+		Label:         "pass",
+		Explanation:   "Grounded in Open-Meteo JSON",
+		SkillsUsed:    []string{"open-meteo-forecast@rev-42"},
+		SkillUIDs:     []string{"dca4cb95-94b7-4dd5-902b-ffd8cc2da87a"},
+		SkillRevs:     []string{arSkill.Revision},
+	})
+
+	var evalRM metricdata.ResourceMetrics
+	if err := metricReader.Collect(context.Background(), &evalRM); err != nil {
+		t.Fatalf("Collect eval metrics failed: %v", err)
+	}
+	foundEvalMetric := false
+	for _, sm := range evalRM.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "gen_ai.evaluation.score" {
+				foundEvalMetric = true
+			}
+		}
+	}
+	if !foundEvalMetric {
+		t.Fatal("missing gen_ai.evaluation.score metric")
+	}
+	foundEvalEvent := false
+	for _, rec := range logProc.Records() {
+		if rec.EventName() == "gen_ai.evaluation.result" {
+			foundEvalEvent = true
+		}
+	}
+	if !foundEvalEvent {
+		t.Fatal("missing gen_ai.evaluation.result OTel log event")
+	}
 }
 
 func assertStringSliceAttr(t *testing.T, attrs []attribute.KeyValue, key string, want []string) {
