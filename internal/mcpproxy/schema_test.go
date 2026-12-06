@@ -25,7 +25,6 @@ import (
 	"testing"
 
 	"github.com/srinandan/agent-harness/internal/auth"
-	"github.com/srinandan/agent-harness/internal/brain"
 )
 
 func TestInlineToolsListSchemaRefs(t *testing.T) {
@@ -173,7 +172,7 @@ func TestProxyInlinesToolsListSchemasEndToEnd(t *testing.T) {
 	}
 	defer func() { _ = proxy.Close(context.Background()) }()
 
-	spec, err := proxy.EndpointForSession("sess-schema-1", brain.MCPServerSpec{
+	spec, err := proxy.EndpointForSession("sess-schema-1", UpstreamSpec{
 		Name:     "google_maps",
 		URL:      upstream.URL + "/mcp",
 		AuthMode: auth.ModeNone,

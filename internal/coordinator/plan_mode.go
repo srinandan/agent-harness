@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package api
+package coordinator
 
 import (
 	"context"
@@ -38,24 +38,14 @@ const (
 	ExecutionModePlanExecuteReview = "plan_execute_review"
 
 	defaultPlanIterations  = 2
-	maxPlanIterations      = 3
+	MaxPlanIterations      = 3
 	minIterationTimeMargin = 15 * time.Second
 	defaultPlanTurnTimeout = 240 * time.Second
 )
 
-// turnOptions carries per-turn execution overrides shared by REST and A2A.
-type turnOptions struct {
-	OverrideModel       string
-	RefreshProviders    bool
-	ExecutionMode       string
-	MaxIterations       int
-	RequirePlanApproval bool
-	Caller              auth.CallerIdentity
-}
-
-// reviewSummary records Plan-Execute-Review loop telemetry returned in SSE
+// ReviewSummary records Plan-Execute-Review loop telemetry returned in SSE
 // `done` and A2A task metadata.
-type reviewSummary struct {
+type ReviewSummary struct {
 	ExecutionMode string   `json:"execution_mode"`
 	Iterations    int      `json:"iterations"`
 	MaxIterations int      `json:"max_iterations"`
@@ -65,16 +55,17 @@ type reviewSummary struct {
 	MissingItems  []string `json:"missing_items,omitempty"`
 }
 
-type pendingPlan struct {
-	OriginalGoal        string
-	Plan                eval.Plan
-	MaxIterations       int
-	Model               string
-	RequirePlanApproval bool
+// PendingPlan holds an awaiting-approval Plan-Execute-Review state for a session.
+type PendingPlan struct {
+	OriginalGoal        string    `json:"original_goal"`
+	Plan                eval.Plan `json:"plan"`
+	MaxIterations       int       `json:"max_iterations"`
+	Model               string    `json:"model,omitempty"`
+	RequirePlanApproval bool      `json:"require_plan_approval"`
 }
 
-// normalizeExecutionMode validates and canonicalizes an execution_mode value.
-func normalizeExecutionMode(raw string) (string, error) {
+// NormalizeExecutionMode validates and canonicalizes an execution_mode value.
+func NormalizeExecutionMode(raw string) (string, error) {
 	mode := strings.ToLower(strings.TrimSpace(raw))
 	switch mode {
 	case "", ExecutionModeDirect:
@@ -90,36 +81,37 @@ func resolveMaxIterations(requested int) int {
 	if requested <= 0 {
 		return defaultPlanIterations
 	}
-	if requested > maxPlanIterations {
-		return maxPlanIterations
+	if requested > MaxPlanIterations {
+		return MaxPlanIterations
 	}
 	return requested
 }
 
-func (s *Server) setPendingPlan(sessionID string, p pendingPlan) {
-	s.pendingPlansMu.Lock()
-	s.pendingPlans[sessionID] = p
-	s.pendingPlansMu.Unlock()
+func (c *Coordinator) setPendingPlan(sessionID string, p PendingPlan) {
+	c.pendingPlansMu.Lock()
+	c.pendingPlans[sessionID] = p
+	c.pendingPlansMu.Unlock()
 }
 
-func (s *Server) peekPendingPlan(sessionID string) (pendingPlan, bool) {
-	s.pendingPlansMu.RLock()
-	p, ok := s.pendingPlans[sessionID]
-	s.pendingPlansMu.RUnlock()
+func (c *Coordinator) peekPendingPlan(sessionID string) (PendingPlan, bool) {
+	c.pendingPlansMu.RLock()
+	p, ok := c.pendingPlans[sessionID]
+	c.pendingPlansMu.RUnlock()
 	return p, ok
 }
 
-func (s *Server) hasPendingPlan(sessionID string) bool {
-	s.pendingPlansMu.RLock()
-	_, ok := s.pendingPlans[sessionID]
-	s.pendingPlansMu.RUnlock()
+// HasPendingPlan reports whether sessionID currently has a plan awaiting caller approval.
+func (c *Coordinator) HasPendingPlan(sessionID string) bool {
+	c.pendingPlansMu.RLock()
+	_, ok := c.pendingPlans[sessionID]
+	c.pendingPlansMu.RUnlock()
 	return ok
 }
 
-func (s *Server) deletePendingPlan(sessionID string) {
-	s.pendingPlansMu.Lock()
-	delete(s.pendingPlans, sessionID)
-	s.pendingPlansMu.Unlock()
+func (c *Coordinator) deletePendingPlan(sessionID string) {
+	c.pendingPlansMu.Lock()
+	delete(c.pendingPlans, sessionID)
+	c.pendingPlansMu.Unlock()
 }
 
 func isPlanRejection(msg string) bool {
@@ -140,32 +132,25 @@ func isPlanApproval(msg string) bool {
 	}
 }
 
-// executePlanExecuteReviewTurn orchestrates the opt-in Plan -> Execute -> Review
-// loop above brain.Harness (ADR-0013), preserving Model Armor zero-leak
-// screening, read-only planning permissions, hard iteration/deadline bounds,
-// and OTel trace/skill provenance.
-func (s *Server) executePlanExecuteReviewTurn(
+func (c *Coordinator) executePlanExecuteReviewTurn(
 	ctx context.Context,
 	sess state.Session,
 	workDir string,
 	message string,
-	opts turnOptions,
+	opts TurnOptions,
 	memories []state.Memory,
-	cb turnCallbacks,
-) (outcome turnOutcome) {
+	cb TurnCallbacks,
+) (outcome TurnOutcome) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultPlanTurnTimeout)
 		defer cancel()
 	}
 
-	requestedModel := s.resolveRequestedModel(sess, opts.OverrideModel)
+	requestedModel := c.resolveRequestedModel(sess, opts.OverrideModel)
 	maxIter := resolveMaxIterations(opts.MaxIterations)
 
-	// Peek pending plan early so resumed model and goal are available before
-	// starting Phase 1/2, without destroying the pending plan on transient errors
-	// or 3LO consent interrupts.
-	resumed, hasPending := s.peekPendingPlan(sess.SessionID)
+	resumed, hasPending := c.peekPendingPlan(sess.SessionID)
 	if hasPending && strings.TrimSpace(opts.OverrideModel) == "" && strings.TrimSpace(resumed.Model) != "" {
 		requestedModel = resumed.Model
 	}
@@ -174,26 +159,25 @@ func (s *Server) executePlanExecuteReviewTurn(
 	}
 
 	var genAI *telemetry.GenAI
-	if s.deps.Telemetry != nil {
-		genAI = s.deps.Telemetry.GenAI
+	if c.deps.Telemetry != nil {
+		genAI = c.deps.Telemetry.GenAI
 	}
 	ctx, turnSpan := genAI.StartAgentTurn(ctx, telemetry.AgentTurnParams{
 		SessionID:        sess.SessionID,
 		RequestModel:     requestedModel,
-		Harness:          s.deps.Harness.Name(),
-		HandsMode:        s.deps.HandsMode,
+		Harness:          c.deps.Harness.Name(),
+		HandsMode:        c.deps.HandsMode,
 		MemoriesInjected: len(memories),
 		UserMessage:      message,
 	})
 	defer func() {
 		if outcome.Trajectory.SessionID != "" {
-			s.scheduleEvaluation(ctx, outcome.Trajectory)
+			c.scheduleEvaluation(ctx, outcome.Trajectory)
 		}
 	}()
 	recorder := newTrajectoryRecorder(ctx, sess.SessionID, sess.Scope, requestedModel, message, len(memories))
 
-	// 1. Prompt guardrail screening runs first on every turn.
-	if block, blocked := s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, message, ""); blocked {
+	if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, message, ""); blocked {
 		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 		turnSpan.End(requestedModel, "", nil)
 		block.SessionID = sess.SessionID
@@ -202,12 +186,11 @@ func (s *Server) executePlanExecuteReviewTurn(
 		return block
 	}
 
-	// 2. Handle explicit rejection of a pending plan immediately.
 	if hasPending && isPlanRejection(message) {
-		s.deletePendingPlan(sess.SessionID)
+		c.deletePendingPlan(sess.SessionID)
 		cancelMsg := "Plan canceled. Send a new request whenever you are ready."
 		turnSpan.End(requestedModel, cancelMsg, nil)
-		return turnOutcome{
+		return TurnOutcome{
 			SessionID:  sess.SessionID,
 			Model:      requestedModel,
 			FinalText:  cancelMsg,
@@ -215,20 +198,23 @@ func (s *Server) executePlanExecuteReviewTurn(
 		}
 	}
 
-	mcpSpecs := s.buildSessionMCPSpecs(ctx, sess.SessionID, sess.UseRegistry)
+	if opts.RefreshProviders {
+		c.invalidateBindingsCache()
+	}
+	mcpSpecs := c.buildSessionMCPSpecs(ctx, sess.SessionID, sess.UseRegistry)
 	loadedSkills := sess.LoadedSkills
 	if opts.RefreshProviders {
-		refreshedSkills, _, err := s.resolveAndStageProviders(ctx, sess.SessionID, nil, sess.UseRegistry)
+		refreshedSkills, _, err := c.resolveAndStageProviders(ctx, sess.SessionID, nil, sess.UseRegistry)
 		if err != nil {
-			s.deps.Logger.WarnContext(ctx, "refresh providers failed", "session_id", sess.SessionID, "error", err)
+			c.deps.Logger.WarnContext(ctx, "refresh providers failed", "session_id", sess.SessionID, "error", err)
 		} else {
 			loadedSkills = refreshedSkills
 		}
 	}
-	if cb.onSessionReady != nil {
-		cb.onSessionReady(requestedModel, loadedSkills, len(memories))
+	if cb.OnSessionReady != nil {
+		cb.OnSessionReady(requestedModel, loadedSkills, len(memories))
 	}
-	for _, sk := range s.getSessionSkills(sess.SessionID) {
+	for _, sk := range c.getSessionSkills(sess.SessionID) {
 		recorder.recordSkill(sk)
 		turnSpan.RecordSkill(telemetrySkillFromBrain(sk))
 	}
@@ -246,16 +232,12 @@ func (s *Server) executePlanExecuteReviewTurn(
 		plan = resumed.Plan
 	} else {
 		if hasPending {
-			// Caller sent revised feedback while a plan was awaiting approval:
-			// re-run Phase 1 (Plan) incorporating the feedback instead of executing
-			// the stale unrevised plan.
 			goal = fmt.Sprintf("%s\n\nCaller plan feedback: %s", resumed.OriginalGoal, message)
 			requireApproval = opts.RequirePlanApproval || resumed.RequirePlanApproval
 		}
 
-		// Phase 1: Plan under read-only Hands MCP enforcement.
 		planCtx, endPlanSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "plan", 0, maxIter)
-		unbindRO := s.deps.HandsMCP.BindSessionTurnReadOnly(sess.SessionID, planCtx, func(res hands.StagedSkillResult) {
+		unbindRO := c.deps.HandsMCP.BindSessionTurnReadOnly(sess.SessionID, planCtx, func(res hands.StagedSkillResult) {
 			prov := brainSkillFromStaged(res, "lazy_stage_skill")
 			recorder.recordSkill(prov)
 			turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
@@ -264,18 +246,18 @@ func (s *Server) executePlanExecuteReviewTurn(
 			planConsentMu sync.Mutex
 			planConsent   *auth.ConsentRequiredError
 		)
-		unbindPlanProxy := s.deps.MCPProxy.BindSessionTurn(sess.SessionID, planCtx, mcpproxy.TurnBinding{
+		unbindPlanProxy := c.deps.MCPProxy.BindSessionTurn(sess.SessionID, planCtx, mcpproxy.TurnBinding{
 			Caller: opts.Caller,
-			OnConsentRequired: func(c auth.ConsentRequiredError) {
+			OnConsentRequired: func(ce auth.ConsentRequiredError) {
 				planConsentMu.Lock()
 				if planConsent == nil {
-					cp := c
+					cp := ce
 					planConsent = &cp
 				}
 				planConsentMu.Unlock()
 			},
 		})
-		planRes, err := s.runHarnessPhase(planCtx, genAI, recorder, sess, workDir, buildPlanningPrompt(goal), requestedModel, loadedSkills, mcpSpecs, memories, false, cb, nil)
+		planRes, err := c.runHarnessPhase(planCtx, genAI, recorder, sess, workDir, buildPlanningPrompt(goal), requestedModel, loadedSkills, mcpSpecs, memories, false, cb, nil)
 		unbindPlanProxy()
 		unbindRO()
 		planConsentMu.Lock()
@@ -284,7 +266,7 @@ func (s *Server) executePlanExecuteReviewTurn(
 		if consent != nil {
 			endPlanSpan("auth_required", nil)
 			turnSpan.End(resolvedModel, "", nil)
-			return turnOutcome{
+			return TurnOutcome{
 				SessionID:    sess.SessionID,
 				Model:        resolvedModel,
 				Usage:        addTokenUsage(totalUsage, planRes.Usage),
@@ -295,8 +277,8 @@ func (s *Server) executePlanExecuteReviewTurn(
 		if err != nil {
 			endPlanSpan("", err)
 			turnSpan.End(requestedModel, "", err)
-			s.deps.Logger.ErrorContext(ctx, "plan phase failed", "session_id", sess.SessionID, "error", err)
-			return turnOutcome{
+			c.deps.Logger.ErrorContext(ctx, "plan phase failed", "session_id", sess.SessionID, "error", err)
+			return TurnOutcome{
 				SessionID:  sess.SessionID,
 				Model:      requestedModel,
 				Trajectory: recorder.finish("error", requestedModel, "", totalUsage, err),
@@ -321,12 +303,12 @@ func (s *Server) executePlanExecuteReviewTurn(
 			},
 		}
 		recorder.recordEvent(planEv)
-		if cb.onEvent != nil {
-			cb.onEvent(planEv)
+		if cb.OnEvent != nil {
+			cb.OnEvent(planEv)
 		}
 
 		if requireApproval {
-			s.setPendingPlan(sess.SessionID, pendingPlan{
+			c.setPendingPlan(sess.SessionID, PendingPlan{
 				OriginalGoal:        goal,
 				Plan:                plan,
 				MaxIterations:       maxIter,
@@ -334,7 +316,7 @@ func (s *Server) executePlanExecuteReviewTurn(
 				RequirePlanApproval: true,
 			})
 			turnSpan.End(resolvedModel, plan.RawText, nil)
-			return turnOutcome{
+			return TurnOutcome{
 				SessionID:           sess.SessionID,
 				Model:               resolvedModel,
 				FinalText:           plan.RawText,
@@ -348,8 +330,7 @@ func (s *Server) executePlanExecuteReviewTurn(
 
 	userEvent := state.TurnEvent{Role: "user", Text: goal, Timestamp: time.Now().UTC()}
 
-	// Phase 2 & 3: Bounded Execute -> Review loop.
-	reviewer := s.deps.Reviewer
+	reviewer := c.deps.Reviewer
 	if reviewer == nil || !reviewer.Enabled() {
 		reviewer = eval.NewHeuristicReviewer(nil)
 	}
@@ -363,7 +344,7 @@ func (s *Server) executePlanExecuteReviewTurn(
 
 	for iter := 1; iter <= maxIter; iter++ {
 		if iter > 1 && deadlineApproaching(ctx, minIterationTimeMargin) {
-			s.deps.Logger.WarnContext(ctx, "stopping plan_execute_review loop early due to request deadline",
+			c.deps.Logger.WarnContext(ctx, "stopping plan_execute_review loop early due to request deadline",
 				"session_id", sess.SessionID, "completed_iterations", iterationsRun)
 			break
 		}
@@ -371,7 +352,7 @@ func (s *Server) executePlanExecuteReviewTurn(
 		iterStartStep := recorder.stepCount()
 
 		execCtx, endExecSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "execute", iter, maxIter)
-		unbindExec := s.deps.HandsMCP.BindSessionTurn(sess.SessionID, execCtx, func(res hands.StagedSkillResult) {
+		unbindExec := c.deps.HandsMCP.BindSessionTurn(sess.SessionID, execCtx, func(res hands.StagedSkillResult) {
 			prov := brainSkillFromStaged(res, "lazy_stage_skill")
 			recorder.recordSkill(prov)
 			turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
@@ -380,12 +361,12 @@ func (s *Server) executePlanExecuteReviewTurn(
 			execConsentMu sync.Mutex
 			execConsent   *auth.ConsentRequiredError
 		)
-		unbindExecProxy := s.deps.MCPProxy.BindSessionTurn(sess.SessionID, execCtx, mcpproxy.TurnBinding{
+		unbindExecProxy := c.deps.MCPProxy.BindSessionTurn(sess.SessionID, execCtx, mcpproxy.TurnBinding{
 			Caller: opts.Caller,
-			OnConsentRequired: func(c auth.ConsentRequiredError) {
+			OnConsentRequired: func(ce auth.ConsentRequiredError) {
 				execConsentMu.Lock()
 				if execConsent == nil {
-					cp := c
+					cp := ce
 					execConsent = &cp
 				}
 				execConsentMu.Unlock()
@@ -393,7 +374,7 @@ func (s *Server) executePlanExecuteReviewTurn(
 		})
 		execPrompt := buildExecutePrompt(goal, plan, iter, lastVerdict)
 		var iterDeltas []brain.Event
-		execRes, err := s.runHarnessPhase(execCtx, genAI, recorder, sess, workDir, execPrompt, requestedModel, loadedSkills, mcpSpecs, memories, opts.RefreshProviders && iter == 1, cb, &iterDeltas)
+		execRes, err := c.runHarnessPhase(execCtx, genAI, recorder, sess, workDir, execPrompt, requestedModel, loadedSkills, mcpSpecs, memories, opts.RefreshProviders && iter == 1, cb, &iterDeltas)
 		unbindExecProxy()
 		unbindExec()
 		execConsentMu.Lock()
@@ -402,7 +383,7 @@ func (s *Server) executePlanExecuteReviewTurn(
 		if consent != nil {
 			endExecSpan("auth_required", nil)
 			turnSpan.End(resolvedModel, "", nil)
-			return turnOutcome{
+			return TurnOutcome{
 				SessionID:    sess.SessionID,
 				Model:        resolvedModel,
 				Usage:        addTokenUsage(totalUsage, execRes.Usage),
@@ -413,8 +394,8 @@ func (s *Server) executePlanExecuteReviewTurn(
 		if err != nil {
 			endExecSpan("", err)
 			turnSpan.End(resolvedModel, "", err)
-			s.deps.Logger.ErrorContext(ctx, "execute phase failed", "session_id", sess.SessionID, "iteration", iter, "error", err)
-			return turnOutcome{
+			c.deps.Logger.ErrorContext(ctx, "execute phase failed", "session_id", sess.SessionID, "iteration", iter, "error", err)
+			return TurnOutcome{
 				SessionID:  sess.SessionID,
 				Model:      resolvedModel,
 				Usage:      totalUsage,
@@ -434,8 +415,6 @@ func (s *Server) executePlanExecuteReviewTurn(
 		}
 		bufferedTextDeltas = iterDeltas
 
-		// Phase 3: Independent review over this iteration's assembled trajectory
-		// so a recovered iteration-1 tool error does not permanently poison iteration 2+.
 		reviewCtx, endReviewSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "review", iter, maxIter)
 		snapshot := recorder.snapshotFrom(iterStartStep, "ok", resolvedModel, finalText, totalUsage)
 		verdict, reviewErr := reviewer.Review(reviewCtx, eval.ReviewRequest{
@@ -446,7 +425,7 @@ func (s *Server) executePlanExecuteReviewTurn(
 		})
 		if reviewErr != nil {
 			endReviewSpan("error", reviewErr)
-			s.deps.Logger.WarnContext(reviewCtx, "independent reviewer failed; accepting best-effort candidate",
+			c.deps.Logger.WarnContext(reviewCtx, "independent reviewer failed; accepting best-effort candidate",
 				"session_id", sess.SessionID, "iteration", iter, "reviewer", reviewer.Name(), "error", reviewErr)
 			lastVerdict = eval.ReviewVerdict{
 				Verdict:  "pass",
@@ -469,8 +448,8 @@ func (s *Server) executePlanExecuteReviewTurn(
 			},
 		}
 		recorder.recordEvent(reviewEv)
-		if cb.onEvent != nil {
-			cb.onEvent(reviewEv)
+		if cb.OnEvent != nil {
+			cb.OnEvent(reviewEv)
 		}
 
 		if verdict.Verdict == "pass" {
@@ -491,14 +470,11 @@ func (s *Server) executePlanExecuteReviewTurn(
 		})
 	}
 
-	// Clear pending plan only after Phase 2 & 3 complete (not before transient
-	// errors or 3LO consent interrupts).
 	if approvedResume || hasPending {
-		s.deletePendingPlan(sess.SessionID)
+		c.deletePendingPlan(sess.SessionID)
 	}
 
-	// Screen completed candidate response through Model Armor before releasing text.
-	if block, blocked := s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, finalText); blocked {
+	if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, finalText); blocked {
 		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 		turnSpan.End(resolvedModel, "", nil)
 		block.SessionID = sess.SessionID
@@ -508,9 +484,9 @@ func (s *Server) executePlanExecuteReviewTurn(
 		return block
 	}
 
-	if err := s.deps.Sessions.AppendEvent(ctx, sess.SessionID, userEvent); err != nil {
+	if err := c.deps.Sessions.AppendEvent(ctx, sess.SessionID, userEvent); err != nil {
 		turnSpan.End(resolvedModel, "", err)
-		return turnOutcome{
+		return TurnOutcome{
 			SessionID:  sess.SessionID,
 			Model:      resolvedModel,
 			Usage:      totalUsage,
@@ -520,27 +496,27 @@ func (s *Server) executePlanExecuteReviewTurn(
 		}
 	}
 
-	if cb.onEvent != nil {
+	if cb.OnEvent != nil {
 		for _, ev := range bufferedTextDeltas {
-			cb.onEvent(ev)
+			cb.OnEvent(ev)
 		}
 	}
 
 	turnSpan.End(resolvedModel, finalText, nil)
 
 	assistantEvent := state.TurnEvent{Role: "assistant", Text: finalText, Timestamp: time.Now().UTC()}
-	if err := s.deps.Sessions.AppendEvent(ctx, sess.SessionID, assistantEvent); err != nil {
-		s.deps.Logger.WarnContext(ctx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
+	if err := c.deps.Sessions.AppendEvent(ctx, sess.SessionID, assistantEvent); err != nil {
+		c.deps.Logger.WarnContext(ctx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
 	}
-	memUpdated := s.scheduleMemoryGeneration(ctx, sess.SessionID, memoryScopeForSession(sess), []state.TurnEvent{userEvent, assistantEvent})
+	memUpdated := c.scheduleMemoryGeneration(ctx, sess.SessionID, MemoryScopeForSession(sess), []state.TurnEvent{userEvent, assistantEvent})
 
-	return turnOutcome{
+	return TurnOutcome{
 		SessionID:       sess.SessionID,
 		Model:           resolvedModel,
 		FinalText:       finalText,
 		Usage:           totalUsage,
 		MemoriesUpdated: memUpdated,
-		ReviewSummary: &reviewSummary{
+		ReviewSummary: &ReviewSummary{
 			ExecutionMode: ExecutionModePlanExecuteReview,
 			Iterations:    iterationsRun,
 			MaxIterations: maxIter,
@@ -553,7 +529,7 @@ func (s *Server) executePlanExecuteReviewTurn(
 	}
 }
 
-func (s *Server) runHarnessPhase(
+func (c *Coordinator) runHarnessPhase(
 	ctx context.Context,
 	genAI *telemetry.GenAI,
 	recorder *trajectoryRecorder,
@@ -565,7 +541,7 @@ func (s *Server) runHarnessPhase(
 	mcpSpecs []brain.MCPServerSpec,
 	memories []state.Memory,
 	refreshSession bool,
-	cb turnCallbacks,
+	cb TurnCallbacks,
 	captureDeltas *[]brain.Event,
 ) (brain.TurnResult, error) {
 	openTools := make(map[string]func(string, any, error))
@@ -575,7 +551,7 @@ func (s *Server) runHarnessPhase(
 			delete(openTools, id)
 		}
 	}
-	res, err := s.deps.Harness.RunTurn(ctx, brain.TurnRequest{
+	res, err := c.deps.Harness.RunTurn(ctx, brain.TurnRequest{
 		SessionID:      sess.SessionID,
 		WorkDir:        workDir,
 		Message:        prompt,
@@ -583,7 +559,7 @@ func (s *Server) runHarnessPhase(
 		History:        sess.Events,
 		Memories:       memories,
 		Skills:         loadedSkills,
-		ContextHints:   s.deps.ContextHints,
+		ContextHints:   c.deps.ContextHints,
 		MCPServers:     mcpSpecs,
 		RefreshSession: refreshSession,
 	}, func(ev brain.Event) {
@@ -612,15 +588,14 @@ func (s *Server) runHarnessPhase(
 				}
 			}
 		}
-		// Never stream raw draft text deltas during plan or unverified execute phases.
 		if ev.Type == brain.EventTextDelta {
 			if captureDeltas != nil {
 				*captureDeltas = append(*captureDeltas, ev)
 			}
 			return
 		}
-		if cb.onEvent != nil {
-			cb.onEvent(ev)
+		if cb.OnEvent != nil {
+			cb.OnEvent(ev)
 		}
 	})
 	closeRemaining()

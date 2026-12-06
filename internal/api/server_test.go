@@ -238,13 +238,13 @@ func (s stubSkillProvider) GetSkill(_ context.Context, skillID string) (provider
 
 type stubRegistryMCP struct{}
 
-func (stubRegistryMCP) MCPServerSpec(_ context.Context) (brain.MCPServerSpec, error) {
-	return brain.MCPServerSpec{Name: "agentregistry", URL: "https://agentregistry.googleapis.com/mcp"}, nil
+func (stubRegistryMCP) MCPServerSpec(_ context.Context) (providers.MCPServerConfig, error) {
+	return providers.MCPServerConfig{Name: "agentregistry", URL: "https://agentregistry.googleapis.com/mcp"}, nil
 }
 
-type stubToolProvider struct{ specs []brain.MCPServerSpec }
+type stubToolProvider struct{ specs []providers.MCPServerConfig }
 
-func (s stubToolProvider) ListMCPServers(_ context.Context) ([]brain.MCPServerSpec, error) {
+func (s stubToolProvider) ListMCPServers(_ context.Context) ([]providers.MCPServerConfig, error) {
 	return s.specs, nil
 }
 
@@ -272,7 +272,7 @@ func TestProviderStagingAndRefresh(t *testing.T) {
 			{Name: "weather-briefing", Source: "static", Files: map[string][]byte{"SKILL.md": []byte("# Weather")}},
 		}},
 		DynamicSkills: dynSkills,
-		DynamicTools:  stubToolProvider{specs: []brain.MCPServerSpec{{Name: "weather-mcp", URL: "https://weather.example/mcp"}}},
+		BoundTools:    stubToolProvider{specs: []providers.MCPServerConfig{{Name: "weather-mcp", URL: "https://weather.example/mcp"}}},
 		Harness: fakeHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 			seenRefresh = req.RefreshSession
 			seenMCPCount = len(req.MCPServers)

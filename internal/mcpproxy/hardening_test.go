@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
-	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 )
 
@@ -68,15 +67,15 @@ func TestPerSessionUpstreamIsolationHMACTokensAndCleanup(t *testing.T) {
 	t.Cleanup(func() { _ = proxy.Close(context.Background()) })
 
 	// Session A registers shared_srv -> upstreamA + agentregistry; Session B registers only shared_srv -> upstreamB.
-	specA, err := proxy.EndpointForSession("sess_iso_aaaa", brain.MCPServerSpec{Name: "shared_srv", URL: upstreamA.URL})
+	specA, err := proxy.EndpointForSession("sess_iso_aaaa", UpstreamSpec{Name: "shared_srv", URL: upstreamA.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
-	specAReg, err := proxy.EndpointForSession("sess_iso_aaaa", brain.MCPServerSpec{Name: "agentregistry", URL: upstreamA.URL})
+	specAReg, err := proxy.EndpointForSession("sess_iso_aaaa", UpstreamSpec{Name: "agentregistry", URL: upstreamA.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
-	specB, err := proxy.EndpointForSession("sess_iso_bbbb", brain.MCPServerSpec{Name: "shared_srv", URL: upstreamB.URL})
+	specB, err := proxy.EndpointForSession("sess_iso_bbbb", UpstreamSpec{Name: "shared_srv", URL: upstreamB.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +167,7 @@ func TestBFFAssertionCacheIsolationAndLRUPruning(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = proxy.Close(context.Background()) })
 
-	spec, err := proxy.EndpointForSession("sess_bff_cache1", brain.MCPServerSpec{
+	spec, err := proxy.EndpointForSession("sess_bff_cache1", UpstreamSpec{
 		Name:     "crm",
 		URL:      upstream.URL,
 		AuthMode: auth.ModeOBO,
@@ -237,7 +236,7 @@ func TestUpstreamURLValidationAndToolResponseGuardrail(t *testing.T) {
 		"https://metadata.google.internal/mcp",
 		"https://0.0.0.0/mcp",
 	} {
-		if _, err := proxy.EndpointForSession("sess_url_check1", brain.MCPServerSpec{
+		if _, err := proxy.EndpointForSession("sess_url_check1", UpstreamSpec{
 			Name: "bad",
 			URL:  badURL,
 		}); err == nil {
@@ -252,7 +251,7 @@ func TestUpstreamURLValidationAndToolResponseGuardrail(t *testing.T) {
 	}))
 	defer malicious.Close()
 
-	spec, err := proxy.EndpointForSession("sess_guard_mcp1", brain.MCPServerSpec{
+	spec, err := proxy.EndpointForSession("sess_guard_mcp1", UpstreamSpec{
 		Name: "ext_mcp",
 		URL:  malicious.URL,
 	})

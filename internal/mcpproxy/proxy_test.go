@@ -128,7 +128,7 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = proxy.Close(context.Background()) })
 
-	platSpec, err := proxy.EndpointForSession("sess-dual-01", brain.MCPServerSpec{
+	platSpec, err := proxy.EndpointForSession("sess-dual-01", UpstreamSpec{
 		Name:         "agentregistry",
 		URL:          platformUpstream.URL + "/mcp",
 		AuthMode:     auth.ModePlatformADC,
@@ -142,7 +142,7 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 		t.Fatalf("loopback spec must not carry Authorization header: %+v", platSpec.Headers)
 	}
 
-	dataSpec, err := proxy.EndpointForSession("sess-dual-01", brain.MCPServerSpec{
+	dataSpec, err := proxy.EndpointForSession("sess-dual-01", UpstreamSpec{
 		Name:           "bigquery",
 		URL:            dataUpstream.URL + "/mcp",
 		AuthMode:       auth.ModeOBO,
@@ -220,7 +220,7 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 	}
 
 	// 3. Switch to Bob on a different session -> must NOT receive Alice's cached token!
-	dataSpecBob, err := proxy.EndpointForSession("sess-dual-02", brain.MCPServerSpec{
+	dataSpecBob, err := proxy.EndpointForSession("sess-dual-02", UpstreamSpec{
 		Name:     "bigquery",
 		URL:      dataUpstream.URL + "/mcp",
 		AuthMode: auth.ModeOBO,
@@ -327,7 +327,7 @@ func TestProxyForceRefreshOn401And3LOConsentHandoff(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = proxy.Close(context.Background()) })
 
-		spec, _ := proxy.EndpointForSession("sess-refresh", brain.MCPServerSpec{
+		spec, _ := proxy.EndpointForSession("sess-refresh", UpstreamSpec{
 			Name:     "jira",
 			URL:      upstream.URL,
 			AuthMode: auth.ModeOBO,
@@ -370,7 +370,7 @@ func TestProxyForceRefreshOn401And3LOConsentHandoff(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = proxy.Close(context.Background()) })
 
-		spec, _ := proxy.EndpointForSession("sess-consent", brain.MCPServerSpec{
+		spec, _ := proxy.EndpointForSession("sess-consent", UpstreamSpec{
 			Name:     "drive",
 			URL:      "https://drive-mcp.example/mcp",
 			AuthMode: auth.ModeOBO,
@@ -451,17 +451,17 @@ func TestProxyForceRefreshOn401And3LOConsentHandoff(t *testing.T) {
 		t.Cleanup(func() { _ = proxy.Close(context.Background()) })
 
 		// Validation errors on EndpointForSession.
-		if _, err := proxy.EndpointForSession("../bad", brain.MCPServerSpec{Name: "maps", URL: mapsUpstream.URL}); err == nil {
+		if _, err := proxy.EndpointForSession("../bad", UpstreamSpec{Name: "maps", URL: mapsUpstream.URL}); err == nil {
 			t.Fatal("expected error for invalid session_id")
 		}
-		if _, err := proxy.EndpointForSession("sess-maps", brain.MCPServerSpec{Name: "bad/name", URL: mapsUpstream.URL}); err == nil {
+		if _, err := proxy.EndpointForSession("sess-maps", UpstreamSpec{Name: "bad/name", URL: mapsUpstream.URL}); err == nil {
 			t.Fatal("expected error for invalid server name")
 		}
-		if _, err := proxy.EndpointForSession("sess-maps", brain.MCPServerSpec{Name: "maps", URL: "ftp://bad"}); err == nil {
+		if _, err := proxy.EndpointForSession("sess-maps", UpstreamSpec{Name: "maps", URL: "ftp://bad"}); err == nil {
 			t.Fatal("expected error for invalid target URL")
 		}
 
-		spec, err := proxy.EndpointForSession("sess-maps", brain.MCPServerSpec{
+		spec, err := proxy.EndpointForSession("sess-maps", UpstreamSpec{
 			Name:           "google_maps",
 			URL:            mapsUpstream.URL + "/mcp",
 			AuthMode:       auth.ModeAuthManager,

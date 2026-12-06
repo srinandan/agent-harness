@@ -25,13 +25,12 @@ import (
 type EventType string
 
 const (
-	EventThought     EventType = "thought"
-	EventPlan        EventType = "plan"
-	EventToolCall    EventType = "tool_call"
-	EventSandboxExec EventType = "sandbox_exec"
-	EventToolResult  EventType = "tool_result"
-	EventReview      EventType = "review"
-	EventTextDelta   EventType = "text_delta"
+	EventThought    EventType = "thought"
+	EventPlan       EventType = "plan"
+	EventToolCall   EventType = "tool_call"
+	EventToolResult EventType = "tool_result"
+	EventReview     EventType = "review"
+	EventTextDelta  EventType = "text_delta"
 )
 
 // Event carries one streaming turn update from the Brain harness.
@@ -40,21 +39,13 @@ type Event struct {
 	Data map[string]any `json:"data"`
 }
 
-// MCPServerSpec describes an MCP server attached to an ACP session.
-// AuthMode ("none", "platform_adc", "auth_manager", or "obo") and related
-// fields are consumed by the loopback MCP Auth Proxy and never forwarded to
-// the ACP subprocess.
+// MCPServerSpec describes an HTTP MCP server attached to an ACP session.
+// It carries only transport endpoint details (URL and loopback headers);
+// upstream OBO/Auth Manager credentials are owned exclusively by internal/mcpproxy.
 type MCPServerSpec struct {
-	Name           string            `json:"name"`
-	URL            string            `json:"url"`
-	Headers        map[string]string `json:"headers,omitempty"`
-	AuthMode       string            `json:"auth_mode,omitempty"`
-	AuthProviderID string            `json:"auth_provider_id,omitempty"`
-	HeaderName     string            `json:"header_name,omitempty"`
-	Audience       string            `json:"audience,omitempty"`
-	Scopes         []string          `json:"scopes,omitempty"`
-	ContinueURI    string            `json:"continue_uri,omitempty"`
-	QuotaProject   string            `json:"quota_project,omitempty"`
+	Name    string            `json:"name"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 // TurnRequest holds all inputs needed by a Harness to execute one turn.
@@ -63,6 +54,7 @@ type TurnRequest struct {
 	WorkDir        string
 	Message        string
 	Model          string
+	SystemPrompt   string
 	History        []state.TurnEvent
 	Memories       []state.Memory
 	Skills         []string

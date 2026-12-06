@@ -21,14 +21,17 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/api"
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/brain/acp"
 	"github.com/srinandan/agent-harness/internal/brain/agy"
 	"github.com/srinandan/agent-harness/internal/config"
+	"github.com/srinandan/agent-harness/internal/coordinator"
 	"github.com/srinandan/agent-harness/internal/eval"
 	evalvertex "github.com/srinandan/agent-harness/internal/eval/vertex"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
@@ -196,15 +199,32 @@ func run() error {
 	}
 
 	var harness brain.Harness
-	if cfg.HarnessBin == "stub" {
+	switch {
+	case cfg.HarnessBin == "stub":
 		harness = brain.StubHarness{}
-	} else {
+	case filepath.Base(cfg.HarnessBin) == "agy":
 		harness = agy.NewAdapter(agy.Options{
 			Binary:            cfg.HarnessBin,
 			Args:              cfg.HarnessArgs,
 			AuthMethod:        cfg.HarnessAuthMethod,
 			DefaultModel:      cfg.HarnessModel,
 			AgentProfile:      agentProfile,
+			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
+			SessionMaxAge:     cfg.HarnessSessionMaxAge,
+			Env:               agy.SanitizedHarnessEnv(os.Environ()),
+			Logger:            logger,
+		})
+	default:
+		var systemPrompt string
+		if agentProfile != nil {
+			systemPrompt = agentProfile.Body
+		}
+		harness = acp.NewAdapter(acp.AdapterOptions{
+			Binary:            cfg.HarnessBin,
+			Args:              cfg.HarnessArgs,
+			AuthMethod:        cfg.HarnessAuthMethod,
+			DefaultModel:      cfg.HarnessModel,
+			SystemPrompt:      systemPrompt,
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
 			SessionMaxAge:     cfg.HarnessSessionMaxAge,
 			Env:               agy.SanitizedHarnessEnv(os.Environ()),
@@ -325,36 +345,45 @@ func run() error {
 		reviewer = vertexJudge
 	}
 
+	coord := coordinator.New(coordinator.Dependencies{
+		Logger:                logger,
+		Sessions:              sessionStore,
+		Memories:              memoryStore,
+		Hands:                 handsExec,
+		HandsMCP:              mcpServer,
+		MCPProxy:              mcpProxy,
+		Harness:               harness,
+		StaticSkills:          staticSkills,
+		DynamicSkills:         dynamicSkills,
+		StaticTools:           staticTools,
+		BoundTools:            boundTools,
+		RegistryMCP:           registryMCP,
+		Guardrail:             guardrail,
+		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
+		Evaluator:             evaluator,
+		Reviewer:              reviewer,
+		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
+		Telemetry:             tel,
+		ContextHints:          contextHints,
+		AgentName:             agentName,
+		AgentDescription:      agentDescription,
+		DefaultModel:          cfg.HarnessModel,
+		HandsMode:             cfg.HandsMode,
+		StateMode:             cfg.StateStoreMode,
+		OTelMode:              cfg.OTelMode,
+	})
+
 	apiServer := api.NewServer(api.Dependencies{
+		Coordinator:             coord,
 		Logger:                  logger,
-		Sessions:                sessionStore,
-		Memories:                memoryStore,
-		Hands:                   handsExec,
-		HandsMCP:                mcpServer,
-		MCPProxy:                mcpProxy,
-		Harness:                 harness,
+		Telemetry:               tel,
 		StaticSkills:            staticSkills,
-		DynamicSkills:           dynamicSkills,
-		StaticTools:             staticTools,
-		BoundTools:              boundTools,
-		RegistryMCP:             registryMCP,
-		Guardrail:               guardrail,
-		GuardrailFailOpen:       !cfg.ModelArmorFailClosed,
-		Evaluator:               evaluator,
-		Reviewer:                reviewer,
-		AsyncMemoryGeneration:   cfg.AsyncMemoryGeneration,
 		A2ATokenVerifier:        a2aTokenVerifier,
 		UserAssertionHeader:     cfg.OBOUserAssertionHeader,
 		TrustedAssertionCallers: cfg.OBOTrustedAssertionSubjects,
-		Telemetry:               tel,
-		ContextHints:            contextHints,
 		AgentName:               agentName,
 		AgentDescription:        agentDescription,
 		PublicBaseURL:           cfg.PublicBaseURL,
-		DefaultModel:            cfg.HarnessModel,
-		HandsMode:               cfg.HandsMode,
-		StateMode:               cfg.StateStoreMode,
-		OTelMode:                cfg.OTelMode,
 	})
 
 	httpServer := &http.Server{

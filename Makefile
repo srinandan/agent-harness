@@ -31,7 +31,7 @@ export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_ENABLED AGENT_REGISTRY_LOCATION SERV
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 
 .PHONY: help setup-infra setup-all setup-maps-mcp build deploy clean register-skills smoke-test \
-        local-build local-run local-clean lint test coverage check
+        local-build local-run local-run-stub local-clean lint test coverage check
 
 help:
 	@echo "Agent Harness Makefile"
@@ -48,7 +48,8 @@ help:
 	@echo ""
 	@echo "Local Development:"
 	@echo "  make local-build      - Build Go server binary locally to ./bin/server"
-	@echo "  make local-run        - Run harness locally (in-memory state + local hands)"
+	@echo "  make local-run        - Run harness locally (in-memory state + local hands + agy)"
+	@echo "  make local-run-stub   - Run harness offline with StubHarness (zero GCP / zero agy)"
 	@echo "  make local-clean      - Remove local build artifacts and coverage files"
 	@echo ""
 	@echo "Testing & Linting:"
@@ -100,6 +101,10 @@ local-build:
 local-run:
 	@test -d cmd/server || (echo "cmd/server not implemented yet." && exit 1)
 	HANDS_MODE=local STATE_STORE_MODE=memory AGENT_REGISTRY_ENABLED=false HARNESS_AGENT_FILE=./agents/default.md go run ./cmd/server
+
+local-run-stub:
+	@test -d cmd/server || (echo "cmd/server not implemented yet." && exit 1)
+	HARNESS_BIN=stub HANDS_MODE=local STATE_STORE_MODE=memory AGENT_REGISTRY_ENABLED=false HARNESS_AGENT_FILE=none go run ./cmd/server
 
 local-clean:
 	rm -rf bin/ coverage.out coverage.html

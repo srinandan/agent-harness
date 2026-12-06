@@ -27,8 +27,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 	"github.com/srinandan/agent-harness/internal/hands"
 )
@@ -162,8 +162,8 @@ func TestCompositeProvidersOverridePrecedence(t *testing.T) {
 	}
 
 	tComp := NewCompositeToolProvider(nil,
-		fakeToolProvider{servers: []brain.MCPServerSpec{{Name: "mcp1", URL: "https://old"}}},
-		fakeToolProvider{servers: []brain.MCPServerSpec{{Name: "mcp1", URL: "https://new"}, {Name: "mcp2", URL: "https://two"}}},
+		fakeToolProvider{servers: []MCPServerConfig{{Name: "mcp1", URL: "https://old"}}},
+		fakeToolProvider{servers: []MCPServerConfig{{Name: "mcp1", URL: "https://new"}, {Name: "mcp2", URL: "https://two"}}},
 	)
 	gotTools, err := tComp.ListMCPServers(ctx)
 	if err != nil || len(gotTools) != 2 || gotTools[0].URL != "https://new" {
@@ -304,11 +304,6 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 		t.Fatalf("expected rev-1 + new rev in cache (len=2), got %v", bounded.cacheOrder)
 	}
 
-	mcpServers, err := p.ListMCPServers(ctx)
-	if err != nil || len(mcpServers) != 1 || mcpServers[0].Name != "weather-mcp" || mcpServers[0].URL != "https://weather.run.app/mcp" {
-		t.Fatalf("ListMCPServers = (%+v, %v)", mcpServers, err)
-	}
-
 	// GetSkill resolves plain ID via private-<id> fallback and reuses cached revision ZIP.
 	oneSkill, err := p.GetSkill(ctx, "open-meteo-forecast")
 	if err != nil || oneSkill.Name != "open-meteo-forecast" || oneSkill.UID != "dca4cb95-94b7-4dd5-902b-ffd8cc2da87a" || oneSkill.RevisionID != "rev1" {
@@ -378,6 +373,7 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 }
 
 func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
+	var fetchCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/v1/projects/demo-proj/locations/us-central1/agents":
@@ -394,6 +390,7 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 				}},
 			})
 		case r.URL.Path == "/v1/projects/demo-proj/locations/us-central1/bindings:fetchAvailable":
+			fetchCalls.Add(1)
 			if got := r.URL.Query().Get("sourceIdentifier"); got != "urn:agent:run:demo-proj:agent-harness" {
 				http.Error(w, "wrong sourceIdentifier: "+got, http.StatusBadRequest)
 				return
@@ -452,6 +449,7 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
 	p, err := NewAgentRegistryProvider(AgentRegistryConfig{
 		ProjectID:         "demo-proj",
 		Location:          "global",
@@ -459,6 +457,8 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 		BindingsBaseURL:   srv.URL + "/v1",
 		BindingsLocation:  "us-central1",
 		SourceServiceName: "agent-harness",
+		BindingsCacheTTL:  time.Minute,
+		Now:               func() time.Time { return now },
 		HTTPClient:        srv.Client(),
 		Tokens:            gcpauth.StaticTokenProvider("adc-tok"),
 	})
@@ -480,6 +480,36 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 	if specs[1].Name != "bigquery_data" || specs[1].AuthMode != "obo" ||
 		len(specs[1].Scopes) != 1 || specs[1].ContinueURI != "https://app.example/callback" {
 		t.Fatalf("unexpected bigquery_data bound spec: %+v", specs[1])
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("fetchCalls = %d, want 1", fetchCalls.Load())
+	}
+
+	// Second call within TTL hits in-memory cache without another RPC.
+	now = now.Add(30 * time.Second)
+	if _, err := p.BoundToolProvider().ListMCPServers(context.Background()); err != nil {
+		t.Fatalf("cached ListBoundMCPServers failed: %v", err)
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("expected cache hit within TTL, fetchCalls = %d", fetchCalls.Load())
+	}
+
+	// Explicit invalidation forces a fresh fetch.
+	p.InvalidateBindingsCache()
+	if _, err := p.BoundToolProvider().ListMCPServers(context.Background()); err != nil {
+		t.Fatalf("post-invalidation ListBoundMCPServers failed: %v", err)
+	}
+	if fetchCalls.Load() != 2 {
+		t.Fatalf("expected fresh fetch after InvalidateBindingsCache, fetchCalls = %d", fetchCalls.Load())
+	}
+
+	// Advancing past TTL triggers refresh automatically.
+	now = now.Add(61 * time.Second)
+	if _, err := p.BoundToolProvider().ListMCPServers(context.Background()); err != nil {
+		t.Fatalf("post-TTL ListBoundMCPServers failed: %v", err)
+	}
+	if fetchCalls.Load() != 3 {
+		t.Fatalf("expected fresh fetch after TTL expiry, fetchCalls = %d", fetchCalls.Load())
 	}
 }
 
@@ -516,9 +546,9 @@ func (f fakeSkillProvider) GetSkill(_ context.Context, skillID string) (Skill, e
 	return Skill{}, ErrSkillNotFound
 }
 
-type fakeToolProvider struct{ servers []brain.MCPServerSpec }
+type fakeToolProvider struct{ servers []MCPServerConfig }
 
-func (f fakeToolProvider) ListMCPServers(_ context.Context) ([]brain.MCPServerSpec, error) {
+func (f fakeToolProvider) ListMCPServers(_ context.Context) ([]MCPServerConfig, error) {
 	return f.servers, nil
 }
 

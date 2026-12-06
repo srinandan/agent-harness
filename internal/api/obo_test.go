@@ -30,6 +30,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
+	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
@@ -239,7 +240,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		HandsMCP: handsMCP,
 		MCPProxy: proxy,
 		Harness:  harness,
-		StaticTools: stubToolProvider{specs: []brain.MCPServerSpec{{
+		StaticTools: stubToolProvider{specs: []providers.MCPServerConfig{{
 			Name:           "bigquery",
 			URL:            upstreamMCP.URL + "/mcp",
 			AuthMode:       auth.ModeOBO,

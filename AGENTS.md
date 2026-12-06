@@ -23,16 +23,25 @@ This repository has two separate `skills` directories with different audiences:
 
 ```text
 cmd/server/        Go entrypoint and dependency wiring (no business logic)
+agents/            Declarative Markdown agent profiles (default.md)
 internal/
-  api/             HTTP/SSE handlers and request/response DTOs
-  brain/           ACP JSON-RPC stdio client, Brain/Hands loop, harness adapters
-  gcpauth/         ADC token source helper for GCP REST and MCP calls
-  hands/           HandsExecutor seam (Cloud Run Sandbox CLI + local fallback) + Hands MCP server
+  api/             Thin HTTP/SSE and A2A v1.0 transport handlers
+  auth/            Pluggable OBOTokenProvider seam (Auth Manager, RFC 8693 STS, fakes)
+  brain/           Harness seam + generic ACP adapter (acp/) + agy wrapper (agy/)
+  config/          Validated env configuration loader
+  coordinator/     Transport-agnostic session lifecycle, turn loop, Plan-Execute-Review, trajectories
+  eval/            Deterministic + sampled Vertex LLM-as-judge evaluators and reviewers
+  gcpauth/         ADC token source helper + pure-Go Google OIDC RS256 JWKS verifier
+  guardrails/      Guardrail seam + Model Armor REST client
+  hands/           HandsExecutor seam (Cloud Run Sandbox CLI + *os.Root local) + Hands MCP server
+  mcpproxy/        Loopback MCP Auth Proxy (dual-identity credential brokering, schema inliner)
   providers/       SkillProvider & ToolProvider seams (static/local + Agent Registry)
   state/           SessionStore & MemoryStore seams (GEAP Sessions/Memory Bank + in-memory)
+  telemetry/       OpenTelemetry GenAI spans, metrics, and Cloud Logging trace correlation
+  version/         Build-time semantic version
 skills/            Runtime skills for the deployed harness (minimal weather sample)
-deploy/            Dockerfiles (brain + sandbox template) and Cloud Run service YAML
-scripts/           Bash/gcloud helpers for setup, skill registration, deploy, and API smoke tests
+deploy/            Dockerfiles, Cloud Run service YAML, MCP configs, monitoring dashboard
+scripts/           Bash/gcloud helpers for setup, skill registration, deploy, and smoke tests
 docs/{spec,adr}/   Spec-driven design and Architecture Decision Records
 .agent/skills/     Engineering-practice skills for coding agents
 ```

@@ -74,6 +74,21 @@ type Options struct {
 	Now               func() time.Time
 }
 
+// UpstreamSpec describes an upstream MCP server registered with the loopback
+// proxy, including its dual-identity OBO/Auth Manager auth parameters.
+type UpstreamSpec struct {
+	Name           string
+	URL            string
+	Headers        map[string]string
+	AuthMode       string
+	AuthProviderID string
+	HeaderName     string
+	Audience       string
+	Scopes         []string
+	ContinueURI    string
+	QuotaProject   string
+}
+
 // TurnBinding associates the active turn's verified CallerIdentity and optional
 // 3LO consent callback with a session while a turn executes.
 type TurnBinding struct {
@@ -231,10 +246,10 @@ func (p *Proxy) OBOProviderName() string {
 	return p.oboProvider.Name()
 }
 
-// EndpointForSession registers spec as an upstream target and returns a
-// rewritten loopback MCPServerSpec carrying zero upstream Authorization or OBO
-// tokens.
-func (p *Proxy) EndpointForSession(sessionID string, spec brain.MCPServerSpec) (brain.MCPServerSpec, error) {
+// EndpointForSession registers spec as an upstream target for sessionID and
+// returns a rewritten loopback brain.MCPServerSpec carrying zero upstream
+// Authorization or OBO tokens.
+func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.MCPServerSpec, error) {
 	if err := hands.ValidateSessionID(sessionID); err != nil {
 		return brain.MCPServerSpec{}, fmt.Errorf("mcp proxy register %q: %w", spec.Name, err)
 	}
