@@ -273,21 +273,30 @@ func (s *Server) buildAgentCardWithAuth(r *http.Request, extended bool, schemeKe
 	return card
 }
 
-// authenticateA2A checks Authorization header presence and, when an
-// A2ATokenVerifier is configured, cryptographically verifies the Bearer JWT
-// and returns the verified CallerIdentity.
+// authenticateA2A checks caller credentials and, when an IAP or Bearer token
+// verifier is configured, cryptographically verifies the JWT and returns the
+// verified CallerIdentity.
 func (s *Server) authenticateA2A(r *http.Request) (string, a2aHTTPAuthSecurityScheme, auth.CallerIdentity, bool, error) {
-	schemeKey, httpScheme, present := detectAuthScheme(r)
-	if !present {
-		return "", a2aHTTPAuthSecurityScheme{}, auth.CallerIdentity{}, false, nil
-	}
-	if s.deps.A2ATokenVerifier == nil {
+	if !s.hasCallerVerifier() {
+		schemeKey, httpScheme, present := detectAuthScheme(r)
+		if !present {
+			return "", a2aHTTPAuthSecurityScheme{}, auth.CallerIdentity{}, false, nil
+		}
 		caller, _, _ := s.authenticateCaller(r)
 		return schemeKey, httpScheme, caller, true, nil
 	}
 	caller, ok, err := s.authenticateCaller(r)
 	if err != nil || !ok {
 		return "", a2aHTTPAuthSecurityScheme{}, auth.CallerIdentity{}, false, err
+	}
+	schemeKey, httpScheme, present := detectAuthScheme(r)
+	if !present {
+		schemeKey = "bearerAuth"
+		httpScheme = a2aHTTPAuthSecurityScheme{
+			Scheme:       "Bearer",
+			BearerFormat: "JWT",
+			Description:  "Google Cloud IAP or HTTP Bearer JWT authentication.",
+		}
 	}
 	return schemeKey, httpScheme, caller, true, nil
 }
@@ -515,7 +524,7 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		caller         auth.CallerIdentity
 		authenticated  bool
 	)
-	if s.deps.A2ATokenVerifier != nil {
+	if s.hasCallerVerifier() {
 		var ok bool
 		authSchemeKey, authHTTPScheme, caller, ok, _ = s.authenticateA2A(r)
 		if !ok {

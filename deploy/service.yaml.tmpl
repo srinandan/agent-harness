@@ -6,6 +6,7 @@ metadata:
     run.googleapis.com/launch-stage: BETA
     apphub.cloud.google.com/functional-type: agent
     run.googleapis.com/maxScale: "1"
+    run.googleapis.com/iap-enabled: "${IAP_ENABLED}"
 spec:
   template:
     metadata:
@@ -76,6 +77,8 @@ spec:
               value: "${PUBLIC_BASE_URL}"
             - name: CALLER_VERIFY_JWT_AUDIENCE
               value: "${CALLER_VERIFY_JWT_AUDIENCE}"
+            - name: IAP_VERIFY_JWT_AUDIENCE
+              value: "${IAP_VERIFY_JWT_AUDIENCE}"
             - name: OBO_PROVIDER
               value: "${OBO_PROVIDER}"
             - name: OBO_ALLOW_UNVERIFIED_CALLER

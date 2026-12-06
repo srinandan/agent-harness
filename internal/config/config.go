@@ -75,6 +75,8 @@ type Config struct {
 	PublicBaseURL                 string
 	CallerVerifyJWTAudience       string
 	A2AJWKSURL                    string
+	IAPVerifyJWTAudience          string
+	IAPJWKSURL                    string
 	OBOProvider                   string
 	OBOAllowUnverifiedCaller      bool
 	OBOAuthManagerBaseURL         string
@@ -227,8 +229,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if callerAud == "" {
 		callerAud = a2aAud
 	}
-	if oboProvider != "none" && callerAud == "" && !oboAllowUnverified {
-		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE is required when OBO_PROVIDER=%s (set OBO_ALLOW_UNVERIFIED_CALLER=true for local dev only)", oboProvider)
+	iapAud := strings.TrimSpace(getenv("IAP_VERIFY_JWT_AUDIENCE"))
+	if oboProvider != "none" && callerAud == "" && iapAud == "" && !oboAllowUnverified {
+		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required when OBO_PROVIDER=%s (set OBO_ALLOW_UNVERIFIED_CALLER=true for local dev only)", oboProvider)
 	}
 
 	turnTimeout, err := parsePositiveDuration(envOrDefault(getenv, "TURN_TIMEOUT", "240s"), "TURN_TIMEOUT")
@@ -295,6 +298,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		PublicBaseURL:                 strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
 		CallerVerifyJWTAudience:       callerAud,
 		A2AJWKSURL:                    strings.TrimSpace(getenv("A2A_JWKS_URL")),
+		IAPVerifyJWTAudience:          iapAud,
+		IAPJWKSURL:                    strings.TrimSpace(getenv("IAP_JWKS_URL")),
 		OBOProvider:                   oboProvider,
 		OBOAllowUnverifiedCaller:      oboAllowUnverified,
 		OBOAuthManagerBaseURL:         strings.TrimSpace(getenv("OBO_AUTH_MANAGER_BASE_URL")),

@@ -453,6 +453,10 @@ func TestGoogleOIDCCallerVerifierNilError(t *testing.T) {
 	if _, err := v.Verify(context.Background(), "tok"); err == nil {
 		t.Fatal("expected error for nil underlying OIDC verifier")
 	}
+	iapV := NewIAPCallerVerifier(nil)
+	if _, err := iapV.Verify(context.Background(), "tok"); err == nil {
+		t.Fatal("expected error for nil underlying IAP verifier")
+	}
 }
 
 func TestSTSProvider(t *testing.T) {

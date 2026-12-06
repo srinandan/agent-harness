@@ -214,6 +214,90 @@ func TestUserAssertionHardeningAndUnverifiedIgnore(t *testing.T) {
 	}
 }
 
+func TestIAPCallerVerificationAndIsolation(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := NewServer(Dependencies{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+		IAPTokenVerifier: mapTokenVerifier{
+			"iap-alice": {Subject: "accounts.google.com:alice", Email: "alice@example.com"},
+			"iap-bob":   {Subject: "accounts.google.com:bob", Email: "bob@example.com"},
+			"iap-bff":   {Subject: "accounts.google.com:bff-sa", Email: "bff@demo.iam.gserviceaccount.com"},
+		},
+		TrustedAssertionCallers: []string{"bff@demo.iam.gserviceaccount.com"},
+	})
+	h := srv.Handler()
+
+	// 1. Missing X-Goog-IAP-JWT-Assertion fails closed even if stripped Authorization is present.
+	noIAP := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"s1"}`))
+	noIAP.Header.Set("Authorization", "Bearer hdr.pay.SIGNATURE_REMOVED_BY_GOOGLE")
+	noIAPRec := httptest.NewRecorder()
+	h.ServeHTTP(noIAPRec, noIAP)
+	if noIAPRec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing IAP assertion status = %d, want 401", noIAPRec.Code)
+	}
+
+	// 2. Invalid X-Goog-IAP-JWT-Assertion returns 401 invalid_token.
+	badIAP := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"s1"}`))
+	badIAP.Header.Set("X-Goog-IAP-JWT-Assertion", "forged-iap")
+	badIAPRec := httptest.NewRecorder()
+	h.ServeHTTP(badIAPRec, badIAP)
+	if badIAPRec.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid IAP assertion status = %d, want 401", badIAPRec.Code)
+	}
+
+	// 3. Valid X-Goog-IAP-JWT-Assertion (even with stripped Authorization or no Authorization,
+	//    matching browser IAP sessions) creates an owner-bound session.
+	createReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"iap-scope"}`))
+	createReq.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-alice")
+	createReq.Header.Set("Authorization", "Bearer hdr.pay.SIGNATURE_REMOVED_BY_GOOGLE")
+	createRec := httptest.NewRecorder()
+	h.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create session status = %d body=%s, want 201", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		SessionID    string `json:"session_id"`
+		OwnerSubject string `json:"owner_subject"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if created.OwnerSubject != "accounts.google.com:alice" {
+		t.Fatalf("owner_subject = %q, want accounts.google.com:alice", created.OwnerSubject)
+	}
+
+	// 4. Bob cannot read Alice's IAP-owned session (403 Forbidden).
+	bobGet := httptest.NewRequest(http.MethodGet, "/v1/sessions/"+created.SessionID, nil)
+	bobGet.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-bob")
+	bobGetRec := httptest.NewRecorder()
+	h.ServeHTTP(bobGetRec, bobGet)
+	if bobGetRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-owner GET status = %d, want 403", bobGetRec.Code)
+	}
+
+	// 5. Extended Agent Card succeeds for browser IAP request without Authorization header.
+	extReq := httptest.NewRequest(http.MethodGet, "/extendedAgentCard", nil)
+	extReq.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-alice")
+	extRec := httptest.NewRecorder()
+	h.ServeHTTP(extRec, extReq)
+	if extRec.Code != http.StatusOK {
+		t.Fatalf("GET /extendedAgentCard with IAP status = %d body=%s, want 200", extRec.Code, extRec.Body.String())
+	}
+
+	// 6. Trusted BFF calling through IAP can forward X-User-Assertion.
+	bffReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
+	bffReq.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-bff")
+	bffReq.Header.Set("X-User-Assertion", "delegated-end-user-jwt")
+	bffCaller, ok, err := srv.authenticateCaller(bffReq)
+	if err != nil || !ok || bffCaller.Assertion != "delegated-end-user-jwt" {
+		t.Fatalf("trusted IAP BFF caller = (%+v, %v, %v), want delegated-end-user-jwt", bffCaller, ok, err)
+	}
+}
+
 func TestDeleteSessionSerializesWithInFlightTurn(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())

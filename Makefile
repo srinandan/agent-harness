@@ -13,6 +13,8 @@ AGENT_REGISTRY_ENABLED ?= true
 SANDBOX_ALLOW_EGRESS ?= true
 PUBLIC_BASE_URL ?=
 CALLER_VERIFY_JWT_AUDIENCE ?=
+IAP_ENABLED ?= false
+IAP_VERIFY_JWT_AUDIENCE ?=
 OBO_PROVIDER ?= none
 OBO_ALLOW_UNVERIFIED_CALLER ?= false
 OBO_AUTH_MANAGER_DEFAULT_PROVIDER ?=
@@ -26,11 +28,11 @@ STATIC_MCP_CONFIG ?=
 MCP_API_KEY_HEADERS_CONFIG ?= /app/deploy/mcp-api-key-headers.json
 _COMMIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 
-export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_ENABLED AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL HARNESS_AGENT_FILE HARNESS_MAX_ACTIVE_SESSIONS MODEL_ARMOR_ENABLED MODEL_ARMOR_TEMPLATE_ID MODEL_ARMOR_FAIL_CLOSED SETUP_SUPPLY_CHAIN EXPORT_SBOM SANDBOX_ALLOW_EGRESS PUBLIC_BASE_URL CALLER_VERIFY_JWT_AUDIENCE OBO_PROVIDER OBO_ALLOW_UNVERIFIED_CALLER OBO_AUTH_MANAGER_DEFAULT_PROVIDER OBO_AUTH_MANAGER_CONTINUE_URI OBO_STS_TOKEN_ENDPOINT OBO_STS_AUDIENCE OBO_STS_CLIENT_ID OBO_STS_SUBJECT_TOKEN_TYPE OBO_TRUSTED_ASSERTION_SUBJECTS STATIC_MCP_CONFIG MCP_API_KEY_HEADERS_CONFIG _COMMIT_SHA
+export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_ENABLED AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL HARNESS_AGENT_FILE HARNESS_MAX_ACTIVE_SESSIONS MODEL_ARMOR_ENABLED MODEL_ARMOR_TEMPLATE_ID MODEL_ARMOR_FAIL_CLOSED SETUP_SUPPLY_CHAIN EXPORT_SBOM SANDBOX_ALLOW_EGRESS PUBLIC_BASE_URL CALLER_VERIFY_JWT_AUDIENCE IAP_ENABLED IAP_VERIFY_JWT_AUDIENCE OBO_PROVIDER OBO_ALLOW_UNVERIFIED_CALLER OBO_AUTH_MANAGER_DEFAULT_PROVIDER OBO_AUTH_MANAGER_CONTINUE_URI OBO_STS_TOKEN_ENDPOINT OBO_STS_AUDIENCE OBO_STS_CLIENT_ID OBO_STS_SUBJECT_TOKEN_TYPE OBO_TRUSTED_ASSERTION_SUBJECTS STATIC_MCP_CONFIG MCP_API_KEY_HEADERS_CONFIG _COMMIT_SHA
 
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 
-.PHONY: help setup-infra setup-all setup-maps-mcp build deploy clean register-skills smoke-test \
+.PHONY: help setup-infra setup-all setup-iap setup-maps-mcp build deploy clean register-skills smoke-test \
         local-build local-run local-run-stub local-clean lint test coverage check
 
 help:
@@ -39,6 +41,7 @@ help:
 	@echo "Cloud Operations (GCP / Cloud Run):"
 	@echo "  make setup-infra      - Provision APIs, Artifact Registry, GEAP Agent Runtime, Model Armor guardrails, and IAM"
 	@echo "  make setup-all        - Alias for setup-infra"
+	@echo "  make setup-iap        - Provision native Cloud Run IAP access and smoke-test Service Account"
 	@echo "  make setup-maps-mcp   - Provision restricted Google Maps API key + Agent Identity Auth Manager provider"
 	@echo "  make build            - Build & push Brain and Hands container images to Artifact Registry"
 	@echo "  make deploy           - Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1)"
@@ -65,6 +68,10 @@ setup-infra:
 	./scripts/setup_infra.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
 
 setup-all: setup-infra
+
+setup-iap:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/setup_iap.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
 
 setup-maps-mcp:
 	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \

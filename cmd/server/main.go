@@ -310,6 +310,18 @@ func run() error {
 		a2aTokenVerifier = auth.NewGoogleOIDCCallerVerifier(verifier)
 	}
 
+	var iapTokenVerifier api.TokenVerifier
+	if cfg.IAPVerifyJWTAudience != "" {
+		verifier, err := gcpauth.NewIAPVerifier(gcpauth.IAPVerifierConfig{
+			Audience: cfg.IAPVerifyJWTAudience,
+			JWKSURL:  cfg.IAPJWKSURL,
+		})
+		if err != nil {
+			return fmt.Errorf("init iap caller verifier: %w", err)
+		}
+		iapTokenVerifier = auth.NewIAPCallerVerifier(verifier)
+	}
+
 	var vertexJudge *evalvertex.Judge
 	if cfg.GoogleCloudProject != "" || cfg.EvalJudgeBaseURL != "" {
 		j, err := evalvertex.NewJudge(evalvertex.Config{
@@ -382,6 +394,7 @@ func run() error {
 		Telemetry:               tel,
 		StaticSkills:            staticSkills,
 		A2ATokenVerifier:        a2aTokenVerifier,
+		IAPTokenVerifier:        iapTokenVerifier,
 		UserAssertionHeader:     cfg.OBOUserAssertionHeader,
 		TrustedAssertionCallers: cfg.OBOTrustedAssertionSubjects,
 		AgentName:               agentName,

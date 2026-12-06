@@ -360,9 +360,23 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 		},
 		{
+			name: "obo auth_manager valid with IAP_VERIFY_JWT_AUDIENCE",
+			env: map[string]string{
+				"OBO_PROVIDER":            "auth_manager",
+				"IAP_VERIFY_JWT_AUDIENCE": "/projects/123456789012/locations/us-central1/services/agent-harness",
+				"IAP_JWKS_URL":            "https://iap-jwks.example/keys",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.IAPVerifyJWTAudience != "/projects/123456789012/locations/us-central1/services/agent-harness" ||
+					cfg.IAPJWKSURL != "https://iap-jwks.example/keys" {
+					t.Fatalf("unexpected IAP config: %+v", cfg)
+				}
+			},
+		},
+		{
 			name:    "obo requires caller jwt audience unless dev override set",
 			env:     map[string]string{"OBO_PROVIDER": "auth_manager"},
-			wantErr: "CALLER_VERIFY_JWT_AUDIENCE is required",
+			wantErr: "CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required",
 		},
 		{
 			name:    "obo sts missing endpoint",

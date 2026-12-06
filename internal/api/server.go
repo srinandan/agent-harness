@@ -71,6 +71,7 @@ type Dependencies struct {
 	Telemetry               *telemetry.Provider
 	StaticSkills            providers.SkillProvider
 	A2ATokenVerifier        TokenVerifier
+	IAPTokenVerifier        TokenVerifier
 	UserAssertionVerifier   TokenVerifier
 	TrustedAssertionCallers []string
 	UserAssertionHeader     string
@@ -681,7 +682,7 @@ func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
 	}
 	// When JWT verification is disabled (local dev), allow optional user_id fallback;
 	// when JWT verification is active, never override verified caller.Subject.
-	if s.deps.A2ATokenVerifier == nil && strings.TrimSpace(caller.Subject) == "" {
+	if !s.hasCallerVerifier() && strings.TrimSpace(caller.Subject) == "" {
 		caller.Subject = strings.TrimSpace(req.UserID)
 	}
 
@@ -722,7 +723,7 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	consentNonce := firstNonEmpty(q.Get("consentNonce"), q.Get("consent_nonce"))
 	authProviderID := firstNonEmpty(q.Get("authProviderId"), q.Get("auth_provider_id"))
 	sessionID := strings.TrimSpace(q.Get("session_id"))
-	if s.deps.A2ATokenVerifier == nil && strings.TrimSpace(caller.Subject) == "" {
+	if !s.hasCallerVerifier() && strings.TrimSpace(caller.Subject) == "" {
 		caller.Subject = strings.TrimSpace(q.Get("user_id"))
 	}
 
@@ -760,43 +761,75 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+const iapJWTAssertionHeader = "X-Goog-IAP-JWT-Assertion"
+
+func (s *Server) hasCallerVerifier() bool {
+	return s.deps.A2ATokenVerifier != nil || s.deps.IAPTokenVerifier != nil
+}
+
 func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth.CallerIdentity, bool) {
 	caller, authenticated, authErr := s.authenticateCaller(r)
-	if s.deps.A2ATokenVerifier == nil {
+	if !s.hasCallerVerifier() {
 		return caller, true
 	}
 	if !authenticated {
 		if authErr != nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness", error="invalid_token"`)
-			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid Authorization bearer token")
+			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid caller authentication token")
 			return auth.CallerIdentity{}, false
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
-		writeError(w, http.StatusUnauthorized, "unauthenticated", "Authorization bearer token is required")
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "caller authentication token is required")
 		return auth.CallerIdentity{}, false
 	}
 	return caller, true
 }
 
 func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool, error) {
-	if s.deps.A2ATokenVerifier == nil {
+	if !s.hasCallerVerifier() {
 		// Never trust unverified caller assertion headers when JWT verification is disabled.
 		return auth.CallerIdentity{}, false, nil
 	}
 
-	raw := strings.TrimSpace(r.Header.Get("Authorization"))
-	if raw == "" {
-		return auth.CallerIdentity{}, false, nil
+	var (
+		caller   auth.CallerIdentity
+		rawToken string
+		verified bool
+	)
+
+	if s.deps.IAPTokenVerifier != nil {
+		if iapToken := strings.TrimSpace(r.Header.Get(iapJWTAssertionHeader)); iapToken != "" {
+			c, err := s.deps.IAPTokenVerifier.Verify(r.Context(), iapToken)
+			if err != nil {
+				s.deps.Logger.WarnContext(r.Context(), "caller iap jwt verification failed", "error", err)
+				return auth.CallerIdentity{}, false, err
+			}
+			caller = c
+			rawToken = iapToken
+			verified = true
+		}
 	}
-	scheme, token, hasToken := strings.Cut(raw, " ")
-	token = strings.TrimSpace(token)
-	if !hasToken || !strings.EqualFold(strings.TrimSpace(scheme), "Bearer") || token == "" {
-		return auth.CallerIdentity{}, false, errors.New("bearer token required")
-	}
-	caller, err := s.deps.A2ATokenVerifier.Verify(r.Context(), token)
-	if err != nil {
-		s.deps.Logger.WarnContext(r.Context(), "caller jwt verification failed", "error", err)
-		return auth.CallerIdentity{}, false, err
+
+	if !verified {
+		if s.deps.A2ATokenVerifier == nil {
+			return auth.CallerIdentity{}, false, nil
+		}
+		raw := strings.TrimSpace(r.Header.Get("Authorization"))
+		if raw == "" {
+			return auth.CallerIdentity{}, false, nil
+		}
+		scheme, token, hasToken := strings.Cut(raw, " ")
+		token = strings.TrimSpace(token)
+		if !hasToken || !strings.EqualFold(strings.TrimSpace(scheme), "Bearer") || token == "" {
+			return auth.CallerIdentity{}, false, errors.New("bearer token required")
+		}
+		c, err := s.deps.A2ATokenVerifier.Verify(r.Context(), token)
+		if err != nil {
+			s.deps.Logger.WarnContext(r.Context(), "caller jwt verification failed", "error", err)
+			return auth.CallerIdentity{}, false, err
+		}
+		caller = c
+		rawToken = token
 	}
 
 	assertionHeader := strings.TrimSpace(s.deps.UserAssertionHeader)
@@ -819,7 +852,7 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 		}
 	}
 	if caller.Assertion == "" {
-		caller.Assertion = token
+		caller.Assertion = rawToken
 	}
 	return caller, true, nil
 }
