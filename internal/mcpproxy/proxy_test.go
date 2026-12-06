@@ -504,13 +504,13 @@ func TestProxyForceRefreshOn401And3LOConsentHandoff(t *testing.T) {
 			t.Fatalf("unexpected upstream request: key=%q path=%q query=%q", gotAPIKey, gotSubpath, gotQuery)
 		}
 
-		// Unknown server returns 404.
+		// Reusing google_maps token against a different/unknown server returns 401 (server-bound token).
 		nfReq, _ := http.NewRequest(http.MethodPost, strings.Replace(spec.URL, "google_maps", "missing", 1), nil)
 		nfReq.Header.Set(ProxyTokenHeader, spec.Headers[ProxyTokenHeader])
 		nfResp, _ := http.DefaultClient.Do(nfReq)
 		_ = nfResp.Body.Close()
-		if nfResp.StatusCode != http.StatusNotFound {
-			t.Fatalf("unknown server status = %d, want 404", nfResp.StatusCode)
+		if nfResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("cross-server token status = %d, want 401", nfResp.StatusCode)
 		}
 
 		// Verify sanitizeErrorMessage redacts embedded bearer tokens.

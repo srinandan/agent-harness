@@ -144,33 +144,30 @@ func (p *PermissionPolicy) isAllowed(tc PermissionToolCall) (bool, string) {
 	kind := strings.ToLower(strings.TrimSpace(tc.Kind))
 	title := strings.ToLower(strings.TrimSpace(tc.Title))
 
-	// Unconditionally deny host filesystem mutations before checking MCP tool
-	// names so crafted edit/delete display titles can never bypass Brain denial.
-	if kind == "edit" || kind == "delete" {
+	// Unconditionally deny host execution, filesystem mutation, and host
+	// read/search/fetch kinds before matching MCP tool names so a crafted
+	// host tool title (e.g. kind=execute title="Run hands/sandbox_exec") can
+	// never bypass the Brain/Hands boundary.
+	switch kind {
+	case "edit", "delete":
 		return false, "host filesystem mutation denied on Brain container"
+	case "execute":
+		return false, "host shell execution denied on Brain container"
+	case "read", "search", "fetch":
+		return false, "host read/search/fetch denied on Brain container"
 	}
 
-	// Approved Hands or configured MCP tools take precedence before generic
-	// execute checks so Hands sandbox_exec (which runs inside Cloud Run Sandbox)
-	// is allowed even if an agent classifies it as "execute".
-	if p.matchesAllowedMCP(title) {
-		return true, "approved MCP tool"
-	}
-
-	// Strictly deny host shell/command execution on the Brain container.
-	if kind == "execute" || isHostShellTool(title) {
+	// Strictly deny host shell or write tools by title as defense-in-depth.
+	if isHostShellTool(title) {
 		return false, "host shell execution denied on Brain container"
 	}
-
-	// Strictly deny direct host file writes outside Hands sandbox.
 	if isHostWriteTool(title) {
 		return false, "host filesystem mutation denied on Brain container"
 	}
 
-	// Deny direct host read/search/fetch on the Brain container so a prompt-
-	// injected model cannot read sibling /workspaces or SSRF GCE metadata.
-	if kind == "read" || kind == "search" || kind == "fetch" {
-		return false, "host read/search/fetch denied on Brain container"
+	// Approved Hands or configured MCP tools (always kind="other" or "" in ACP).
+	if p.matchesAllowedMCP(title) {
+		return true, "approved MCP tool"
 	}
 
 	// Allow pure non-I/O reasoning steps.
@@ -193,11 +190,6 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 		return false
 	}
 
-	// Match exact bare Hands tool identifiers.
-	if _, ok := p.handsAllowedTools[normalized]; ok {
-		return true
-	}
-
 	for server := range p.allowedMCPServers {
 		candidates := []string{server}
 		if alt := strings.ReplaceAll(server, "-", "_"); alt != server {
@@ -212,7 +204,6 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 				{prefix: "mcp__" + srv + "__"},
 				{prefix: "mcp(" + srv + "/", suffix: ")"},
 				{prefix: srv + ":"},
-				{prefix: srv + "/"},
 			}
 			for _, pf := range prefixes {
 				if !strings.HasPrefix(normalized, pf.prefix) {

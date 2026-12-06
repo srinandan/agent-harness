@@ -99,6 +99,8 @@ spec:
               value: "${OBO_STS_SUBJECT_TOKEN_TYPE}"
             - name: OBO_TRUSTED_ASSERTION_SUBJECTS
               value: "${OBO_TRUSTED_ASSERTION_SUBJECTS}"
+            - name: OBO_USER_ASSERTION_JWT_AUDIENCE
+              value: "${OBO_USER_ASSERTION_JWT_AUDIENCE}"
             # For confidential OBO STS clients, mount OBO_STS_CLIENT_SECRET via Secret Manager (valueFrom.secretKeyRef).
             - name: AGENT_REGISTRY_ENABLED
               value: "${AGENT_REGISTRY_ENABLED}"

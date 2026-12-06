@@ -106,7 +106,7 @@ func TestHelperACPProcess(t *testing.T) {
 				"jsonrpc": "2.0", "id": 9002, "method": "session/request_permission",
 				"params": map[string]any{
 					"sessionId": "acp_fake_1",
-					"toolCall":  map[string]any{"toolCallId": "p_hands", "title": "mcp_hands_sandbox_exec", "kind": "execute"},
+					"toolCall":  map[string]any{"toolCallId": "p_hands", "title": "mcp_hands_sandbox_exec", "kind": "other"},
 					"options": []map[string]any{
 						{"optionId": "allow_opt", "kind": "allow_once"},
 						{"optionId": "deny_opt", "kind": "reject_once"},

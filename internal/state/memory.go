@@ -134,6 +134,11 @@ func (s *InMemoryStore) ListSessions(_ context.Context, opts ListSessionsOptions
 // UpdateSessionState merges patch keys into the session's durable state map
 // (deleting keys whose patch value is nil).
 func (s *InMemoryStore) UpdateSessionState(_ context.Context, sessionID string, patch map[string]any) error {
+	for k := range patch {
+		if IsReservedStateKey(k) {
+			return fmt.Errorf("update session state %q: %w %q", sessionID, ErrReservedStateKey, k)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

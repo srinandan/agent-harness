@@ -3,7 +3,7 @@ name: agent-harness-default
 description: "Headless Agent Harness assistant for weather briefings using sandboxed Hands and Agent Registry MCP tools."
 tools: []
 inheritMcp: true
-inheritCustomizations: true
+inheritCustomizations: false
 ---
 
 # Role & Identity

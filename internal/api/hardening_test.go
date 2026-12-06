@@ -125,8 +125,10 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 		t.Fatalf("GenerateMemories scopes = %v, want [%s, %s]", genScopes, wantAlice, wantBob)
 	}
 
-	// Cross-caller A2A taskId clobbering must be rejected with -32003.
-	aliceA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","taskId":"shared-task-1","parts":[{"text":"hi"}]}}}`
+	// Cross-caller custom A2A taskIds are isolated per owner namespace (I-4):
+	// Bob using "shared-task-1" runs in Bob's own namespace and cannot overwrite
+	// or read Alice's task, while Alice's tasks/get still returns Alice's task.
+	aliceA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","taskId":"shared-task-1","parts":[{"text":"alice-hi"}]}}}`
 	reqA := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(aliceA2A))
 	reqA.Header.Set("Authorization", "Bearer alice-tok")
 	recA := httptest.NewRecorder()
@@ -135,12 +137,21 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 		t.Fatalf("alice task failed: %s", recA.Body.String())
 	}
 
-	reqB := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(aliceA2A))
+	bobA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","taskId":"shared-task-1","parts":[{"text":"bob-hi"}]}}}`
+	reqB := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(bobA2A))
 	reqB.Header.Set("Authorization", "Bearer bob-tok")
 	recB := httptest.NewRecorder()
 	handler.ServeHTTP(recB, reqB)
-	if !strings.Contains(recB.Body.String(), `-32003`) {
-		t.Fatalf("bob overwriting alice's taskId should return -32003, got: %s", recB.Body.String())
+	if !strings.Contains(recB.Body.String(), `"state":"completed"`) {
+		t.Fatalf("bob task in own namespace failed: %s", recB.Body.String())
+	}
+
+	getA := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"shared-task-1"}}`))
+	getA.Header.Set("Authorization", "Bearer alice-tok")
+	recGetA := httptest.NewRecorder()
+	handler.ServeHTTP(recGetA, getA)
+	if !strings.Contains(recGetA.Body.String(), "alice-hi") || strings.Contains(recGetA.Body.String(), "bob-hi") {
+		t.Fatalf("alice's shared-task-1 was clobbered by bob: %s", recGetA.Body.String())
 	}
 }
 

@@ -518,13 +518,12 @@ func extractSkillDescription(skillMD []byte) string {
 }
 
 func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
-	var req a2aRPCRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxA2ARequestBodyBytes)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusOK, a2aRPCResponse{
-			JSONRPC: "2.0",
-			Error:   &a2aRPCError{Code: -32700, Message: "invalid JSON-RPC request"},
-		})
-		return
+	if rawCT := strings.TrimSpace(r.Header.Get("Content-Type")); rawCT != "" {
+		mediaType, _, err := mime.ParseMediaType(rawCT)
+		if err != nil || (!strings.EqualFold(mediaType, "application/json") && !strings.EqualFold(mediaType, "application/json-rpc")) {
+			writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+			return
+		}
 	}
 
 	var (
@@ -539,7 +538,6 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
 				JSONRPC: "2.0",
-				ID:      req.ID,
 				Error:   &a2aRPCError{Code: -32002, Message: "valid Bearer JWT authentication required"},
 			})
 			return
@@ -547,6 +545,15 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		authenticated = true
 	} else {
 		caller, _, _ = s.authenticateCaller(r)
+	}
+
+	var req a2aRPCRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxA2ARequestBodyBytes)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &a2aRPCError{Code: -32700, Message: "invalid JSON-RPC request"},
+		})
+		return
 	}
 
 	switch req.Method {
@@ -945,19 +952,12 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 	}
 	taskID := strings.TrimSpace(params.ID)
 
-	// Fast path: task is currently running in-flight on this instance.
+	// Fast path: task is currently running in-flight on this instance for this caller.
+	activeKey := taskCacheKey{ownerSubject: strings.TrimSpace(caller.Subject), taskID: taskID}
 	s.activeTasksMu.Lock()
-	active, isActive := s.activeTasks[taskID]
+	active, isActive := s.activeTasks[activeKey]
 	s.activeTasksMu.Unlock()
 	if isActive {
-		if active.ownerSubject != "" && active.ownerSubject != strings.TrimSpace(caller.Subject) {
-			writeJSON(w, http.StatusOK, a2aRPCResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Error:   &a2aRPCError{Code: -32003, Message: "forbidden: task belongs to a different caller"},
-			})
-			return
-		}
 		active.canceled.Store(true)
 		active.cancel()
 		select {
@@ -1053,37 +1053,40 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 }
 
 func (s *Server) registerActiveA2ATask(taskID, sessionID, ownerSubject string, cancel context.CancelFunc) *activeA2ATask {
+	owner := strings.TrimSpace(ownerSubject)
 	entry := &activeA2ATask{
 		taskID:       taskID,
 		sessionID:    sessionID,
-		ownerSubject: strings.TrimSpace(ownerSubject),
+		ownerSubject: owner,
 		cancel:       cancel,
 		done:         make(chan struct{}),
 	}
+	key := taskCacheKey{ownerSubject: owner, taskID: taskID}
 	s.activeTasksMu.Lock()
-	s.activeTasks[taskID] = entry
+	s.activeTasks[key] = entry
 	s.activeTasksMu.Unlock()
 	return entry
 }
 
 func (s *Server) unregisterActiveA2ATask(taskID string, entry *activeA2ATask) {
+	key := taskCacheKey{ownerSubject: entry.ownerSubject, taskID: taskID}
 	s.activeTasksMu.Lock()
-	if cur, ok := s.activeTasks[taskID]; ok && cur == entry {
-		delete(s.activeTasks, taskID)
+	if cur, ok := s.activeTasks[key]; ok && cur == entry {
+		delete(s.activeTasks, key)
 	}
 	s.activeTasksMu.Unlock()
 	close(entry.done)
 }
 
 func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.CallerIdentity) (a2aTask, bool, bool) {
-	// 1. Check in-memory fast cache first.
+	owner := strings.TrimSpace(caller.Subject)
+	key := taskCacheKey{ownerSubject: owner, taskID: taskID}
+
+	// 1. Check owner-namespaced in-memory fast cache first.
 	s.taskMu.RLock()
-	tracked, ok := s.tasks[taskID]
+	tracked, ok := s.tasks[key]
 	s.taskMu.RUnlock()
 	if ok {
-		if tracked.ownerSubject != "" && tracked.ownerSubject != strings.TrimSpace(caller.Subject) {
-			return a2aTask{}, false, true
-		}
 		return tracked.task, true, false
 	}
 
@@ -1107,6 +1110,11 @@ func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.
 	}
 
 	// 3. Bounded ListSessions fallback for custom caller-supplied task IDs.
+	// Disabled when caller verification is off so unverified deployments never
+	// enumerate sessions across callers.
+	if !s.hasCallerVerifier() {
+		return a2aTask{}, false, false
+	}
 	pageToken := ""
 	for range 5 {
 		res, err := s.coord.ListSessions(ctx, caller, "", 100, pageToken)
@@ -1136,33 +1144,30 @@ func (s *Server) isTaskOwnedByOther(ctx context.Context, taskID string, caller a
 
 func (s *Server) cacheA2ATask(task a2aTask, ownerSubject string) {
 	owner := strings.TrimSpace(ownerSubject)
+	key := taskCacheKey{ownerSubject: owner, taskID: task.ID}
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
-	if existing, exists := s.tasks[task.ID]; exists {
-		if existing.ownerSubject != "" && existing.ownerSubject != owner {
-			return
-		}
-	} else {
+	if _, exists := s.tasks[key]; !exists {
 		if len(s.taskOrder) >= maxTrackedA2ATasks {
 			evict := s.taskOrder[0]
 			s.taskOrder = s.taskOrder[1:]
 			delete(s.tasks, evict)
 		}
-		s.taskOrder = append(s.taskOrder, task.ID)
+		s.taskOrder = append(s.taskOrder, key)
 	}
-	s.tasks[task.ID] = trackedA2ATask{task: task, ownerSubject: owner}
+	s.tasks[key] = trackedA2ATask{task: task, ownerSubject: owner}
 }
 
 func (s *Server) evictSessionTasks(sessionID string) {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
 	kept := s.taskOrder[:0]
-	for _, id := range s.taskOrder {
-		if tracked, ok := s.tasks[id]; ok && tracked.task.ContextID == sessionID {
-			delete(s.tasks, id)
+	for _, key := range s.taskOrder {
+		if tracked, ok := s.tasks[key]; ok && tracked.task.ContextID == sessionID {
+			delete(s.tasks, key)
 			continue
 		}
-		kept = append(kept, id)
+		kept = append(kept, key)
 	}
 	s.taskOrder = kept
 }
@@ -1199,6 +1204,28 @@ func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2a
 // and the in-memory task cache never accumulate multi-megabyte file blobs.
 func sanitizeA2ATaskForStorage(task a2aTask) a2aTask {
 	out := task
+	if len(task.Metadata) > 0 {
+		metaCopy := make(map[string]any, len(task.Metadata))
+		for k, v := range task.Metadata {
+			if k == "auth_required" {
+				if ar, ok := v.(map[string]any); ok {
+					arCopy := make(map[string]any, len(ar))
+					for ak, av := range ar {
+						switch ak {
+						case "consent_url", "consent_nonce", "uid":
+							continue
+						default:
+							arCopy[ak] = av
+						}
+					}
+					metaCopy[k] = arCopy
+					continue
+				}
+			}
+			metaCopy[k] = v
+		}
+		out.Metadata = metaCopy
+	}
 	if len(task.Artifacts) > 0 {
 		out.Artifacts = make([]a2aArtifact, len(task.Artifacts))
 		for i, art := range task.Artifacts {

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,12 +36,16 @@ const (
 	maxAuthResponseBytes      = 1 << 20 // 1 MiB
 )
 
-var defaultPendingBackoffs = []time.Duration{
-	500 * time.Millisecond,
-	1 * time.Second,
-	2 * time.Second,
-	4 * time.Second,
-}
+var (
+	authProviderShortIDPattern  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	authProviderResourcePattern = regexp.MustCompile(`^projects/([a-z0-9][a-z0-9-]{0,62})/locations/([a-z0-9-]{1,63})/authProviders/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
+	defaultPendingBackoffs      = []time.Duration{
+		500 * time.Millisecond,
+		1 * time.Second,
+		2 * time.Second,
+		4 * time.Second,
+	}
+)
 
 // AuthManagerConfig configures AuthManagerProvider.
 type AuthManagerConfig struct {
@@ -203,6 +208,11 @@ func (p *AuthManagerProvider) Resolve(ctx context.Context, req OBOContext) (Toke
 			}, nil
 
 		case resp.URIConsentRequired != nil:
+			if strings.TrimSpace(req.Caller.Subject) == "" {
+				// Never issue a 3LO consent challenge under the shared "agent"
+				// fallback userId; per-user OAuth requires a verified caller.
+				return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: 3LO consent requires verified caller identity: %w", req.ServerName, ErrUnauthenticated)
+			}
 			consentURL := strings.TrimSpace(resp.URIConsentRequired.AuthorizationURI)
 			if consentURL == "" {
 				return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: uriConsentRequired missing authorizationUri", req.ServerName)
@@ -298,8 +308,25 @@ func (p *AuthManagerProvider) resolveAuthProviderResource(requested string) (str
 	if id == "" {
 		return "", errors.New("auth_provider_id is required")
 	}
+	if strings.Contains(id, "..") || strings.ContainsAny(id, "?#% \t\r\n\\") {
+		return "", fmt.Errorf("invalid auth_provider_id %q", id)
+	}
 	if strings.HasPrefix(id, "projects/") {
+		matches := authProviderResourcePattern.FindStringSubmatch(id)
+		if matches == nil {
+			return "", fmt.Errorf("invalid auth_provider_id resource name %q", id)
+		}
+		proj, loc := matches[1], matches[2]
+		if p.projectID != "" && proj != p.projectID {
+			return "", fmt.Errorf("invalid auth_provider_id %q: project %q does not match configured project", id, proj)
+		}
+		if p.projectID != "" && p.location != "" && loc != p.location && loc != "global" {
+			return "", fmt.Errorf("invalid auth_provider_id %q: location %q is disallowed", id, loc)
+		}
 		return id, nil
+	}
+	if !authProviderShortIDPattern.MatchString(id) {
+		return "", fmt.Errorf("invalid auth_provider_id %q", id)
 	}
 	if p.projectID == "" {
 		return "", fmt.Errorf("project_id is required to expand short auth_provider_id %q", id)

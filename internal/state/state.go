@@ -23,6 +23,21 @@ import (
 // ErrNotFound indicates the requested session does not exist.
 var ErrNotFound = errors.New("session not found")
 
+// ErrReservedStateKey indicates a caller attempted to modify an immutable
+// session metadata field (such as owner_subject or scope) through UpdateSessionState.
+var ErrReservedStateKey = errors.New("reserved session state key")
+
+// IsReservedStateKey reports whether key is owned by the SessionStore metadata
+// layer and must not be overwritten via UpdateSessionState.
+func IsReservedStateKey(key string) bool {
+	switch key {
+	case "scope", "owner_subject", "model", "use_registry", "execution_mode", "loaded_skills", "loaded_mcp_servers":
+		return true
+	default:
+		return false
+	}
+}
+
 // Session represents a logical multi-turn conversation managed by the harness.
 type Session struct {
 	SessionID        string         `json:"session_id"`

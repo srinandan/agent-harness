@@ -82,11 +82,11 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 		Harness:  harness,
 	})
 
-	// List sessions on instance B reports has_pending_plan=true.
+	// Unverified GET /v1/sessions is denied with 403 (I-1: prevents cross-user enumeration).
 	listRec := httptest.NewRecorder()
 	srvB.Handler().ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/v1/sessions", nil))
-	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"has_pending_plan":true`) {
-		t.Fatalf("GET /v1/sessions on instance B = %d %s", listRec.Code, listRec.Body.String())
+	if listRec.Code != http.StatusForbidden {
+		t.Fatalf("unverified GET /v1/sessions on instance B = %d %s, want 403", listRec.Code, listRec.Body.String())
 	}
 
 	// Invalid plan_decision rejected with 400.

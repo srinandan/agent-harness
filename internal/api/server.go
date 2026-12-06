@@ -105,6 +105,11 @@ type Dependencies struct {
 	MaxTokensPerTurn      int
 }
 
+type taskCacheKey struct {
+	ownerSubject string
+	taskID       string
+}
+
 // Server serves the headless REST + SSE control plane API and A2A endpoint,
 // delegating session and turn orchestration to internal/coordinator.
 type Server struct {
@@ -113,11 +118,11 @@ type Server struct {
 	mux   *http.ServeMux
 
 	taskMu    sync.RWMutex
-	tasks     map[string]trackedA2ATask
-	taskOrder []string
+	tasks     map[taskCacheKey]trackedA2ATask
+	taskOrder []taskCacheKey
 
 	activeTasksMu sync.Mutex
-	activeTasks   map[string]*activeA2ATask
+	activeTasks   map[taskCacheKey]*activeA2ATask
 }
 
 // NewServer constructs an HTTP/SSE API server backed by Coordinator.
@@ -162,8 +167,8 @@ func NewServer(deps Dependencies) *Server {
 		deps:        deps,
 		coord:       coord,
 		mux:         http.NewServeMux(),
-		tasks:       make(map[string]trackedA2ATask),
-		activeTasks: make(map[string]*activeA2ATask),
+		tasks:       make(map[taskCacheKey]trackedA2ATask),
+		activeTasks: make(map[taskCacheKey]*activeA2ATask),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
@@ -215,6 +220,12 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 			reqID = newPrefixedID("req_")
 		}
 		w.Header().Set("X-Request-ID", reqID)
+		// In unverified/local-dev mode, block cross-origin browser mutation
+		// requests (CSRF / DNS-rebinding drive-by POSTs carrying Origin).
+		if !s.hasCallerVerifier() && isMutatingMethod(r.Method) && strings.TrimSpace(r.Header.Get("Origin")) != "" {
+			writeError(w, http.StatusForbidden, "cross_origin_denied", "cross-origin requests are denied when caller verification is disabled")
+			return
+		}
 		start := time.Now()
 		next.ServeHTTP(w, r)
 		s.deps.Logger.InfoContext(r.Context(), "http_request",
@@ -224,6 +235,15 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 			"duration_ms", time.Since(start).Milliseconds(),
 		)
 	})
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -327,6 +347,10 @@ type sessionSummaryResponse struct {
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	if !s.hasCallerVerifier() {
+		writeError(w, http.StatusForbidden, "caller_verification_required", "listing sessions requires caller JWT or IAP verification")
+		return
+	}
 	caller, ok := s.requireRESTCaller(w, r)
 	if !ok {
 		return
@@ -667,10 +691,12 @@ func (s *Server) streamTurn(
 
 type authFinalizeRequest struct {
 	SessionID             string `json:"session_id"`
+	UID                   string `json:"uid"`
+	UUID                  string `json:"uuid"`
 	AuthProviderID        string `json:"auth_provider_id"`
+	AuthProviderName      string `json:"auth_provider_name"`
 	UserIDValidationState string `json:"user_id_validation_state"`
 	ConsentNonce          string `json:"consent_nonce"`
-	UserID                string `json:"user_id"` // only honored when JWT verifier is disabled (local dev)
 }
 
 func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
@@ -683,17 +709,14 @@ func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
 		return
 	}
-	// When JWT verification is disabled (local dev), allow optional user_id fallback;
-	// when JWT verification is active, never override verified caller.Subject.
-	if !s.hasCallerVerifier() && strings.TrimSpace(caller.Subject) == "" {
-		caller.Subject = strings.TrimSpace(req.UserID)
-	}
 
 	resolvedProvider, err := s.coord.FinalizeConsent(r.Context(), coordinator.FinalizeConsentInput{
 		SessionID:             req.SessionID,
-		AuthProviderID:        req.AuthProviderID,
+		UID:                   firstNonEmpty(req.UUID, req.UID),
+		AuthProviderID:        firstNonEmpty(req.AuthProviderName, req.AuthProviderID),
 		UserIDValidationState: req.UserIDValidationState,
 		ConsentNonce:          req.ConsentNonce,
+		RequireConsentNonce:   true,
 		Caller:                caller,
 	})
 	if err != nil {
@@ -722,19 +745,19 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	validationState := firstNonEmpty(q.Get("userIdValidationState"), q.Get("user_id_validation_state"))
-	consentNonce := firstNonEmpty(q.Get("consentNonce"), q.Get("consent_nonce"))
-	authProviderID := firstNonEmpty(q.Get("authProviderId"), q.Get("auth_provider_id"))
+	validationState := firstNonEmpty(q.Get("user_id_validation_state"), q.Get("userIdValidationState"))
+	consentNonce := firstNonEmpty(q.Get("consent_nonce"), q.Get("consentNonce"))
+	authProviderID := firstNonEmpty(q.Get("auth_provider_name"), q.Get("auth_provider_id"), q.Get("authProviderId"))
+	uid := firstNonEmpty(q.Get("uuid"), q.Get("uid"))
 	sessionID := strings.TrimSpace(q.Get("session_id"))
-	if !s.hasCallerVerifier() && strings.TrimSpace(caller.Subject) == "" {
-		caller.Subject = strings.TrimSpace(q.Get("user_id"))
-	}
 
 	resolvedProvider, err := s.coord.FinalizeConsent(r.Context(), coordinator.FinalizeConsentInput{
 		SessionID:             sessionID,
+		UID:                   uid,
 		AuthProviderID:        authProviderID,
 		UserIDValidationState: validationState,
 		ConsentNonce:          consentNonce,
+		RequireConsentNonce:   false,
 		Caller:                caller,
 	})
 	if err != nil {
@@ -842,15 +865,17 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 	delegatedAssertion := stripBearerScheme(r.Header.Get(assertionHeader))
 	if delegatedAssertion != "" {
 		if s.deps.UserAssertionVerifier != nil {
-			delegatedCaller, verifyErr := s.deps.UserAssertionVerifier.Verify(r.Context(), delegatedAssertion)
-			if verifyErr != nil {
-				s.deps.Logger.WarnContext(r.Context(), "delegated user assertion verification failed", "error", verifyErr)
-				return auth.CallerIdentity{}, false, verifyErr
+			if len(s.deps.TrustedAssertionCallers) == 0 || isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
+				delegatedCaller, verifyErr := s.deps.UserAssertionVerifier.Verify(r.Context(), delegatedAssertion)
+				if verifyErr != nil {
+					s.deps.Logger.WarnContext(r.Context(), "delegated user assertion verification failed", "error", verifyErr)
+					return auth.CallerIdentity{}, false, verifyErr
+				}
+				caller.Subject = delegatedCaller.Subject
+				caller.Email = delegatedCaller.Email
+				caller.Assertion = delegatedAssertion
 			}
-			caller.Subject = delegatedCaller.Subject
-			caller.Email = delegatedCaller.Email
-			caller.Assertion = delegatedAssertion
-		} else if len(s.deps.TrustedAssertionCallers) == 0 || isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
+		} else if len(s.deps.TrustedAssertionCallers) > 0 && isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
 			caller.Assertion = delegatedAssertion
 		}
 	}

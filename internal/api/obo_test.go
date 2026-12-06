@@ -252,6 +252,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		A2ATokenVerifier: mapTokenVerifier{
 			"cloud-run-transport-id-tok": {Subject: "sub-alice", Email: "alice@example.com"},
 		},
+		TrustedAssertionCallers: []string{"alice@example.com"},
 	})
 	handler := srv.Handler()
 
@@ -348,9 +349,9 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		t.Fatalf("unauthenticated POST /v1/auth/finalize = %d, want 401", unauthFin.Code)
 	}
 
-	// Alice finalizes using session_id + user_id_validation_state (nonce & provider resolved from persisted session state).
+	// Alice finalizes using session_id + user_id_validation_state + consent_nonce (provider resolved from persisted session state).
 	finReq := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
-		strings.NewReader(`{"session_id":"`+created.SessionID+`","user_id_validation_state":"enc-state-1"}`))
+		strings.NewReader(`{"session_id":"`+created.SessionID+`","user_id_validation_state":"enc-state-1","consent_nonce":"nonce-alice-123"}`))
 	finReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	finRec := httptest.NewRecorder()
 	handler.ServeHTTP(finRec, finReq)

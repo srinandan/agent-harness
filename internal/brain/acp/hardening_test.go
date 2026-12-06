@@ -137,7 +137,7 @@ func TestAdapterInvalidateClientSystemPromptAndPolicyConfig(t *testing.T) {
 	})
 	opts := []PermissionOption{{OptionID: "ok", Kind: "allow_once"}, {OptionID: "no", Kind: "reject_once"}}
 	if dec := customPolicy.Evaluate(PermissionRequestParams{
-		ToolCall: PermissionToolCall{Title: "mcp_custom_hands_run_job", Kind: "execute"},
+		ToolCall: PermissionToolCall{Title: "mcp_custom_hands_run_job", Kind: "other"},
 		Options:  opts,
 	}); !dec.Allowed {
 		t.Fatalf("expected custom_hands run_job allowed, got %+v", dec)
