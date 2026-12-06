@@ -166,6 +166,8 @@ func NewServer(deps Dependencies) *Server {
 	s.mux.HandleFunc("GET /v1/sessions/{session_id}", s.handleGetSession)
 	s.mux.HandleFunc("DELETE /v1/sessions/{session_id}", s.handleDeleteSession)
 	s.mux.HandleFunc("POST /v1/sessions/{session_id}/messages", s.handlePostMessage)
+	s.mux.HandleFunc("POST /v1/auth/finalize", s.handleAuthFinalize)
+	s.mux.HandleFunc("GET /v1/auth/callback", s.handleAuthCallback)
 	return s
 }
 
@@ -544,12 +546,22 @@ func (s *Server) streamTurn(
 		return
 	}
 	if outcome.AuthRequired != nil {
-		emitSSE("auth_required", map[string]any{
+		payload := map[string]any{
 			"session_id":  outcome.SessionID,
 			"server_name": outcome.AuthRequired.ServerName,
 			"consent_url": outcome.AuthRequired.ConsentURL,
 			"message":     outcome.AuthRequired.Error(),
-		})
+		}
+		if outcome.AuthRequired.AuthProviderID != "" {
+			payload["auth_provider_id"] = outcome.AuthRequired.AuthProviderID
+		}
+		if outcome.AuthRequired.ConsentNonce != "" {
+			payload["consent_nonce"] = outcome.AuthRequired.ConsentNonce
+		}
+		if outcome.AuthRequired.UID != "" {
+			payload["uid"] = outcome.AuthRequired.UID
+		}
+		emitSSE("auth_required", payload)
 		return
 	}
 	if outcome.Err != nil {
@@ -570,6 +582,105 @@ func (s *Server) streamTurn(
 		donePayload["review"] = outcome.ReviewSummary
 	}
 	emitSSE("done", donePayload)
+}
+
+type authFinalizeRequest struct {
+	SessionID             string `json:"session_id"`
+	AuthProviderID        string `json:"auth_provider_id"`
+	UserIDValidationState string `json:"user_id_validation_state"`
+	ConsentNonce          string `json:"consent_nonce"`
+	UserID                string `json:"user_id"` // only honored when JWT verifier is disabled (local dev)
+}
+
+func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireRESTCaller(w, r)
+	if !ok {
+		return
+	}
+	var req authFinalizeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+		return
+	}
+	// When JWT verification is disabled (local dev), allow optional user_id fallback;
+	// when JWT verification is active, never override verified caller.Subject.
+	if s.deps.A2ATokenVerifier == nil && strings.TrimSpace(caller.Subject) == "" {
+		caller.Subject = strings.TrimSpace(req.UserID)
+	}
+
+	resolvedProvider, err := s.coord.FinalizeConsent(r.Context(), coordinator.FinalizeConsentInput{
+		SessionID:             req.SessionID,
+		AuthProviderID:        req.AuthProviderID,
+		UserIDValidationState: req.UserIDValidationState,
+		ConsentNonce:          req.ConsentNonce,
+		Caller:                caller,
+	})
+	if err != nil {
+		writeCoordError(w, err)
+		return
+	}
+	resp := map[string]any{"status": "finalized"}
+	if resolvedProvider != "" {
+		resp["auth_provider_id"] = resolvedProvider
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+const authCallbackSuccessHTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Authorization Complete</title></head>
+<body>
+<h1>Authorization complete</h1>
+<p>Your credentials have been saved. You may close this window and retry your request.</p>
+</body>
+</html>`
+
+func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireRESTCaller(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	validationState := firstNonEmpty(q.Get("userIdValidationState"), q.Get("user_id_validation_state"))
+	consentNonce := firstNonEmpty(q.Get("consentNonce"), q.Get("consent_nonce"))
+	authProviderID := firstNonEmpty(q.Get("authProviderId"), q.Get("auth_provider_id"))
+	sessionID := strings.TrimSpace(q.Get("session_id"))
+	if s.deps.A2ATokenVerifier == nil && strings.TrimSpace(caller.Subject) == "" {
+		caller.Subject = strings.TrimSpace(q.Get("user_id"))
+	}
+
+	resolvedProvider, err := s.coord.FinalizeConsent(r.Context(), coordinator.FinalizeConsentInput{
+		SessionID:             sessionID,
+		AuthProviderID:        authProviderID,
+		UserIDValidationState: validationState,
+		ConsentNonce:          consentNonce,
+		Caller:                caller,
+	})
+	if err != nil {
+		writeCoordError(w, err)
+		return
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") {
+		resp := map[string]any{"status": "finalized"}
+		if resolvedProvider != "" {
+			resp["auth_provider_id"] = resolvedProvider
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, authCallbackSuccessHTML)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth.CallerIdentity, bool) {

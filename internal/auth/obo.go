@@ -151,11 +151,12 @@ func hasAuthSchemePrefix(val string) bool {
 // ConsentRequiredError signals that an OBO data-plane MCP call requires
 // interactive 3-legged OAuth user consent before credentials can be issued.
 type ConsentRequiredError struct {
-	ServerName   string
-	ConsentURL   string
-	ConsentNonce string
-	UID          string
-	Message      string
+	ServerName     string
+	AuthProviderID string
+	ConsentURL     string
+	ConsentNonce   string
+	UID            string
+	Message        string
 }
 
 // Error formats a non-secret human-readable consent requirement message.
@@ -172,6 +173,22 @@ func (e *ConsentRequiredError) Error() string {
 // Unwrap allows errors.Is(err, ErrConsentRequired) matching.
 func (e *ConsentRequiredError) Unwrap() error {
 	return ErrConsentRequired
+}
+
+// FinalizeConsentRequest carries the verified caller identity and redirect
+// parameters required to complete an interactive 3-legged OAuth handshake.
+type FinalizeConsentRequest struct {
+	Caller                CallerIdentity
+	AuthProviderID        string
+	UserIDValidationState string
+	ConsentNonce          string
+}
+
+// ConsentFinalizer is an optional interface implemented by OBOTokenProvider
+// backends (such as AuthManagerProvider) that require a post-redirect
+// finalize call after interactive 3LO user consent.
+type ConsentFinalizer interface {
+	Finalize(ctx context.Context, req FinalizeConsentRequest) error
 }
 
 // OBOTokenProvider resolves per-turn On-Behalf-Of credentials for data-plane

@@ -1285,10 +1285,20 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 	}
 
 	if outcome.AuthRequired != nil {
-		meta["auth_required"] = map[string]any{
+		authMeta := map[string]any{
 			"server_name": outcome.AuthRequired.ServerName,
 			"consent_url": outcome.AuthRequired.ConsentURL,
 		}
+		if outcome.AuthRequired.AuthProviderID != "" {
+			authMeta["auth_provider_id"] = outcome.AuthRequired.AuthProviderID
+		}
+		if outcome.AuthRequired.ConsentNonce != "" {
+			authMeta["consent_nonce"] = outcome.AuthRequired.ConsentNonce
+		}
+		if outcome.AuthRequired.UID != "" {
+			authMeta["uid"] = outcome.AuthRequired.UID
+		}
+		meta["auth_required"] = authMeta
 		return a2aTask{
 			Kind:      "task",
 			ID:        taskID,

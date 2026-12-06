@@ -136,5 +136,5 @@ Adapters behind this seam:
 - Swapping to `GatewayPassthroughProvider` later (#39) requires no changes to `internal/brain`, `internal/hands`, or session ownership enforcement.
 - Rollout proceeds in three phases:
   1. `CallerIdentity` + `owner_subject` session binding + `internal/auth` seam (`STSProvider` + fakes) + `internal/mcpproxy` loopback reverse proxy (migrating `agentregistry` MCP off frozen headers too).
-  2. `AuthManagerProvider` (`agentidentitycredentials.googleapis.com` `RetrieveCredentials`) + 3LO `auth_required` SSE / A2A `input-required` consent flow.
+  2. `AuthManagerProvider` (`agentidentitycredentials.googleapis.com` `RetrieveCredentials` + `FinalizeCredentials`) + 3LO `auth_required` SSE / A2A `input-required` consent flow (exposing `auth_provider_id`, `consent_nonce`, `uid`) + authenticated `POST /v1/auth/finalize` and optional `GET /v1/auth/callback` endpoints.
   3. Optional `GatewayPassthroughProvider` adapter aligned with #39 when Agent Gateway OBO brokering is available on Cloud Run.

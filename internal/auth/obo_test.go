@@ -200,8 +200,86 @@ func TestAuthManagerProvider(t *testing.T) {
 		if !errors.As(err, &consentErr) || !errors.Is(err, ErrConsentRequired) {
 			t.Fatalf("expected ConsentRequiredError, got %v", err)
 		}
-		if consentErr.ConsentURL != "https://accounts.google.com/o/oauth2/auth?state=xyz" || consentErr.ConsentNonce != "nonce-1" || consentErr.UID != "uid-1" {
+		if consentErr.ConsentURL != "https://accounts.google.com/o/oauth2/auth?state=xyz" ||
+			consentErr.ConsentNonce != "nonce-1" ||
+			consentErr.UID != "uid-1" ||
+			consentErr.AuthProviderID != "projects/p/locations/global/authProviders/drive" {
 			t.Fatalf("unexpected ConsentRequiredError fields: %+v", consentErr)
+		}
+	})
+
+	t.Run("Finalize posts credentials:finalize with verified userId and redacts errors", func(t *testing.T) {
+		var (
+			gotPath  string
+			gotAuth  string
+			gotQuota string
+			gotBody  finalizeCredentialsRequest
+			failNext bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			gotAuth = r.Header.Get("Authorization")
+			gotQuota = r.Header.Get("x-goog-user-project")
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			if failNext {
+				http.Error(w, "invalid state SUPER_SECRET_STATE", http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer srv.Close()
+
+		p, err := NewAuthManagerProvider(AuthManagerConfig{
+			ProjectID:  "demo-proj",
+			Location:   "us-central1",
+			BaseURL:    srv.URL,
+			HTTPClient: srv.Client(),
+			Tokens:     gcpauth.StaticTokenProvider("adc-secret"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := p.Finalize(ctx, FinalizeConsentRequest{
+			Caller:                CallerIdentity{Subject: "sub-alice"},
+			AuthProviderID:        "bigquery-mcp-3lo",
+			UserIDValidationState: "b64-state-xyz",
+			ConsentNonce:          "nonce-abc",
+		}); err != nil {
+			t.Fatalf("Finalize failed: %v", err)
+		}
+		if gotPath != "/v1/projects/demo-proj/locations/us-central1/authProviders/bigquery-mcp-3lo/credentials:finalize" {
+			t.Fatalf("unexpected finalize path: %q", gotPath)
+		}
+		if gotAuth != "Bearer adc-secret" || gotQuota != "demo-proj" {
+			t.Fatalf("unexpected headers: auth=%q quota=%q", gotAuth, gotQuota)
+		}
+		if gotBody.UserID != "sub-alice" || gotBody.UserIDValidationState != "b64-state-xyz" || gotBody.ConsentNonce != "nonce-abc" {
+			t.Fatalf("unexpected finalize body: %+v", gotBody)
+		}
+
+		// Validation checks.
+		if err := p.Finalize(ctx, FinalizeConsentRequest{AuthProviderID: "bigquery-mcp-3lo", UserIDValidationState: "s", ConsentNonce: "n"}); !errors.Is(err, ErrUnauthenticated) {
+			t.Fatalf("missing subject = %v, want ErrUnauthenticated", err)
+		}
+		if err := p.Finalize(ctx, FinalizeConsentRequest{Caller: CallerIdentity{Subject: "u"}, AuthProviderID: "bigquery-mcp-3lo", ConsentNonce: "n"}); err == nil {
+			t.Fatal("expected error for missing user_id_validation_state")
+		}
+		if err := p.Finalize(ctx, FinalizeConsentRequest{Caller: CallerIdentity{Subject: "u"}, AuthProviderID: "bigquery-mcp-3lo", UserIDValidationState: "s"}); err == nil {
+			t.Fatal("expected error for missing consent_nonce")
+		}
+
+		// Upstream error must not leak secrets or raw validation state.
+		failNext = true
+		err = p.Finalize(ctx, FinalizeConsentRequest{
+			Caller:                CallerIdentity{Subject: "sub-alice"},
+			AuthProviderID:        "bigquery-mcp-3lo",
+			UserIDValidationState: "SUPER_SECRET_STATE",
+			ConsentNonce:          "nonce-abc",
+		})
+		if err == nil || strings.Contains(err.Error(), "SUPER_SECRET_STATE") || strings.Contains(err.Error(), "adc-secret") {
+			t.Fatalf("Finalize error leaked secrets or missed failure: %v", err)
 		}
 	})
 

@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -177,7 +178,26 @@ const (
 	asyncMemoryTimeout      = 15 * time.Second
 	maxConcurrentEvalJobs   = 4
 	asyncEvalTimeout        = 20 * time.Second
+	stateKeyPendingConsent  = "pending_consent"
 )
+
+// PendingConsent stores durable 3LO consent handshake metadata persisted on a
+// session while awaiting caller finalization.
+type PendingConsent struct {
+	ServerName     string `json:"server_name,omitempty"`
+	AuthProviderID string `json:"auth_provider_id,omitempty"`
+	ConsentNonce   string `json:"consent_nonce,omitempty"`
+	UID            string `json:"uid,omitempty"`
+}
+
+// FinalizeConsentInput carries parameters for completing a 3LO consent flow.
+type FinalizeConsentInput struct {
+	SessionID             string
+	AuthProviderID        string
+	UserIDValidationState string
+	ConsentNonce          string
+	Caller                auth.CallerIdentity
+}
 
 // Coordinator owns transport-agnostic session lifecycle, per-session turn
 // serialization, provider/skill staging, Model Armor screening, trajectory
@@ -369,6 +389,120 @@ func (c *Coordinator) UpdateSessionState(ctx context.Context, sessionID string, 
 		return &Error{Code: "state_error", HTTPStatus: http.StatusInternalServerError, Message: "failed to update session state", Err: err}
 	}
 	return nil
+}
+
+// PendingConsentFromSession decodes durable 3LO consent metadata stored in
+// sess.State["pending_consent"], if present.
+func PendingConsentFromSession(sess state.Session) (PendingConsent, bool) {
+	if sess.State == nil {
+		return PendingConsent{}, false
+	}
+	raw, ok := sess.State[stateKeyPendingConsent]
+	if !ok || raw == nil {
+		return PendingConsent{}, false
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return PendingConsent{}, false
+	}
+	var p PendingConsent
+	if err := json.Unmarshal(data, &p); err != nil {
+		return PendingConsent{}, false
+	}
+	if strings.TrimSpace(p.ConsentNonce) == "" && strings.TrimSpace(p.AuthProviderID) == "" {
+		return PendingConsent{}, false
+	}
+	return p, true
+}
+
+func (c *Coordinator) savePendingConsent(ctx context.Context, sessionID string, ce auth.ConsentRequiredError) {
+	if strings.TrimSpace(ce.ConsentNonce) == "" && strings.TrimSpace(ce.AuthProviderID) == "" {
+		return
+	}
+	if err := c.deps.Sessions.UpdateSessionState(ctx, sessionID, map[string]any{
+		stateKeyPendingConsent: PendingConsent{
+			ServerName:     strings.TrimSpace(ce.ServerName),
+			AuthProviderID: strings.TrimSpace(ce.AuthProviderID),
+			ConsentNonce:   strings.TrimSpace(ce.ConsentNonce),
+			UID:            strings.TrimSpace(ce.UID),
+		},
+	}); err != nil {
+		c.deps.Logger.WarnContext(ctx, "persist pending consent failed", "session_id", sessionID, "error", err)
+	}
+}
+
+// FinalizeConsent completes a 3-legged OAuth handshake with the active
+// OBOTokenProvider (e.g., Agent Identity Auth Manager credentials:finalize).
+// When SessionID is provided, session ownership is verified and any omitted
+// auth_provider_id or consent_nonce is resolved from persisted session state.
+func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInput) (string, error) {
+	if c.deps.MCPProxy == nil {
+		return "", &Error{Code: "not_implemented", HTTPStatus: http.StatusNotImplemented, Message: "OBO consent finalization is not enabled"}
+	}
+	sessionID := strings.TrimSpace(in.SessionID)
+	authProviderID := strings.TrimSpace(in.AuthProviderID)
+	consentNonce := strings.TrimSpace(in.ConsentNonce)
+	validationState := strings.TrimSpace(in.UserIDValidationState)
+
+	if sessionID != "" {
+		sess, err := c.GetSession(ctx, sessionID, in.Caller)
+		if err != nil {
+			return "", err
+		}
+		if pending, ok := PendingConsentFromSession(sess); ok {
+			if authProviderID == "" {
+				authProviderID = pending.AuthProviderID
+			}
+			if consentNonce == "" {
+				consentNonce = pending.ConsentNonce
+			}
+		}
+	}
+
+	if validationState == "" {
+		return "", &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: "user_id_validation_state is required"}
+	}
+	if consentNonce == "" {
+		return "", &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: "consent_nonce is required"}
+	}
+	if strings.TrimSpace(in.Caller.Subject) == "" {
+		return "", &Error{Code: "unauthenticated", HTTPStatus: http.StatusUnauthorized, Message: "verified caller identity is required to finalize 3LO consent"}
+	}
+
+	err := c.deps.MCPProxy.FinalizeConsent(ctx, auth.FinalizeConsentRequest{
+		Caller:                in.Caller,
+		AuthProviderID:        authProviderID,
+		UserIDValidationState: validationState,
+		ConsentNonce:          consentNonce,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrProviderDisabled):
+			return "", &Error{Code: "not_implemented", HTTPStatus: http.StatusNotImplemented, Message: "active OBO provider does not support 3LO consent finalization", Err: err}
+		case errors.Is(err, auth.ErrUnauthenticated):
+			return "", &Error{Code: "unauthenticated", HTTPStatus: http.StatusUnauthorized, Message: "verified caller identity is required", Err: err}
+		case strings.Contains(err.Error(), "is required"):
+			return "", &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: err.Error(), Err: err}
+		default:
+			c.deps.Logger.ErrorContext(ctx, "3lo consent finalize failed",
+				"session_id", sessionID,
+				"caller_subject_hash", auth.SubjectHash(in.Caller.Subject),
+				"error", err,
+			)
+			return "", &Error{Code: "auth_finalize_failed", HTTPStatus: http.StatusBadGateway, Message: "failed to finalize 3LO credentials with auth provider", Err: err}
+		}
+	}
+
+	if sessionID != "" {
+		_ = c.deps.Sessions.UpdateSessionState(ctx, sessionID, map[string]any{
+			stateKeyPendingConsent: nil,
+		})
+	}
+	c.deps.Logger.InfoContext(ctx, "3lo consent finalized",
+		"session_id", sessionID,
+		"caller_subject_hash", auth.SubjectHash(in.Caller.Subject),
+	)
+	return authProviderID, nil
 }
 
 // DeleteSession serializes against any active turn on sessionID, checks
@@ -598,6 +732,7 @@ func (c *Coordinator) ExecuteTurn(
 	consent := pendingConsent
 	consentMu.Unlock()
 	if consent != nil {
+		c.savePendingConsent(ctx, sess.SessionID, *consent)
 		resolvedModel := result.Model
 		if resolvedModel == "" {
 			resolvedModel = requestedModel

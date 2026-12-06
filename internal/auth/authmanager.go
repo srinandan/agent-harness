@@ -114,6 +114,12 @@ func NewAuthManagerProvider(cfg AuthManagerConfig) (*AuthManagerProvider, error)
 // Name returns "auth_manager".
 func (p *AuthManagerProvider) Name() string { return "auth_manager" }
 
+type finalizeCredentialsRequest struct {
+	UserID                string `json:"userId"`
+	UserIDValidationState string `json:"userIdValidationState"`
+	ConsentNonce          string `json:"consentNonce"`
+}
+
 type retrieveCredentialsRequest struct {
 	UserID            string   `json:"userId"`
 	Scopes            []string `json:"scopes,omitempty"`
@@ -202,11 +208,12 @@ func (p *AuthManagerProvider) Resolve(ctx context.Context, req OBOContext) (Toke
 				return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: uriConsentRequired missing authorizationUri", req.ServerName)
 			}
 			return TokenResult{}, &ConsentRequiredError{
-				ServerName:   req.ServerName,
-				ConsentURL:   consentURL,
-				ConsentNonce: strings.TrimSpace(resp.URIConsentRequired.ConsentNonce),
-				UID:          strings.TrimSpace(resp.URIConsentRequired.UID),
-				Message:      fmt.Sprintf("Authorization required to access %s. Open the consent URL and retry your request.", req.ServerName),
+				ServerName:     req.ServerName,
+				AuthProviderID: authProvider,
+				ConsentURL:     consentURL,
+				ConsentNonce:   strings.TrimSpace(resp.URIConsentRequired.ConsentNonce),
+				UID:            strings.TrimSpace(resp.URIConsentRequired.UID),
+				Message:        fmt.Sprintf("Authorization required to access %s. Open the consent URL and retry your request.", req.ServerName),
 			}
 
 		case resp.ConsentRejected != nil:
@@ -226,6 +233,61 @@ func (p *AuthManagerProvider) Resolve(ctx context.Context, req OBOContext) (Toke
 		}
 	}
 	return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: exhausted retries", req.ServerName)
+}
+
+// Finalize completes a 3-legged OAuth consent handshake by calling Agent
+// Identity Auth Manager's credentials:finalize endpoint with the verified end
+// user ID, encrypted validation state from the redirect, and original nonce.
+func (p *AuthManagerProvider) Finalize(ctx context.Context, req FinalizeConsentRequest) error {
+	userID := strings.TrimSpace(req.Caller.Subject)
+	if userID == "" {
+		return fmt.Errorf("auth manager finalize: %w", ErrUnauthenticated)
+	}
+	authProvider, err := p.resolveAuthProviderResource(req.AuthProviderID)
+	if err != nil {
+		return fmt.Errorf("auth manager finalize: %w", err)
+	}
+	validationState := strings.TrimSpace(req.UserIDValidationState)
+	if validationState == "" {
+		return errors.New("auth manager finalize: user_id_validation_state is required")
+	}
+	consentNonce := strings.TrimSpace(req.ConsentNonce)
+	if consentNonce == "" {
+		return errors.New("auth manager finalize: consent_nonce is required")
+	}
+
+	payload := finalizeCredentialsRequest{
+		UserID:                userID,
+		UserIDValidationState: validationState,
+		ConsentNonce:          consentNonce,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("auth manager finalize: marshal request: %w", err)
+	}
+	endpoint := fmt.Sprintf("%s/v1/%s/credentials:finalize", p.baseURL, strings.TrimLeft(authProvider, "/"))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("auth manager finalize: build request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	adcTok, err := p.tokens.AccessToken(ctx)
+	if err != nil {
+		return fmt.Errorf("auth manager finalize: agent identity token: %w", err)
+	}
+	gcpauth.ApplyAuthHeaders(httpReq, adcTok, p.projectID)
+
+	resp, err := p.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("auth manager finalize: http request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAuthResponseBytes))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("auth manager finalize: HTTP %d from auth manager", resp.StatusCode)
+	}
+	return nil
 }
 
 func (p *AuthManagerProvider) resolveAuthProviderResource(requested string) (string, error) {

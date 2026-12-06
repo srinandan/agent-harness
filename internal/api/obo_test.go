@@ -187,9 +187,12 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		seenAssertion = req.Caller.Assertion
 		if !consented.Load() {
 			return auth.TokenResult{}, &auth.ConsentRequiredError{
-				ServerName: req.ServerName,
-				ConsentURL: "https://consent.example/authorize?user=alice",
-				Message:    "Please grant BigQuery access",
+				ServerName:     req.ServerName,
+				AuthProviderID: "projects/demo-proj/locations/us-central1/authProviders/bq-auth",
+				ConsentURL:     "https://consent.example/authorize?user=alice",
+				ConsentNonce:   "nonce-alice-123",
+				UID:            "uid-alice-456",
+				Message:        "Please grant BigQuery access",
 			}
 		}
 		return auth.TokenResult{
@@ -278,8 +281,12 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	handler.ServeHTTP(msgRec1, msgReq1)
 
 	sse1 := msgRec1.Body.String()
-	if !strings.Contains(sse1, "event: auth_required\n") || !strings.Contains(sse1, "https://consent.example/authorize?user=alice") {
-		t.Fatalf("expected auth_required SSE event, got:\n%s", sse1)
+	if !strings.Contains(sse1, "event: auth_required\n") ||
+		!strings.Contains(sse1, "https://consent.example/authorize?user=alice") ||
+		!strings.Contains(sse1, `"consent_nonce":"nonce-alice-123"`) ||
+		!strings.Contains(sse1, `"uid":"uid-alice-456"`) ||
+		!strings.Contains(sse1, `"auth_provider_id":"projects/demo-proj/locations/us-central1/authProviders/bq-auth"`) {
+		t.Fatalf("expected auth_required SSE event with consent_nonce/uid/auth_provider_id, got:\n%s", sse1)
 	}
 	if strings.Contains(sse1, "event: done\n") {
 		t.Fatalf("auth_required turn should pause without done event:\n%s", sse1)
@@ -318,12 +325,55 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	a2aRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aRec, a2aReq)
 	if !strings.Contains(a2aRec.Body.String(), `"state":"input-required"`) ||
-		!strings.Contains(a2aRec.Body.String(), `"consent_url":"https://consent.example/authorize?user=alice"`) {
-		t.Fatalf("expected A2A input-required with consent_url, got: %s", a2aRec.Body.String())
+		!strings.Contains(a2aRec.Body.String(), `"consent_url":"https://consent.example/authorize?user=alice"`) ||
+		!strings.Contains(a2aRec.Body.String(), `"consent_nonce":"nonce-alice-123"`) ||
+		!strings.Contains(a2aRec.Body.String(), `"uid":"uid-alice-456"`) {
+		t.Fatalf("expected A2A input-required with consent_url/consent_nonce/uid, got: %s", a2aRec.Body.String())
 	}
 
-	// Simulate user completing consent in browser -> Turn 2 succeeds and injects Alice's OBO token upstream!
-	consented.Store(true)
+	// Simulate end-to-end 3LO finalize via POST /v1/auth/finalize (resolving durable
+	// consent_nonce & auth_provider_id from session_id!) and verify Bob gets 403.
+	var finalizedReq auth.FinalizeConsentRequest
+	fakeOBO.SetFinalizeFunc(func(_ context.Context, req auth.FinalizeConsentRequest) error {
+		finalizedReq = req
+		consented.Store(true)
+		return nil
+	})
+
+	// Unauthenticated finalize rejected with 401.
+	unauthFin := httptest.NewRecorder()
+	handler.ServeHTTP(unauthFin, httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
+		strings.NewReader(`{"session_id":"`+created.SessionID+`","user_id_validation_state":"enc-state-1"}`)))
+	if unauthFin.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /v1/auth/finalize = %d, want 401", unauthFin.Code)
+	}
+
+	// Alice finalizes using session_id + user_id_validation_state (nonce & provider resolved from persisted session state).
+	finReq := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
+		strings.NewReader(`{"session_id":"`+created.SessionID+`","user_id_validation_state":"enc-state-1"}`))
+	finReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	finRec := httptest.NewRecorder()
+	handler.ServeHTTP(finRec, finReq)
+	if finRec.Code != http.StatusOK || !strings.Contains(finRec.Body.String(), `"status":"finalized"`) {
+		t.Fatalf("POST /v1/auth/finalize = %d %s", finRec.Code, finRec.Body.String())
+	}
+	if finalizedReq.Caller.Subject != "sub-alice" ||
+		finalizedReq.ConsentNonce != "nonce-alice-123" ||
+		finalizedReq.AuthProviderID != "projects/demo-proj/locations/us-central1/authProviders/bq-auth" ||
+		finalizedReq.UserIDValidationState != "enc-state-1" {
+		t.Fatalf("unexpected FinalizeConsentRequest: %+v", finalizedReq)
+	}
+
+	// Optional GET /v1/auth/callback also finalizes and returns safe HTML (or JSON with Accept).
+	cbReq := httptest.NewRequest(http.MethodGet, "/v1/auth/callback?userIdValidationState=enc-state-2&consentNonce=nonce-alice-123&authProviderId=bq-auth", nil)
+	cbReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	cbRec := httptest.NewRecorder()
+	handler.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusOK || !strings.Contains(cbRec.Body.String(), "Authorization complete") {
+		t.Fatalf("GET /v1/auth/callback = %d %s", cbRec.Code, cbRec.Body.String())
+	}
+
+	// Turn 2 succeeds immediately after finalize and injects Alice's OBO token upstream!
 	msgReq2 := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages",
 		strings.NewReader(`{"message":"Retry BQ query"}`))
 	msgReq2.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")

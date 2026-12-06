@@ -343,6 +343,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		consent := planConsent
 		planConsentMu.Unlock()
 		if consent != nil {
+			c.savePendingConsent(ctx, sess.SessionID, *consent)
 			endPlanSpan("auth_required", nil)
 			turnSpan.End(resolvedModel, "", nil)
 			return TurnOutcome{
@@ -471,6 +472,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		consent := execConsent
 		execConsentMu.Unlock()
 		if consent != nil {
+			c.savePendingConsent(ctx, sess.SessionID, *consent)
 			endExecSpan("auth_required", nil)
 			turnSpan.End(resolvedModel, "", nil)
 			return TurnOutcome{
