@@ -195,7 +195,8 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 			t.Fatalf("unauth /extendedAgentCard = (%d, %q), want 401 + WWW-Authenticate", unauthRec.Code, unauthRec.Header().Get("WWW-Authenticate"))
 		}
 
-		// 3. GET /extendedAgentCard merges dynamic skills when authenticated.
+		// 3. GET /extendedAgentCard reveals this agent's fuller capabilities and own skills
+		// without dumping external catalog skills from DynamicSkills (Agent Registry).
 		extReq := httptest.NewRequest(http.MethodGet, "https://agent.run.app/extendedAgentCard", nil)
 		extReq.Header.Set("Authorization", "Bearer "+secretToken)
 		extRec := httptest.NewRecorder()
@@ -203,8 +204,15 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 		if extRec.Code != http.StatusOK {
 			t.Fatalf("auth /extendedAgentCard = %d %s", extRec.Code, extRec.Body.String())
 		}
-		if strings.Contains(extRec.Body.String(), secretToken) || !strings.Contains(extRec.Body.String(), "dynamic-registry-skill") {
-			t.Fatalf("unexpected /extendedAgentCard body: %s", extRec.Body.String())
+		extBody := extRec.Body.String()
+		if strings.Contains(extBody, secretToken) {
+			t.Fatalf("extended card leaked bearer token: %s", extBody)
+		}
+		if strings.Contains(extBody, "dynamic-registry-skill") {
+			t.Fatalf("extended card must not dump unrelated DynamicSkills catalog items: %s", extBody)
+		}
+		if !strings.Contains(extBody, `"weather-briefing"`) || !strings.Contains(extBody, `"agent-runtime-capabilities"`) || !strings.Contains(extBody, `"inputModes"`) {
+			t.Fatalf("extended card missing enriched self skills/capabilities: %s", extBody)
 		}
 
 		// 4. JSON-RPC GetExtendedAgentCard & agent/getAuthenticatedExtendedCard require Authorization.
@@ -219,8 +227,9 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 			rpcAuthReq.Header.Set("Authorization", "Bearer "+secretToken)
 			rpcAuth := httptest.NewRecorder()
 			handler.ServeHTTP(rpcAuth, rpcAuthReq)
-			if !strings.Contains(rpcAuth.Body.String(), `"bearerAuth"`) || !strings.Contains(rpcAuth.Body.String(), `"dynamic-registry-skill"`) {
-				t.Fatalf("auth %s = %s, want bearerAuth and dynamic skill", method, rpcAuth.Body.String())
+			rpcBody := rpcAuth.Body.String()
+			if !strings.Contains(rpcBody, `"bearerAuth"`) || !strings.Contains(rpcBody, `"agent-runtime-capabilities"`) || strings.Contains(rpcBody, "dynamic-registry-skill") {
+				t.Fatalf("auth %s = %s, want bearerAuth + self capabilities without external registry dump", method, rpcBody)
 			}
 		}
 	})
@@ -485,7 +494,7 @@ func TestA2AJWTVerification(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer good.jwt.token")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dyn-skill"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"agent-runtime-capabilities"`) || strings.Contains(rec.Body.String(), `"dyn-skill"`) {
 		t.Fatalf("valid token /extendedAgentCard = %d %s", rec.Code, rec.Body.String())
 	}
 

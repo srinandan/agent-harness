@@ -8,6 +8,9 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 - Optional pure-Go Google OIDC RS256 JWT verification (`A2A_VERIFY_JWT_AUDIENCE`) against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`) with cached key rotation for `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, and `POST /a2a` (#40).
 
 ### Fixed
+- Scoped `GET /extendedAgentCard` and `GetExtendedAgentCard` strictly to this agent's own skills and runtime capabilities (removing the external Agent Registry catalog dump) to match A2A v1.0 semantics.
+- Bounded `AgentRegistryProvider` in-memory revision ZIP cache with a 64-entry LRU cap.
+- Unified agent/MCP/ACP version strings into `internal/version.Version` and reported the real sandbox template name (e.g., `hands-python`) in OpenTelemetry `sandbox_exec` spans/metrics.
 - Serialized concurrent turns per `session_id` in the HTTP/A2A control plane and pinned in-flight ACP sessions in `agy.Adapter` so LRU eviction never closes an active turn under `containerConcurrency: 8` (#34).
 - Persisted `use_registry` on `state.Session` (in-memory and GEAP `sessionState`, with backwards-compatible fallback) and honored it during turn execution and provider refresh instead of hardcoding `true` (#35).
 - Disabled Cloud Run request-based CPU throttling (`run.googleapis.com/cpu-throttling: "false"` / `--no-cpu-throttling`) so `ASYNC_MEMORY_GENERATION=true` background workers complete reliably between turns (#36).

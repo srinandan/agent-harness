@@ -148,11 +148,17 @@ func run() error {
 		toolGuardrail = guardrail
 	}
 
+	sandboxTemplateLabel := "local"
+	if cfg.HandsMode == "cloudrun" && cfg.SandboxTemplate != "" {
+		sandboxTemplateLabel = cfg.SandboxTemplate
+	}
+
 	mcpServer, err := hands.StartMCPServer(
 		handsExec,
 		hands.WithSkillStager(skillStager),
 		hands.WithGenAITelemetry(tel.GenAI),
 		hands.WithGuardrail(toolGuardrail, !cfg.ModelArmorFailClosed, logger),
+		hands.WithSandboxTemplate(sandboxTemplateLabel),
 	)
 	if err != nil {
 		return fmt.Errorf("start hands MCP server: %w", err)

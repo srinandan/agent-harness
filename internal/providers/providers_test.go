@@ -238,14 +238,6 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	metaSkills, err := p.ListSkillMetadata(ctx)
-	if err != nil {
-		t.Fatalf("ListSkillMetadata failed: %v", err)
-	}
-	if len(metaSkills) != 1 || metaSkills[0].Name != "open-meteo-forecast" || zipDownloads.Load() != 0 {
-		t.Fatalf("ListSkillMetadata = (%+v, zipDownloads=%d), want 1 skill and 0 zip downloads", metaSkills, zipDownloads.Load())
-	}
-
 	skills, err := p.ListSkills(ctx)
 	if err != nil {
 		t.Fatalf("ListSkills failed: %v", err)
@@ -263,6 +255,36 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 	}
 	if got := zipDownloads.Load(); got != 1 {
 		t.Fatalf("zip downloads = %d, want 1 (cached)", got)
+	}
+
+	// Verify bounded LRU eviction on revision cache.
+	bounded, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:          "demo-proj",
+		Location:           "global",
+		BaseURL:            srv.URL + "/v1alpha",
+		MaxCachedRevisions: 2,
+		HTTPClient:         srv.Client(),
+		Tokens:             gcpauth.StaticTokenProvider("test-adc-tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounded.cache["rev-1"] = map[string][]byte{"SKILL.md": []byte("1")}
+	bounded.cacheOrder = []string{"rev-1"}
+	bounded.cache["rev-2"] = map[string][]byte{"SKILL.md": []byte("2")}
+	bounded.cacheOrder = append(bounded.cacheOrder, "rev-2")
+	// Touch rev-1 via fetchRevisionFiles (cache hit), then load real revision to evict rev-2.
+	if _, err := bounded.fetchRevisionFiles(ctx, "rev-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bounded.fetchRevisionFiles(ctx, skills[0].Revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasRev2 := bounded.cache["rev-2"]; hasRev2 {
+		t.Fatalf("expected rev-2 to be LRU evicted from bounded revision cache")
+	}
+	if _, hasRev1 := bounded.cache["rev-1"]; !hasRev1 || len(bounded.cache) != 2 {
+		t.Fatalf("expected rev-1 + new rev in cache (len=2), got %v", bounded.cacheOrder)
 	}
 
 	mcpServers, err := p.ListMCPServers(ctx)

@@ -39,31 +39,35 @@ const (
 	defaultAgentRegistryMCPURL  = "https://agentregistry.googleapis.com/mcp"
 	maxArchiveBytes             = 16 << 20 // 16 MiB archive cap
 	maxExtractedFileBytes       = 4 << 20  // 4 MiB per file cap
+	defaultMaxCachedRevisions   = 64
 )
 
 // AgentRegistryConfig configures the Agent Registry REST and MCP provider.
 type AgentRegistryConfig struct {
-	ProjectID  string
-	Location   string
-	BaseURL    string
-	MCPURL     string
-	HTTPClient *http.Client
-	Tokens     gcpauth.TokenProvider
+	ProjectID          string
+	Location           string
+	BaseURL            string
+	MCPURL             string
+	MaxCachedRevisions int // defaults to 64
+	HTTPClient         *http.Client
+	Tokens             gcpauth.TokenProvider
 }
 
 // AgentRegistryProvider dynamically discovers skills and MCP servers from
 // Google Cloud Agent Registry over REST and exposes the hosted Agent Registry
 // MCP server spec for lazy Brain-driven catalog search.
 type AgentRegistryProvider struct {
-	projectID  string
-	location   string
-	baseURL    string
-	mcpURL     string
-	httpClient *http.Client
-	tokens     gcpauth.TokenProvider
+	projectID          string
+	location           string
+	baseURL            string
+	mcpURL             string
+	maxCachedRevisions int
+	httpClient         *http.Client
+	tokens             gcpauth.TokenProvider
 
-	cacheMu sync.RWMutex
-	cache   map[string]map[string][]byte // immutable revision name -> extracted files
+	cacheMu    sync.Mutex
+	cache      map[string]map[string][]byte // immutable revision name -> extracted files
+	cacheOrder []string                     // LRU order (oldest first)
 }
 
 // NewAgentRegistryProvider constructs an Agent Registry dynamic provider.
@@ -91,14 +95,19 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 	if tokens == nil {
 		tokens = gcpauth.NewADCTokenProvider()
 	}
+	maxCached := cfg.MaxCachedRevisions
+	if maxCached <= 0 {
+		maxCached = defaultMaxCachedRevisions
+	}
 	return &AgentRegistryProvider{
-		projectID:  cfg.ProjectID,
-		location:   loc,
-		baseURL:    baseURL,
-		mcpURL:     mcpURL,
-		httpClient: client,
-		tokens:     tokens,
-		cache:      make(map[string]map[string][]byte),
+		projectID:          cfg.ProjectID,
+		location:           loc,
+		baseURL:            baseURL,
+		mcpURL:             mcpURL,
+		maxCachedRevisions: maxCached,
+		httpClient:         client,
+		tokens:             tokens,
+		cache:              make(map[string]map[string][]byte),
 	}, nil
 }
 
@@ -132,38 +141,6 @@ type arSkill struct {
 	Description     string `json:"description"`
 	TargetState     string `json:"targetState"`
 	DefaultRevision string `json:"defaultRevision"`
-}
-
-// ListSkillMetadata lists enabled skill metadata from Agent Registry without
-// downloading revision ZIP archives (used for fast Extended Agent Card queries).
-func (p *AgentRegistryProvider) ListSkillMetadata(ctx context.Context) ([]Skill, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/skills", p.baseURL, p.projectID, p.location)
-	var out []Skill
-	pageToken := ""
-
-	for {
-		var page arListSkillsResponse
-		if err := p.getJSON(ctx, endpoint, pageToken, &page); err != nil {
-			return nil, fmt.Errorf("agent registry list skill metadata: %w", err)
-		}
-		for _, item := range page.Skills {
-			if item.TargetState == "TARGET_STATE_DISABLED" || item.DefaultRevision == "" {
-				continue
-			}
-			out = append(out, Skill{
-				Name:        normalizeSkillName(shortResourceID(item.Name)),
-				DisplayName: item.DisplayName,
-				Description: item.Description,
-				Revision:    item.DefaultRevision,
-				Source:      "agent-registry",
-			})
-		}
-		if page.NextPageToken == "" {
-			break
-		}
-		pageToken = page.NextPageToken
-	}
-	return out, nil
 }
 
 // ListSkills fetches all enabled skills and downloads their immutable revision
@@ -311,12 +288,14 @@ func (p *AgentRegistryProvider) ListMCPServers(ctx context.Context) ([]brain.MCP
 }
 
 func (p *AgentRegistryProvider) fetchRevisionFiles(ctx context.Context, revision string) (map[string][]byte, error) {
-	p.cacheMu.RLock()
-	cached, ok := p.cache[revision]
-	p.cacheMu.RUnlock()
-	if ok {
-		return cloneFileMap(cached), nil
+	p.cacheMu.Lock()
+	if cached, ok := p.cache[revision]; ok {
+		p.touchCacheOrderLocked(revision)
+		cloned := cloneFileMap(cached)
+		p.cacheMu.Unlock()
+		return cloned, nil
 	}
+	p.cacheMu.Unlock()
 
 	mediaURL := fmt.Sprintf("%s/%s?alt=media", p.baseURL, strings.TrimLeft(revision, "/"))
 	body, err := p.doGet(ctx, mediaURL)
@@ -329,9 +308,25 @@ func (p *AgentRegistryProvider) fetchRevisionFiles(ctx context.Context, revision
 	}
 
 	p.cacheMu.Lock()
+	if _, exists := p.cache[revision]; !exists && len(p.cacheOrder) >= p.maxCachedRevisions {
+		evict := p.cacheOrder[0]
+		p.cacheOrder = p.cacheOrder[1:]
+		delete(p.cache, evict)
+	}
 	p.cache[revision] = cloneFileMap(files)
+	p.touchCacheOrderLocked(revision)
 	p.cacheMu.Unlock()
 	return files, nil
+}
+
+func (p *AgentRegistryProvider) touchCacheOrderLocked(revision string) {
+	for i, k := range p.cacheOrder {
+		if k == revision {
+			p.cacheOrder = append(p.cacheOrder[:i], p.cacheOrder[i+1:]...)
+			break
+		}
+	}
+	p.cacheOrder = append(p.cacheOrder, revision)
 }
 
 func (p *AgentRegistryProvider) getJSON(ctx context.Context, endpoint, pageToken string, out any) error {
