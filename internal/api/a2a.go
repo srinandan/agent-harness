@@ -571,6 +571,27 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		scope = strings.TrimSpace(v)
 	}
 	overrideModel, _ := params.Metadata["model"].(string)
+	rawExecMode, _ := params.Metadata["execution_mode"].(string)
+	execMode, modeErr := normalizeExecutionMode(rawExecMode)
+	if modeErr != nil {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32602, Message: modeErr.Error()},
+		})
+		return
+	}
+	var maxIter int
+	if v, ok := params.Metadata["max_iterations"].(float64); ok {
+		maxIter = int(v)
+	}
+	requireApproval, _ := params.Metadata["require_plan_approval"].(bool)
+	a2aOpts := turnOptions{
+		OverrideModel:       overrideModel,
+		ExecutionMode:       rawExecMode,
+		MaxIterations:       maxIter,
+		RequirePlanApproval: requireApproval,
+	}
 
 	releaseTurn, err := s.acquireSessionTurn(r.Context(), sessionID)
 	if err != nil {
@@ -594,7 +615,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			return
 		}
 		var errCode, errMsg string
-		sess, errCode, _, errMsg = s.createSessionRecord(r.Context(), sessionID, scope, nil, overrideModel, true)
+		sess, errCode, _, errMsg = s.createSessionRecord(r.Context(), sessionID, scope, nil, overrideModel, true, execMode)
 		if errCode != "" {
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
 				JSONRPC: "2.0",
@@ -627,7 +648,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	}
 
 	if !streaming {
-		outcome := s.executeTurn(r.Context(), sess, workDir, text, overrideModel, false, memories, turnCallbacks{})
+		outcome := s.executeTurn(r.Context(), sess, workDir, text, a2aOpts, memories, turnCallbacks{})
 		task := buildA2ATask(taskID, outcome)
 		s.recordA2ATask(task)
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
@@ -677,7 +698,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		Final: false,
 	})
 
-	outcome := s.executeTurn(r.Context(), sess, workDir, text, overrideModel, false, memories, turnCallbacks{
+	outcome := s.executeTurn(r.Context(), sess, workDir, text, a2aOpts, memories, turnCallbacks{
 		onEvent: func(ev brain.Event) {
 			if ev.Type == brain.EventToolCall {
 				name, _ := ev.Data["name"].(string)
@@ -779,6 +800,9 @@ func buildA2ATask(taskID string, outcome turnOutcome) a2aTask {
 	if !outcome.Usage.IsZero() {
 		meta["usage"] = outcome.Usage
 	}
+	if outcome.ReviewSummary != nil {
+		meta["review"] = outcome.ReviewSummary
+	}
 
 	if outcome.GuardrailBlocked {
 		meta["guardrail"] = map[string]any{
@@ -800,6 +824,28 @@ func buildA2ATask(taskID string, outcome turnOutcome) a2aTask {
 					ContextID: outcome.SessionID,
 					TaskID:    taskID,
 					Parts:     []a2aPart{{Kind: "text", Text: outcome.BlockMessage}},
+				},
+			},
+			Metadata: meta,
+		}
+	}
+
+	if outcome.PlanPendingApproval && outcome.PendingPlan != nil {
+		meta["plan"] = outcome.PendingPlan
+		return a2aTask{
+			Kind:      "task",
+			ID:        taskID,
+			ContextID: outcome.SessionID,
+			Status: a2aTaskStatus{
+				State:     "input-required",
+				Timestamp: now,
+				Message: &a2aMessage{
+					Kind:      "message",
+					MessageID: newPrefixedID("msg-"),
+					Role:      "agent",
+					ContextID: outcome.SessionID,
+					TaskID:    taskID,
+					Parts:     []a2aPart{{Kind: "text", Text: outcome.FinalText}},
 				},
 			},
 			Metadata: meta,

@@ -138,6 +138,9 @@ func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
 	if model := strings.TrimSpace(sess.Model); model != "" {
 		sessionState["model"] = model
 	}
+	if mode := strings.TrimSpace(sess.ExecutionMode); mode != "" {
+		sessionState["execution_mode"] = mode
+	}
 	body := map[string]any{
 		"userId":       scope,
 		"sessionState": sessionState,
@@ -223,6 +226,7 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Sessio
 		Scope:            scope,
 		Model:            stringFromState(dto.SessionState, "model"),
 		UseRegistry:      useRegistry,
+		ExecutionMode:    stringFromState(dto.SessionState, "execution_mode"),
 		LoadedSkills:     stringSliceFromState(dto.SessionState, "loaded_skills"),
 		LoadedMCPServers: loadedMCPServers,
 		CreatedAt:        createdAt,

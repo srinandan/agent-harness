@@ -65,6 +65,7 @@ type Dependencies struct {
 	Guardrail             guardrails.Guardrail
 	GuardrailFailOpen     bool
 	Evaluator             eval.Evaluator
+	Reviewer              eval.Reviewer
 	AsyncMemoryGeneration bool
 	A2ATokenVerifier      TokenVerifier
 	Telemetry             *telemetry.Provider
@@ -105,6 +106,9 @@ type Server struct {
 
 	sessionSkillsMu sync.RWMutex
 	sessionSkills   map[string][]brain.SkillProvenance
+
+	pendingPlansMu sync.RWMutex
+	pendingPlans   map[string]pendingPlan
 }
 
 // NewServer constructs an HTTP/SSE API server over the injected seams.
@@ -118,6 +122,9 @@ func NewServer(deps Dependencies) *Server {
 	if deps.Evaluator == nil {
 		deps.Evaluator = eval.Noop{}
 	}
+	if deps.Reviewer == nil {
+		deps.Reviewer = eval.NewHeuristicReviewer(nil)
+	}
 	s := &Server{
 		deps:          deps,
 		mux:           http.NewServeMux(),
@@ -127,6 +134,7 @@ func NewServer(deps Dependencies) *Server {
 		activeTurns:   make(map[string]struct{}),
 		tasks:         make(map[string]a2aTask),
 		sessionSkills: make(map[string][]brain.SkillProvenance),
+		pendingPlans:  make(map[string]pendingPlan),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
@@ -220,10 +228,11 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 type createSessionRequest struct {
-	Scope       string   `json:"scope"`
-	Skills      []string `json:"skills"`
-	Model       string   `json:"model"`
-	UseRegistry bool     `json:"use_registry"`
+	Scope         string   `json:"scope"`
+	Skills        []string `json:"skills"`
+	Model         string   `json:"model"`
+	UseRegistry   bool     `json:"use_registry"`
+	ExecutionMode string   `json:"execution_mode"`
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
@@ -234,13 +243,18 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	execMode, err := normalizeExecutionMode(req.ExecutionMode)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	scope := strings.TrimSpace(req.Scope)
 	if scope == "" {
 		scope = "default"
 	}
 
 	sessionID := newPrefixedID("sess-")
-	sess, errCode, errStatus, errMsg := s.createSessionRecord(r.Context(), sessionID, scope, req.Skills, req.Model, req.UseRegistry)
+	sess, errCode, errStatus, errMsg := s.createSessionRecord(r.Context(), sessionID, scope, req.Skills, req.Model, req.UseRegistry, execMode)
 	if errCode != "" {
 		writeError(w, errStatus, errCode, errMsg)
 		return
@@ -251,6 +265,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		"scope":              sess.Scope,
 		"model":              sess.Model,
 		"use_registry":       sess.UseRegistry,
+		"execution_mode":     sess.ExecutionMode,
 		"loaded_skills":      sess.LoadedSkills,
 		"loaded_mcp_servers": sess.LoadedMCPServers,
 		"created_at":         sess.CreatedAt.Format(time.RFC3339),
@@ -264,9 +279,14 @@ func (s *Server) createSessionRecord(
 	requestedSkills []string,
 	requestedModel string,
 	useRegistry bool,
+	executionMode string,
 ) (state.Session, string, int, string) {
 	if strings.TrimSpace(scope) == "" {
 		scope = "default"
+	}
+	execMode, err := normalizeExecutionMode(executionMode)
+	if err != nil {
+		return state.Session{}, "invalid_request", http.StatusBadRequest, err.Error()
 	}
 	if _, err := s.deps.Hands.PrepareWorkspace(ctx, sessionID); err != nil {
 		s.deps.Logger.ErrorContext(ctx, "prepare workspace failed", "session_id", sessionID, "error", err)
@@ -292,6 +312,7 @@ func (s *Server) createSessionRecord(
 		Scope:            scope,
 		Model:            model,
 		UseRegistry:      useRegistry,
+		ExecutionMode:    execMode,
 		LoadedSkills:     loadedSkills,
 		LoadedMCPServers: mcpNames,
 		CreatedAt:        time.Now().UTC(),
@@ -339,6 +360,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.deleteSessionSkills(sessionID)
+	s.deletePendingPlan(sessionID)
 
 	if closer, ok := s.deps.Harness.(brain.SessionCloser); ok {
 		if err := closer.CloseSession(r.Context(), sessionID); err != nil {
@@ -352,9 +374,12 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 }
 
 type postMessageRequest struct {
-	Message          string `json:"message"`
-	Model            string `json:"model"`
-	RefreshProviders bool   `json:"refresh_providers"`
+	Message             string `json:"message"`
+	Model               string `json:"model"`
+	RefreshProviders    bool   `json:"refresh_providers"`
+	ExecutionMode       string `json:"execution_mode"`
+	MaxIterations       int    `json:"max_iterations"`
+	RequirePlanApproval bool   `json:"require_plan_approval"`
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
@@ -372,6 +397,12 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	if req.Message == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "message is required")
 		return
+	}
+	if strings.TrimSpace(req.ExecutionMode) != "" {
+		if _, err := normalizeExecutionMode(req.ExecutionMode); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
 	}
 
 	releaseTurn, err := s.acquireSessionTurn(r.Context(), sessionID)
@@ -409,18 +440,27 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		memories = nil
 	}
 
-	s.streamTurn(r.Context(), w, flusher, sess, workDir, req.Message, req.Model, req.RefreshProviders, memories)
+	s.streamTurn(r.Context(), w, flusher, sess, workDir, req.Message, turnOptions{
+		OverrideModel:       req.Model,
+		RefreshProviders:    req.RefreshProviders,
+		ExecutionMode:       req.ExecutionMode,
+		MaxIterations:       req.MaxIterations,
+		RequirePlanApproval: req.RequirePlanApproval,
+	}, memories)
 }
 
 // turnOutcome captures the terminal result of a control-plane turn shared by
 // both the REST+SSE API and the A2A protocol endpoint.
 type turnOutcome struct {
-	SessionID       string
-	Model           string
-	FinalText       string
-	Usage           brain.TokenUsage
-	MemoriesUpdated bool
-	Trajectory      brain.Trajectory
+	SessionID           string
+	Model               string
+	FinalText           string
+	Usage               brain.TokenUsage
+	MemoriesUpdated     bool
+	PlanPendingApproval bool
+	PendingPlan         *eval.Plan
+	ReviewSummary       *reviewSummary
+	Trajectory          brain.Trajectory
 
 	GuardrailBlocked bool
 	BlockStage       guardrails.Stage
@@ -444,8 +484,7 @@ func (s *Server) streamTurn(
 	sess state.Session,
 	workDir string,
 	message string,
-	overrideModel string,
-	refreshProviders bool,
+	opts turnOptions,
 	memories []state.Memory,
 ) {
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -462,7 +501,7 @@ func (s *Server) streamTurn(
 		flusher.Flush()
 	}
 
-	outcome := s.executeTurn(ctx, sess, workDir, message, overrideModel, refreshProviders, memories, turnCallbacks{
+	outcome := s.executeTurn(ctx, sess, workDir, message, opts, memories, turnCallbacks{
 		onSessionReady: func(model string, loadedSkills []string, memoriesInjected int) {
 			emitSSE("session_ready", map[string]any{
 				"session_id":        sess.SessionID,
@@ -489,6 +528,15 @@ func (s *Server) streamTurn(
 		})
 		return
 	}
+	if outcome.PlanPendingApproval && outcome.PendingPlan != nil {
+		emitSSE("plan_pending_approval", map[string]any{
+			"session_id":          outcome.SessionID,
+			"steps":               outcome.PendingPlan.Steps,
+			"acceptance_criteria": outcome.PendingPlan.AcceptanceCriteria,
+			"message":             "Plan generated and awaiting approval. Reply \"approve\" to execute, \"cancel\" to abort, or send revised instructions.",
+		})
+		return
+	}
 	if outcome.Err != nil {
 		emitSSE("error", map[string]any{"code": outcome.ErrCode, "message": outcome.Err.Error()})
 		return
@@ -503,19 +551,13 @@ func (s *Server) streamTurn(
 	if !outcome.Usage.IsZero() {
 		donePayload["usage"] = outcome.Usage
 	}
+	if outcome.ReviewSummary != nil {
+		donePayload["review"] = outcome.ReviewSummary
+	}
 	emitSSE("done", donePayload)
 }
 
-func (s *Server) executeTurn(
-	ctx context.Context,
-	sess state.Session,
-	workDir string,
-	message string,
-	overrideModel string,
-	refreshProviders bool,
-	memories []state.Memory,
-	cb turnCallbacks,
-) (outcome turnOutcome) {
+func (s *Server) resolveRequestedModel(sess state.Session, overrideModel string) string {
 	requestedModel := strings.TrimSpace(overrideModel)
 	if requestedModel == "" {
 		requestedModel = strings.TrimSpace(sess.Model)
@@ -526,6 +568,28 @@ func (s *Server) executeTurn(
 	if requestedModel == "" {
 		requestedModel = "auto"
 	}
+	return requestedModel
+}
+
+func (s *Server) executeTurn(
+	ctx context.Context,
+	sess state.Session,
+	workDir string,
+	message string,
+	opts turnOptions,
+	memories []state.Memory,
+	cb turnCallbacks,
+) (outcome turnOutcome) {
+	mode := strings.TrimSpace(opts.ExecutionMode)
+	if mode == "" {
+		mode = strings.TrimSpace(sess.ExecutionMode)
+	}
+	if mode == ExecutionModePlanExecuteReview || s.hasPendingPlan(sess.SessionID) {
+		return s.executePlanExecuteReviewTurn(ctx, sess, workDir, message, opts, memories, cb)
+	}
+	overrideModel := opts.OverrideModel
+	refreshProviders := opts.RefreshProviders
+	requestedModel := s.resolveRequestedModel(sess, overrideModel)
 
 	var genAI *telemetry.GenAI
 	if s.deps.Telemetry != nil {

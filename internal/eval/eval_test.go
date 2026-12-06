@@ -243,3 +243,79 @@ func TestSampledEvaluatorSamplingPrivacyAndResilience(t *testing.T) {
 		}
 	})
 }
+
+func TestHeuristicReviewerAndParsePlan(t *testing.T) {
+	rev := NewHeuristicReviewer(nil)
+	if !rev.Enabled() || rev.Name() != "heuristic-reviewer" {
+		t.Fatalf("unexpected HeuristicReviewer metadata")
+	}
+
+	passVerdict, err := rev.Review(context.Background(), ReviewRequest{
+		Goal: "Check Tokyo weather",
+		Trajectory: brain.Trajectory{
+			Status:    "ok",
+			FinalText: "Tokyo is 20C.",
+			Steps: []brain.TrajectoryStep{
+				{Type: string(brain.EventToolResult), Name: "sandbox_exec", Status: "completed"},
+			},
+		},
+	})
+	if err != nil || passVerdict.Verdict != "pass" || passVerdict.Score != 1.0 {
+		t.Fatalf("expected pass verdict, got (%+v, %v)", passVerdict, err)
+	}
+
+	reviseVerdict, err := rev.Review(context.Background(), ReviewRequest{
+		Goal: "Check Tokyo weather",
+		Trajectory: brain.Trajectory{
+			Status:    "ok",
+			FinalText: "",
+			Steps: []brain.TrajectoryStep{
+				{Type: string(brain.EventToolResult), Name: "sandbox_exec", Status: "failed"},
+			},
+		},
+	})
+	if err != nil || reviseVerdict.Verdict != "revise" || len(reviseVerdict.MissingItems) < 2 {
+		t.Fatalf("expected revise verdict with missing items, got (%+v, %v)", reviseVerdict, err)
+	}
+
+	// ParsePlan table-driven coverage.
+	cases := []struct {
+		name         string
+		raw          string
+		wantSteps    int
+		wantCriteria int
+	}{
+		{
+			name:         "fenced json plan",
+			raw:          "```json\n{\"steps\":[\"Fetch data\",\"Summarize\"],\"acceptance_criteria\":[\"Celsius units\"]}\n```",
+			wantSteps:    2,
+			wantCriteria: 1,
+		},
+		{
+			name:         "markdown numbered plan with criteria",
+			raw:          "1. Stage skill\n2. Run script\n\nAcceptance Criteria:\n- Include 10 days\n- Use Celsius",
+			wantSteps:    2,
+			wantCriteria: 2,
+		},
+		{
+			name:         "plain text fallback",
+			raw:          "Fetch forecast and answer concisely.",
+			wantSteps:    1,
+			wantCriteria: 0,
+		},
+		{
+			name:         "empty",
+			raw:          "   ",
+			wantSteps:    0,
+			wantCriteria: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := ParsePlan(tc.raw)
+			if len(p.Steps) != tc.wantSteps || len(p.AcceptanceCriteria) != tc.wantCriteria {
+				t.Fatalf("ParsePlan(%q) = %+v, want steps=%d criteria=%d", tc.raw, p, tc.wantSteps, tc.wantCriteria)
+			}
+		})
+	}
+}

@@ -30,6 +30,7 @@ const (
 	EventToolCall    EventType = "tool_call"
 	EventSandboxExec EventType = "sandbox_exec"
 	EventToolResult  EventType = "tool_result"
+	EventReview      EventType = "review"
 	EventTextDelta   EventType = "text_delta"
 )
 

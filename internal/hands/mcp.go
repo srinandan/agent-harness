@@ -94,9 +94,10 @@ func WithSandboxTemplate(template string) MCPServerOption {
 }
 
 type activeTurnBinding struct {
-	token   uint64
-	spanCtx trace.SpanContext
-	onSkill func(StagedSkillResult)
+	token    uint64
+	spanCtx  trace.SpanContext
+	onSkill  func(StagedSkillResult)
+	readOnly bool
 }
 
 // MCPServer exposes sandbox_exec, sandbox_read_file, sandbox_write_file, and
@@ -170,14 +171,26 @@ func (s *MCPServer) EndpointForSession(sessionID string) (string, map[string]str
 // calls nest under the parent `invoke_agent` span and report staged skill
 // provenance back to the turn coordinator (ADR-0011).
 func (s *MCPServer) BindSessionTurn(sessionID string, ctx context.Context, onSkill func(StagedSkillResult)) func() {
+	return s.bindSessionTurn(sessionID, ctx, onSkill, false)
+}
+
+// BindSessionTurnReadOnly binds the active turn like BindSessionTurn while
+// denying mutating Hands tools (sandbox_write_file and sandbox_exec) during
+// Plan-Execute-Review's read-only planning phase (ADR-0013).
+func (s *MCPServer) BindSessionTurnReadOnly(sessionID string, ctx context.Context, onSkill func(StagedSkillResult)) func() {
+	return s.bindSessionTurn(sessionID, ctx, onSkill, true)
+}
+
+func (s *MCPServer) bindSessionTurn(sessionID string, ctx context.Context, onSkill func(StagedSkillResult), readOnly bool) func() {
 	if s == nil || sessionID == "" {
 		return func() {}
 	}
 	tok := s.nextBindTok.Add(1)
 	binding := activeTurnBinding{
-		token:   tok,
-		spanCtx: trace.SpanContextFromContext(ctx),
-		onSkill: onSkill,
+		token:    tok,
+		spanCtx:  trace.SpanContextFromContext(ctx),
+		onSkill:  onSkill,
+		readOnly: readOnly,
 	}
 	s.turnMu.Lock()
 	s.activeTurns[sessionID] = binding
@@ -316,6 +329,9 @@ func (s *MCPServer) handleToolCall(ctx context.Context, sessionID string, id any
 }
 
 func (s *MCPServer) callSandboxExec(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
+	if binding, ok := s.lookupTurnBinding(sessionID); ok && binding.readOnly {
+		return toolErrorResponse(id, "sandbox_exec is denied during the read-only planning phase")
+	}
 	var args struct {
 		Command        []string `json:"command"`
 		TimeoutSeconds int      `json:"timeout_seconds"`
@@ -405,6 +421,9 @@ func (s *MCPServer) screenToolOutput(ctx context.Context, sessionID, toolName, o
 }
 
 func (s *MCPServer) callSandboxWriteFile(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
+	if binding, ok := s.lookupTurnBinding(sessionID); ok && binding.readOnly {
+		return toolErrorResponse(id, "sandbox_write_file is denied during the read-only planning phase")
+	}
 	var args struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
