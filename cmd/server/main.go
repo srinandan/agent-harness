@@ -188,6 +188,7 @@ func run() error {
 			DefaultModel:      cfg.HarnessModel,
 			AgentProfile:      agentProfile,
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
+			SessionMaxAge:     cfg.HarnessSessionMaxAge,
 			Logger:            logger,
 		})
 	}

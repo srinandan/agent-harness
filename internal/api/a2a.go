@@ -464,6 +464,17 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	}
 	overrideModel, _ := params.Metadata["model"].(string)
 
+	releaseTurn, err := s.acquireSessionTurn(r.Context(), sessionID)
+	if err != nil {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32603, Message: "canceled while waiting for active turn on session"},
+		})
+		return
+	}
+	defer releaseTurn()
+
 	sess, err := s.deps.Sessions.GetSession(r.Context(), sessionID)
 	if err != nil {
 		if !errors.Is(err, state.ErrNotFound) {

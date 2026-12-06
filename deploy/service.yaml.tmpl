@@ -13,6 +13,7 @@ spec:
         run.googleapis.com/execution-environment: gen2
         run.googleapis.com/identity-type: agent-identity
         run.googleapis.com/identity-certificate-enabled: "true"
+        run.googleapis.com/cpu-throttling: "false"
         autoscaling.knative.dev/minScale: "0"
         autoscaling.knative.dev/maxScale: "1"
     spec:
@@ -41,6 +42,8 @@ spec:
               value: "${HARNESS_AGENT_FILE}"
             - name: HARNESS_MAX_ACTIVE_SESSIONS
               value: "${HARNESS_MAX_ACTIVE_SESSIONS}"
+            - name: HARNESS_SESSION_MAX_AGE
+              value: "45m"
             - name: AGY_ADC_AUTH
               value: "true"
             - name: OTEL_MODE
@@ -83,6 +86,10 @@ spec:
               value: "${MODEL_ARMOR_TEMPLATE_ID}"
             - name: MODEL_ARMOR_FAIL_CLOSED
               value: "${MODEL_ARMOR_FAIL_CLOSED}"
+            - name: MODEL_ARMOR_SCREEN_TOOL_OUTPUT
+              value: "true"
+            - name: ASYNC_MEMORY_GENERATION
+              value: "true"
           volumeMounts:
             - name: workspaces
               mountPath: /workspaces

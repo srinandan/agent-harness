@@ -82,6 +82,10 @@ type Server struct {
 	memSem chan struct{}
 	memWG  sync.WaitGroup
 
+	turnLockMu  sync.Mutex
+	turnLockCh  chan struct{}
+	activeTurns map[string]struct{}
+
 	taskMu    sync.RWMutex
 	tasks     map[string]a2aTask
 	taskOrder []string
@@ -96,10 +100,12 @@ func NewServer(deps Dependencies) *Server {
 		deps.Guardrail = guardrails.Noop{}
 	}
 	s := &Server{
-		deps:   deps,
-		mux:    http.NewServeMux(),
-		memSem: make(chan struct{}, maxConcurrentMemoryJobs),
-		tasks:  make(map[string]a2aTask),
+		deps:        deps,
+		mux:         http.NewServeMux(),
+		memSem:      make(chan struct{}, maxConcurrentMemoryJobs),
+		turnLockCh:  make(chan struct{}),
+		activeTurns: make(map[string]struct{}),
+		tasks:       make(map[string]a2aTask),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
@@ -221,6 +227,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		"session_id":         sess.SessionID,
 		"scope":              sess.Scope,
 		"model":              sess.Model,
+		"use_registry":       sess.UseRegistry,
 		"loaded_skills":      sess.LoadedSkills,
 		"loaded_mcp_servers": sess.LoadedMCPServers,
 		"created_at":         sess.CreatedAt.Format(time.RFC3339),
@@ -261,6 +268,7 @@ func (s *Server) createSessionRecord(
 		SessionID:        sessionID,
 		Scope:            scope,
 		Model:            model,
+		UseRegistry:      useRegistry,
 		LoadedSkills:     loadedSkills,
 		LoadedMCPServers: mcpNames,
 		CreatedAt:        time.Now().UTC(),
@@ -340,6 +348,13 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "message is required")
 		return
 	}
+
+	releaseTurn, err := s.acquireSessionTurn(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusRequestTimeout, "request_canceled", "canceled while waiting for active turn on session")
+		return
+	}
+	defer releaseTurn()
 
 	sess, err := s.deps.Sessions.GetSession(r.Context(), sessionID)
 	if err != nil {
@@ -508,10 +523,10 @@ func (s *Server) executeTurn(
 
 	userEvent := state.TurnEvent{Role: "user", Text: message, Timestamp: time.Now().UTC()}
 
-	mcpSpecs := s.buildSessionMCPSpecs(ctx, sess.SessionID, true)
+	mcpSpecs := s.buildSessionMCPSpecs(ctx, sess.SessionID, sess.UseRegistry)
 	loadedSkills := sess.LoadedSkills
 	if refreshProviders {
-		refreshedSkills, _, err := s.resolveAndStageProviders(ctx, sess.SessionID, nil, true)
+		refreshedSkills, _, err := s.resolveAndStageProviders(ctx, sess.SessionID, nil, sess.UseRegistry)
 		if err != nil {
 			s.deps.Logger.WarnContext(ctx, "refresh providers failed", "session_id", sess.SessionID, "error", err)
 		} else {
@@ -781,6 +796,31 @@ func joinTextDeltas(events []brain.Event) string {
 		}
 	}
 	return b.String()
+}
+
+func (s *Server) acquireSessionTurn(ctx context.Context, sessionID string) (func(), error) {
+	for {
+		s.turnLockMu.Lock()
+		if _, busy := s.activeTurns[sessionID]; !busy {
+			s.activeTurns[sessionID] = struct{}{}
+			s.turnLockMu.Unlock()
+			return func() {
+				s.turnLockMu.Lock()
+				delete(s.activeTurns, sessionID)
+				close(s.turnLockCh)
+				s.turnLockCh = make(chan struct{})
+				s.turnLockMu.Unlock()
+			}, nil
+		}
+		waitCh := s.turnLockCh
+		s.turnLockMu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (s *Server) resolveAndStageProviders(

@@ -43,6 +43,7 @@ Response (`201 Created`):
   "session_id": "sess-01J...",
   "scope": "default",
   "model": "auto",
+  "use_registry": true,
   "loaded_skills": ["weather-briefing"],
   "loaded_mcp_servers": ["hands", "agentregistry"],
   "created_at": "2026-12-05T18:00:00Z"
@@ -58,6 +59,7 @@ Response (`200 OK`):
 {
   "session_id": "sess-01J...",
   "scope": "default",
+  "use_registry": true,
   "created_at": "2026-12-05T18:00:00Z",
   "events": [
     {"role": "user", "text": "10-day weather for Tokyo in Celsius", "timestamp": "..."},

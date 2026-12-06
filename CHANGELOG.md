@@ -4,6 +4,12 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+- Serialized concurrent turns per `session_id` in the HTTP/A2A control plane and pinned in-flight ACP sessions in `agy.Adapter` so LRU eviction never closes an active turn under `containerConcurrency: 8` (#34).
+- Persisted `use_registry` on `state.Session` (in-memory and GEAP `sessionState`, with backwards-compatible fallback) and honored it during turn execution and provider refresh instead of hardcoding `true` (#35).
+- Disabled Cloud Run request-based CPU throttling (`run.googleapis.com/cpu-throttling: "false"` / `--no-cpu-throttling`) so `ASYNC_MEMORY_GENERATION=true` background workers complete reliably between turns (#36).
+- Added automatic warm ACP session TTL refresh (`HARNESS_SESSION_MAX_AGE`, default `45m`) in `agy.Adapter` so long-lived sessions transparently refresh short-lived OAuth2 Bearer tokens attached to Agent Registry MCP headers (#37).
+
 ### Changed
 - Optimized Cloud Build container builds with BuildKit inline layer caching (`--cache-from` + `:latest` and a dedicated Brain `:builder` dependency stage), parallel Brain/Hands image builds, improved `Dockerfile.brain` layer ordering so Go code edits never invalidate `agy` CLI or `go mod download`, and a `.dockerignore` file.
 

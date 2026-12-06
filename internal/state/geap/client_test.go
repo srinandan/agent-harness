@@ -291,3 +291,71 @@ func TestDeleteSession(t *testing.T) {
 		t.Fatalf("DeleteSession missing = %v, want state.ErrNotFound", err)
 	}
 }
+
+func TestSessionUseRegistryPersistenceAndFallback(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	var storedState map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == base+"/sessions":
+			var body struct {
+				SessionState map[string]any `json:"sessionState"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			storedState = body.SessionState
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": base + "/sessions/s1"})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/s1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":         base + "/sessions/s1",
+				"userId":       "default",
+				"sessionState": storedState,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/s-legacy":
+			// Older session without explicit use_registry key falls back to loaded_mcp_servers.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":   base + "/sessions/s-legacy",
+				"userId": "default",
+				"sessionState": map[string]any{
+					"scope":              "default",
+					"loaded_mcp_servers": []string{"hands", "agentregistry"},
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"sessionEvents": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.CreateSession(context.Background(), state.Session{
+		SessionID:        "s1",
+		Scope:            "default",
+		UseRegistry:      false,
+		LoadedMCPServers: []string{"hands"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.GetSession(context.Background(), "s1")
+	if err != nil || got.UseRegistry {
+		t.Fatalf("GetSession(s1) = (use_registry=%v, err=%v), want false, nil", got.UseRegistry, err)
+	}
+
+	legacy, err := client.GetSession(context.Background(), "s-legacy")
+	if err != nil || !legacy.UseRegistry {
+		t.Fatalf("GetSession(s-legacy) = (use_registry=%v, err=%v), want true, nil", legacy.UseRegistry, err)
+	}
+}

@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -814,5 +816,147 @@ func TestAsyncMemoryGenerationDoesNotBlockDoneAndDrainsOnClose(t *testing.T) {
 	mems, err := baseStore.RetrieveMemories(context.Background(), "guardrail-test", "Celsius", 5)
 	if err != nil || len(mems) != 1 {
 		t.Fatalf("expected persisted async memory after drain, got (%+v, %v)", mems, err)
+	}
+}
+
+func TestSessionUseRegistryHonoredOnTurns(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	mcpSrv, err := hands.StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
+
+	var lastMCPNames []string
+	srv := NewServer(Dependencies{
+		Sessions:    store,
+		Memories:    store,
+		Hands:       exec,
+		HandsMCP:    mcpSrv,
+		RegistryMCP: stubRegistryMCP{},
+		Harness: fakeHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			lastMCPNames = nil
+			for _, m := range req.MCPServers {
+				lastMCPNames = append(lastMCPNames, m.Name)
+			}
+			return brain.TurnResult{FinalText: "ok"}, nil
+		}},
+		HandsMode: "local",
+		StateMode: "memory",
+	})
+	handler := srv.Handler()
+
+	// Create session with use_registry=false -> turns must NOT attach agentregistry MCP.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"use_registry":false}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create false = %d %s", rec.Code, rec.Body.String())
+	}
+	var sessFalse struct {
+		SessionID   string `json:"session_id"`
+		UseRegistry bool   `json:"use_registry"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &sessFalse)
+	if sessFalse.UseRegistry {
+		t.Fatalf("expected use_registry=false on created session")
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessFalse.SessionID+"/messages", strings.NewReader(`{"message":"hello","refresh_providers":true}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("message false = %d %s", rec.Code, rec.Body.String())
+	}
+	for _, name := range lastMCPNames {
+		if name == "agentregistry" {
+			t.Fatalf("use_registry=false session unexpectedly attached agentregistry MCP: %v", lastMCPNames)
+		}
+	}
+
+	// Create session with use_registry=true -> turns MUST attach agentregistry MCP.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"use_registry":true}`)))
+	var sessTrue struct {
+		SessionID   string `json:"session_id"`
+		UseRegistry bool   `json:"use_registry"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &sessTrue)
+	if !sessTrue.UseRegistry {
+		t.Fatalf("expected use_registry=true on created session")
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessTrue.SessionID+"/messages", strings.NewReader(`{"message":"hello"}`)))
+	foundAR := false
+	for _, name := range lastMCPNames {
+		if name == "agentregistry" {
+			foundAR = true
+		}
+	}
+	if !foundAR {
+		t.Fatalf("use_registry=true session missing agentregistry MCP: %v", lastMCPNames)
+	}
+}
+
+func TestConcurrentSameSessionTurnsSerialized(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	mcpSrv, err := hands.StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
+
+	var inFlight atomic.Int32
+	var maxConcurrent atomic.Int32
+	var seenHistories []int
+	var histMu sync.Mutex
+
+	srv := NewServer(Dependencies{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		HandsMCP: mcpSrv,
+		Harness: fakeHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+			histMu.Lock()
+			seenHistories = append(seenHistories, len(req.History))
+			histMu.Unlock()
+			inFlight.Add(-1)
+			return brain.TurnResult{FinalText: "reply:" + req.Message}, nil
+		}},
+		HandsMode: "local",
+		StateMode: "memory",
+	})
+	handler := srv.Handler()
+	sessID := createTestSession(t, handler)
+
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			body := `{"message":"turn-` + string(rune('1'+idx)) + `"}`
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages", strings.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Errorf("turn %d status = %d", idx, rec.Code)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("maxConcurrent turns on same session = %d, want 1", maxConcurrent.Load())
+	}
+	if len(seenHistories) != 2 || seenHistories[0] != 0 || seenHistories[1] != 2 {
+		t.Fatalf("expected second serialized turn to see first turn's 2 events, got histories=%v", seenHistories)
 	}
 }

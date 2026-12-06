@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,14 +37,23 @@ func TestHelperAgyAdapterProcess(t *testing.T) {
 		return
 	}
 	scanner := bufio.NewScanner(os.Stdin)
+	var (
+		writeMu        sync.Mutex
+		stateMu        sync.Mutex
+		turn           int
+		sessSeq        int
+		closedSessions []string
+		sessionAuth    = map[string]string{}
+		activeSessions = map[string]bool{}
+		currentModel   = "gemini-4-carbon-medium"
+	)
 	write := func(v any) {
 		b, _ := json.Marshal(v)
+		writeMu.Lock()
 		_, _ = fmt.Fprintln(os.Stdout, string(b))
+		writeMu.Unlock()
 	}
-	turn := 0
-	sessSeq := 0
-	var closedSessions []string
-	currentModel := "gemini-4-carbon-medium"
+	var wg sync.WaitGroup
 	for scanner.Scan() {
 		var msg acp.RPCMessage
 		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
@@ -61,58 +71,104 @@ func TestHelperAgyAdapterProcess(t *testing.T) {
 		case "authenticate":
 			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/new":
+			var p acp.SessionNewParams
+			_ = json.Unmarshal(msg.Params, &p)
+			stateMu.Lock()
 			sessSeq++
+			sid := fmt.Sprintf("acp_s%d", sessSeq)
+			activeSessions[sid] = true
+			for _, srv := range p.MCPServers {
+				if srv.Name == "agentregistry" {
+					for _, h := range srv.Headers {
+						if strings.EqualFold(h.Name, "Authorization") {
+							sessionAuth[sid] = h.Value
+						}
+					}
+				}
+			}
+			model := currentModel
+			stateMu.Unlock()
 			write(map[string]any{
 				"jsonrpc": "2.0", "id": msg.ID,
 				"result": map[string]any{
-					"sessionId": fmt.Sprintf("acp_s%d", sessSeq),
-					"models":    map[string]any{"currentModelId": currentModel},
+					"sessionId": sid,
+					"models":    map[string]any{"currentModelId": model},
 				},
 			})
 		case "session/close":
 			var p acp.SessionCloseParams
 			_ = json.Unmarshal(msg.Params, &p)
+			stateMu.Lock()
+			delete(activeSessions, p.SessionID)
 			closedSessions = append(closedSessions, p.SessionID)
+			stateMu.Unlock()
 			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/set_model":
 			var p acp.SetModelParams
 			_ = json.Unmarshal(msg.Params, &p)
+			stateMu.Lock()
 			currentModel = p.ModelID
+			stateMu.Unlock()
 			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/prompt":
-			turn++
 			var p acp.PromptParams
 			_ = json.Unmarshal(msg.Params, &p)
-			reply := fmt.Sprintf("turn-%d [%s] (closed=%s): %s", turn, currentModel, strings.Join(closedSessions, ","), p.Prompt[0].Text)
-			write(map[string]any{
-				"jsonrpc": "2.0", "method": "session/update",
-				"params": map[string]any{
-					"sessionId": p.SessionID,
-					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": reply}},
-				},
-			})
-			write(map[string]any{
-				"jsonrpc": "2.0", "method": "session/update",
-				"params": map[string]any{
-					"sessionId": p.SessionID,
-					"update":    map[string]any{"sessionUpdate": "usage_update", "used": 400, "size": 100000},
-				},
-			})
-			write(map[string]any{
-				"jsonrpc": "2.0", "id": msg.ID,
-				"result": map[string]any{
-					"stopReason": "end_turn",
-					"usage": map[string]any{
-						"inputTokens":      120,
-						"outputTokens":     45,
-						"cachedReadTokens": 200,
-						"thoughtTokens":    15,
-						"totalTokens":      365,
+			reqID := msg.ID
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if strings.Contains(p.Prompt[0].Text, "DELAY:") {
+					time.Sleep(80 * time.Millisecond)
+				}
+				stateMu.Lock()
+				stillActive := activeSessions[p.SessionID]
+				turn++
+				tNum := turn
+				model := currentModel
+				closedCopy := strings.Join(closedSessions, ",")
+				authTok := sessionAuth[p.SessionID]
+				stateMu.Unlock()
+
+				if !stillActive {
+					write(map[string]any{
+						"jsonrpc": "2.0", "id": reqID,
+						"error": map[string]any{"code": -32000, "message": "session closed while prompt in flight: " + p.SessionID},
+					})
+					return
+				}
+
+				reply := fmt.Sprintf("turn-%d [%s] (sid=%s auth=%s closed=%s): %s", tNum, model, p.SessionID, authTok, closedCopy, p.Prompt[0].Text)
+				write(map[string]any{
+					"jsonrpc": "2.0", "method": "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": reply}},
 					},
-				},
-			})
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0", "method": "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update":    map[string]any{"sessionUpdate": "usage_update", "used": 400, "size": 100000},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0", "id": reqID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":      120,
+							"outputTokens":     45,
+							"cachedReadTokens": 200,
+							"thoughtTokens":    15,
+							"totalTokens":      365,
+						},
+					},
+				})
+			}()
 		}
 	}
+	wg.Wait()
 	os.Exit(0)
 }
 
@@ -302,5 +358,144 @@ func TestAdapterProfileStagingAndLRUEviction(t *testing.T) {
 	}
 	if !strings.Contains(resAfterClose.FinalText, "acp_s5") {
 		t.Fatalf("expected closed list to include acp_s5 after CloseSession(s2), got %q", resAfterClose.FinalText)
+	}
+}
+
+func TestAdapterSessionTTLRefreshesMCPHeaders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	adapter := NewAdapter(Options{
+		Binary:        os.Args[0],
+		Args:          []string{"-test.run=TestHelperAgyAdapterProcess"},
+		AuthMethod:    "agent-platform",
+		SessionMaxAge: 45 * time.Minute,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+		Env: append(os.Environ(), "GO_WANT_AGY_HELPER=1"),
+	})
+	defer func() { _ = adapter.Close() }()
+
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	workDir := t.TempDir()
+	runWithTok := func(msg, tok string, history []state.TurnEvent) brain.TurnResult {
+		t.Helper()
+		res, err := adapter.RunTurn(ctx, brain.TurnRequest{
+			SessionID: "sess-ttl-01",
+			WorkDir:   workDir,
+			Message:   msg,
+			History:   history,
+			MCPServers: []brain.MCPServerSpec{
+				{Name: "agentregistry", URL: "https://agentregistry.googleapis.com/mcp", Headers: map[string]string{"Authorization": "Bearer " + tok}},
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("RunTurn(%q) failed: %v", msg, err)
+		}
+		return res
+	}
+
+	// Turn 1 at t=0: opens acp_s1 with tok-1.
+	r1 := runWithTok("m1", "tok-1", nil)
+	if !strings.Contains(r1.FinalText, "sid=acp_s1 auth=Bearer tok-1") {
+		t.Fatalf("expected acp_s1 with tok-1, got %q", r1.FinalText)
+	}
+
+	// Turn 2 at t=30m (<45m): reuses warm acp_s1 without re-hydrating history.
+	clockMu.Lock()
+	now = now.Add(30 * time.Minute)
+	clockMu.Unlock()
+	r2 := runWithTok("m2", "tok-2", []state.TurnEvent{{Role: "user", Text: "m1"}})
+	if !strings.Contains(r2.FinalText, "sid=acp_s1") || strings.Contains(r2.FinalText, "[Prior Conversation Context]") {
+		t.Fatalf("expected warm reuse of acp_s1 before TTL, got %q", r2.FinalText)
+	}
+
+	// Turn 3 at t=46m (>=45m): closes expired acp_s1, opens acp_s2 with fresh tok-3, and re-hydrates history.
+	clockMu.Lock()
+	now = now.Add(16 * time.Minute)
+	clockMu.Unlock()
+	r3 := runWithTok("m3", "tok-3", []state.TurnEvent{{Role: "user", Text: "m1"}, {Role: "user", Text: "m2"}})
+	if !strings.Contains(r3.FinalText, "sid=acp_s2 auth=Bearer tok-3") || !strings.Contains(r3.FinalText, "closed=acp_s1") {
+		t.Fatalf("expected TTL refresh to acp_s2 with tok-3 and closed acp_s1, got %q", r3.FinalText)
+	}
+	if !strings.Contains(r3.FinalText, "[Prior Conversation Context]") {
+		t.Fatalf("expected history re-hydration after TTL refresh, got %q", r3.FinalText)
+	}
+}
+
+func TestAdapterConcurrentSameSessionAndInFlightLRUGuard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	adapter := NewAdapter(Options{
+		Binary:            os.Args[0],
+		Args:              []string{"-test.run=TestHelperAgyAdapterProcess"},
+		AuthMethod:        "agent-platform",
+		MaxActiveSessions: 2,
+		Env:               append(os.Environ(), "GO_WANT_AGY_HELPER=1"),
+	})
+	defer func() { _ = adapter.Close() }()
+
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	// 1. Two concurrent turns on the SAME logical session serialize cleanly without racing updateSink.
+	sameDir := t.TempDir()
+	var sameWG sync.WaitGroup
+	sameErrs := make([]error, 2)
+	sameTexts := make([]string, 2)
+	for i := range 2 {
+		sameWG.Add(1)
+		go func(idx int) {
+			defer sameWG.Done()
+			res, err := adapter.RunTurn(ctx, brain.TurnRequest{
+				SessionID: "sess-same-01",
+				WorkDir:   sameDir,
+				Message:   fmt.Sprintf("DELAY:same-%d", idx),
+			}, nil)
+			sameErrs[idx] = err
+			sameTexts[idx] = res.FinalText
+		}(i)
+	}
+	sameWG.Wait()
+	for i, err := range sameErrs {
+		if err != nil {
+			t.Fatalf("same-session turn %d failed: %v", i, err)
+		}
+		want := fmt.Sprintf("DELAY:same-%d", i)
+		if !strings.Contains(sameTexts[i], want) {
+			t.Fatalf("same-session turn %d received wrong reply (event cross-talk): %q", i, sameTexts[i])
+		}
+	}
+
+	// 2. Three concurrent turns across 3 sessions with MaxActiveSessions=2 must never evict an in-flight session.
+	var multiWG sync.WaitGroup
+	multiErrs := make([]error, 3)
+	for i := range 3 {
+		multiWG.Add(1)
+		go func(idx int) {
+			defer multiWG.Done()
+			_, err := adapter.RunTurn(ctx, brain.TurnRequest{
+				SessionID: fmt.Sprintf("sess-multi-%02d", idx),
+				WorkDir:   t.TempDir(),
+				Message:   fmt.Sprintf("DELAY:multi-%d", idx),
+			}, nil)
+			multiErrs[idx] = err
+		}(i)
+	}
+	multiWG.Wait()
+	for i, err := range multiErrs {
+		if err != nil {
+			t.Fatalf("multi-session turn %d failed (likely evicted mid-flight): %v", i, err)
+		}
 	}
 }
