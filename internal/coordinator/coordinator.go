@@ -17,6 +17,7 @@ package coordinator
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -280,9 +281,11 @@ type PendingConsent struct {
 // FinalizeConsentInput carries parameters for completing a 3LO consent flow.
 type FinalizeConsentInput struct {
 	SessionID             string
+	UID                   string
 	AuthProviderID        string
 	UserIDValidationState string
 	ConsentNonce          string
+	RequireConsentNonce   bool // true for programmatic POST /v1/auth/finalize; false for browser redirect callback with uid
 	Caller                auth.CallerIdentity
 }
 
@@ -521,27 +524,58 @@ func (c *Coordinator) savePendingConsent(ctx context.Context, sessionID string, 
 
 // FinalizeConsent completes a 3-legged OAuth handshake with the active
 // OBOTokenProvider (e.g., Agent Identity Auth Manager credentials:finalize).
-// When SessionID is provided, session ownership is verified and any omitted
-// auth_provider_id or consent_nonce is resolved from persisted session state.
+// When SessionID or UID is provided, session ownership is verified and pending
+// consent metadata (auth_provider_id, consent_nonce) is resolved and checked
+// against persisted session state.
 func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInput) (string, error) {
 	if c.deps.MCPProxy == nil {
 		return "", &Error{Code: "not_implemented", HTTPStatus: http.StatusNotImplemented, Message: "OBO consent finalization is not enabled"}
 	}
+	if strings.TrimSpace(in.Caller.Subject) == "" {
+		return "", &Error{Code: "unauthenticated", HTTPStatus: http.StatusUnauthorized, Message: "verified caller identity is required to finalize 3LO consent"}
+	}
+
 	sessionID := strings.TrimSpace(in.SessionID)
-	authProviderID := strings.TrimSpace(in.AuthProviderID)
-	consentNonce := strings.TrimSpace(in.ConsentNonce)
+	uid := strings.TrimSpace(in.UID)
+	requestedProvider := strings.TrimSpace(in.AuthProviderID)
+	authProviderID := requestedProvider
+	requestedNonce := strings.TrimSpace(in.ConsentNonce)
+	consentNonce := requestedNonce
 	validationState := strings.TrimSpace(in.UserIDValidationState)
 
+	var (
+		pending    PendingConsent
+		hasPending bool
+	)
 	if sessionID != "" {
 		sess, err := c.GetSession(ctx, sessionID, in.Caller)
 		if err != nil {
 			return "", err
 		}
-		if pending, ok := PendingConsentFromSession(sess); ok {
-			if authProviderID == "" {
-				authProviderID = pending.AuthProviderID
+		pending, hasPending = PendingConsentFromSession(sess)
+	} else if uid != "" {
+		if matchedID, matchedPending, ok := c.findPendingConsentByUID(ctx, in.Caller, uid); ok {
+			sessionID = matchedID
+			pending = matchedPending
+			hasPending = true
+		}
+	}
+
+	if hasPending {
+		if pending.AuthProviderID != "" {
+			if requestedProvider != "" && !authProviderMatches(requestedProvider, pending.AuthProviderID) {
+				return "", &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: "auth_provider_id does not match session pending consent"}
 			}
-			if consentNonce == "" {
+			authProviderID = pending.AuthProviderID
+		}
+		if pending.ConsentNonce != "" {
+			if requestedNonce != "" {
+				if subtle.ConstantTimeCompare([]byte(requestedNonce), []byte(pending.ConsentNonce)) != 1 {
+					return "", &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: "consent_nonce does not match session pending consent"}
+				}
+			} else if in.RequireConsentNonce {
+				return "", &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: "consent_nonce is required"}
+			} else {
 				consentNonce = pending.ConsentNonce
 			}
 		}
@@ -552,9 +586,6 @@ func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInp
 	}
 	if consentNonce == "" {
 		return "", &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: "consent_nonce is required"}
-	}
-	if strings.TrimSpace(in.Caller.Subject) == "" {
-		return "", &Error{Code: "unauthenticated", HTTPStatus: http.StatusUnauthorized, Message: "verified caller identity is required to finalize 3LO consent"}
 	}
 
 	err := c.deps.MCPProxy.FinalizeConsent(ctx, auth.FinalizeConsentRequest{
@@ -569,7 +600,7 @@ func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInp
 			return "", &Error{Code: "not_implemented", HTTPStatus: http.StatusNotImplemented, Message: "active OBO provider does not support 3LO consent finalization", Err: err}
 		case errors.Is(err, auth.ErrUnauthenticated):
 			return "", &Error{Code: "unauthenticated", HTTPStatus: http.StatusUnauthorized, Message: "verified caller identity is required", Err: err}
-		case strings.Contains(err.Error(), "is required"):
+		case strings.Contains(err.Error(), "is required") || strings.Contains(err.Error(), "invalid auth_provider_id") || strings.Contains(err.Error(), "disallowed"):
 			return "", &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: err.Error(), Err: err}
 		default:
 			c.deps.Logger.ErrorContext(ctx, "3lo consent finalize failed",
@@ -591,6 +622,47 @@ func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInp
 		"caller_subject_hash", auth.SubjectHash(in.Caller.Subject),
 	)
 	return authProviderID, nil
+}
+
+func (c *Coordinator) findPendingConsentByUID(ctx context.Context, caller auth.CallerIdentity, uid string) (string, PendingConsent, bool) {
+	owner := strings.TrimSpace(caller.Subject)
+	if owner == "" || uid == "" {
+		return "", PendingConsent{}, false
+	}
+	pageToken := ""
+	for range 5 {
+		res, err := c.deps.Sessions.ListSessions(ctx, state.ListSessionsOptions{
+			OwnerSubject: owner,
+			Limit:        100,
+			PageToken:    pageToken,
+		})
+		if err != nil {
+			return "", PendingConsent{}, false
+		}
+		for _, sess := range res.Sessions {
+			if p, ok := PendingConsentFromSession(sess); ok && p.UID != "" && subtle.ConstantTimeCompare([]byte(p.UID), []byte(uid)) == 1 {
+				return sess.SessionID, p, true
+			}
+		}
+		if res.NextPageToken == "" {
+			break
+		}
+		pageToken = res.NextPageToken
+	}
+	return "", PendingConsent{}, false
+}
+
+func authProviderMatches(requested, stored string) bool {
+	req := strings.TrimSpace(requested)
+	st := strings.TrimSpace(stored)
+	if req == st {
+		return true
+	}
+	// Accept short provider ID matching the trailing segment of a full resource name.
+	if !strings.Contains(req, "/") && strings.HasSuffix(st, "/authProviders/"+req) {
+		return true
+	}
+	return false
 }
 
 // DeleteSession serializes against any active turn on sessionID, checks
@@ -1457,11 +1529,11 @@ func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string
 }
 
 // IsSessionOwner reports whether caller is permitted to access sess.
+// When caller verification is enabled (non-empty caller.Subject), unowned
+// legacy sessions (empty sess.OwnerSubject) are denied so verified callers
+// cannot access or take over unowned records.
 func IsSessionOwner(sess state.Session, caller auth.CallerIdentity) bool {
-	if strings.TrimSpace(sess.OwnerSubject) == "" {
-		return true
-	}
-	return strings.TrimSpace(caller.Subject) != "" && sess.OwnerSubject == caller.Subject
+	return strings.TrimSpace(sess.OwnerSubject) == strings.TrimSpace(caller.Subject)
 }
 
 // MemoryScopeForSession namespaces Memory Bank scopes by the verified caller's

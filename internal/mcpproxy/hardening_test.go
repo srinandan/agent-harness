@@ -97,7 +97,7 @@ func TestPerSessionUpstreamIsolationHMACTokensAndCleanup(t *testing.T) {
 		t.Fatalf("cross-session token status = %d, want 401", crossResp.StatusCode)
 	}
 
-	// 3. Session B cannot access Session A's agentregistry upstream (404).
+	// 3. Session B cannot access Session A's agentregistry upstream with server B's token (401: server-bound token).
 	bRegURL := strings.Replace(specAReg.URL, "sess_iso_aaaa", "sess_iso_bbbb", 1)
 	bRegReq, _ := http.NewRequest(http.MethodPost, bRegURL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	bRegReq.Header.Set(ProxyTokenHeader, specB.Headers[ProxyTokenHeader])
@@ -106,8 +106,8 @@ func TestPerSessionUpstreamIsolationHMACTokensAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = bRegResp.Body.Close()
-	if bRegResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("session B accessing session A's agentregistry = %d, want 404", bRegResp.StatusCode)
+	if bRegResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("session B accessing agentregistry with server B token = %d, want 401", bRegResp.StatusCode)
 	}
 
 	// 4. Session A still hits upstreamA (not overwritten by Session B).

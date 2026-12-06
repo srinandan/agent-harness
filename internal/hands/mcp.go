@@ -456,6 +456,10 @@ func (s *MCPServer) callSandboxWriteFile(ctx context.Context, sessionID string, 
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErrorResponse(id, "invalid sandbox_write_file arguments")
 	}
+	cleanTarget := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(args.Path), "\\", "/"), "./")
+	if cleanTarget == ".agents" || strings.HasPrefix(cleanTarget, ".agents/") {
+		return toolErrorResponse(id, "writing under .agents/ is forbidden")
+	}
 	if err := s.executor.WriteFile(ctx, sessionID, args.Path, []byte(args.Content)); err != nil {
 		return toolErrorResponse(id, err.Error())
 	}
@@ -504,6 +508,9 @@ func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any
 	}
 
 	payload, _ := json.Marshal(res)
+	if ok, blockMsg := s.screenToolOutput(stageCtx, sessionID, "stage_skill", string(payload)); !ok {
+		return toolErrorResponse(id, blockMsg)
+	}
 	return toolTextResponse(id, string(payload), false)
 }
 

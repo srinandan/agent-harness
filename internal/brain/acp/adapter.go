@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -45,6 +46,7 @@ type AdapterOptions struct {
 	BeforeStart       func(ctx context.Context) error
 	MaxActiveSessions int           // defaults to 2 when --process-per-session is enabled
 	SessionMaxAge     time.Duration // defaults to 45m; negative disables automatic TTL refresh
+	SessionCWD        string        // optional read-only empty directory for ACP session cwd (never the session workspace)
 	PermissionConfig  PermissionPolicyConfig
 	Now               func() time.Time
 	Env               []string
@@ -68,6 +70,7 @@ type Adapter struct {
 	mu           sync.Mutex
 	stateCh      chan struct{}
 	client       *Client
+	isolatedCWD  string
 	sessions     map[string]*activeSession
 	sessionOrder []string
 }
@@ -182,15 +185,37 @@ func (a *Adapter) Close() error {
 	a.mu.Lock()
 	client := a.client
 	a.client = nil
+	isolatedCWD := a.isolatedCWD
+	a.isolatedCWD = ""
 	clear(a.sessions)
 	a.sessionOrder = nil
 	a.notifyLocked()
 	a.mu.Unlock()
 
+	if isolatedCWD != "" {
+		_ = os.Chmod(isolatedCWD, 0o700)
+		_ = os.RemoveAll(isolatedCWD)
+	}
 	if client != nil {
 		return client.Close()
 	}
 	return nil
+}
+
+func (a *Adapter) ensureIsolatedCWDLocked() (string, error) {
+	if strings.TrimSpace(a.opts.SessionCWD) != "" {
+		return a.opts.SessionCWD, nil
+	}
+	if a.isolatedCWD != "" {
+		return a.isolatedCWD, nil
+	}
+	dir, err := os.MkdirTemp("", "agent-harness-acp-cwd-")
+	if err != nil {
+		return "", fmt.Errorf("create isolated acp cwd: %w", err)
+	}
+	_ = os.Chmod(dir, 0o500)
+	a.isolatedCWD = dir
+	return dir, nil
 }
 
 func (a *Adapter) now() time.Time {
@@ -327,12 +352,22 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 			continue
 		}
 
+		sessionCWD, cwdErr := a.ensureIsolatedCWDLocked()
+		if cwdErr != nil {
+			a.mu.Unlock()
+			return nil, nil, "", false, cwdErr
+		}
+
 		entry := &activeSession{inFlight: 1, createdAt: a.now()}
 		a.sessions[req.SessionID] = entry
 		a.touchOrderLocked(req.SessionID)
 		a.mu.Unlock()
 
-		res, err := client.NewSessionWithInfo(ctx, req.WorkDir, ConvertMCPServers(req.MCPServers))
+		// Start ACP sessions in an empty isolated directory (never the
+		// sandbox-writable session workspace) so uploaded or sandbox-written
+		// files (AGENTS.md, GEMINI.md, .gemini/settings.json) cannot inject
+		// instructions or hooks into the Brain harness.
+		res, err := client.NewSessionWithInfo(ctx, sessionCWD, ConvertMCPServers(req.MCPServers))
 		if err != nil {
 			a.dropReservation(req.SessionID, entry)
 			return nil, nil, "", false, fmt.Errorf("create acp session: %w", err)

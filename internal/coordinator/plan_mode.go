@@ -324,7 +324,8 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 			planConsent   *auth.ConsentRequiredError
 		)
 		unbindPlanProxy := c.deps.MCPProxy.BindSessionTurn(sess.SessionID, planCtx, mcpproxy.TurnBinding{
-			Caller: opts.Caller,
+			Caller:   opts.Caller,
+			ReadOnly: true,
 			OnConsentRequired: func(ce auth.ConsentRequiredError) {
 				planConsentMu.Lock()
 				if planConsent == nil {
@@ -393,6 +394,16 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				ErrCode:    "budget_exceeded",
 				Err:        budgetErr,
 			}
+		}
+		if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, planRes.FinalText); blocked {
+			recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
+			endPlanSpan("guardrail_blocked", nil)
+			turnSpan.End(resolvedModel, "", nil)
+			block.SessionID = sess.SessionID
+			block.Model = resolvedModel
+			block.Usage = totalUsage
+			block.Trajectory = recorder.finish("guardrail_blocked", resolvedModel, "", totalUsage, nil)
+			return block
 		}
 		plan = eval.ParsePlan(planRes.FinalText)
 		endPlanSpan("planned", nil)

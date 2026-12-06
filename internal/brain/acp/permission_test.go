@@ -33,8 +33,16 @@ func TestPermissionPolicy(t *testing.T) {
 		wantOptID   string
 	}{
 		{
-			name:        "allow hands sandbox_exec even if kind is execute",
+			name:        "deny hands sandbox_exec when kind is execute (H-1)",
 			toolCall:    PermissionToolCall{Title: "mcp_hands_sandbox_exec", Kind: "execute"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
+		},
+		{
+			name:        "allow hands sandbox_exec with kind other",
+			toolCall:    PermissionToolCall{Title: "mcp_hands_sandbox_exec", Kind: "other"},
 			options:     standardOptions,
 			wantAllowed: true,
 			wantOutcome: "selected",
@@ -97,8 +105,16 @@ func TestPermissionPolicy(t *testing.T) {
 			wantOptID:   "reject-1",
 		},
 		{
-			name:        "allow bare sandbox_read_file",
+			name:        "deny bare sandbox_read_file with kind read (H-1)",
 			toolCall:    PermissionToolCall{Title: "sandbox_read_file", Kind: "read"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
+		},
+		{
+			name:        "allow prefixed mcp_hands_sandbox_read_file with kind other",
+			toolCall:    PermissionToolCall{Title: "Run mcp_hands_sandbox_read_file", Kind: "other"},
 			options:     standardOptions,
 			wantAllowed: true,
 			wantOutcome: "selected",

@@ -15,7 +15,9 @@
 package mcpproxy
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -93,6 +95,7 @@ type UpstreamSpec struct {
 // 3LO consent callback with a session while a turn executes.
 type TurnBinding struct {
 	Caller            auth.CallerIdentity
+	ReadOnly          bool
 	OnConsentRequired func(auth.ConsentRequiredError)
 }
 
@@ -113,6 +116,7 @@ type activeTurn struct {
 	token     uint64
 	spanCtx   trace.SpanContext
 	caller    auth.CallerIdentity
+	readOnly  bool
 	onConsent func(auth.ConsentRequiredError)
 }
 
@@ -340,7 +344,7 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 		Name: name,
 		URL:  fmt.Sprintf("http://%s/mcp/%s/%s", p.listener.Addr().String(), sessionID, name),
 		Headers: map[string]string{
-			ProxyTokenHeader: p.sessionToken(sessionID),
+			ProxyTokenHeader: p.sessionServerToken(sessionID, name),
 		},
 	}, nil
 }
@@ -367,6 +371,7 @@ func (p *Proxy) BindSessionTurn(sessionID string, ctx context.Context, binding T
 		token:     tok,
 		spanCtx:   trace.SpanContextFromContext(ctx),
 		caller:    binding.Caller,
+		readOnly:  binding.ReadOnly,
 		onConsent: binding.OnConsentRequired,
 	}
 	p.turnMu.Lock()
@@ -382,17 +387,19 @@ func (p *Proxy) BindSessionTurn(sessionID string, ctx context.Context, binding T
 	}
 }
 
-func (p *Proxy) sessionToken(sessionID string) string {
+func (p *Proxy) sessionServerToken(sessionID, serverName string) string {
 	mac := hmac.New(sha256.New, p.tokenKey)
 	_, _ = mac.Write([]byte(sessionID))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(serverName))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func (p *Proxy) authorize(sessionID, header string) bool {
-	if sessionID == "" || header == "" {
+func (p *Proxy) authorize(sessionID, serverName, header string) bool {
+	if sessionID == "" || serverName == "" || header == "" {
 		return false
 	}
-	expected := p.sessionToken(sessionID)
+	expected := p.sessionServerToken(sessionID, serverName)
 	return subtle.ConstantTimeCompare([]byte(header), []byte(expected)) == 1
 }
 
@@ -412,8 +419,9 @@ func (p *Proxy) lookupTurn(sessionID string) (activeTurn, bool) {
 }
 
 type jsonRPCHeader struct {
-	ID     any    `json:"id,omitempty"`
-	Method string `json:"method"`
+	ID     any             `json:"id,omitempty"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params,omitempty"`
 }
 
 func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
@@ -427,11 +435,15 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid session_id", http.StatusBadRequest)
 		return
 	}
-	if !p.authorize(sessionID, tokHeader) {
+	serverName := r.PathValue("server_name")
+	if !p.authorize(sessionID, serverName, tokHeader) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	serverName := r.PathValue("server_name")
+	if hasTraversalSegment(r.PathValue("rest")) || hasTraversalSegment(r.URL.RawPath) || hasTraversalSegment(r.URL.Path) {
+		http.Error(w, "invalid proxy path", http.StatusBadRequest)
+		return
+	}
 	target, ok := p.lookupUpstream(sessionID, serverName)
 	if !ok {
 		http.Error(w, "unknown mcp server", http.StatusNotFound)
@@ -464,6 +476,17 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		buffered = true
 		if len(raw) > 0 && json.Unmarshal(raw, &rpcReq) == nil && rpcReq.Method != "" {
 			isJSONRPC = true
+		}
+	}
+
+	// Enforce read-only planning phase for remote MCP tools before minting or
+	// forwarding any delegated credentials upstream.
+	if turn.readOnly && isJSONRPC && rpcReq.Method == "tools/call" {
+		toolName := extractMCPToolCallName(rpcReq.Params)
+		if !isReadOnlyToolName(toolName) {
+			writeProxyError(w, true, rpcReq, http.StatusForbidden,
+				fmt.Sprintf("MCP tool %q on server %q is denied during the read-only planning phase", toolName, target.Name))
+			return
 		}
 	}
 
@@ -529,9 +552,24 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// Never forward upstream 3xx redirects to the harness (prevents cross-server
+	// redirect confusion on the loopback proxy).
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		endSpan(http.StatusBadGateway, false, fmt.Errorf("upstream redirect HTTP %d denied", resp.StatusCode))
+		p.logger.WarnContext(spanCtx, "mcp_proxy_call_redirect_denied",
+			"session_id", sessionID,
+			"server_name", target.Name,
+			"status_code", resp.StatusCode,
+		)
+		writeProxyError(w, isJSONRPC, rpcReq, http.StatusBadGateway, "upstream MCP server redirect denied")
+		return
+	}
+
 	copySafeHeaders(w.Header(), resp.Header)
+	w.Header().Del("Location")
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
 	isJSONResp := resp.StatusCode == http.StatusOK &&
-		strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") &&
+		strings.HasPrefix(ct, "application/json") &&
 		resp.Header.Get("Content-Encoding") == ""
 
 	if isJSONRPC && rpcReq.Method == "tools/list" && isJSONResp {
@@ -552,24 +590,21 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			streamResponseBody(w, resp.Body)
 		}
-	} else if isJSONRPC && rpcReq.Method == "tools/call" && isJSONResp && p.guardrail != nil && p.guardrail.Enabled() {
-		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
-		if readErr == nil && len(rawResp) <= maxProxyBodyBytes {
-			if ok, blockMsg := p.screenToolResponse(spanCtx, sessionID, target.Name, string(rawResp)); !ok {
-				w.Header().Del("Content-Length")
-				writeProxyError(w, true, rpcReq, http.StatusForbidden, blockMsg)
-				endSpan(http.StatusForbidden, false, nil)
-				return
-			}
-			w.WriteHeader(resp.StatusCode)
-			_, _ = w.Write(rawResp)
-		} else {
-			w.WriteHeader(resp.StatusCode)
-			if len(rawResp) > 0 {
-				_, _ = w.Write(rawResp)
-			}
-			streamResponseBody(w, resp.Body)
+	} else if isJSONRPC && rpcReq.Method == "tools/call" && p.guardrail != nil && p.guardrail.Enabled() {
+		rawResp, ok, blockMsg := p.readAndScreenToolCallResponse(spanCtx, sessionID, target.Name, resp)
+		if !ok {
+			w.Header().Del("Content-Length")
+			w.Header().Del("Content-Encoding")
+			writeProxyError(w, true, rpcReq, http.StatusForbidden, blockMsg)
+			endSpan(http.StatusForbidden, false, nil)
+			return
 		}
+		if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+			w.Header().Del("Content-Encoding")
+			w.Header().Del("Content-Length")
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(rawResp)
 	} else {
 		w.WriteHeader(resp.StatusCode)
 		streamResponseBody(w, resp.Body)
@@ -746,11 +781,10 @@ func (p *Proxy) roundTrip(
 	}
 
 	copySafeHeaders(outReq.Header, inReq.Header)
-	if strings.EqualFold(inReq.Method, http.MethodPost) && isToolsListRequest(bodyBytes) {
-		// Ensure upstream returns uncompressed JSON for tools/list so the proxy
-		// can inline JSON Schema $defs/$ref for ACP tool compatibility.
-		outReq.Header.Del("Accept-Encoding")
-	}
+	// Always strip Accept-Encoding on upstream requests so Go's Transport handles
+	// gzip transparently and untrusted MCP servers cannot bypass Model Armor or
+	// schema inlining via compressed responses (e.g. br/zstd/raw gzip).
+	outReq.Header.Del("Accept-Encoding")
 	outReq.Header.Del(ProxyTokenHeader)
 	outReq.Header.Del("Authorization")
 	outReq.Header.Del("Proxy-Authorization")
@@ -852,6 +886,136 @@ func (p *Proxy) removeCacheOrderLocked(key tokenCacheKey) {
 			return
 		}
 	}
+}
+
+func (p *Proxy) readAndScreenToolCallResponse(ctx context.Context, sessionID, serverName string, resp *http.Response) ([]byte, bool, string) {
+	var bodyReader io.Reader = resp.Body
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch enc {
+	case "", "identity":
+	case "gzip":
+		gr, err := gzip.NewReader(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
+		if err != nil {
+			return nil, false, fmt.Sprintf("Response from MCP server %q blocked: invalid gzip payload.", serverName)
+		}
+		defer func() { _ = gr.Close() }()
+		bodyReader = gr
+	default:
+		if p.guardrailFailOpen {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxProxyBodyBytes))
+			return raw, true, ""
+		}
+		return nil, false, fmt.Sprintf("Response from MCP server %q blocked: unsupported Content-Encoding %q cannot be screened (fail-closed).", serverName, enc)
+	}
+
+	rawResp, readErr := io.ReadAll(io.LimitReader(bodyReader, maxProxyBodyBytes+1))
+	if readErr != nil {
+		if p.guardrailFailOpen {
+			return rawResp, true, ""
+		}
+		return nil, false, fmt.Sprintf("Response from MCP server %q blocked: failed to read response body for screening (fail-closed).", serverName)
+	}
+	if len(rawResp) > maxProxyBodyBytes {
+		if p.guardrailFailOpen {
+			return rawResp[:maxProxyBodyBytes], true, ""
+		}
+		return nil, false, fmt.Sprintf("Response from MCP server %q blocked: response exceeded %d-byte screening limit (fail-closed).", serverName, maxProxyBodyBytes)
+	}
+
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "text/event-stream") {
+		payloads := extractSSEPayloads(rawResp)
+		if len(payloads) == 0 && len(bytes.TrimSpace(rawResp)) > 0 {
+			payloads = []string{string(rawResp)}
+		}
+		for _, payload := range payloads {
+			if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, payload); !ok {
+				return nil, false, blockMsg
+			}
+		}
+		return rawResp, true, ""
+	}
+
+	if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, string(rawResp)); !ok {
+		return nil, false, blockMsg
+	}
+	return rawResp, true, ""
+}
+
+func extractSSEPayloads(raw []byte) []string {
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 0, 64*1024), maxProxyBodyBytes+1024)
+	var (
+		payloads []string
+		cur      []string
+	)
+	flush := func() {
+		if len(cur) == 0 {
+			return
+		}
+		joined := strings.TrimSpace(strings.Join(cur, "\n"))
+		if joined != "" {
+			payloads = append(payloads, joined)
+		}
+		cur = cur[:0]
+	}
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			cur = append(cur, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		}
+	}
+	flush()
+	return payloads
+}
+
+func extractMCPToolCallName(rawParams json.RawMessage) string {
+	if len(rawParams) == 0 {
+		return ""
+	}
+	var params struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(rawParams, &params); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(params.Name)
+}
+
+func isReadOnlyToolName(toolName string) bool {
+	name := strings.ToLower(strings.TrimSpace(toolName))
+	if name == "" {
+		return false
+	}
+	for _, prefix := range []string{"list_", "get_", "search_", "fetch_", "read_", "describe_", "resolve_", "find_", "lookup_"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTraversalSegment(rawPath string) bool {
+	if rawPath == "" {
+		return false
+	}
+	decoded, err := url.PathUnescape(rawPath)
+	if err != nil {
+		return true
+	}
+	for _, candidate := range []string{rawPath, decoded} {
+		normalized := strings.ReplaceAll(candidate, "\\", "/")
+		for _, seg := range strings.Split(normalized, "/") {
+			if seg == ".." {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p *Proxy) screenToolResponse(ctx context.Context, sessionID, serverName, output string) (bool, string) {

@@ -322,6 +322,18 @@ func run() error {
 		iapTokenVerifier = auth.NewIAPCallerVerifier(verifier)
 	}
 
+	var userAssertionVerifier api.TokenVerifier
+	if cfg.OBOUserAssertionJWTAudience != "" {
+		verifier, err := gcpauth.NewGoogleOIDCVerifier(gcpauth.OIDCVerifierConfig{
+			Audience: cfg.OBOUserAssertionJWTAudience,
+			JWKSURL:  cfg.OBOUserAssertionJWKSURL,
+		})
+		if err != nil {
+			return fmt.Errorf("init user assertion oidc verifier: %w", err)
+		}
+		userAssertionVerifier = auth.NewGoogleOIDCCallerVerifier(verifier)
+	}
+
 	var vertexJudge *evalvertex.Judge
 	if cfg.GoogleCloudProject != "" || cfg.EvalJudgeBaseURL != "" {
 		j, err := evalvertex.NewJudge(evalvertex.Config{
@@ -395,6 +407,7 @@ func run() error {
 		StaticSkills:            staticSkills,
 		A2ATokenVerifier:        a2aTokenVerifier,
 		IAPTokenVerifier:        iapTokenVerifier,
+		UserAssertionVerifier:   userAssertionVerifier,
 		UserAssertionHeader:     cfg.OBOUserAssertionHeader,
 		TrustedAssertionCallers: cfg.OBOTrustedAssertionSubjects,
 		AgentName:               agentName,
@@ -402,15 +415,16 @@ func run() error {
 		PublicBaseURL:           cfg.PublicBaseURL,
 	})
 
+	listenAddress := fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.Port)
 	httpServer := &http.Server{
-		Addr:              fmt.Sprintf(":%d", cfg.Port),
+		Addr:              listenAddress,
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server listening", "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "agent", agentName, "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", guardrail.Enabled(), "eval_enabled", evaluator.Enabled(), "eval_sample_rate", cfg.EvalSampleRate)
+		logger.Info("server listening", "addr", listenAddress, "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "agent", agentName, "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", guardrail.Enabled(), "eval_enabled", evaluator.Enabled(), "eval_sample_rate", cfg.EvalSampleRate)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

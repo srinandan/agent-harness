@@ -290,6 +290,11 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 // UpdateSessionState merges patch keys into GEAP's sessionState map via PATCH
 // with updateMask=sessionState (a nil value removes that key).
 func (c *Client) UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error {
+	for k := range patch {
+		if state.IsReservedStateKey(k) {
+			return fmt.Errorf("geap update session state %q: %w %q", sessionID, state.ErrReservedStateKey, k)
+		}
+	}
 	sessURL := fmt.Sprintf("%s/%s/sessions/%s", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
 	raw, err := c.doJSON(ctx, http.MethodGet, sessURL, nil)
 	if err != nil {

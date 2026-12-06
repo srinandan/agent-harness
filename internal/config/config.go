@@ -25,6 +25,7 @@ import (
 
 // Config holds validated runtime settings for the control plane.
 type Config struct {
+	ListenAddr                    string
 	Port                          int
 	LogLevel                      slog.Level
 	HarnessBin                    string
@@ -90,6 +91,8 @@ type Config struct {
 	OBOSTSClientSecret            string
 	OBOSTSSubjectTokenType        string
 	OBOUserAssertionHeader        string
+	OBOUserAssertionJWTAudience   string
+	OBOUserAssertionJWKSURL       string
 	OBOTrustedAssertionSubjects   []string
 	TurnTimeout                   time.Duration
 	MaxToolCallsPerTurn           int
@@ -113,9 +116,18 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 
+	onCloudRun := strings.TrimSpace(getenv("K_SERVICE")) != ""
+	listenAddr := strings.TrimSpace(getenv("LISTEN_ADDR"))
+	if listenAddr == "" && !onCloudRun {
+		listenAddr = "127.0.0.1"
+	}
+
 	handsMode := strings.ToLower(envOrDefault(getenv, "HANDS_MODE", "local"))
 	if handsMode != "local" && handsMode != "cloudrun" {
 		return Config{}, fmt.Errorf("invalid HANDS_MODE %q: must be \"local\" or \"cloudrun\"", handsMode)
+	}
+	if onCloudRun && handsMode == "local" {
+		return Config{}, fmt.Errorf("HANDS_MODE=local is disallowed on Cloud Run (K_SERVICE is set); set HANDS_MODE=cloudrun")
 	}
 
 	stateMode := strings.ToLower(envOrDefault(getenv, "STATE_STORE_MODE", "memory"))
@@ -248,6 +260,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	}
 
 	return Config{
+		ListenAddr:                    listenAddr,
 		Port:                          port,
 		LogLevel:                      level,
 		HarnessBin:                    envOrDefault(getenv, "HARNESS_BIN", "agy"),
@@ -313,6 +326,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OBOSTSClientSecret:            getenv("OBO_STS_CLIENT_SECRET"),
 		OBOSTSSubjectTokenType:        strings.TrimSpace(getenv("OBO_STS_SUBJECT_TOKEN_TYPE")),
 		OBOUserAssertionHeader:        envOrDefault(getenv, "OBO_USER_ASSERTION_HEADER", "X-User-Assertion"),
+		OBOUserAssertionJWTAudience:   strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWT_AUDIENCE")),
+		OBOUserAssertionJWKSURL:       strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWKS_URL")),
 		OBOTrustedAssertionSubjects:   parseCSVEnv(getenv("OBO_TRUSTED_ASSERTION_SUBJECTS")),
 		TurnTimeout:                   turnTimeout,
 		MaxToolCallsPerTurn:           maxToolCallsPerTurn,
