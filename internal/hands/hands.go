@@ -25,6 +25,10 @@ const (
 	defaultExecTimeout = 30 * time.Second
 	maxExecTimeout     = 120 * time.Second
 	maxOutputBytes     = 1 << 20 // 1 MiB per stream
+	// MaxReadFileBytes is the default hard read cap for Executor.ReadFile (10 MiB).
+	MaxReadFileBytes = 10 << 20
+	// MaxSandboxToolReadBytes caps sandbox_read_file MCP tool reads to 1 MiB.
+	MaxSandboxToolReadBytes = 1 << 20
 )
 
 var (
@@ -34,6 +38,10 @@ var (
 	ErrPathEscape = errors.New("path escapes session workspace")
 	// ErrCommandRequired indicates an ExecRequest contained no command tokens.
 	ErrCommandRequired = errors.New("command is required")
+	// ErrFileTooLarge indicates a workspace file exceeds the configured read cap.
+	ErrFileTooLarge = errors.New("workspace file exceeds maximum allowed size")
+	// ErrNotRegularFile indicates a workspace path is a directory, FIFO, socket, or device.
+	ErrNotRegularFile = errors.New("workspace path is not a regular file")
 )
 
 // ExecRequest specifies one command execution inside a session workspace.
@@ -60,6 +68,12 @@ type Executor interface {
 	Exec(ctx context.Context, sessionID string, req ExecRequest) (ExecResult, error)
 	ReadFile(ctx context.Context, sessionID string, relPath string) ([]byte, error)
 	WriteFile(ctx context.Context, sessionID string, relPath string, data []byte) error
+}
+
+// BoundedFileReader is an optional interface implemented by Executors that
+// enforce a caller-specified maximum byte cap before and during reads.
+type BoundedFileReader interface {
+	ReadFileBounded(ctx context.Context, sessionID string, relPath string, maxBytes int64) ([]byte, error)
 }
 
 func clampTimeout(d time.Duration) time.Duration {

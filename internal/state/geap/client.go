@@ -626,11 +626,17 @@ func (c *Client) doJSON(ctx context.Context, method, reqURL string, body any) ([
 		return nil, fmt.Errorf("read response %s: %w", reqURL, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if len(raw) > maxResponseBytes {
+			raw = raw[:maxResponseBytes]
+		}
 		return nil, &apiError{
 			status: resp.StatusCode,
 			url:    reqURL,
 			body:   strings.TrimSpace(string(raw)),
 		}
+	}
+	if len(raw) > maxResponseBytes {
+		return nil, fmt.Errorf("GEAP API %s response exceeded maximum size of %d bytes", reqURL, maxResponseBytes)
 	}
 	return raw, nil
 }

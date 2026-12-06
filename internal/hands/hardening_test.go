@@ -15,11 +15,15 @@
 package hands
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -96,5 +100,80 @@ func TestLocalExecutorOpenRootBlocksSymlinkEscape(t *testing.T) {
 	got, err := exec.ReadFile(context.Background(), "sess_symlink_01", "nested/dir/ok.txt")
 	if err != nil || string(got) != "safe" {
 		t.Fatalf("ReadFile nested = (%q, %v), want (safe, nil)", string(got), err)
+	}
+}
+
+func TestReadFileRejectsSparseOverflowDirectoryAndFIFO(t *testing.T) {
+	wsRoot := t.TempDir()
+	exec := NewLocalExecutor(wsRoot)
+	dir, err := exec.PrepareWorkspace(context.Background(), "sess_bounds_01")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 256 MiB sparse file is rejected before allocating bytes.
+	sparsePath := filepath.Join(dir, "sparse.bin")
+	f, err := os.Create(sparsePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(256 << 20); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := exec.ReadFile(context.Background(), "sess_bounds_01", "sparse.bin"); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("sparse ReadFile err = %v, want ErrFileTooLarge", err)
+	}
+
+	// 2. Directory is rejected with ErrNotRegularFile.
+	if err := os.MkdirAll(filepath.Join(dir, "adir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.ReadFile(context.Background(), "sess_bounds_01", "adir"); !errors.Is(err, ErrNotRegularFile) {
+		t.Fatalf("dir ReadFile err = %v, want ErrNotRegularFile", err)
+	}
+
+	// 3. Named FIFO returns immediately (non-blocking) with ErrNotRegularFile.
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := exec.ReadFile(context.Background(), "sess_bounds_01", "pipe.fifo")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrNotRegularFile) {
+			t.Fatalf("FIFO ReadFile err = %v, want ErrNotRegularFile", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("FIFO ReadFile blocked instead of returning ErrNotRegularFile immediately")
+	}
+
+	// 4. 2 MiB file is readable via ReadFile (10 MiB cap) but rejected by sandbox_read_file (1 MiB cap).
+	twoMiB := bytes.Repeat([]byte("x"), 2<<20)
+	if err := exec.WriteFile(context.Background(), "sess_bounds_01", "two_mib.txt", twoMiB); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := exec.ReadFile(context.Background(), "sess_bounds_01", "two_mib.txt"); err != nil || len(got) != len(twoMiB) {
+		t.Fatalf("2 MiB ReadFile = (len=%d, err=%v), want 2 MiB, nil", len(got), err)
+	}
+
+	srv, err := StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	})
+	resp := srv.callSandboxReadFile(context.Background(), "sess_bounds_01", 1, json.RawMessage(`{"path":"two_mib.txt"}`))
+	rawResp, _ := json.Marshal(resp)
+	if !strings.Contains(string(rawResp), `"isError":true`) || !strings.Contains(string(rawResp), "maximum allowed size") {
+		t.Fatalf("expected sandbox_read_file to reject 2 MiB file, got %s", string(rawResp))
 	}
 }

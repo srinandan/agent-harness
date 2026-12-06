@@ -578,13 +578,16 @@ func (s *Server) streamTurn(
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
+	var sseMu sync.Mutex
 	emitSSE := func(eventType string, payload any) {
 		data, err := json.Marshal(payload)
 		if err != nil {
 			return
 		}
+		sseMu.Lock()
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, data)
 		flusher.Flush()
+		sseMu.Unlock()
 	}
 
 	outcome := s.coord.ExecuteTurn(ctx, sess, workDir, message, opts, memories, coordinator.TurnCallbacks{

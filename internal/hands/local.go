@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -78,9 +79,15 @@ func (e *LocalExecutor) Exec(ctx context.Context, sessionID string, req ExecRequ
 	return buildExecResult(runCtx, err, stdout, stderr, elapsed, "local")
 }
 
-// ReadFile reads relPath confined to the session workspace.
+// ReadFile reads relPath confined to the session workspace (up to MaxReadFileBytes).
 func (e *LocalExecutor) ReadFile(_ context.Context, sessionID string, relPath string) ([]byte, error) {
-	return readWorkspaceFile(e.workspaceRoot, sessionID, relPath)
+	return readWorkspaceFileBounded(e.workspaceRoot, sessionID, relPath, MaxReadFileBytes)
+}
+
+// ReadFileBounded reads relPath confined to the session workspace, enforcing
+// regular-file type and maxBytes before and during the read.
+func (e *LocalExecutor) ReadFileBounded(_ context.Context, sessionID string, relPath string, maxBytes int64) ([]byte, error) {
+	return readWorkspaceFileBounded(e.workspaceRoot, sessionID, relPath, maxBytes)
 }
 
 // WriteFile writes relPath confined to the session workspace.
@@ -88,7 +95,10 @@ func (e *LocalExecutor) WriteFile(_ context.Context, sessionID string, relPath s
 	return writeWorkspaceFile(e.workspaceRoot, sessionID, relPath, data)
 }
 
-func readWorkspaceFile(root, sessionID, relPath string) ([]byte, error) {
+func readWorkspaceFileBounded(root, sessionID, relPath string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = MaxReadFileBytes
+	}
 	dir, err := EnsureSessionDir(root, sessionID)
 	if err != nil {
 		return nil, err
@@ -103,14 +113,30 @@ func readWorkspaceFile(root, sessionID, relPath string) ([]byte, error) {
 	defer func() { _ = rfs.Close() }()
 
 	cleanRel := filepath.Clean(relPath)
-	f, err := rfs.Open(cleanRel)
+	// O_NONBLOCK ensures opening a FIFO inside the workspace never blocks the handler.
+	f, err := rfs.OpenFile(cleanRel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("read workspace file %q: %w", relPath, err)
 	}
 	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(f)
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat workspace file %q: %w", relPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("read workspace file %q: %w", relPath, ErrNotRegularFile)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("read workspace file %q (%d bytes > %d): %w", relPath, info.Size(), maxBytes, ErrFileTooLarge)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read workspace file %q: %w", relPath, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("read workspace file %q (>%d bytes): %w", relPath, maxBytes, ErrFileTooLarge)
 	}
 	return data, nil
 }

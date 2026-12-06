@@ -118,6 +118,7 @@ type HealthStatus struct {
 	EvalEnabled       bool   `json:"eval_enabled"`
 	MCPProxyEnabled   bool   `json:"mcp_proxy_enabled"`
 	OBOProvider       string `json:"obo_provider"`
+	DynamicDiscovery  bool   `json:"-"`
 }
 
 // CreateSessionRequest holds inputs for creating a new session.
@@ -374,6 +375,7 @@ func (c *Coordinator) Health() HealthStatus {
 		EvalEnabled:       c.deps.Evaluator.Enabled(),
 		MCPProxyEnabled:   c.deps.MCPProxy != nil,
 		OBOProvider:       oboProvider,
+		DynamicDiscovery:  c.deps.RegistryMCP != nil,
 	}
 }
 
@@ -688,11 +690,20 @@ func (c *Coordinator) ReadSessionFile(ctx context.Context, sessionID, relPath st
 	if err != nil {
 		return nil, "", &Error{Code: "invalid_path", HTTPStatus: http.StatusBadRequest, Message: err.Error(), Err: err}
 	}
-	data, err := c.deps.Hands.ReadFile(ctx, sessionID, cleanRel)
+	var data []byte
+	if br, ok := c.deps.Hands.(hands.BoundedFileReader); ok {
+		data, err = br.ReadFileBounded(ctx, sessionID, cleanRel, MaxWorkspaceFileBytes)
+	} else {
+		data, err = c.deps.Hands.ReadFile(ctx, sessionID, cleanRel)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, hands.ErrPathEscape):
 			return nil, "", &Error{Code: "invalid_path", HTTPStatus: http.StatusBadRequest, Message: "invalid workspace file path", Err: err}
+		case errors.Is(err, hands.ErrNotRegularFile):
+			return nil, "", &Error{Code: "invalid_path", HTTPStatus: http.StatusBadRequest, Message: "workspace path must be a regular file", Err: err}
+		case errors.Is(err, hands.ErrFileTooLarge):
+			return nil, "", &Error{Code: "file_too_large", HTTPStatus: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("file exceeds maximum size of %d bytes", MaxWorkspaceFileBytes), Err: err}
 		case errors.Is(err, os.ErrNotExist):
 			return nil, "", &Error{Code: "not_found", HTTPStatus: http.StatusNotFound, Message: "workspace file not found", Err: err}
 		default:
@@ -831,16 +842,23 @@ func (c *Coordinator) ExecuteTurn(
 		cb.OnSessionReady(requestedModel, loadedSkills, len(memories))
 	}
 
-	openTools := make(map[string]func(string, any, error))
+	var (
+		cbMu               sync.Mutex
+		turnFinished       bool
+		openTools          = make(map[string]func(string, any, error))
+		bufferedTextDeltas []brain.Event
+	)
 	closeRemainingTools := func() {
+		cbMu.Lock()
+		turnFinished = true
 		for id, endFn := range openTools {
 			endFn("completed", nil, nil)
 			delete(openTools, id)
 		}
+		cbMu.Unlock()
 	}
 
 	guardrailEnabled := c.deps.Guardrail.Enabled()
-	var bufferedTextDeltas []brain.Event
 
 	result, err := c.deps.Harness.RunTurn(ctx, brain.TurnRequest{
 		SessionID:      sess.SessionID,
@@ -854,6 +872,11 @@ func (c *Coordinator) ExecuteTurn(
 		MCPServers:     mcpSpecs,
 		RefreshSession: refreshProviders,
 	}, func(ev brain.Event) {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		if turnFinished {
+			return
+		}
 		if ev.Type == brain.EventToolCall {
 			if budget.recordToolCall() {
 				return

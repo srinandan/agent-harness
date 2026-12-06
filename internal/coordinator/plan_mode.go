@@ -688,12 +688,19 @@ func (c *Coordinator) runHarnessPhase(
 	captureDeltas *[]brain.Event,
 	budget *turnBudget,
 ) (brain.TurnResult, error) {
-	openTools := make(map[string]func(string, any, error))
+	var (
+		cbMu         sync.Mutex
+		turnFinished bool
+		openTools    = make(map[string]func(string, any, error))
+	)
 	closeRemaining := func() {
+		cbMu.Lock()
+		turnFinished = true
 		for id, endFn := range openTools {
 			endFn("completed", nil, nil)
 			delete(openTools, id)
 		}
+		cbMu.Unlock()
 	}
 	res, err := c.deps.Harness.RunTurn(ctx, brain.TurnRequest{
 		SessionID:      sess.SessionID,
@@ -707,6 +714,11 @@ func (c *Coordinator) runHarnessPhase(
 		MCPServers:     mcpSpecs,
 		RefreshSession: refreshSession,
 	}, func(ev brain.Event) {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		if turnFinished {
+			return
+		}
 		if ev.Type == brain.EventToolCall {
 			if budget.recordToolCall() {
 				return
