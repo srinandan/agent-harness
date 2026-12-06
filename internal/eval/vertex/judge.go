@@ -196,6 +196,122 @@ func (j *Judge) Evaluate(ctx context.Context, traj brain.Trajectory) (eval.Repor
 	}, nil
 }
 
+// Review implements eval.Reviewer by evaluating an execution trajectory against
+// the original user goal and approved plan outside the executor's ACP context
+// (ADR-0013).
+func (j *Judge) Review(ctx context.Context, req eval.ReviewRequest) (eval.ReviewVerdict, error) {
+	prompt := buildReviewPrompt(req)
+	reqBody := map[string]any{
+		"contents": []map[string]any{
+			{
+				"role":  "user",
+				"parts": []map[string]any{{"text": prompt}},
+			},
+		},
+		"generationConfig": map[string]any{
+			"temperature":      0.0,
+			"responseMimeType": "application/json",
+			"responseSchema": map[string]any{
+				"type":     "OBJECT",
+				"required": []string{"verdict", "score", "critique"},
+				"properties": map[string]any{
+					"verdict":  map[string]any{"type": "STRING", "enum": []string{"pass", "revise"}},
+					"score":    map[string]any{"type": "NUMBER"},
+					"critique": map[string]any{"type": "STRING"},
+					"missing_items": map[string]any{
+						"type":  "ARRAY",
+						"items": map[string]any{"type": "STRING"},
+					},
+				},
+			},
+		},
+	}
+
+	rawReq, err := json.Marshal(reqBody)
+	if err != nil {
+		return eval.ReviewVerdict{}, fmt.Errorf("marshal review request: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, j.endpoint, bytes.NewReader(rawReq))
+	if err != nil {
+		return eval.ReviewVerdict{}, fmt.Errorf("build review request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	tok, err := j.tokens.AccessToken(ctx)
+	if err != nil {
+		return eval.ReviewVerdict{}, fmt.Errorf("vertex reviewer auth token: %w", err)
+	}
+	gcpauth.ApplyAuthHeaders(httpReq, tok, j.projectID)
+
+	resp, err := j.httpClient.Do(httpReq)
+	if err != nil {
+		return eval.ReviewVerdict{}, fmt.Errorf("vertex reviewer HTTP request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
+	if err != nil {
+		return eval.ReviewVerdict{}, fmt.Errorf("read vertex reviewer response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return eval.ReviewVerdict{}, fmt.Errorf("vertex reviewer returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	text, err := extractCandidateText(body)
+	if err != nil {
+		return eval.ReviewVerdict{}, err
+	}
+	var verdict eval.ReviewVerdict
+	if err := json.Unmarshal([]byte(text), &verdict); err != nil {
+		return eval.ReviewVerdict{}, fmt.Errorf("decode vertex review JSON payload: %w", err)
+	}
+	verdict.Score = clampScore(verdict.Score)
+	switch strings.ToLower(strings.TrimSpace(verdict.Verdict)) {
+	case "pass":
+		verdict.Verdict = "pass"
+	case "revise":
+		verdict.Verdict = "revise"
+	default:
+		if verdict.Score >= 0.7 {
+			verdict.Verdict = "pass"
+		} else {
+			verdict.Verdict = "revise"
+		}
+	}
+	verdict.Critique = truncateStr(strings.TrimSpace(verdict.Critique), 512)
+	return verdict, nil
+}
+
+func buildReviewPrompt(req eval.ReviewRequest) string {
+	planJSON, _ := json.Marshal(req.Plan)
+	trajJSON, _ := json.Marshal(req.Trajectory)
+	return fmt.Sprintf(
+		"You are an independent AI agent verifier reviewing iteration %d of a Plan-Execute-Review loop.\n"+
+			"Check whether the execution trajectory and final answer completely satisfy the user goal and plan acceptance criteria, with claims grounded in tool outputs.\n"+
+			"Return verdict \"pass\" if complete and accurate, or \"revise\" with a concrete critique and missing_items list if anything is wrong, ungrounded, or incomplete.\n\n"+
+			"USER GOAL:\n%s\n\nAPPROVED PLAN:\n%s\n\nEXECUTION TRAJECTORY:\n%s",
+		req.Iteration,
+		truncateStr(req.Goal, 2000),
+		truncateStr(string(planJSON), 4000),
+		truncateStr(string(trajJSON), maxPromptPayloadLen),
+	)
+}
+
+func extractCandidateText(body []byte) (string, error) {
+	var apiResp generateContentResp
+	if err := json.Unmarshal(body, &apiResp); err != nil {
+		return "", fmt.Errorf("decode vertex judge envelope: %w", err)
+	}
+	if len(apiResp.Candidates) == 0 || len(apiResp.Candidates[0].Content.Parts) == 0 {
+		return "", fmt.Errorf("vertex judge returned empty candidates")
+	}
+	rawText := strings.TrimSpace(apiResp.Candidates[0].Content.Parts[0].Text)
+	rawText = strings.TrimPrefix(rawText, "```json")
+	rawText = strings.TrimPrefix(rawText, "```")
+	rawText = strings.TrimSuffix(rawText, "```")
+	return strings.TrimSpace(rawText), nil
+}
+
 type generateContentResp struct {
 	Candidates []struct {
 		Content struct {
@@ -221,19 +337,10 @@ func parseJudgeResponse(body []byte) ([]struct {
 	Label       string  `json:"label"`
 	Explanation string  `json:"explanation"`
 }, error) {
-	var apiResp generateContentResp
-	if err := json.Unmarshal(body, &apiResp); err != nil {
-		return nil, fmt.Errorf("decode vertex judge envelope: %w", err)
+	rawText, err := extractCandidateText(body)
+	if err != nil {
+		return nil, err
 	}
-	if len(apiResp.Candidates) == 0 || len(apiResp.Candidates[0].Content.Parts) == 0 {
-		return nil, fmt.Errorf("vertex judge returned empty candidates")
-	}
-	rawText := strings.TrimSpace(apiResp.Candidates[0].Content.Parts[0].Text)
-	rawText = strings.TrimPrefix(rawText, "```json")
-	rawText = strings.TrimPrefix(rawText, "```")
-	rawText = strings.TrimSuffix(rawText, "```")
-	rawText = strings.TrimSpace(rawText)
-
 	var out judgeJSON
 	if err := json.Unmarshal([]byte(rawText), &out); err != nil {
 		return nil, fmt.Errorf("decode vertex judge JSON payload: %w", err)

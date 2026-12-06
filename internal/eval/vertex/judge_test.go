@@ -132,3 +132,63 @@ func TestJudgeEvaluateSuccessAndEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestJudgeReviewVerdicts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		if strings.Contains(body, "REVISE_ME") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{
+					{"content": map[string]any{"parts": []map[string]any{{
+						"text": `{"verdict":"revise","score":0.4,"critique":"Missing Celsius conversion","missing_items":["Convert temperatures to Celsius"]}`,
+					}}}},
+				},
+			})
+			return
+		}
+		if strings.Contains(body, "ERR_500") {
+			http.Error(w, "unavailable", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{
+				{"content": map[string]any{"parts": []map[string]any{{
+					"text": `{"verdict":"pass","score":1.2,"critique":"All plan criteria met"}`,
+				}}}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	judge, err := NewJudge(Config{
+		ProjectID:  "demo-proj",
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+		Tokens:     gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pass, err := judge.Review(context.Background(), eval.ReviewRequest{
+		Goal:      "Tokyo weather",
+		Plan:      eval.Plan{Steps: []string{"Fetch forecast"}},
+		Iteration: 1,
+	})
+	if err != nil || pass.Verdict != "pass" || pass.Score != 1.0 {
+		t.Fatalf("expected clamped pass verdict, got (%+v, %v)", pass, err)
+	}
+
+	revise, err := judge.Review(context.Background(), eval.ReviewRequest{
+		Goal:      "REVISE_ME",
+		Iteration: 1,
+	})
+	if err != nil || revise.Verdict != "revise" || len(revise.MissingItems) != 1 {
+		t.Fatalf("expected revise verdict, got (%+v, %v)", revise, err)
+	}
+
+	if _, err := judge.Review(context.Background(), eval.ReviewRequest{Goal: "ERR_500"}); err == nil {
+		t.Fatal("expected HTTP 500 error from reviewer")
+	}
+}

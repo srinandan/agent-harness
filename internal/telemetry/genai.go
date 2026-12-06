@@ -813,6 +813,41 @@ func (g *GenAI) RecordEvaluation(ctx context.Context, p EvalResultParams) {
 	g.emitEvent(ctx, "gen_ai.evaluation.result", eventAttrs...)
 }
 
+// StartPlanPhaseSpan opens a child span (`plan_execute_review.<phase>`) nested
+// under `invoke_agent` for Plan-Execute-Review orchestration (ADR-0013).
+func (g *GenAI) StartPlanPhaseSpan(ctx context.Context, sessionID, phase string, iteration, maxIterations int) (context.Context, func(verdict string, err error)) {
+	if g == nil {
+		return ctx, func(string, error) {}
+	}
+	phaseName := strings.TrimSpace(phase)
+	if phaseName == "" {
+		phaseName = "step"
+	}
+	ctx, span := g.tracer.Start(ctx, "plan_execute_review."+phaseName,
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(
+			attribute.String(AttrGenAIConversationID, sessionID),
+			attribute.String("harness.execution_mode", "plan_execute_review"),
+			attribute.String("harness.plan.phase", phaseName),
+			attribute.Int("harness.plan.iteration", iteration),
+			attribute.Int("harness.plan.max_iterations", maxIterations),
+		),
+	)
+	return ctx, func(verdict string, err error) {
+		if v := strings.TrimSpace(verdict); v != "" {
+			span.SetAttributes(attribute.String("harness.review.verdict", v))
+		}
+		if err != nil {
+			span.SetAttributes(attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		} else {
+			span.SetStatus(codes.Ok, "")
+		}
+		span.End()
+	}
+}
+
 func (s *AgentTurnSpan) skillSummaryAttributes() []attribute.KeyValue {
 	s.skillMu.Lock()
 	skills := append([]SkillProvenance(nil), s.skills...)

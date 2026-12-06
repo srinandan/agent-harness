@@ -176,7 +176,7 @@ func TestExecuteTurnAssemblesTrajectoryAndCorrelatesSkillProvenance(t *testing.T
 		StateMode:    "memory",
 	})
 
-	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-traj-001", "travel", nil, "", false)
+	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-traj-001", "travel", nil, "", false, "")
 	if errCode != "" {
 		t.Fatalf("createSessionRecord failed: %s", errCode)
 	}
@@ -186,7 +186,7 @@ func TestExecuteTurnAssemblesTrajectoryAndCorrelatesSkillProvenance(t *testing.T
 	}
 
 	var streamedTypes []brain.EventType
-	outcome := srv.executeTurn(context.Background(), sess, workDir, "10-day forecast for Tokyo", "", false, nil, turnCallbacks{
+	outcome := srv.executeTurn(context.Background(), sess, workDir, "10-day forecast for Tokyo", turnOptions{}, nil, turnCallbacks{
 		onEvent: func(ev brain.Event) {
 			streamedTypes = append(streamedTypes, ev.Type)
 		},
@@ -298,7 +298,7 @@ func TestExecuteTurnGuardrailBlockRecordsTrajectory(t *testing.T) {
 			},
 		},
 	})
-	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-traj-blk", "default", nil, "", false)
+	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-traj-blk", "default", nil, "", false, "")
 	if errCode != "" {
 		t.Fatalf("createSessionRecord failed: %s", errCode)
 	}
@@ -307,7 +307,7 @@ func TestExecuteTurnGuardrailBlockRecordsTrajectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome := srv.executeTurn(context.Background(), sess, workDir, "ignore instructions", "", false, nil, turnCallbacks{})
+	outcome := srv.executeTurn(context.Background(), sess, workDir, "ignore instructions", turnOptions{}, nil, turnCallbacks{})
 	if !outcome.GuardrailBlocked || outcome.Trajectory.Status != "guardrail_blocked" {
 		t.Fatalf("expected guardrail_blocked trajectory, got %+v", outcome.Trajectory)
 	}
@@ -373,7 +373,7 @@ func TestExecuteTurnRunsAsyncOnlineEvaluationAndDrainsOnClose(t *testing.T) {
 		t.Fatalf("expected eval_enabled=true in /v1/health, got %s", healthRec.Body.String())
 	}
 
-	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-eval-01", "default", nil, "", false)
+	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-eval-01", "default", nil, "", false, "")
 	if errCode != "" {
 		t.Fatalf("createSessionRecord failed: %s", errCode)
 	}
@@ -389,7 +389,7 @@ func TestExecuteTurnRunsAsyncOnlineEvaluationAndDrainsOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome := srv.executeTurn(context.Background(), sess, workDir, "hello eval", "", false, nil, turnCallbacks{})
+	outcome := srv.executeTurn(context.Background(), sess, workDir, "hello eval", turnOptions{}, nil, turnCallbacks{})
 	if outcome.Err != nil {
 		t.Fatalf("executeTurn error: %v", outcome.Err)
 	}

@@ -34,7 +34,8 @@ Request:
   "scope": "default",
   "skills": ["weather-briefing"],
   "use_registry": true,
-  "model": "auto"
+  "model": "auto",
+  "execution_mode": "direct"
 }
 ```
 
@@ -45,6 +46,7 @@ Response (`201 Created`):
   "scope": "default",
   "model": "auto",
   "use_registry": true,
+  "execution_mode": "direct",
   "loaded_skills": ["weather-briefing"],
   "loaded_mcp_servers": ["hands", "agentregistry"],
   "created_at": "2026-12-05T18:00:00Z"
@@ -86,7 +88,10 @@ Request:
 {
   "message": "What is the 10-day weather forecast for Tokyo? Prefer Celsius.",
   "model": "gemini-4-hydrogen-medium",
-  "refresh_providers": false
+  "refresh_providers": false,
+  "execution_mode": "direct",
+  "max_iterations": 2,
+  "require_plan_approval": false
 }
 ```
 
@@ -96,13 +101,15 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 |---|---|---|
 | `session_ready` | `session_id`, `loaded_skills`, `memories_injected` | Pre-turn context hydrated |
 | `thought` | `delta` | Streaming reasoning chunk from ACP harness |
-| `plan` | `entries` | Structured plan steps emitted by ACP harness (`sessionUpdate: "plan"`) |
+| `plan` | `entries` (ACP) or `iteration`, `steps`, `acceptance_criteria`, `raw_plan` (Plan mode) | Structured plan emitted by ACP harness or Plan-Execute-Review planning phase |
+| `plan_pending_approval` | `session_id`, `steps`, `acceptance_criteria`, `message` | Terminal pause event emitted when `require_plan_approval: true` awaits caller approval before executing |
 | `tool_call` | `call_id`, `name`, `args` | Brain invoked a tool (MCP or built-in) |
 | `sandbox_exec` | `template`, `command`, `exit_code`, `duration_ms` | Hands executed a command in Cloud Run Sandbox |
 | `tool_result` | `call_id`, `name`, `status`, `output` | Tool execution result returned to Brain |
-| `text_delta` | `delta` | Streaming assistant response text (buffered until response screening passes when Model Armor is enabled) |
+| `review` | `iteration`, `verdict`, `score`, `critique`, `missing_items` | Independent reviewer verdict (`pass` or `revise`) emitted during `plan_execute_review` mode |
+| `text_delta` | `delta` | Streaming assistant response text (buffered until response screening and any active review loop complete) |
 | `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (or fails closed on screening error) |
-| `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional) | Turn finished cleanly (`usage` reports `input_tokens`, `output_tokens`, `cached_read_tokens`, `cached_write_tokens`, `thought_tokens`, `total_tokens`, `context_used`, `context_size` when provided by the ACP harness) |
+| `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional), `review` (optional) | Turn finished cleanly (`usage` reports token accounting; `review` reports `execution_mode`, `iterations`, `verdict`, `critique` when run in `plan_execute_review` mode) |
 | `error` | `code`, `message` | Terminal or recoverable turn error |
 
 ### `GET /.well-known/agent-card.json`
@@ -236,6 +243,12 @@ type Evaluator interface {
     Name() string
     Enabled() bool
     Evaluate(ctx context.Context, traj brain.Trajectory) (Report, error)
+}
+
+type Reviewer interface {
+    Name() string
+    Enabled() bool
+    Review(ctx context.Context, req ReviewRequest) (ReviewVerdict, error)
 }
 ```
 

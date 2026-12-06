@@ -226,21 +226,26 @@ func run() error {
 		a2aTokenVerifier = verifier
 	}
 
+	var vertexJudge *evalvertex.Judge
+	if cfg.GoogleCloudProject != "" || cfg.EvalJudgeBaseURL != "" {
+		j, err := evalvertex.NewJudge(evalvertex.Config{
+			ProjectID: cfg.GoogleCloudProject,
+			Location:  cfg.EvalJudgeLocation,
+			Model:     cfg.EvalJudgeModel,
+			BaseURL:   cfg.EvalJudgeBaseURL,
+		})
+		if err != nil {
+			return fmt.Errorf("init vertex eval judge: %w", err)
+		}
+		vertexJudge = j
+	}
+
 	var evaluator eval.Evaluator = eval.Noop{}
 	if cfg.EvalEnabled {
 		det := eval.NewDeterministicEvaluator(eval.DeterministicConfig{})
 		var judge eval.Evaluator
-		if cfg.EvalSampleRate > 0 {
-			j, err := evalvertex.NewJudge(evalvertex.Config{
-				ProjectID: cfg.GoogleCloudProject,
-				Location:  cfg.EvalJudgeLocation,
-				Model:     cfg.EvalJudgeModel,
-				BaseURL:   cfg.EvalJudgeBaseURL,
-			})
-			if err != nil {
-				return fmt.Errorf("init vertex eval judge: %w", err)
-			}
-			judge = j
+		if cfg.EvalSampleRate > 0 && vertexJudge != nil {
+			judge = vertexJudge
 		}
 		evaluator = eval.NewSampledEvaluator(eval.SampledConfig{
 			Deterministic:   det,
@@ -248,6 +253,11 @@ func run() error {
 			SampleRate:      cfg.EvalSampleRate,
 			SampleOnAnomaly: cfg.EvalSampleOnAnomaly,
 		})
+	}
+
+	var reviewer eval.Reviewer = eval.NewHeuristicReviewer(nil)
+	if vertexJudge != nil {
+		reviewer = vertexJudge
 	}
 
 	apiServer := api.NewServer(api.Dependencies{
@@ -265,6 +275,7 @@ func run() error {
 		Guardrail:             guardrail,
 		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
 		Evaluator:             evaluator,
+		Reviewer:              reviewer,
 		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
 		A2ATokenVerifier:      a2aTokenVerifier,
 		Telemetry:             tel,

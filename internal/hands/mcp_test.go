@@ -514,6 +514,65 @@ func TestMCPServerBindSessionTurnTraceCorrelationAndSkillProvenance(t *testing.T
 	}
 }
 
+func TestMCPServerReadOnlyPlanningBoundary(t *testing.T) {
+	exec := NewLocalExecutor(t.TempDir())
+	sessionID := "sess_ro_plan_01"
+	if err := exec.WriteFile(context.Background(), sessionID, "existing.txt", []byte("safe read")); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	url, headers := srv.EndpointForSession(sessionID)
+	call := func(tool string, args map[string]any) string {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": tool, "arguments": args},
+		})
+		req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		var out rpcResponse
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return mustMarshal(out.Result)
+	}
+
+	unbindRO := srv.BindSessionTurnReadOnly(sessionID, context.Background(), nil)
+
+	// Mutating tools must be denied during read-only planning.
+	writeRes := call("sandbox_write_file", map[string]any{"path": "new.txt", "content": "nope"})
+	if !strings.Contains(writeRes, `"isError":true`) || !strings.Contains(writeRes, "read-only planning") {
+		t.Fatalf("expected sandbox_write_file denied in read-only mode, got %s", writeRes)
+	}
+	execRes := call("sandbox_exec", map[string]any{"command": []string{"echo", "nope"}})
+	if !strings.Contains(execRes, `"isError":true`) || !strings.Contains(execRes, "read-only planning") {
+		t.Fatalf("expected sandbox_exec denied in read-only mode, got %s", execRes)
+	}
+	// Read-only inspection remains allowed.
+	readRes := call("sandbox_read_file", map[string]any{"path": "existing.txt"})
+	if strings.Contains(readRes, `"isError":true`) || !strings.Contains(readRes, "safe read") {
+		t.Fatalf("expected sandbox_read_file allowed in read-only mode, got %s", readRes)
+	}
+
+	// After unbinding read-only planning, writes work normally.
+	unbindRO()
+	writeOK := call("sandbox_write_file", map[string]any{"path": "new.txt", "content": "allowed"})
+	if strings.Contains(writeOK, `"isError":true`) {
+		t.Fatalf("expected sandbox_write_file allowed after unbind, got %s", writeOK)
+	}
+}
+
 type nopLogExporter struct{}
 
 func (nopLogExporter) Export(context.Context, []sdklog.Record) error { return nil }
