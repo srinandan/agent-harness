@@ -66,7 +66,7 @@ else
     --project="${PROJECT_ID}" \
     --display-name="${API_KEY_DISPLAY_NAME}" \
     --api-target="service=mapstools.googleapis.com" \
-    --format="value(response.name)")"
+    --format="value(response.name)" 2>/dev/null)"
   echo "    Created restricted API key: ${KEY_NAME}"
 fi
 

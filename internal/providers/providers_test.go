@@ -370,7 +370,7 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 						"name":        "projects/demo-proj/locations/us-central1/bindings/maps-binding",
 						"displayName": "Maps Binding",
 						"source":      map[string]string{"identifier": "urn:agent:run:demo-proj:agent-harness"},
-						"target":      map[string]string{"identifier": "urn:mcp:custom:demo-proj:google-maps"},
+						"target":      map[string]string{"identifier": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:google-maps"},
 						"authProviderBinding": map[string]any{
 							"authProvider": "projects/demo-proj/locations/us-central1/authProviders/google-maps",
 						},
@@ -398,8 +398,9 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"mcpServers": []map[string]any{
 					{
-						"name":        "projects/demo-proj/locations/us-central1/mcpServers/google-maps",
-						"mcpServerId": "urn:mcp:custom:demo-proj:google-maps",
+						"name":        "projects/demo-proj/locations/us-central1/mcpServers/agentregistry-00000000-0000-0000-e65f-ae1aca0e9244",
+						"mcpServerId": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:google-maps",
+						"displayName": "Google Maps MCP",
 						"interfaces":  []map[string]string{{"url": "https://mapstools.googleapis.com/mcp", "protocolBinding": "jsonrpc"}},
 					},
 					{

@@ -384,7 +384,7 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]brai
 			continue
 		}
 		spec := brain.MCPServerSpec{
-			Name: normalizeMCPName(shortResourceID(srv.Name)),
+			Name: boundMCPServerName(srv),
 			URL:  httpURL,
 		}
 		if b.AuthProviderBinding != nil && strings.TrimSpace(b.AuthProviderBinding.AuthProvider) != "" {
@@ -510,6 +510,50 @@ func (p *AgentRegistryProvider) indexMCPServersByURN(ctx context.Context) (map[s
 
 func normalizeMCPName(id string) string {
 	return strings.ReplaceAll(strings.TrimSpace(id), "-", "_")
+}
+
+// boundMCPServerName derives a clean, model-friendly MCP server identifier from
+// an Agent Registry McpServer resource. Agent Registry projects registered
+// Services onto UUID resource names (e.g. "agentregistry-00000000-..."), while
+// preserving the service slug as the final segment of mcpServerId
+// ("urn:mcp:...:services:google-maps" -> "google_maps").
+func boundMCPServerName(srv arMCPServer) string {
+	if urn := strings.TrimSpace(srv.MCPServerID); urn != "" {
+		if idx := strings.LastIndex(urn, ":"); idx >= 0 && idx+1 < len(urn) {
+			if candidate := sanitizeMCPName(urn[idx+1:]); candidate != "" {
+				return candidate
+			}
+		}
+	}
+	if candidate := sanitizeMCPName(srv.DisplayName); candidate != "" {
+		return candidate
+	}
+	return normalizeMCPName(shortResourceID(srv.Name))
+}
+
+func sanitizeMCPName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	lastUnderscore := false
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastUnderscore = false
+		case r == '_' || r == '-' || r == ' ' || r == '.':
+			if b.Len() > 0 && !lastUnderscore {
+				b.WriteByte('_')
+				lastUnderscore = true
+			}
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "_")
 }
 
 // ListMCPServers fetches registered MCP server endpoints from Agent Registry.
