@@ -24,6 +24,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -108,6 +109,9 @@ type Server struct {
 	taskMu    sync.RWMutex
 	tasks     map[string]trackedA2ATask
 	taskOrder []string
+
+	activeTasksMu sync.Mutex
+	activeTasks   map[string]*activeA2ATask
 }
 
 // NewServer constructs an HTTP/SSE API server backed by Coordinator.
@@ -146,16 +150,18 @@ func NewServer(deps Dependencies) *Server {
 		})
 	}
 	s := &Server{
-		deps:  deps,
-		coord: coord,
-		mux:   http.NewServeMux(),
-		tasks: make(map[string]trackedA2ATask),
+		deps:        deps,
+		coord:       coord,
+		mux:         http.NewServeMux(),
+		tasks:       make(map[string]trackedA2ATask),
+		activeTasks: make(map[string]*activeA2ATask),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
 	s.mux.HandleFunc("GET /.well-known/agent-card.json", s.handleAgentCard)
 	s.mux.HandleFunc("GET /extendedAgentCard", s.handleExtendedAgentCard)
 	s.mux.HandleFunc("POST /a2a", s.handleA2A)
+	s.mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
 	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("GET /v1/sessions/{session_id}", s.handleGetSession)
 	s.mux.HandleFunc("DELETE /v1/sessions/{session_id}", s.handleDeleteSession)
@@ -291,7 +297,75 @@ func (s *Server) createSessionRecord(
 }
 
 func (s *Server) hasPendingPlan(sessionID string) bool {
-	return s.coord.HasPendingPlan(sessionID)
+	return s.coord.HasPendingPlan(context.Background(), sessionID)
+}
+
+type sessionSummaryResponse struct {
+	SessionID        string   `json:"session_id"`
+	Scope            string   `json:"scope"`
+	OwnerSubject     string   `json:"owner_subject,omitempty"`
+	Model            string   `json:"model,omitempty"`
+	UseRegistry      bool     `json:"use_registry"`
+	ExecutionMode    string   `json:"execution_mode,omitempty"`
+	LoadedSkills     []string `json:"loaded_skills"`
+	LoadedMCPServers []string `json:"loaded_mcp_servers"`
+	HasPendingPlan   bool     `json:"has_pending_plan"`
+	CreatedAt        string   `json:"created_at"`
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireRESTCaller(w, r)
+	if !ok {
+		return
+	}
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	pageToken := strings.TrimSpace(r.URL.Query().Get("page_token"))
+	limit := 20
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
+			return
+		}
+		limit = parsed
+	}
+
+	res, err := s.coord.ListSessions(r.Context(), caller, scope, limit, pageToken)
+	if err != nil {
+		writeCoordError(w, err)
+		return
+	}
+	items := make([]sessionSummaryResponse, 0, len(res.Sessions))
+	for _, sess := range res.Sessions {
+		_, hasPending := coordinator.PendingPlanFromSession(sess)
+		loadedSkills := sess.LoadedSkills
+		if loadedSkills == nil {
+			loadedSkills = []string{}
+		}
+		loadedMCP := sess.LoadedMCPServers
+		if loadedMCP == nil {
+			loadedMCP = []string{}
+		}
+		items = append(items, sessionSummaryResponse{
+			SessionID:        sess.SessionID,
+			Scope:            sess.Scope,
+			OwnerSubject:     sess.OwnerSubject,
+			Model:            sess.Model,
+			UseRegistry:      sess.UseRegistry,
+			ExecutionMode:    sess.ExecutionMode,
+			LoadedSkills:     loadedSkills,
+			LoadedMCPServers: loadedMCP,
+			HasPendingPlan:   hasPending,
+			CreatedAt:        sess.CreatedAt.Format(time.RFC3339),
+		})
+	}
+	resp := map[string]any{
+		"sessions": items,
+	}
+	if res.NextPageToken != "" {
+		resp["next_page_token"] = res.NextPageToken
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -312,20 +386,23 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.coord.DeleteSession(r.Context(), r.PathValue("session_id"), caller); err != nil {
+	sessionID := r.PathValue("session_id")
+	if err := s.coord.DeleteSession(r.Context(), sessionID, caller); err != nil {
 		writeCoordError(w, err)
 		return
 	}
+	s.evictSessionTasks(sessionID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 type postMessageRequest struct {
-	Message             string `json:"message"`
-	Model               string `json:"model"`
-	RefreshProviders    bool   `json:"refresh_providers"`
-	ExecutionMode       string `json:"execution_mode"`
-	MaxIterations       int    `json:"max_iterations"`
-	RequirePlanApproval bool   `json:"require_plan_approval"`
+	Message             string                    `json:"message"`
+	Model               string                    `json:"model"`
+	RefreshProviders    bool                      `json:"refresh_providers"`
+	ExecutionMode       string                    `json:"execution_mode"`
+	MaxIterations       int                       `json:"max_iterations"`
+	RequirePlanApproval bool                      `json:"require_plan_approval"`
+	PlanDecision        *coordinator.PlanDecision `json:"plan_decision,omitempty"`
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
@@ -343,10 +420,22 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
 		return
 	}
+	planDecision, err := coordinator.NormalizePlanDecision(req.PlanDecision)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	req.Message = strings.TrimSpace(req.Message)
 	if req.Message == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "message is required")
-		return
+		switch {
+		case planDecision != nil && (planDecision.Decision == coordinator.PlanDecisionApprove || planDecision.Decision == coordinator.PlanDecisionReject):
+			// Structured approve/reject decisions do not require a redundant text message.
+		case planDecision != nil && planDecision.Decision == coordinator.PlanDecisionRevise && planDecision.Feedback != "":
+			req.Message = planDecision.Feedback
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_request", "message is required")
+			return
+		}
 	}
 	var execMode string
 	if strings.TrimSpace(req.ExecutionMode) != "" {
@@ -389,6 +478,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		ExecutionMode:       execMode,
 		MaxIterations:       req.MaxIterations,
 		RequirePlanApproval: req.RequirePlanApproval,
+		PlanDecision:        planDecision,
 		Caller:              caller,
 	}, memories)
 }

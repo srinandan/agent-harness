@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestInMemoryStoreSessions(t *testing.T) {
@@ -71,6 +72,57 @@ func TestInMemoryStoreSessions(t *testing.T) {
 	}
 	if err := store.DeleteSession(ctx, sess.SessionID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("repeat DeleteSession = %v, want ErrNotFound", err)
+	}
+}
+
+func TestInMemoryStoreListAndUpdateSessionState(t *testing.T) {
+	ctx := context.Background()
+	store := NewInMemoryStore()
+
+	t1 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	for _, s := range []Session{
+		{SessionID: "sess-a1", Scope: "finance", OwnerSubject: "alice", CreatedAt: t1},
+		{SessionID: "sess-a2", Scope: "weather", OwnerSubject: "alice", CreatedAt: t1.Add(time.Minute)},
+		{SessionID: "sess-b1", Scope: "finance", OwnerSubject: "bob", CreatedAt: t1.Add(2 * time.Minute)},
+	} {
+		if err := store.CreateSession(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// UpdateSessionState merges keys and deletes nil keys.
+	if err := store.UpdateSessionState(ctx, "sess-a1", map[string]any{"pending_plan": map[string]any{"goal": "q1"}, "keep": "yes"}); err != nil {
+		t.Fatalf("UpdateSessionState failed: %v", err)
+	}
+	if err := store.UpdateSessionState(ctx, "sess-a1", map[string]any{"pending_plan": nil}); err != nil {
+		t.Fatalf("UpdateSessionState clear failed: %v", err)
+	}
+	got, err := store.GetSession(ctx, "sess-a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasPlan := got.State["pending_plan"]; hasPlan || got.State["keep"] != "yes" {
+		t.Fatalf("unexpected state after patch/delete: %+v", got.State)
+	}
+	if err := store.UpdateSessionState(ctx, "missing", map[string]any{"k": "v"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateSessionState missing = %v, want ErrNotFound", err)
+	}
+
+	// Owner-filtered + paginated ListSessions (newest first).
+	page1, err := store.ListSessions(ctx, ListSessionsOptions{OwnerSubject: "alice", Limit: 1})
+	if err != nil || len(page1.Sessions) != 1 || page1.Sessions[0].SessionID != "sess-a2" || page1.NextPageToken != "1" {
+		t.Fatalf("page1 = (%+v, %v)", page1, err)
+	}
+	page2, err := store.ListSessions(ctx, ListSessionsOptions{OwnerSubject: "alice", Limit: 1, PageToken: page1.NextPageToken})
+	if err != nil || len(page2.Sessions) != 1 || page2.Sessions[0].SessionID != "sess-a1" || page2.NextPageToken != "" {
+		t.Fatalf("page2 = (%+v, %v)", page2, err)
+	}
+	scoped, err := store.ListSessions(ctx, ListSessionsOptions{OwnerSubject: "alice", Scope: "finance"})
+	if err != nil || len(scoped.Sessions) != 1 || scoped.Sessions[0].SessionID != "sess-a1" {
+		t.Fatalf("scoped = (%+v, %v)", scoped, err)
+	}
+	if _, err := store.ListSessions(ctx, ListSessionsOptions{PageToken: "not-a-number"}); err == nil {
+		t.Fatal("expected error for invalid page_token")
 	}
 }
 

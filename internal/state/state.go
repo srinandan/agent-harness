@@ -25,16 +25,32 @@ var ErrNotFound = errors.New("session not found")
 
 // Session represents a logical multi-turn conversation managed by the harness.
 type Session struct {
-	SessionID        string      `json:"session_id"`
-	Scope            string      `json:"scope"`
-	OwnerSubject     string      `json:"owner_subject,omitempty"`
-	Model            string      `json:"model,omitempty"`
-	UseRegistry      bool        `json:"use_registry"`
-	ExecutionMode    string      `json:"execution_mode,omitempty"`
-	LoadedSkills     []string    `json:"loaded_skills"`
-	LoadedMCPServers []string    `json:"loaded_mcp_servers"`
-	CreatedAt        time.Time   `json:"created_at"`
-	Events           []TurnEvent `json:"events"`
+	SessionID        string         `json:"session_id"`
+	Scope            string         `json:"scope"`
+	OwnerSubject     string         `json:"owner_subject,omitempty"`
+	Model            string         `json:"model,omitempty"`
+	UseRegistry      bool           `json:"use_registry"`
+	ExecutionMode    string         `json:"execution_mode,omitempty"`
+	LoadedSkills     []string       `json:"loaded_skills"`
+	LoadedMCPServers []string       `json:"loaded_mcp_servers"`
+	CreatedAt        time.Time      `json:"created_at"`
+	Events           []TurnEvent    `json:"events"`
+	State            map[string]any `json:"-"`
+}
+
+// ListSessionsOptions configures filtered, paginated session listing.
+type ListSessionsOptions struct {
+	OwnerSubject string
+	Scope        string
+	Limit        int
+	PageToken    string
+}
+
+// ListSessionsResult holds one page of session summaries and an optional
+// continuation token.
+type ListSessionsResult struct {
+	Sessions      []Session
+	NextPageToken string
 }
 
 // TurnEvent records a single chronological message in a session.
@@ -56,6 +72,8 @@ type Memory struct {
 type SessionStore interface {
 	CreateSession(ctx context.Context, session Session) error
 	GetSession(ctx context.Context, sessionID string) (Session, error)
+	ListSessions(ctx context.Context, opts ListSessionsOptions) (ListSessionsResult, error)
+	UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error
 	AppendEvent(ctx context.Context, sessionID string, event TurnEvent) error
 	DeleteSession(ctx context.Context, sessionID string) error
 }

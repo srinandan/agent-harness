@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -129,12 +130,16 @@ func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
 		scope = "default"
 	}
 	endpoint := fmt.Sprintf("%s/%s/sessions?sessionId=%s", c.baseURL, c.engineParent(), url.QueryEscape(sess.SessionID))
-	sessionState := map[string]any{
-		"scope":              scope,
-		"use_registry":       sess.UseRegistry,
-		"loaded_skills":      sess.LoadedSkills,
-		"loaded_mcp_servers": sess.LoadedMCPServers,
+	sessionState := map[string]any{}
+	for k, v := range sess.State {
+		if v != nil {
+			sessionState[k] = v
+		}
 	}
+	sessionState["scope"] = scope
+	sessionState["use_registry"] = sess.UseRegistry
+	sessionState["loaded_skills"] = sess.LoadedSkills
+	sessionState["loaded_mcp_servers"] = sess.LoadedMCPServers
 	if model := strings.TrimSpace(sess.Model); model != "" {
 		sessionState["model"] = model
 	}
@@ -167,6 +172,11 @@ type geapSessionDTO struct {
 	UserID       string         `json:"userId"`
 	CreateTime   string         `json:"createTime"`
 	SessionState map[string]any `json:"sessionState"`
+}
+
+type geapListSessionsResponse struct {
+	Sessions      []geapSessionDTO `json:"sessions"`
+	NextPageToken string           `json:"nextPageToken"`
 }
 
 type geapListEventsResponse struct {
@@ -211,6 +221,118 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Sessio
 		return state.Session{}, err
 	}
 
+	sess := sessionFromDTO(sessionID, dto)
+	sess.Events = events
+	return sess, nil
+}
+
+// ListSessions returns paginated session metadata summaries from GEAP Sessions
+// without fetching per-session event logs.
+func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOptions) (state.ListSessionsResult, error) {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	base := fmt.Sprintf("%s/%s/sessions", c.baseURL, c.engineParent())
+	pageToken := strings.TrimSpace(opts.PageToken)
+	out := make([]state.Session, 0, limit)
+	const maxPages = 10
+
+	for range maxPages {
+		q := url.Values{}
+		q.Set("pageSize", strconv.Itoa(limit))
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint := base + "?" + q.Encode()
+		raw, err := c.doJSON(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return state.ListSessionsResult{}, fmt.Errorf("geap list sessions: %w", err)
+		}
+		var page geapListSessionsResponse
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return state.ListSessionsResult{}, fmt.Errorf("decode geap sessions list: %w", err)
+		}
+		for _, dto := range page.Sessions {
+			sid := path.Base(strings.TrimRight(dto.Name, "/"))
+			if sid == "" || sid == "." || sid == "/" {
+				continue
+			}
+			sess := sessionFromDTO(sid, dto)
+			if opts.OwnerSubject != "" && sess.OwnerSubject != opts.OwnerSubject {
+				continue
+			}
+			if opts.Scope != "" && sess.Scope != opts.Scope {
+				continue
+			}
+			out = append(out, sess)
+			if len(out) >= limit {
+				return state.ListSessionsResult{
+					Sessions:      out,
+					NextPageToken: page.NextPageToken,
+				}, nil
+			}
+		}
+		pageToken = page.NextPageToken
+		if pageToken == "" {
+			break
+		}
+	}
+	return state.ListSessionsResult{
+		Sessions:      out,
+		NextPageToken: pageToken,
+	}, nil
+}
+
+// UpdateSessionState merges patch keys into GEAP's sessionState map via PATCH
+// with updateMask=sessionState (a nil value removes that key).
+func (c *Client) UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error {
+	sessURL := fmt.Sprintf("%s/%s/sessions/%s", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
+	raw, err := c.doJSON(ctx, http.MethodGet, sessURL, nil)
+	if err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("geap update session state %q: %w", sessionID, state.ErrNotFound)
+		}
+		return fmt.Errorf("geap update session state %q: %w", sessionID, err)
+	}
+	var dto geapSessionDTO
+	if err := json.Unmarshal(raw, &dto); err != nil {
+		return fmt.Errorf("decode geap session %q before patch: %w", sessionID, err)
+	}
+	merged := make(map[string]any, len(dto.SessionState)+len(patch))
+	for k, v := range dto.SessionState {
+		merged[k] = v
+	}
+	for k, v := range patch {
+		if v == nil {
+			delete(merged, k)
+		} else {
+			merged[k] = v
+		}
+	}
+	patchURL := sessURL + "?updateMask=sessionState"
+	patchRaw, err := c.doJSON(ctx, http.MethodPatch, patchURL, map[string]any{
+		"sessionState": merged,
+	})
+	if err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("geap patch session state %q: %w", sessionID, state.ErrNotFound)
+		}
+		return fmt.Errorf("geap patch session state %q: %w", sessionID, err)
+	}
+	var op lroResponse
+	if json.Unmarshal(patchRaw, &op) == nil && strings.Contains(op.Name, "/operations/") {
+		if err := c.waitLRO(ctx, op); err != nil {
+			return fmt.Errorf("geap patch session state %q operation: %w", sessionID, err)
+		}
+	}
+	return nil
+}
+
+func sessionFromDTO(sessionID string, dto geapSessionDTO) state.Session {
 	createdAt, _ := time.Parse(time.RFC3339, dto.CreateTime)
 	scope := stringFromState(dto.SessionState, "scope")
 	if scope == "" {
@@ -224,6 +346,19 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Sessio
 		useRegistry = slices.Contains(loadedMCPServers, "agentregistry")
 	}
 
+	extraState := make(map[string]any)
+	for k, v := range dto.SessionState {
+		switch k {
+		case "scope", "owner_subject", "model", "use_registry", "execution_mode", "loaded_skills", "loaded_mcp_servers":
+			continue
+		default:
+			extraState[k] = v
+		}
+	}
+	if len(extraState) == 0 {
+		extraState = nil
+	}
+
 	return state.Session{
 		SessionID:        sessionID,
 		Scope:            scope,
@@ -234,8 +369,8 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Sessio
 		LoadedSkills:     stringSliceFromState(dto.SessionState, "loaded_skills"),
 		LoadedMCPServers: loadedMCPServers,
 		CreatedAt:        createdAt,
-		Events:           events,
-	}, nil
+		State:            extraState,
+	}
 }
 
 func (c *Client) listEvents(ctx context.Context, sessionID string) ([]state.TurnEvent, error) {

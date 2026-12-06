@@ -16,8 +16,10 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +73,87 @@ func (s *InMemoryStore) GetSession(_ context.Context, sessionID string) (Session
 		return Session{}, fmt.Errorf("get session %q: %w", sessionID, ErrNotFound)
 	}
 	return cloneSession(sess), nil
+}
+
+// ListSessions returns paginated session summaries filtered by owner and scope.
+func (s *InMemoryStore) ListSessions(_ context.Context, opts ListSessionsOptions) (ListSessionsResult, error) {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := 0
+	if tok := strings.TrimSpace(opts.PageToken); tok != "" {
+		parsed, err := strconv.Atoi(tok)
+		if err != nil || parsed < 0 {
+			return ListSessionsResult{}, fmt.Errorf("list sessions: invalid page_token %q", tok)
+		}
+		offset = parsed
+	}
+
+	s.mu.RLock()
+	matched := make([]Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		if opts.OwnerSubject != "" && sess.OwnerSubject != opts.OwnerSubject {
+			continue
+		}
+		if opts.Scope != "" && sess.Scope != opts.Scope {
+			continue
+		}
+		cp := cloneSession(sess)
+		cp.Events = nil
+		matched = append(matched, cp)
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
+			return matched[i].CreatedAt.After(matched[j].CreatedAt)
+		}
+		return matched[i].SessionID < matched[j].SessionID
+	})
+
+	if offset >= len(matched) {
+		return ListSessionsResult{Sessions: []Session{}}, nil
+	}
+	end := offset + limit
+	var nextToken string
+	if end < len(matched) {
+		nextToken = strconv.Itoa(end)
+	} else {
+		end = len(matched)
+	}
+	return ListSessionsResult{
+		Sessions:      matched[offset:end],
+		NextPageToken: nextToken,
+	}, nil
+}
+
+// UpdateSessionState merges patch keys into the session's durable state map
+// (deleting keys whose patch value is nil).
+func (s *InMemoryStore) UpdateSessionState(_ context.Context, sessionID string, patch map[string]any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sess, ok := s.sessions[sessionID]
+	if !ok {
+		return fmt.Errorf("update session state %q: %w", sessionID, ErrNotFound)
+	}
+	if sess.State == nil {
+		sess.State = make(map[string]any)
+	}
+	clonedPatch := cloneStateMap(patch)
+	for k, v := range clonedPatch {
+		if v == nil {
+			delete(sess.State, k)
+		} else {
+			sess.State[k] = v
+		}
+	}
+	s.sessions[sessionID] = sess
+	return nil
 }
 
 // AppendEvent appends a chronological turn event to an existing session.
@@ -188,6 +271,29 @@ func cloneSession(src Session) Session {
 	dst.LoadedSkills = append([]string(nil), src.LoadedSkills...)
 	dst.LoadedMCPServers = append([]string(nil), src.LoadedMCPServers...)
 	dst.Events = append([]TurnEvent(nil), src.Events...)
+	dst.State = cloneStateMap(src.State)
+	return dst
+}
+
+func cloneStateMap(src map[string]any) map[string]any {
+	if len(src) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(src)
+	if err != nil {
+		dst := make(map[string]any, len(src))
+		for k, v := range src {
+			dst[k] = v
+		}
+		return dst
+	}
+	var dst map[string]any
+	if err := json.Unmarshal(raw, &dst); err != nil {
+		dst = make(map[string]any, len(src))
+		for k, v := range src {
+			dst[k] = v
+		}
+	}
 	return dst
 }
 

@@ -16,11 +16,13 @@ package api
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
@@ -31,7 +33,11 @@ import (
 	"github.com/srinandan/agent-harness/internal/version"
 )
 
-const a2aProtocolVersion = "1.0.0"
+const (
+	a2aProtocolVersion          = "1.0.0"
+	stateKeyA2ATasks            = "a2a_tasks"
+	maxPersistedTasksPerSession = 20
+)
 
 // A2A v1.0 Agent Card types aligned with Google Cloud Agent Registry schema
 // validation (omitting deprecated v0.3-only top-level fields).
@@ -171,6 +177,15 @@ type a2aTaskArtifactUpdateEvent struct {
 type trackedA2ATask struct {
 	task         a2aTask
 	ownerSubject string
+}
+
+type activeA2ATask struct {
+	taskID       string
+	sessionID    string
+	ownerSubject string
+	cancel       context.CancelFunc
+	canceled     atomic.Bool
+	done         chan struct{}
 }
 
 func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
@@ -505,7 +520,9 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 	case "message/stream", "SendStreamingMessage":
 		s.handleA2ASend(w, r, req, caller, true)
 	case "tasks/get", "GetTask":
-		s.handleA2AGetTask(w, req, caller)
+		s.handleA2AGetTask(w, r, req, caller)
+	case "tasks/cancel", "CancelTask":
+		s.handleA2ACancelTask(w, r, req, caller)
 	case "GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard":
 		s.handleA2AGetExtendedAgentCard(w, r, req, authSchemeKey, authHTTPScheme, authenticated)
 	default:
@@ -547,14 +564,31 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		return
 	}
 
-	text := extractA2AText(params.Message.Parts)
-	if text == "" {
+	planDecision, pdErr := parseA2APlanDecision(params.Metadata)
+	if pdErr != nil {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Error:   &a2aRPCError{Code: -32602, Message: "message must contain at least one non-empty text part"},
+			Error:   &a2aRPCError{Code: -32602, Message: pdErr.Error()},
 		})
 		return
+	}
+
+	text := extractA2AText(params.Message.Parts)
+	if text == "" {
+		switch {
+		case planDecision != nil && (planDecision.Decision == coordinator.PlanDecisionApprove || planDecision.Decision == coordinator.PlanDecisionReject):
+			// Structured approve/reject decisions do not require a text part.
+		case planDecision != nil && planDecision.Decision == coordinator.PlanDecisionRevise && planDecision.Feedback != "":
+			text = planDecision.Feedback
+		default:
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32602, Message: "message must contain at least one non-empty text part"},
+			})
+			return
+		}
 	}
 
 	sessionID := strings.TrimSpace(params.Message.ContextID)
@@ -596,6 +630,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		ExecutionMode:       execMode,
 		MaxIterations:       maxIter,
 		RequirePlanApproval: requireApproval,
+		PlanDecision:        planDecision,
 		Caller:              caller,
 	}
 
@@ -659,7 +694,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 
 	taskID := strings.TrimSpace(params.Message.TaskID)
 	if taskID == "" {
-		taskID = newPrefixedID("task-")
+		taskID = newA2ATaskID(sess.SessionID)
 	} else {
 		if len(taskID) > 128 || strings.ContainsAny(taskID, " \t\r\n") {
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
@@ -669,7 +704,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			})
 			return
 		}
-		if s.isTaskOwnedByOther(taskID, caller.Subject) {
+		if s.isTaskOwnedByOther(r.Context(), taskID, caller) {
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
@@ -679,10 +714,19 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		}
 	}
 
+	turnCtx, cancelTurn := context.WithCancel(r.Context())
+	activeTask := s.registerActiveA2ATask(taskID, sess.SessionID, sess.OwnerSubject, cancelTurn)
+	defer func() {
+		cancelTurn()
+		s.unregisterActiveA2ATask(taskID, activeTask)
+	}()
+
 	if !streaming {
-		outcome := s.coord.ExecuteTurn(r.Context(), sess, workDir, text, a2aOpts, memories, coordinator.TurnCallbacks{})
-		task := buildA2ATask(taskID, outcome)
-		s.recordA2ATask(task, sess.OwnerSubject)
+		outcome := s.coord.ExecuteTurn(turnCtx, sess, workDir, text, a2aOpts, memories, coordinator.TurnCallbacks{})
+		task := buildA2ATask(taskID, outcome, activeTask.canceled.Load())
+		persistCtx, cancelPersist := context.WithTimeout(context.Background(), 5*time.Second)
+		s.recordA2ATask(persistCtx, sess, task)
+		cancelPersist()
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -730,7 +774,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		Final: false,
 	})
 
-	outcome := s.coord.ExecuteTurn(r.Context(), sess, workDir, text, a2aOpts, memories, coordinator.TurnCallbacks{
+	outcome := s.coord.ExecuteTurn(turnCtx, sess, workDir, text, a2aOpts, memories, coordinator.TurnCallbacks{
 		OnEvent: func(ev brain.Event) {
 			if ev.Type == brain.EventToolCall {
 				name, _ := ev.Data["name"].(string)
@@ -756,8 +800,10 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		},
 	})
 
-	task := buildA2ATask(taskID, outcome)
-	s.recordA2ATask(task, sess.OwnerSubject)
+	task := buildA2ATask(taskID, outcome, activeTask.canceled.Load())
+	persistCtx, cancelPersist := context.WithTimeout(context.Background(), 5*time.Second)
+	s.recordA2ATask(persistCtx, sess, task)
+	cancelPersist()
 
 	if len(task.Artifacts) > 0 {
 		emitFrame(a2aTaskArtifactUpdateEvent{
@@ -778,7 +824,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	})
 }
 
-func (s *Server) handleA2AGetTask(w http.ResponseWriter, req a2aRPCRequest, caller auth.CallerIdentity) {
+func (s *Server) handleA2AGetTask(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, caller auth.CallerIdentity) {
 	var params struct {
 		ID string `json:"id"`
 	}
@@ -791,18 +837,8 @@ func (s *Server) handleA2AGetTask(w http.ResponseWriter, req a2aRPCRequest, call
 		return
 	}
 
-	s.taskMu.RLock()
-	tracked, ok := s.tasks[params.ID]
-	s.taskMu.RUnlock()
-	if !ok {
-		writeJSON(w, http.StatusOK, a2aRPCResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &a2aRPCError{Code: -32001, Message: "task not found"},
-		})
-		return
-	}
-	if tracked.ownerSubject != "" && tracked.ownerSubject != caller.Subject {
+	task, found, forbidden := s.resolveA2ATask(r.Context(), strings.TrimSpace(params.ID), caller)
+	if forbidden {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -810,21 +846,224 @@ func (s *Server) handleA2AGetTask(w http.ResponseWriter, req a2aRPCRequest, call
 		})
 		return
 	}
+	if !found {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32001, Message: "task not found"},
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, a2aRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
-		Result:  tracked.task,
+		Result:  task,
 	})
 }
 
-func (s *Server) isTaskOwnedByOther(taskID, callerSubject string) bool {
-	s.taskMu.RLock()
-	existing, ok := s.tasks[taskID]
-	s.taskMu.RUnlock()
-	return ok && existing.ownerSubject != "" && existing.ownerSubject != strings.TrimSpace(callerSubject)
+func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, caller auth.CallerIdentity) {
+	var params struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.ID) == "" {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32602, Message: "task id is required"},
+		})
+		return
+	}
+	taskID := strings.TrimSpace(params.ID)
+
+	// Fast path: task is currently running in-flight on this instance.
+	s.activeTasksMu.Lock()
+	active, isActive := s.activeTasks[taskID]
+	s.activeTasksMu.Unlock()
+	if isActive {
+		if active.ownerSubject != "" && active.ownerSubject != strings.TrimSpace(caller.Subject) {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32003, Message: "forbidden: task belongs to a different caller"},
+			})
+			return
+		}
+		active.canceled.Store(true)
+		active.cancel()
+		select {
+		case <-active.done:
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+		}
+		if resolved, ok, _ := s.resolveA2ATask(r.Context(), taskID, caller); ok {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  resolved,
+			})
+			return
+		}
+		canceledTask := newCanceledA2ATask(taskID, active.sessionID)
+		s.cacheA2ATask(canceledTask, active.ownerSubject)
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  canceledTask,
+		})
+		return
+	}
+
+	task, found, forbidden := s.resolveA2ATask(r.Context(), taskID, caller)
+	if forbidden {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32003, Message: "forbidden: task belongs to a different caller"},
+		})
+		return
+	}
+	if !found {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32001, Message: "task not found"},
+		})
+		return
+	}
+	if isTerminalA2AState(task.Status.State) {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32004, Message: "task cannot be canceled in terminal state " + task.Status.State},
+		})
+		return
+	}
+
+	sessionID := strings.TrimSpace(task.ContextID)
+	if sessionID != "" {
+		releaseTurn, err := s.coord.AcquireSessionTurn(r.Context(), sessionID)
+		if err == nil {
+			defer releaseTurn()
+		}
+		if sess, err := s.coord.GetSession(r.Context(), sessionID, caller); err == nil {
+			_ = s.coord.ClearPendingPlan(r.Context(), sessionID)
+			task.Status = a2aTaskStatus{
+				State:     "canceled",
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Message: &a2aMessage{
+					Kind:      "message",
+					MessageID: newPrefixedID("msg-"),
+					Role:      "agent",
+					ContextID: sessionID,
+					TaskID:    task.ID,
+					Parts:     []a2aPart{{Kind: "text", Text: "Task canceled by caller."}},
+				},
+			}
+			s.recordA2ATask(r.Context(), sess, task)
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  task,
+			})
+			return
+		}
+	}
+
+	task.Status = a2aTaskStatus{
+		State:     "canceled",
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+	}
+	s.cacheA2ATask(task, caller.Subject)
+	writeJSON(w, http.StatusOK, a2aRPCResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  task,
+	})
 }
 
-func (s *Server) recordA2ATask(task a2aTask, ownerSubject string) {
+func (s *Server) registerActiveA2ATask(taskID, sessionID, ownerSubject string, cancel context.CancelFunc) *activeA2ATask {
+	entry := &activeA2ATask{
+		taskID:       taskID,
+		sessionID:    sessionID,
+		ownerSubject: strings.TrimSpace(ownerSubject),
+		cancel:       cancel,
+		done:         make(chan struct{}),
+	}
+	s.activeTasksMu.Lock()
+	s.activeTasks[taskID] = entry
+	s.activeTasksMu.Unlock()
+	return entry
+}
+
+func (s *Server) unregisterActiveA2ATask(taskID string, entry *activeA2ATask) {
+	s.activeTasksMu.Lock()
+	if cur, ok := s.activeTasks[taskID]; ok && cur == entry {
+		delete(s.activeTasks, taskID)
+	}
+	s.activeTasksMu.Unlock()
+	close(entry.done)
+}
+
+func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.CallerIdentity) (a2aTask, bool, bool) {
+	// 1. Check in-memory fast cache first.
+	s.taskMu.RLock()
+	tracked, ok := s.tasks[taskID]
+	s.taskMu.RUnlock()
+	if ok {
+		if tracked.ownerSubject != "" && tracked.ownerSubject != strings.TrimSpace(caller.Subject) {
+			return a2aTask{}, false, true
+		}
+		return tracked.task, true, false
+	}
+
+	// 2. O(1) direct durable session lookup for harness-generated task IDs.
+	if sessionID, ok := sessionIDFromTaskID(taskID); ok {
+		sess, err := s.coord.GetSession(ctx, sessionID, caller)
+		if err != nil {
+			var ce *coordinator.Error
+			if errors.As(err, &ce) && ce.Code == "forbidden" {
+				return a2aTask{}, false, true
+			}
+			return a2aTask{}, false, false
+		}
+		for _, t := range tasksFromSession(sess) {
+			if t.ID == taskID {
+				s.cacheA2ATask(t, sess.OwnerSubject)
+				return t, true, false
+			}
+		}
+		return a2aTask{}, false, false
+	}
+
+	// 3. Bounded ListSessions fallback for custom caller-supplied task IDs.
+	pageToken := ""
+	for range 5 {
+		res, err := s.coord.ListSessions(ctx, caller, "", 100, pageToken)
+		if err != nil {
+			return a2aTask{}, false, false
+		}
+		for _, sess := range res.Sessions {
+			for _, t := range tasksFromSession(sess) {
+				if t.ID == taskID {
+					s.cacheA2ATask(t, sess.OwnerSubject)
+					return t, true, false
+				}
+			}
+		}
+		if res.NextPageToken == "" {
+			break
+		}
+		pageToken = res.NextPageToken
+	}
+	return a2aTask{}, false, false
+}
+
+func (s *Server) isTaskOwnedByOther(ctx context.Context, taskID string, caller auth.CallerIdentity) bool {
+	_, _, forbidden := s.resolveA2ATask(ctx, taskID, caller)
+	return forbidden
+}
+
+func (s *Server) cacheA2ATask(task a2aTask, ownerSubject string) {
 	owner := strings.TrimSpace(ownerSubject)
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
@@ -843,7 +1082,142 @@ func (s *Server) recordA2ATask(task a2aTask, ownerSubject string) {
 	s.tasks[task.ID] = trackedA2ATask{task: task, ownerSubject: owner}
 }
 
-func buildA2ATask(taskID string, outcome coordinator.TurnOutcome) a2aTask {
+func (s *Server) evictSessionTasks(sessionID string) {
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	kept := s.taskOrder[:0]
+	for _, id := range s.taskOrder {
+		if tracked, ok := s.tasks[id]; ok && tracked.task.ContextID == sessionID {
+			delete(s.tasks, id)
+			continue
+		}
+		kept = append(kept, id)
+	}
+	s.taskOrder = kept
+}
+
+func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2aTask) {
+	s.cacheA2ATask(task, sess.OwnerSubject)
+	existing := tasksFromSession(sess)
+	updated := make([]a2aTask, 0, len(existing)+1)
+	replaced := false
+	for _, t := range existing {
+		if t.ID == task.ID {
+			updated = append(updated, task)
+			replaced = true
+		} else {
+			updated = append(updated, t)
+		}
+	}
+	if !replaced {
+		updated = append(updated, task)
+	}
+	if len(updated) > maxPersistedTasksPerSession {
+		updated = updated[len(updated)-maxPersistedTasksPerSession:]
+	}
+	if err := s.coord.UpdateSessionState(ctx, sess.SessionID, map[string]any{
+		stateKeyA2ATasks: updated,
+	}); err != nil {
+		s.deps.Logger.WarnContext(ctx, "persist a2a task failed", "session_id", sess.SessionID, "task_id", task.ID, "error", err)
+	}
+}
+
+func tasksFromSession(sess state.Session) []a2aTask {
+	if sess.State == nil {
+		return nil
+	}
+	raw, ok := sess.State[stateKeyA2ATasks]
+	if !ok || raw == nil {
+		return nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var tasks []a2aTask
+	if err := json.Unmarshal(data, &tasks); err != nil {
+		return nil
+	}
+	return tasks
+}
+
+func newA2ATaskID(sessionID string) string {
+	suffix := strings.TrimPrefix(newPrefixedID(""), "")
+	return "task_" + sessionID + "_" + suffix
+}
+
+func sessionIDFromTaskID(taskID string) (string, bool) {
+	if !strings.HasPrefix(taskID, "task_") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(taskID, "task_")
+	idx := strings.LastIndex(rest, "_")
+	if idx <= 0 || idx >= len(rest)-1 {
+		return "", false
+	}
+	sessionID := rest[:idx]
+	suffix := rest[idx+1:]
+	if len(suffix) != 16 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(suffix); err != nil {
+		return "", false
+	}
+	if err := hands.ValidateSessionID(sessionID); err != nil {
+		return "", false
+	}
+	return sessionID, true
+}
+
+func isTerminalA2AState(state string) bool {
+	switch state {
+	case "completed", "failed", "rejected", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+func newCanceledA2ATask(taskID, sessionID string) a2aTask {
+	return a2aTask{
+		Kind:      "task",
+		ID:        taskID,
+		ContextID: sessionID,
+		Status: a2aTaskStatus{
+			State:     "canceled",
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+			Message: &a2aMessage{
+				Kind:      "message",
+				MessageID: newPrefixedID("msg-"),
+				Role:      "agent",
+				ContextID: sessionID,
+				TaskID:    taskID,
+				Parts:     []a2aPart{{Kind: "text", Text: "Task canceled by caller."}},
+			},
+		},
+	}
+}
+
+func parseA2APlanDecision(meta map[string]any) (*coordinator.PlanDecision, error) {
+	if meta == nil {
+		return nil, nil
+	}
+	raw, ok := meta["plan_decision"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, errors.New("invalid metadata.plan_decision")
+	}
+	var pd coordinator.PlanDecision
+	if err := json.Unmarshal(data, &pd); err != nil {
+		return nil, errors.New("invalid metadata.plan_decision")
+	}
+	return coordinator.NormalizePlanDecision(&pd)
+}
+
+func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool) a2aTask {
 	now := time.Now().UTC().Format(time.RFC3339)
 	meta := map[string]any{}
 	if outcome.Model != "" {
@@ -854,6 +1228,12 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome) a2aTask {
 	}
 	if outcome.ReviewSummary != nil {
 		meta["review"] = outcome.ReviewSummary
+	}
+
+	if canceled {
+		task := newCanceledA2ATask(taskID, outcome.SessionID)
+		task.Metadata = meta
+		return task
 	}
 
 	if outcome.GuardrailBlocked {
