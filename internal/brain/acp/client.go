@@ -42,10 +42,11 @@ const (
 
 // ClientConfig defines how to launch and talk to an ACP stdio subprocess.
 type ClientConfig struct {
-	Binary string
-	Args   []string
-	Env    []string
-	Logger *slog.Logger
+	Binary           string
+	Args             []string
+	Env              []string
+	PermissionConfig PermissionPolicyConfig
+	Logger           *slog.Logger
 }
 
 // Client manages a single bidirectional JSON-RPC 2.0 ACP subprocess over stdio.
@@ -175,7 +176,7 @@ func (c *Client) NewSessionWithInfo(ctx context.Context, cwd string, mcpServers 
 		names = append(names, s.Name)
 	}
 	c.turnMu.Lock()
-	c.policies[res.SessionID] = NewPermissionPolicy(names)
+	c.policies[res.SessionID] = NewPermissionPolicyWithConfig(names, c.cfg.PermissionConfig)
 	c.turnMu.Unlock()
 	return res, nil
 }
@@ -452,7 +453,7 @@ func (c *Client) handleAgentRequest(msg RPCMessage) {
 	policy := c.policies[params.SessionID]
 	c.turnMu.RUnlock()
 	if policy == nil {
-		policy = NewPermissionPolicy(nil)
+		policy = NewPermissionPolicyWithConfig(nil, c.cfg.PermissionConfig)
 	}
 
 	decision := policy.Evaluate(params)

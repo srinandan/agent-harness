@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/srinandan/agent-harness/internal/brain"
 )
 
 func TestClientDrainsOversizedStderrWithoutDeadlock(t *testing.T) {
@@ -85,5 +87,71 @@ time.sleep(60)
 	err = client.subprocessErr()
 	if err == nil || !strings.Contains(err.Error(), "acp stdout read") {
 		t.Fatalf("subprocessErr = %v, want acp stdout read error", err)
+	}
+}
+
+func TestAdapterInvalidateClientSystemPromptAndPolicyConfig(t *testing.T) {
+	a := NewAdapter(AdapterOptions{Binary: "pi-acp", SystemPrompt: "Always answer in haiku."})
+	if a.Name() != "pi-acp" {
+		t.Fatalf("Name() = %q, want pi-acp", a.Name())
+	}
+
+	stale := &Client{}
+	fresh := &Client{}
+	a.mu.Lock()
+	a.client = fresh
+	a.sessions["sess-1"] = &activeSession{acpID: "acp-1"}
+	a.mu.Unlock()
+
+	a.invalidateClient(stale)
+	a.mu.Lock()
+	if a.client != fresh || len(a.sessions) != 1 {
+		a.mu.Unlock()
+		t.Fatal("invalidateClient(stale) unexpectedly wiped fresh client")
+	}
+	a.mu.Unlock()
+
+	a.invalidateClient(fresh)
+	a.mu.Lock()
+	if a.client != nil || len(a.sessions) != 0 {
+		a.mu.Unlock()
+		t.Fatal("invalidateClient(fresh) failed to clear client")
+	}
+	a.mu.Unlock()
+
+	// Portable SystemPrompt is injected on cold start and omitted on warm turns.
+	cold := BuildHydratedPrompt(brain.TurnRequest{Message: "hello"}, "Always answer in haiku.", true)
+	if !strings.Contains(cold, "[System Instructions]\nAlways answer in haiku.") {
+		t.Fatalf("cold hydrated prompt missing system instructions: %q", cold)
+	}
+	warm := BuildHydratedPrompt(brain.TurnRequest{Message: "hello"}, "Always answer in haiku.", false)
+	if strings.Contains(warm, "[System Instructions]") {
+		t.Fatalf("warm prompt should not re-inject system instructions: %q", warm)
+	}
+
+	// Parameterized PermissionPolicyConfig allows custom Hands server & read-only server rules.
+	customPolicy := NewPermissionPolicyWithConfig([]string{"custom_hands", "catalog"}, PermissionPolicyConfig{
+		HandsServerName:   "custom_hands",
+		HandsAllowedTools: []string{"run_job"},
+		ReadOnlyServers:   map[string][]string{"catalog": {"read_"}},
+	})
+	opts := []PermissionOption{{OptionID: "ok", Kind: "allow_once"}, {OptionID: "no", Kind: "reject_once"}}
+	if dec := customPolicy.Evaluate(PermissionRequestParams{
+		ToolCall: PermissionToolCall{Title: "mcp_custom_hands_run_job", Kind: "execute"},
+		Options:  opts,
+	}); !dec.Allowed {
+		t.Fatalf("expected custom_hands run_job allowed, got %+v", dec)
+	}
+	if dec := customPolicy.Evaluate(PermissionRequestParams{
+		ToolCall: PermissionToolCall{Title: "mcp_catalog_read_items", Kind: "other"},
+		Options:  opts,
+	}); !dec.Allowed {
+		t.Fatalf("expected catalog read_items allowed, got %+v", dec)
+	}
+	if dec := customPolicy.Evaluate(PermissionRequestParams{
+		ToolCall: PermissionToolCall{Title: "mcp_catalog_delete_items", Kind: "other"},
+		Options:  opts,
+	}); dec.Allowed {
+		t.Fatalf("expected catalog delete_items denied, got %+v", dec)
 	}
 }

@@ -31,7 +31,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 )
 
@@ -44,6 +43,7 @@ const (
 	maxExtractedTotalBytes              = 16 << 20 // 16 MiB total uncompressed cap
 	maxExtractedFiles                   = 256      // max regular file entries per skill archive
 	defaultMaxCachedRevisions           = 64
+	defaultBindingsCacheTTL             = 60 * time.Second
 )
 
 var (
@@ -62,12 +62,14 @@ type AgentRegistryConfig struct {
 	SourceAgentURN     string // optional explicit source urn:agent:... for bindings:fetchAvailable
 	SourceServiceName  string // optional Cloud Run service name for auto-discovering source urn:agent:...
 	MCPURL             string
-	MaxCachedRevisions int // defaults to 64
+	MaxCachedRevisions int           // defaults to 64
+	BindingsCacheTTL   time.Duration // defaults to 60s; negative disables caching
+	Now                func() time.Time
 	HTTPClient         *http.Client
 	Tokens             gcpauth.TokenProvider
 }
 
-// AgentRegistryProvider dynamically discovers skills and MCP servers from
+// AgentRegistryProvider dynamically discovers skills and bound MCP servers from
 // Google Cloud Agent Registry over REST and exposes the hosted Agent Registry
 // MCP server spec for lazy Brain-driven catalog search.
 type AgentRegistryProvider struct {
@@ -79,11 +81,18 @@ type AgentRegistryProvider struct {
 	sourceServiceName  string
 	mcpURL             string
 	maxCachedRevisions int
+	bindingsCacheTTL   time.Duration
+	nowFn              func() time.Time
 	httpClient         *http.Client
 	tokens             gcpauth.TokenProvider
 
 	sourceURNMu sync.RWMutex
 	sourceURN   string
+
+	bindingsMu       sync.Mutex
+	cachedBindings   []MCPServerConfig
+	bindingsCachedAt time.Time
+	hasBindingsCache bool
 
 	cacheMu    sync.Mutex
 	cache      map[string]map[string][]byte // immutable revision name -> extracted files
@@ -131,6 +140,14 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 	if maxCached <= 0 {
 		maxCached = defaultMaxCachedRevisions
 	}
+	bindingsTTL := cfg.BindingsCacheTTL
+	if bindingsTTL == 0 {
+		bindingsTTL = defaultBindingsCacheTTL
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &AgentRegistryProvider{
 		projectID:          cfg.ProjectID,
 		location:           loc,
@@ -141,18 +158,20 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 		sourceServiceName:  strings.TrimSpace(cfg.SourceServiceName),
 		mcpURL:             mcpURL,
 		maxCachedRevisions: maxCached,
+		bindingsCacheTTL:   bindingsTTL,
+		nowFn:              nowFn,
 		httpClient:         client,
 		tokens:             tokens,
 		cache:              make(map[string]map[string][]byte),
 	}, nil
 }
 
-// MCPServerSpec returns the hosted Agent Registry MCP server specification
+// MCPServerSpec returns the hosted Agent Registry MCP server configuration
 // using platform_adc authentication so the loopback MCP Auth Proxy injects a
 // fresh Agent Identity bearer token per request instead of freezing static
 // Authorization headers inside ACP session/new (ADR-0014).
-func (p *AgentRegistryProvider) MCPServerSpec(_ context.Context) (brain.MCPServerSpec, error) {
-	return brain.MCPServerSpec{
+func (p *AgentRegistryProvider) MCPServerSpec(_ context.Context) (MCPServerConfig, error) {
+	return MCPServerConfig{
 		Name:         "agentregistry",
 		URL:          p.mcpURL,
 		AuthMode:     "platform_adc",
@@ -354,22 +373,48 @@ type boundMCPToolProvider struct {
 	p *AgentRegistryProvider
 }
 
-func (b boundMCPToolProvider) ListMCPServers(ctx context.Context) ([]brain.MCPServerSpec, error) {
+func (b boundMCPToolProvider) ListMCPServers(ctx context.Context) ([]MCPServerConfig, error) {
 	return b.p.ListBoundMCPServers(ctx)
+}
+
+// InvalidateBindingsCache clears the cached ListBoundMCPServers result so the
+// next discovery call fetches fresh bindings from Agent Registry.
+func (p *AgentRegistryProvider) InvalidateBindingsCache() {
+	if p == nil {
+		return
+	}
+	p.bindingsMu.Lock()
+	p.cachedBindings = nil
+	p.bindingsCachedAt = time.Time{}
+	p.hasBindingsCache = false
+	p.bindingsMu.Unlock()
 }
 
 // ListBoundMCPServers queries Agent Registry `bindings:fetchAvailable` for this
 // agent's source URN and resolves bound `urn:mcp:...` targets into
-// MCPServerSpecs populated with AuthProviderID, Scopes, ContinueURI, and
+// MCPServerConfigs populated with AuthProviderID, Scopes, ContinueURI, and
 // AuthMode ("obo" for scoped/3LO bindings, "auth_manager" for API-key/2LO
-// bindings, "none" when no authProviderBinding is attached).
-func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]brain.MCPServerSpec, error) {
+// bindings, "none" when no authProviderBinding is attached). Results are cached
+// for BindingsCacheTTL (default 60s) to avoid repeated paginated REST fan-out
+// on every warm turn.
+func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPServerConfig, error) {
+	if p.bindingsCacheTTL > 0 {
+		now := p.nowFn()
+		p.bindingsMu.Lock()
+		if p.hasBindingsCache && now.Sub(p.bindingsCachedAt) < p.bindingsCacheTTL {
+			cloned := cloneMCPConfigs(p.cachedBindings)
+			p.bindingsMu.Unlock()
+			return cloned, nil
+		}
+		p.bindingsMu.Unlock()
+	}
+
 	sourceURN, err := p.resolveSourceAgentURN(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if sourceURN == "" {
-		return []brain.MCPServerSpec{}, nil
+		return []MCPServerConfig{}, nil
 	}
 
 	bindings, err := p.fetchAvailableBindings(ctx, sourceURN)
@@ -383,7 +428,8 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]brai
 		}
 	}
 	if len(mcpBindings) == 0 {
-		return []brain.MCPServerSpec{}, nil
+		p.storeBindingsCache([]MCPServerConfig{})
+		return []MCPServerConfig{}, nil
 	}
 
 	serversByURN, err := p.indexMCPServersByURN(ctx)
@@ -391,7 +437,7 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]brai
 		return nil, err
 	}
 
-	out := make([]brain.MCPServerSpec, 0, len(mcpBindings))
+	out := make([]MCPServerConfig, 0, len(mcpBindings))
 	for _, b := range mcpBindings {
 		targetURN := strings.TrimSpace(b.Target.Identifier)
 		srv, ok := serversByURN[targetURN]
@@ -402,7 +448,7 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]brai
 		if httpURL == "" {
 			continue
 		}
-		spec := brain.MCPServerSpec{
+		spec := MCPServerConfig{
 			Name: boundMCPServerName(srv),
 			URL:  httpURL,
 		}
@@ -418,7 +464,37 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]brai
 		}
 		out = append(out, spec)
 	}
-	return out, nil
+	p.storeBindingsCache(out)
+	return cloneMCPConfigs(out), nil
+}
+
+func (p *AgentRegistryProvider) storeBindingsCache(items []MCPServerConfig) {
+	if p.bindingsCacheTTL <= 0 {
+		return
+	}
+	p.bindingsMu.Lock()
+	p.cachedBindings = cloneMCPConfigs(items)
+	p.bindingsCachedAt = p.nowFn()
+	p.hasBindingsCache = true
+	p.bindingsMu.Unlock()
+}
+
+func cloneMCPConfigs(src []MCPServerConfig) []MCPServerConfig {
+	out := make([]MCPServerConfig, len(src))
+	for i, c := range src {
+		cp := c
+		if len(c.Headers) > 0 {
+			cp.Headers = make(map[string]string, len(c.Headers))
+			for k, v := range c.Headers {
+				cp.Headers[k] = v
+			}
+		}
+		if len(c.Scopes) > 0 {
+			cp.Scopes = append([]string(nil), c.Scopes...)
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 func (p *AgentRegistryProvider) resolveSourceAgentURN(ctx context.Context) (string, error) {
@@ -573,35 +649,6 @@ func sanitizeMCPName(raw string) string {
 		}
 	}
 	return strings.Trim(b.String(), "_")
-}
-
-// ListMCPServers fetches registered MCP server endpoints from Agent Registry.
-func (p *AgentRegistryProvider) ListMCPServers(ctx context.Context) ([]brain.MCPServerSpec, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/mcpServers", p.baseURL, p.projectID, p.location)
-	var out []brain.MCPServerSpec
-	pageToken := ""
-
-	for {
-		var page arListMCPServersResponse
-		if err := p.getJSON(ctx, endpoint, pageToken, &page); err != nil {
-			return nil, fmt.Errorf("agent registry list mcpServers: %w", err)
-		}
-		for _, srv := range page.MCPServers {
-			httpURL := firstHTTPURL(srv.Interfaces)
-			if httpURL == "" {
-				continue
-			}
-			out = append(out, brain.MCPServerSpec{
-				Name: shortResourceID(srv.Name),
-				URL:  httpURL,
-			})
-		}
-		if page.NextPageToken == "" {
-			break
-		}
-		pageToken = page.NextPageToken
-	}
-	return out, nil
 }
 
 func (p *AgentRegistryProvider) fetchRevisionFiles(ctx context.Context, revision string) (map[string][]byte, error) {

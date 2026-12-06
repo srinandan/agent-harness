@@ -47,8 +47,8 @@ func TestLoadFromEnv(t *testing.T) {
 				if cfg.HarnessAuthMethod != "" {
 					t.Fatalf("HarnessAuthMethod = %q, want empty", cfg.HarnessAuthMethod)
 				}
-				if cfg.ModelArmorEnabled || !cfg.ModelArmorFailClosed || !cfg.ModelArmorScreenToolOutput || cfg.ModelArmorTemplate != "" || cfg.ModelArmorLocation != "us-central1" {
-					t.Fatalf("unexpected model armor defaults: enabled=%v failClosed=%v screenTool=%v tmpl=%q loc=%q", cfg.ModelArmorEnabled, cfg.ModelArmorFailClosed, cfg.ModelArmorScreenToolOutput, cfg.ModelArmorTemplate, cfg.ModelArmorLocation)
+				if cfg.ModelArmorEnabled || !cfg.ModelArmorFailClosed || !cfg.ModelArmorScreenToolOutput || cfg.ModelArmorTemplate != "" {
+					t.Fatalf("unexpected model armor defaults: enabled=%v failClosed=%v screenTool=%v tmpl=%q", cfg.ModelArmorEnabled, cfg.ModelArmorFailClosed, cfg.ModelArmorScreenToolOutput, cfg.ModelArmorTemplate)
 				}
 				if cfg.HarnessMaxActiveSessions != 2 {
 					t.Fatalf("HarnessMaxActiveSessions = %d, want 2", cfg.HarnessMaxActiveSessions)
@@ -167,8 +167,8 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 			check: func(t *testing.T, cfg Config) {
 				want := "projects/demo-proj/locations/europe-west4/templates/agent-harness"
-				if cfg.ModelArmorTemplate != want || cfg.ModelArmorLocation != "europe-west4" {
-					t.Fatalf("got tmpl=%q loc=%q, want %q", cfg.ModelArmorTemplate, cfg.ModelArmorLocation, want)
+				if cfg.ModelArmorTemplate != want {
+					t.Fatalf("got tmpl=%q, want %q", cfg.ModelArmorTemplate, want)
 				}
 			},
 		},
@@ -269,8 +269,8 @@ func TestLoadFromEnv(t *testing.T) {
 				"A2A_JWKS_URL":            "https://jwks.example/certs",
 			},
 			check: func(t *testing.T, cfg Config) {
-				if cfg.A2AVerifyJWTAudience != "https://agent-harness.run.app" || cfg.CallerVerifyJWTAudience != "https://agent-harness.run.app" || cfg.A2AJWKSURL != "https://jwks.example/certs" {
-					t.Fatalf("got aud=%q callerAud=%q jwks=%q", cfg.A2AVerifyJWTAudience, cfg.CallerVerifyJWTAudience, cfg.A2AJWKSURL)
+				if cfg.CallerVerifyJWTAudience != "https://agent-harness.run.app" || cfg.A2AJWKSURL != "https://jwks.example/certs" {
+					t.Fatalf("got callerAud=%q jwks=%q", cfg.CallerVerifyJWTAudience, cfg.A2AJWKSURL)
 				}
 			},
 		},

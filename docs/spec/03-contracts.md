@@ -101,13 +101,12 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 
 | Event `type` | Payload fields | Description |
 |---|---|---|
-| `session_ready` | `session_id`, `loaded_skills`, `memories_injected` | Pre-turn context hydrated |
+| `session_ready` | `session_id`, `model`, `loaded_skills`, `memories_injected` | Pre-turn context hydrated |
 | `thought` | `delta` | Streaming reasoning chunk from ACP harness |
 | `plan` | `entries` (ACP) or `iteration`, `steps`, `acceptance_criteria`, `raw_plan` (Plan mode) | Structured plan emitted by ACP harness or Plan-Execute-Review planning phase |
 | `plan_pending_approval` | `session_id`, `steps`, `acceptance_criteria`, `message` | Terminal pause event emitted when `require_plan_approval: true` awaits caller approval before executing |
 | `auth_required` | `session_id`, `server_name`, `consent_url`, `message` | Terminal pause event emitted when an OBO data-plane MCP server requires 3-legged OAuth user consent |
 | `tool_call` | `call_id`, `name`, `args` | Brain invoked a tool (MCP or built-in) |
-| `sandbox_exec` | `template`, `command`, `exit_code`, `duration_ms` | Hands executed a command in Cloud Run Sandbox |
 | `tool_result` | `call_id`, `name`, `status`, `output` | Tool execution result returned to Brain |
 | `review` | `iteration`, `verdict`, `score`, `critique`, `missing_items` | Independent reviewer verdict (`pass` or `revise`) emitted during `plan_execute_review` mode |
 | `text_delta` | `delta` | Streaming assistant response text (buffered until response screening and any active review loop complete) |
@@ -191,6 +190,7 @@ Supported methods:
 ```go
 // internal/brain
 type Harness interface {
+    Name() string
     Start(ctx context.Context) error
     RunTurn(ctx context.Context, req TurnRequest, emit func(Event)) (TurnResult, error)
     Close() error
@@ -217,7 +217,7 @@ type SkillProvider interface {
 }
 
 type ToolProvider interface {
-    ListMCPServers(ctx context.Context) ([]MCPServerSpec, error)
+    ListMCPServers(ctx context.Context) ([]MCPServerConfig, error)
 }
 
 // internal/state

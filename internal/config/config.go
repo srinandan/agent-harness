@@ -53,7 +53,6 @@ type Config struct {
 	AgentRegistryMCPURL           string
 	AgentRegistryLocation         string
 	GoogleCloudProject            string
-	GoogleCloudLocation           string
 	OTelMode                      string
 	OTelEndpoint                  string
 	OTelServiceName               string
@@ -63,7 +62,6 @@ type Config struct {
 	ModelArmorResponseTemplate    string
 	ModelArmorToolTemplate        string
 	ModelArmorScreenToolOutput    bool
-	ModelArmorLocation            string
 	ModelArmorBaseURL             string
 	ModelArmorFailClosed          bool
 	AsyncMemoryGeneration         bool
@@ -75,7 +73,6 @@ type Config struct {
 	EvalJudgeThinkingLevel        string
 	EvalJudgeBaseURL              string
 	PublicBaseURL                 string
-	A2AVerifyJWTAudience          string
 	CallerVerifyJWTAudience       string
 	A2AJWKSURL                    string
 	OBOProvider                   string
@@ -260,7 +257,6 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		AgentRegistryMCPURL:           envOrDefault(getenv, "AGENT_REGISTRY_MCP_URL", "https://agentregistry.googleapis.com/mcp"),
 		AgentRegistryLocation:         envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
 		GoogleCloudProject:            gcpProject,
-		GoogleCloudLocation:           envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1"),
 		OTelMode:                      otelMode,
 		OTelEndpoint:                  envOrDefault(getenv, "OTEL_EXPORTER_OTLP_ENDPOINT", "https://telemetry.googleapis.com"),
 		OTelServiceName:               serviceName,
@@ -270,7 +266,6 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		ModelArmorResponseTemplate:    strings.TrimSpace(getenv("MODEL_ARMOR_RESPONSE_TEMPLATE")),
 		ModelArmorToolTemplate:        strings.TrimSpace(getenv("MODEL_ARMOR_TOOL_TEMPLATE")),
 		ModelArmorScreenToolOutput:    maScreenToolOutput,
-		ModelArmorLocation:            maLocation,
 		ModelArmorBaseURL:             strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL")),
 		ModelArmorFailClosed:          maFailClosed,
 		AsyncMemoryGeneration:         asyncMemory,
@@ -282,7 +277,6 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		EvalJudgeThinkingLevel:        evalJudgeThinkingLevel,
 		EvalJudgeBaseURL:              evalJudgeBaseURL,
 		PublicBaseURL:                 strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
-		A2AVerifyJWTAudience:          a2aAud,
 		CallerVerifyJWTAudience:       callerAud,
 		A2AJWKSURL:                    strings.TrimSpace(getenv("A2A_JWKS_URL")),
 		OBOProvider:                   oboProvider,

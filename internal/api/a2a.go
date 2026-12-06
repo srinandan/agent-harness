@@ -25,6 +25,7 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/coordinator"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/version"
@@ -576,7 +577,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	}
 	overrideModel, _ := params.Metadata["model"].(string)
 	rawExecMode, _ := params.Metadata["execution_mode"].(string)
-	execMode, modeErr := normalizeExecutionMode(rawExecMode)
+	execMode, modeErr := coordinator.NormalizeExecutionMode(rawExecMode)
 	if modeErr != nil {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
@@ -590,7 +591,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		maxIter = int(v)
 	}
 	requireApproval, _ := params.Metadata["require_plan_approval"].(bool)
-	a2aOpts := turnOptions{
+	a2aOpts := coordinator.TurnOptions{
 		OverrideModel:       overrideModel,
 		ExecutionMode:       execMode,
 		MaxIterations:       maxIter,
@@ -598,7 +599,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		Caller:              caller,
 	}
 
-	releaseTurn, err := s.acquireSessionTurn(r.Context(), sessionID)
+	releaseTurn, err := s.coord.AcquireSessionTurn(r.Context(), sessionID)
 	if err != nil {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
@@ -609,8 +610,17 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	}
 	defer releaseTurn()
 
-	sess, err := s.deps.Sessions.GetSession(r.Context(), sessionID)
+	sess, err := s.coord.GetSession(r.Context(), sessionID, caller)
 	if err != nil {
+		var ce *coordinator.Error
+		if errors.As(err, &ce) && ce.Code == "forbidden" {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32003, Message: "forbidden: session belongs to a different caller"},
+			})
+			return
+		}
 		if !errors.Is(err, state.ErrNotFound) {
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
 				JSONRPC: "2.0",
@@ -619,39 +629,32 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			})
 			return
 		}
-		var errCode, errMsg string
-		sess, errCode, _, errMsg = s.createSessionRecord(r.Context(), sessionID, scope, caller.Subject, nil, overrideModel, true, execMode)
-		if errCode != "" {
+		sess, err = s.coord.CreateSession(r.Context(), coordinator.CreateSessionRequest{
+			SessionID:     sessionID,
+			Scope:         scope,
+			OwnerSubject:  caller.Subject,
+			Model:         overrideModel,
+			UseRegistry:   true,
+			ExecutionMode: execMode,
+		})
+		if err != nil {
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
-				Error:   &a2aRPCError{Code: -32603, Message: errMsg},
+				Error:   &a2aRPCError{Code: -32603, Message: err.Error()},
 			})
 			return
 		}
-	} else if !isSessionOwner(sess, caller) {
-		writeJSON(w, http.StatusOK, a2aRPCResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &a2aRPCError{Code: -32003, Message: "forbidden: session belongs to a different caller"},
-		})
-		return
 	}
 
-	workDir, err := s.deps.Hands.PrepareWorkspace(r.Context(), sess.SessionID)
+	workDir, memories, err := s.coord.PrepareTurn(r.Context(), sess, text)
 	if err != nil {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Error:   &a2aRPCError{Code: -32603, Message: "failed to prepare workspace"},
+			Error:   &a2aRPCError{Code: -32603, Message: err.Error()},
 		})
 		return
-	}
-
-	memories, memErr := s.deps.Memories.RetrieveMemories(r.Context(), memoryScopeForSession(sess), text, 5)
-	if memErr != nil {
-		s.deps.Logger.WarnContext(r.Context(), "memory retrieval failed", "session_id", sess.SessionID, "error", memErr)
-		memories = nil
 	}
 
 	taskID := strings.TrimSpace(params.Message.TaskID)
@@ -677,7 +680,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	}
 
 	if !streaming {
-		outcome := s.executeTurn(r.Context(), sess, workDir, text, a2aOpts, memories, turnCallbacks{})
+		outcome := s.coord.ExecuteTurn(r.Context(), sess, workDir, text, a2aOpts, memories, coordinator.TurnCallbacks{})
 		task := buildA2ATask(taskID, outcome)
 		s.recordA2ATask(task, sess.OwnerSubject)
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
@@ -727,8 +730,8 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		Final: false,
 	})
 
-	outcome := s.executeTurn(r.Context(), sess, workDir, text, a2aOpts, memories, turnCallbacks{
-		onEvent: func(ev brain.Event) {
+	outcome := s.coord.ExecuteTurn(r.Context(), sess, workDir, text, a2aOpts, memories, coordinator.TurnCallbacks{
+		OnEvent: func(ev brain.Event) {
 			if ev.Type == brain.EventToolCall {
 				name, _ := ev.Data["name"].(string)
 				emitFrame(a2aTaskStatusUpdateEvent{
@@ -840,7 +843,7 @@ func (s *Server) recordA2ATask(task a2aTask, ownerSubject string) {
 	s.tasks[task.ID] = trackedA2ATask{task: task, ownerSubject: owner}
 }
 
-func buildA2ATask(taskID string, outcome turnOutcome) a2aTask {
+func buildA2ATask(taskID string, outcome coordinator.TurnOutcome) a2aTask {
 	now := time.Now().UTC().Format(time.RFC3339)
 	meta := map[string]any{}
 	if outcome.Model != "" {

@@ -26,10 +26,9 @@ A v1 build is complete when the following pieces work together:
 - Pluggable session and memory stores persist turns and recall facts through GEAP Sessions and Memory Bank on Cloud Run, with an in-memory fallback locally.
 - The Makefile deploys the service to Cloud Run and verifies the 10-day weather proving scenario end to end over `curl`.
 
-## Explicit non-goals for v1
+## Explicit non-goals
 
-- Any web frontend or visual UI; all validation runs through the HTTP/SSE API.
-- Per-user authentication, per-user isolation, or multi-tenant quotas; shared callers can message the harness directly.
-- A second ACP harness adapter (such as `pi-acp`) in v1; only the Go `Harness` seam is required.
-- A Firestore state adapter in v1; only the `SessionStore` and `MemoryStore` seams are required.
-- Domain business logic beyond the 10-day weather proving scenario.
+- Any web frontend or visual UI; all validation runs through the headless REST + SSE and A2A APIs.
+- Custom multi-agent workflow orchestration engine; keep the control plane thin above ACP.
+- Organization-wide billing, metering, or quota SaaS (belongs in Apigee / Agent Gateway).
+- Domain business logic beyond the 10-day weather and batteries-included MCP proving scenarios.

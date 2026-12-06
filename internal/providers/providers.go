@@ -29,6 +29,40 @@ import (
 	"github.com/srinandan/agent-harness/internal/hands"
 )
 
+// MCPServerConfig describes a discovered or statically configured upstream MCP
+// server, including proxy-side OBO/Auth Manager auth parameters (ADR-0014).
+// Only Name, URL, and Headers are forwarded to Brain ACP harnesses via
+// ToBrainSpec().
+type MCPServerConfig struct {
+	Name           string            `json:"name"`
+	URL            string            `json:"url"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	AuthMode       string            `json:"auth_mode,omitempty"`
+	AuthProviderID string            `json:"auth_provider_id,omitempty"`
+	HeaderName     string            `json:"header_name,omitempty"`
+	Audience       string            `json:"audience,omitempty"`
+	Scopes         []string          `json:"scopes,omitempty"`
+	ContinueURI    string            `json:"continue_uri,omitempty"`
+	QuotaProject   string            `json:"quota_project,omitempty"`
+}
+
+// ToBrainSpec projects MCPServerConfig down to the minimal transport-only
+// brain.MCPServerSpec expected by ACP harnesses.
+func (c MCPServerConfig) ToBrainSpec() brain.MCPServerSpec {
+	var hdrs map[string]string
+	if len(c.Headers) > 0 {
+		hdrs = make(map[string]string, len(c.Headers))
+		for k, v := range c.Headers {
+			hdrs[k] = v
+		}
+	}
+	return brain.MCPServerSpec{
+		Name:    c.Name,
+		URL:     c.URL,
+		Headers: hdrs,
+	}
+}
+
 // ErrSkillNotFound indicates a requested skill ID could not be resolved.
 var ErrSkillNotFound = errors.New("skill not found")
 
@@ -75,7 +109,7 @@ type SkillProvider interface {
 
 // ToolProvider lists available external MCP servers from a backing source.
 type ToolProvider interface {
-	ListMCPServers(ctx context.Context) ([]brain.MCPServerSpec, error)
+	ListMCPServers(ctx context.Context) ([]MCPServerConfig, error)
 }
 
 // CompositeSkillProvider merges multiple SkillProviders in order; later
@@ -158,9 +192,9 @@ func NewCompositeToolProvider(logger *slog.Logger, providers ...ToolProvider) *C
 	return &CompositeToolProvider{providers: providers, logger: logger}
 }
 
-// ListMCPServers returns deterministically sorted merged MCP server specs.
-func (c *CompositeToolProvider) ListMCPServers(ctx context.Context) ([]brain.MCPServerSpec, error) {
-	byName := make(map[string]brain.MCPServerSpec)
+// ListMCPServers returns deterministically sorted merged MCP server configs.
+func (c *CompositeToolProvider) ListMCPServers(ctx context.Context) ([]MCPServerConfig, error) {
+	byName := make(map[string]MCPServerConfig)
 	for _, p := range c.providers {
 		if p == nil {
 			continue
@@ -181,7 +215,7 @@ func (c *CompositeToolProvider) ListMCPServers(ctx context.Context) ([]brain.MCP
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	out := make([]brain.MCPServerSpec, 0, len(names))
+	out := make([]MCPServerConfig, 0, len(names))
 	for _, name := range names {
 		out = append(out, byName[name])
 	}

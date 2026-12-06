@@ -18,8 +18,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/srinandan/agent-harness/internal/brain/acp"
 )
 
 func TestSanitizedHarnessEnvStripsControlPlaneSecrets(t *testing.T) {
@@ -62,33 +60,4 @@ func TestSanitizedHarnessEnvStripsControlPlaneSecrets(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestInvalidateClientIgnoresStaleClient(t *testing.T) {
-	a := NewAdapter(Options{Binary: "agy"})
-	stale := &acp.Client{}
-	fresh := &acp.Client{}
-
-	a.mu.Lock()
-	a.client = fresh
-	a.sessions["sess-1"] = &activeSession{acpID: "acp-1"}
-	a.mu.Unlock()
-
-	// Invalidating a stale client must NOT wipe the newly restarted healthy client.
-	a.invalidateClient(stale)
-	a.mu.Lock()
-	if a.client != fresh || len(a.sessions) != 1 {
-		a.mu.Unlock()
-		t.Fatalf("invalidateClient(stale) unexpectedly wiped fresh client/sessions")
-	}
-	a.mu.Unlock()
-
-	// Invalidating the current client clears it cleanly.
-	a.invalidateClient(fresh)
-	a.mu.Lock()
-	if a.client != nil || len(a.sessions) != 0 {
-		a.mu.Unlock()
-		t.Fatalf("invalidateClient(fresh) failed to clear client/sessions")
-	}
-	a.mu.Unlock()
 }

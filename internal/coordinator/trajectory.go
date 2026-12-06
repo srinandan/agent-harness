@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package api
+package coordinator
 
 import (
 	"context"
@@ -26,9 +26,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// trajectoryRecorder safely accumulates ordered steps and staged skill
-// provenance for one turn across the ACP stream callback and loopback Hands
-// MCP requests (ADR-0011).
 type trajectoryRecorder struct {
 	mu         sync.Mutex
 	start      time.Time
@@ -107,8 +104,6 @@ func (r *trajectoryRecorder) recordEvent(ev brain.Event) {
 				delete(r.toolStarts, step.CallID)
 			}
 		}
-	case brain.EventSandboxExec:
-		step.Name = "sandbox_exec"
 	}
 	r.traj.Steps = append(r.traj.Steps, step)
 }
@@ -135,10 +130,6 @@ func (r *trajectoryRecorder) stepCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.traj.Steps)
-}
-
-func (r *trajectoryRecorder) snapshot(status, responseModel, finalText string, usage brain.TokenUsage) brain.Trajectory {
-	return r.snapshotFrom(0, status, responseModel, finalText, usage)
 }
 
 func (r *trajectoryRecorder) snapshotFrom(stepOffset int, status, responseModel, finalText string, usage brain.TokenUsage) brain.Trajectory {

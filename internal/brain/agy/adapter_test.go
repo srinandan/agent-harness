@@ -251,9 +251,6 @@ func TestNewAdapterDefaults(t *testing.T) {
 	if !slices.Contains(withProfile.opts.Args, "--process-per-session") || !slices.Contains(withProfile.opts.Args, "--agent") || !slices.Contains(withProfile.opts.Args, "weather-advisor") {
 		t.Fatalf("expected --process-per-session and --agent weather-advisor, got %v", withProfile.opts.Args)
 	}
-	if withProfile.effectiveMaxSessions() != defaultProcessPerSessionLimit {
-		t.Fatalf("effectiveMaxSessions = %d, want %d", withProfile.effectiveMaxSessions(), defaultProcessPerSessionLimit)
-	}
 
 	// Explicit flags should not be duplicated.
 	explicit := NewAdapter(Options{
@@ -394,7 +391,7 @@ func TestAdapterSessionTTLRefreshesMCPHeaders(t *testing.T) {
 			Message:   msg,
 			History:   history,
 			MCPServers: []brain.MCPServerSpec{
-				{Name: "agentregistry", URL: "https://agentregistry.googleapis.com/mcp", Headers: map[string]string{"Authorization": "Bearer " + tok}},
+				{Name: "agentregistry", URL: "http://127.0.0.1:41234/mcp/sess-ttl-01/agentregistry", Headers: map[string]string{"Authorization": "Bearer " + tok}},
 			},
 		}, nil)
 		if err != nil {
@@ -431,18 +428,16 @@ func TestAdapterSessionTTLRefreshesMCPHeaders(t *testing.T) {
 	}
 }
 
-func TestConvertMCPServersStripsSensitiveHeadersOnRemoteAuthModes(t *testing.T) {
+func TestConvertMCPServersStripsSensitiveHeadersOnRemoteURLs(t *testing.T) {
 	specs := []brain.MCPServerSpec{
 		{
-			Name:     "hands",
-			URL:      "http://127.0.0.1:41234/mcp/sess-1",
-			AuthMode: "platform_adc",
-			Headers:  map[string]string{"Authorization": "Bearer loopback-ephemeral"},
+			Name:    "hands",
+			URL:     "http://127.0.0.1:41234/mcp/sess-1",
+			Headers: map[string]string{"Authorization": "Bearer loopback-ephemeral"},
 		},
 		{
-			Name:     "bigquery",
-			URL:      "https://bigquery-mcp.example/mcp",
-			AuthMode: "obo",
+			Name: "bigquery",
+			URL:  "https://bigquery-mcp.example/mcp",
 			Headers: map[string]string{
 				"Authorization":    "Bearer must-be-stripped",
 				"X-User-Assertion": "raw-jwt-must-be-stripped",
@@ -451,7 +446,7 @@ func TestConvertMCPServersStripsSensitiveHeadersOnRemoteAuthModes(t *testing.T) 
 		},
 	}
 
-	got := convertMCPServers(specs)
+	got := acp.ConvertMCPServers(specs)
 	if len(got) != 2 {
 		t.Fatalf("len(got) = %d, want 2", len(got))
 	}
@@ -459,7 +454,7 @@ func TestConvertMCPServersStripsSensitiveHeadersOnRemoteAuthModes(t *testing.T) 
 		t.Fatalf("loopback server should keep ephemeral auth header: %+v", got[0].Headers)
 	}
 	if len(got[1].Headers) != 1 || got[1].Headers[0].Name != "X-Custom-Tag" {
-		t.Fatalf("remote OBO server must strip sensitive headers, got: %+v", got[1].Headers)
+		t.Fatalf("remote server must strip sensitive headers, got: %+v", got[1].Headers)
 	}
 }
 

@@ -25,8 +25,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"github.com/srinandan/agent-harness/internal/brain"
 )
 
 // StaticSkillProvider loads predetermined skills from a local directory where
@@ -163,15 +161,15 @@ func NewStaticToolProvider(configPath string) *StaticToolProvider {
 }
 
 // ListMCPServers reads static MCP server entries from configPath.
-func (p *StaticToolProvider) ListMCPServers(_ context.Context) ([]brain.MCPServerSpec, error) {
+func (p *StaticToolProvider) ListMCPServers(_ context.Context) ([]MCPServerConfig, error) {
 	if strings.TrimSpace(p.configPath) == "" {
-		return []brain.MCPServerSpec{}, nil
+		return []MCPServerConfig{}, nil
 	}
 	data, err := os.ReadFile(p.configPath)
 	if err != nil {
 		return nil, fmt.Errorf("read static MCP config %q: %w", p.configPath, err)
 	}
-	var specs []brain.MCPServerSpec
+	var specs []MCPServerConfig
 	if err := json.Unmarshal(data, &specs); err != nil {
 		return nil, fmt.Errorf("parse static MCP config %q: %w", p.configPath, err)
 	}
