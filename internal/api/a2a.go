@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,9 +42,13 @@ const (
 	a2aProtocolVersion          = "1.0.0"
 	stateKeyA2ATasks            = "a2a_tasks"
 	maxPersistedTasksPerSession = 20
-	maxA2AFilePartBytes         = 5 << 20 // 5 MiB decoded per inline FilePart
+	maxPersistedA2ATaskBytes    = 64 * 1024 // 64 KiB cap per persisted task (20 tasks <= 1.28 MiB)
+	maxA2AFilePartBytes         = 5 << 20   // 5 MiB decoded per inline FilePart
 	maxA2AFileParts             = 5
 	maxA2ARequestBodyBytes      = 12 << 20 // accommodates base64 FileParts up to 5 MiB
+	artifactMetaWorkspacePath   = "workspace_path"
+	artifactMetaSizeBytes       = "size_bytes"
+	artifactMetaSHA256          = "sha256"
 )
 
 // A2A v1.0 Agent Card types aligned with Google Cloud Agent Registry schema
@@ -169,9 +175,10 @@ type a2aTaskStatus struct {
 }
 
 type a2aArtifact struct {
-	ArtifactID string    `json:"artifactId"`
-	Name       string    `json:"name,omitempty"`
-	Parts      []a2aPart `json:"parts"`
+	ArtifactID string         `json:"artifactId"`
+	Name       string         `json:"name,omitempty"`
+	Parts      []a2aPart      `json:"parts"`
+	Metadata   map[string]any `json:"metadata,omitempty"`
 }
 
 type a2aTaskStatusUpdateEvent struct {
@@ -419,41 +426,43 @@ func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc 
 }
 
 func (s *Server) extendedCapabilityTags() []string {
+	health := s.coord.Health()
 	tags := []string{}
-	if mode := strings.TrimSpace(s.deps.HandsMode); mode != "" {
+	if mode := strings.TrimSpace(health.HandsMode); mode != "" {
 		tags = append(tags, "hands:"+mode)
 	}
-	if mode := strings.TrimSpace(s.deps.StateMode); mode != "" {
+	if mode := strings.TrimSpace(health.StateMode); mode != "" {
 		tags = append(tags, "state:"+mode)
 	}
-	if s.deps.Guardrail != nil && s.deps.Guardrail.Enabled() {
+	if health.ModelArmorEnabled {
 		tags = append(tags, "model-armor")
 	}
-	if s.deps.RegistryMCP != nil {
+	if health.DynamicDiscovery {
 		tags = append(tags, "dynamic-skill-discovery")
 	}
 	return tags
 }
 
 func (s *Server) buildExtendedSelfCapabilitySkill(capTags []string) a2aCardSkill {
-	model := strings.TrimSpace(s.deps.DefaultModel)
+	health := s.coord.Health()
+	model := strings.TrimSpace(health.Model)
 	if model == "" {
 		model = "auto"
 	}
-	harnessName := "acp"
-	if s.deps.Harness != nil && strings.TrimSpace(s.deps.Harness.Name()) != "" {
-		harnessName = s.deps.Harness.Name()
+	harnessName := strings.TrimSpace(health.Harness)
+	if harnessName == "" {
+		harnessName = "acp"
 	}
-	handsMode := strings.TrimSpace(s.deps.HandsMode)
+	handsMode := strings.TrimSpace(health.HandsMode)
 	if handsMode == "" {
 		handsMode = "local"
 	}
-	stateMode := strings.TrimSpace(s.deps.StateMode)
+	stateMode := strings.TrimSpace(health.StateMode)
 	if stateMode == "" {
 		stateMode = "memory"
 	}
 	guardrailStatus := "disabled"
-	if s.deps.Guardrail != nil && s.deps.Guardrail.Enabled() {
+	if health.ModelArmorEnabled {
 		guardrailStatus = "enabled"
 	}
 	tags := append([]string{"agent-harness", "runtime-capabilities"}, capTags...)
@@ -462,7 +471,7 @@ func (s *Server) buildExtendedSelfCapabilitySkill(capTags []string) a2aCardSkill
 		Name: "Agent Runtime Capabilities",
 		Description: fmt.Sprintf(
 			"ACP harness=%s, default_model=%s, hands_mode=%s, state_mode=%s, model_armor=%s, dynamic_discovery=%t.",
-			harnessName, model, handsMode, stateMode, guardrailStatus, s.deps.RegistryMCP != nil,
+			harnessName, model, handsMode, stateMode, guardrailStatus, health.DynamicDiscovery,
 		),
 		Tags:        tags,
 		InputModes:  []string{"text/plain"},
@@ -804,6 +813,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
+	var frameMu sync.Mutex
 	emitFrame := func(result any) {
 		b, err := json.Marshal(a2aRPCResponse{
 			JSONRPC: "2.0",
@@ -813,8 +823,10 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		if err != nil {
 			return
 		}
+		frameMu.Lock()
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
+		frameMu.Unlock()
 	}
 
 	emitFrame(a2aTaskStatusUpdateEvent{
@@ -911,6 +923,7 @@ func (s *Server) handleA2AGetTask(w http.ResponseWriter, r *http.Request, req a2
 		})
 		return
 	}
+	task = s.hydrateA2ATaskArtifacts(r.Context(), task, caller)
 	writeJSON(w, http.StatusOK, a2aRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
@@ -1031,6 +1044,7 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	}
 	s.cacheA2ATask(task, caller.Subject)
+	task = s.hydrateA2ATaskArtifacts(r.Context(), task, caller)
 	writeJSON(w, http.StatusOK, a2aRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
@@ -1154,20 +1168,21 @@ func (s *Server) evictSessionTasks(sessionID string) {
 }
 
 func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2aTask) {
-	s.cacheA2ATask(task, sess.OwnerSubject)
+	stored := sanitizeA2ATaskForStorage(task)
+	s.cacheA2ATask(stored, sess.OwnerSubject)
 	existing := tasksFromSession(sess)
 	updated := make([]a2aTask, 0, len(existing)+1)
 	replaced := false
 	for _, t := range existing {
-		if t.ID == task.ID {
-			updated = append(updated, task)
+		if t.ID == stored.ID {
+			updated = append(updated, stored)
 			replaced = true
 		} else {
-			updated = append(updated, t)
+			updated = append(updated, sanitizeA2ATaskForStorage(t))
 		}
 	}
 	if !replaced {
-		updated = append(updated, task)
+		updated = append(updated, stored)
 	}
 	if len(updated) > maxPersistedTasksPerSession {
 		updated = updated[len(updated)-maxPersistedTasksPerSession:]
@@ -1175,8 +1190,86 @@ func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2a
 	if err := s.coord.UpdateSessionState(ctx, sess.SessionID, map[string]any{
 		stateKeyA2ATasks: updated,
 	}); err != nil {
-		s.deps.Logger.WarnContext(ctx, "persist a2a task failed", "session_id", sess.SessionID, "task_id", task.ID, "error", err)
+		s.deps.Logger.WarnContext(ctx, "persist a2a task failed", "session_id", sess.SessionID, "task_id", stored.ID, "error", err)
 	}
+}
+
+// sanitizeA2ATaskForStorage strips raw/base64 file bytes (keeping workspace_path
+// metadata references) and bounds serialized task size so durable sessionState
+// and the in-memory task cache never accumulate multi-megabyte file blobs.
+func sanitizeA2ATaskForStorage(task a2aTask) a2aTask {
+	out := task
+	if len(task.Artifacts) > 0 {
+		out.Artifacts = make([]a2aArtifact, len(task.Artifacts))
+		for i, art := range task.Artifacts {
+			artCopy := art
+			if len(art.Parts) > 0 {
+				artCopy.Parts = make([]a2aPart, len(art.Parts))
+				for j, p := range art.Parts {
+					pCopy := p
+					pCopy.Raw = ""
+					if p.File != nil {
+						fCopy := *p.File
+						fCopy.Bytes = ""
+						pCopy.File = &fCopy
+					}
+					artCopy.Parts[j] = pCopy
+				}
+			}
+			out.Artifacts[i] = artCopy
+		}
+	}
+	if encoded, err := json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
+		const maxTextBytes = 16 * 1024
+		for i := range out.Artifacts {
+			for j := range out.Artifacts[i].Parts {
+				if len(out.Artifacts[i].Parts[j].Text) > maxTextBytes {
+					out.Artifacts[i].Parts[j].Text = out.Artifacts[i].Parts[j].Text[:maxTextBytes] + "...[truncated]"
+				}
+			}
+		}
+		if out.Status.Message != nil {
+			msgCopy := *out.Status.Message
+			msgCopy.Parts = append([]a2aPart(nil), out.Status.Message.Parts...)
+			for i := range msgCopy.Parts {
+				if len(msgCopy.Parts[i].Text) > maxTextBytes {
+					msgCopy.Parts[i].Text = msgCopy.Parts[i].Text[:maxTextBytes] + "...[truncated]"
+				}
+			}
+			out.Status.Message = &msgCopy
+		}
+	}
+	return out
+}
+
+// hydrateA2ATaskArtifacts re-reads workspace output files referenced by stored
+// artifact metadata when serving tasks/get, without storing file bytes in state.
+func (s *Server) hydrateA2ATaskArtifacts(ctx context.Context, task a2aTask, caller auth.CallerIdentity) a2aTask {
+	if len(task.Artifacts) == 0 || strings.TrimSpace(task.ContextID) == "" {
+		return task
+	}
+	out := task
+	out.Artifacts = make([]a2aArtifact, len(task.Artifacts))
+	for i, art := range task.Artifacts {
+		artCopy := art
+		relPath, _ := art.Metadata[artifactMetaWorkspacePath].(string)
+		if relPath != "" && len(art.Parts) > 0 {
+			artCopy.Parts = make([]a2aPart, len(art.Parts))
+			copy(artCopy.Parts, art.Parts)
+			for j, p := range artCopy.Parts {
+				if p.File != nil && p.File.Bytes == "" {
+					data, _, err := s.coord.ReadSessionFile(ctx, task.ContextID, relPath, caller)
+					if err == nil && len(data) <= maxA2AFilePartBytes {
+						fCopy := *p.File
+						fCopy.Bytes = base64.StdEncoding.EncodeToString(data)
+						artCopy.Parts[j].File = &fCopy
+					}
+				}
+			}
+		}
+		out.Artifacts[i] = artCopy
+	}
+	return out
 }
 
 func tasksFromSession(sess state.Session) []a2aTask {
@@ -1550,6 +1643,7 @@ func (s *Server) loadA2AOutputArtifacts(ctx context.Context, sessionID string, p
 		if ct == "" {
 			ct = http.DetectContentType(data)
 		}
+		sum := sha256.Sum256(data)
 		artifacts = append(artifacts, a2aArtifact{
 			ArtifactID: newPrefixedID("art-"),
 			Name:       path.Base(cleanRel),
@@ -1561,6 +1655,11 @@ func (s *Server) loadA2AOutputArtifacts(ctx context.Context, sessionID string, p
 					Bytes:    base64.StdEncoding.EncodeToString(data),
 				},
 			}},
+			Metadata: map[string]any{
+				artifactMetaWorkspacePath: cleanRel,
+				artifactMetaSizeBytes:     len(data),
+				artifactMetaSHA256:        hex.EncodeToString(sum[:]),
+			},
 		})
 	}
 	return artifacts

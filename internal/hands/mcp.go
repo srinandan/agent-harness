@@ -382,7 +382,18 @@ func (s *MCPServer) callSandboxReadFile(ctx context.Context, sessionID string, i
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErrorResponse(id, "invalid sandbox_read_file arguments")
 	}
-	data, err := s.executor.ReadFile(ctx, sessionID, args.Path)
+	var (
+		data []byte
+		err  error
+	)
+	if br, ok := s.executor.(BoundedFileReader); ok {
+		data, err = br.ReadFileBounded(ctx, sessionID, args.Path, MaxSandboxToolReadBytes)
+	} else {
+		data, err = s.executor.ReadFile(ctx, sessionID, args.Path)
+		if err == nil && len(data) > MaxSandboxToolReadBytes {
+			err = fmt.Errorf("read workspace file %q: %w", args.Path, ErrFileTooLarge)
+		}
+	}
 	if err != nil {
 		return toolErrorResponse(id, err.Error())
 	}

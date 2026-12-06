@@ -82,9 +82,15 @@ func (e *CloudRunSandboxExecutor) Exec(ctx context.Context, sessionID string, re
 	return res, nil
 }
 
-// ReadFile reads a file from the shared session subPath volume.
+// ReadFile reads a file from the shared session subPath volume (up to MaxReadFileBytes).
 func (e *CloudRunSandboxExecutor) ReadFile(_ context.Context, sessionID string, relPath string) ([]byte, error) {
-	return readWorkspaceFile(e.workspaceRoot, sessionID, relPath)
+	return readWorkspaceFileBounded(e.workspaceRoot, sessionID, relPath, MaxReadFileBytes)
+}
+
+// ReadFileBounded reads a file from the shared session subPath volume,
+// enforcing regular-file type and maxBytes before and during the read.
+func (e *CloudRunSandboxExecutor) ReadFileBounded(_ context.Context, sessionID string, relPath string, maxBytes int64) ([]byte, error) {
+	return readWorkspaceFileBounded(e.workspaceRoot, sessionID, relPath, maxBytes)
 }
 
 // WriteFile writes a file into the shared session subPath volume.

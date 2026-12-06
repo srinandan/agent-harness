@@ -155,3 +155,43 @@ func TestAdapterInvalidateClientSystemPromptAndPolicyConfig(t *testing.T) {
 		t.Fatalf("expected catalog delete_items denied, got %+v", dec)
 	}
 }
+
+func TestTurnSinkWaitsForInFlightAndDropsLateEvents(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	delivered := 0
+	sink := &turnSink{
+		onEvent: func(ev brain.Event) {
+			if ev.Type == brain.EventToolCall {
+				close(started)
+				<-release
+			}
+			delivered++
+		},
+	}
+
+	// Start an in-flight callback.
+	go sink.emitEvent(brain.Event{Type: brain.EventToolCall})
+	<-started
+
+	// close() must block until the in-flight callback returns.
+	closedCh := make(chan struct{})
+	go func() {
+		sink.close()
+		close(closedCh)
+	}()
+	select {
+	case <-closedCh:
+		t.Fatal("sink.close() returned before in-flight emitEvent completed")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(release)
+	<-closedCh
+
+	// Late events after close() must be dropped silently.
+	sink.emitEvent(brain.Event{Type: brain.EventTextDelta})
+	if delivered != 1 {
+		t.Fatalf("delivered = %d, want 1 (late event should be dropped)", delivered)
+	}
+}

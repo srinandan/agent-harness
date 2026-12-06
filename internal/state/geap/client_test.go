@@ -497,3 +497,31 @@ func TestWaitLROChecksFinalPollResult(t *testing.T) {
 		t.Fatalf("waitLRO failed even though final poll (%d) returned done=true: %v", lroMaxPolls, err)
 	}
 }
+
+func TestClientDoJSONResponseOverflowReturnsExplicitError(t *testing.T) {
+	oversized := make([]byte, maxResponseBytes+32)
+	for i := range oversized {
+		oversized[i] = 'a'
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(oversized)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL,
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.doJSON(context.Background(), http.MethodGet, srv.URL+"/sessions", nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeded maximum size") {
+		t.Fatalf("doJSON oversized err = %v, want exceeded maximum size", err)
+	}
+}

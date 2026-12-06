@@ -49,6 +49,37 @@ type ClientConfig struct {
 	Logger           *slog.Logger
 }
 
+type turnSink struct {
+	mu      sync.Mutex
+	closed  bool
+	onEvent func(brain.Event)
+	onUsage func(used, size int64)
+}
+
+func (ts *turnSink) emitEvent(ev brain.Event) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.closed || ts.onEvent == nil {
+		return
+	}
+	ts.onEvent(ev)
+}
+
+func (ts *turnSink) emitUsage(used, size int64) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.closed || ts.onUsage == nil {
+		return
+	}
+	ts.onUsage(used, size)
+}
+
+func (ts *turnSink) close() {
+	ts.mu.Lock()
+	ts.closed = true
+	ts.mu.Unlock()
+}
+
 // Client manages a single bidirectional JSON-RPC 2.0 ACP subprocess over stdio.
 type Client struct {
 	cfg     ClientConfig
@@ -61,10 +92,9 @@ type Client struct {
 	pendMu  sync.Mutex
 	pending map[string]chan RPCMessage
 
-	turnMu     sync.RWMutex
-	updateSink map[string]func(brain.Event)
-	usageSink  map[string]func(used, size int64)
-	policies   map[string]*PermissionPolicy
+	turnMu   sync.RWMutex
+	turns    map[string]*turnSink
+	policies map[string]*PermissionPolicy
 
 	done   chan struct{}
 	runErr error
@@ -104,15 +134,14 @@ func Start(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	}
 
 	c := &Client{
-		cfg:        cfg,
-		logger:     logger,
-		cmd:        cmd,
-		stdin:      stdin,
-		pending:    make(map[string]chan RPCMessage),
-		updateSink: make(map[string]func(brain.Event)),
-		usageSink:  make(map[string]func(used, size int64)),
-		policies:   make(map[string]*PermissionPolicy),
-		done:       make(chan struct{}),
+		cfg:      cfg,
+		logger:   logger,
+		cmd:      cmd,
+		stdin:    stdin,
+		pending:  make(map[string]chan RPCMessage),
+		turns:    make(map[string]*turnSink),
+		policies: make(map[string]*PermissionPolicy),
+		done:     make(chan struct{}),
 	}
 
 	go c.drainStderr(stderr)
@@ -196,9 +225,12 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 	defer func() {
 		c.turnMu.Lock()
 		delete(c.policies, sessionID)
-		delete(c.updateSink, sessionID)
-		delete(c.usageSink, sessionID)
+		sink := c.turns[sessionID]
+		delete(c.turns, sessionID)
 		c.turnMu.Unlock()
+		if sink != nil {
+			sink.close()
+		}
 	}()
 	if err := c.call(ctx, "session/close", SessionCloseParams{SessionID: sessionID}, nil); err != nil {
 		return fmt.Errorf("acp session/close(%s): %w", sessionID, err)
@@ -213,22 +245,26 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string, emit func(b
 		contextUsed int64
 		contextSize int64
 	)
+	sink := &turnSink{
+		onEvent: emit,
+		onUsage: func(used, size int64) {
+			usageMu.Lock()
+			contextUsed = used
+			contextSize = size
+			usageMu.Unlock()
+		},
+	}
 	c.turnMu.Lock()
-	if emit != nil {
-		c.updateSink[sessionID] = emit
-	}
-	c.usageSink[sessionID] = func(used, size int64) {
-		usageMu.Lock()
-		contextUsed = used
-		contextSize = size
-		usageMu.Unlock()
-	}
+	c.turns[sessionID] = sink
 	c.turnMu.Unlock()
 	defer func() {
 		c.turnMu.Lock()
-		delete(c.updateSink, sessionID)
-		delete(c.usageSink, sessionID)
+		if c.turns[sessionID] == sink {
+			delete(c.turns, sessionID)
+		}
 		c.turnMu.Unlock()
+		// Wait for any in-flight notification callback to finish and block late ones.
+		sink.close()
 	}()
 
 	params := PromptParams{
@@ -487,10 +523,10 @@ func (c *Client) handleNotification(msg RPCMessage) {
 	}
 	if params.Update.SessionUpdate == "usage_update" {
 		c.turnMu.RLock()
-		onUsage := c.usageSink[params.SessionID]
+		sink := c.turns[params.SessionID]
 		c.turnMu.RUnlock()
-		if onUsage != nil {
-			onUsage(params.Update.Used, params.Update.Size)
+		if sink != nil {
+			sink.emitUsage(params.Update.Used, params.Update.Size)
 		}
 		return
 	}
@@ -499,10 +535,10 @@ func (c *Client) handleNotification(msg RPCMessage) {
 		return
 	}
 	c.turnMu.RLock()
-	sink := c.updateSink[params.SessionID]
+	sink := c.turns[params.SessionID]
 	c.turnMu.RUnlock()
 	if sink != nil {
-		sink(ev)
+		sink.emitEvent(ev)
 	}
 }
 
