@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -181,13 +182,7 @@ func (p *AuthManagerProvider) Resolve(ctx context.Context, req OBOContext) (Toke
 					expiresAt = parsed
 				}
 			}
-			header := strings.TrimSpace(resp.Success.Header)
-			if header == "" {
-				header = strings.TrimSpace(req.HeaderName)
-			}
-			if header == "" {
-				header = "Authorization"
-			}
+			header := resolveCredentialHeader(req.HeaderName, resp.Success.Header, req.TargetURL)
 			return TokenResult{
 				AccessToken: resp.Success.Token,
 				TokenType:   "Bearer",
@@ -280,4 +275,30 @@ func (p *AuthManagerProvider) retrieveOnce(ctx context.Context, endpoint string,
 		return retrieveCredentialsResponse{}, fmt.Errorf("decode response: %w", err)
 	}
 	return out, nil
+}
+
+func resolveCredentialHeader(explicitHeader, providerHeader, targetURL string) string {
+	if h := strings.TrimSpace(explicitHeader); h != "" {
+		return h
+	}
+	h := strings.TrimSpace(providerHeader)
+	if h == "" {
+		return "Authorization"
+	}
+	// Agent Identity Auth Manager's API key connector emits the generic
+	// "X-API-Key" header, whereas Google API endpoints (*.googleapis.com,
+	// e.g. mapstools.googleapis.com/mcp) require "X-Goog-Api-Key".
+	if strings.EqualFold(h, "X-API-Key") && isGoogleAPIsHost(targetURL) {
+		return "X-Goog-Api-Key"
+	}
+	return h
+}
+
+func isGoogleAPIsHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	return host == "googleapis.com" || strings.HasSuffix(host, ".googleapis.com")
 }

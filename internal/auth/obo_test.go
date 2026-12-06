@@ -235,12 +235,12 @@ func TestAuthManagerProvider(t *testing.T) {
 		}
 	})
 
-	t.Run("agent-scoped auth_manager API key provider uses fallback userId and header_name", func(t *testing.T) {
+	t.Run("agent-scoped auth_manager API key provider uses fallback userId and header resolution", func(t *testing.T) {
 		var gotReq retrieveCredentialsRequest
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewDecoder(r.Body).Decode(&gotReq)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"success":{"token":"AIzaFakeMapsKey"}}`))
+			_, _ = w.Write([]byte(`{"success":{"token":"AIzaFakeMapsKey","header":"X-API-Key"}}`))
 		}))
 		defer srv.Close()
 
@@ -251,20 +251,58 @@ func TestAuthManagerProvider(t *testing.T) {
 			HTTPClient: srv.Client(),
 			Tokens:     gcpauth.StaticTokenProvider("adc-tok"),
 		})
-		res, err := p.Resolve(ctx, OBOContext{
-			ServerName:             "google_maps",
-			AuthProviderID:         "google-maps",
-			HeaderName:             "X-Goog-Api-Key",
-			AllowAgentUserFallback: true,
-		})
-		if err != nil {
-			t.Fatalf("API key Resolve failed: %v", err)
+
+		cases := []struct {
+			name       string
+			targetURL  string
+			headerName string
+			wantHeader string
+		}{
+			{
+				name:       "explicit header_name overrides provider default",
+				targetURL:  "https://custom.example.com/mcp",
+				headerName: "X-Custom-Key",
+				wantHeader: "X-Custom-Key",
+			},
+			{
+				name:       "googleapis target normalizes X-API-Key to X-Goog-Api-Key",
+				targetURL:  "https://mapstools.googleapis.com/mcp",
+				headerName: "",
+				wantHeader: "X-Goog-Api-Key",
+			},
+			{
+				name:       "non-google target preserves X-API-Key",
+				targetURL:  "https://mcp.example.com/mcp",
+				headerName: "",
+				wantHeader: "X-API-Key",
+			},
+			{
+				name:       "lookalike host does not normalize",
+				targetURL:  "https://evilgoogleapis.com/mcp",
+				headerName: "",
+				wantHeader: "X-API-Key",
+			},
 		}
-		if gotReq.UserID != "agent" {
-			t.Fatalf("expected fallback userId=\"agent\", got %q", gotReq.UserID)
-		}
-		if res.AccessToken != "AIzaFakeMapsKey" || res.HeaderName != "X-Goog-Api-Key" {
-			t.Fatalf("unexpected API key TokenResult: %+v", res)
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := p.Resolve(ctx, OBOContext{
+					ServerName:             "google_maps",
+					TargetURL:              tc.targetURL,
+					AuthProviderID:         "google-maps",
+					HeaderName:             tc.headerName,
+					AllowAgentUserFallback: true,
+				})
+				if err != nil {
+					t.Fatalf("API key Resolve failed: %v", err)
+				}
+				if gotReq.UserID != "agent" {
+					t.Fatalf("expected fallback userId=\"agent\", got %q", gotReq.UserID)
+				}
+				if res.AccessToken != "AIzaFakeMapsKey" || res.HeaderName != tc.wantHeader {
+					t.Fatalf("TokenResult = %+v, want header %q", res, tc.wantHeader)
+				}
+			})
 		}
 	})
 }
