@@ -260,7 +260,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		ExecutionMode:   req.ExecutionMode,
 	})
 	if err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 
@@ -345,7 +345,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.coord.ListSessions(r.Context(), caller, scope, limit, pageToken)
 	if err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 	items := make([]sessionSummaryResponse, 0, len(res.Sessions))
@@ -388,7 +388,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := s.coord.GetSession(r.Context(), r.PathValue("session_id"), caller)
 	if err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, sess)
@@ -401,7 +401,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := r.PathValue("session_id")
 	if err := s.coord.DeleteSession(r.Context(), sessionID, caller); err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 	s.evictSessionTasks(sessionID)
@@ -434,7 +434,7 @@ func (s *Server) handlePutSessionFile(w http.ResponseWriter, r *http.Request) {
 
 	cleanRel, err := s.coord.WriteSessionFile(r.Context(), sessionID, relPath, data, caller)
 	if err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -458,7 +458,7 @@ func (s *Server) handleGetSessionFile(w http.ResponseWriter, r *http.Request) {
 
 	data, cleanRel, err := s.coord.ReadSessionFile(r.Context(), sessionID, relPath, caller)
 	if err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 
@@ -536,7 +536,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 
 	sess, err := s.coord.GetSession(r.Context(), sessionID, caller)
 	if err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 
@@ -548,7 +548,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 
 	workDir, memories, err := s.coord.PrepareTurn(r.Context(), sess, req.Message)
 	if err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 
@@ -694,7 +694,7 @@ func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
 		Caller:                caller,
 	})
 	if err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 	resp := map[string]any{"status": "finalized"}
@@ -735,7 +735,7 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		Caller:                caller,
 	})
 	if err != nil {
-		writeCoordError(w, err)
+		s.writeCoordError(r, w, err)
 		return
 	}
 	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") {
@@ -882,16 +882,35 @@ func stripBearerScheme(raw string) string {
 	return val
 }
 
-func writeCoordError(w http.ResponseWriter, err error) {
+func (s *Server) writeCoordError(r *http.Request, w http.ResponseWriter, err error) {
 	var ce *coordinator.Error
 	if errors.As(err, &ce) {
 		status := ce.HTTPStatus
 		if status == 0 {
 			status = http.StatusInternalServerError
 		}
+		if status >= http.StatusInternalServerError {
+			underlying := err
+			if ce.Err != nil {
+				underlying = ce.Err
+			}
+			s.deps.Logger.ErrorContext(r.Context(), "coordinator request failed",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"http_status", status,
+				"code", ce.Code,
+				"error", underlying,
+			)
+		}
 		writeError(w, status, ce.Code, ce.Message)
 		return
 	}
+	s.deps.Logger.ErrorContext(r.Context(), "internal request error",
+		"method", r.Method,
+		"path", r.URL.Path,
+		"http_status", http.StatusInternalServerError,
+		"error", err,
+	)
 	writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 }
 

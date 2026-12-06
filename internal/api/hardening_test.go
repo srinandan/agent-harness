@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,6 +31,7 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/coordinator"
 	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
@@ -295,6 +298,55 @@ func TestIAPCallerVerificationAndIsolation(t *testing.T) {
 	bffCaller, ok, err := srv.authenticateCaller(bffReq)
 	if err != nil || !ok || bffCaller.Assertion != "delegated-end-user-jwt" {
 		t.Fatalf("trusted IAP BFF caller = (%+v, %v, %v), want delegated-end-user-jwt", bffCaller, ok, err)
+	}
+}
+
+func TestWriteCoordErrorLogs5xxUnderlyingError(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	store := state.NewInMemoryStore()
+	srv := NewServer(Dependencies{
+		Logger:   logger,
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness:  brain.StubHarness{},
+	})
+
+	// 4xx coordinator errors must not emit ERROR logs.
+	req404 := httptest.NewRequest(http.MethodGet, "/v1/sessions/missing", nil)
+	rec404 := httptest.NewRecorder()
+	srv.writeCoordError(req404, rec404, &coordinator.Error{
+		Code:       "not_found",
+		HTTPStatus: http.StatusNotFound,
+		Message:    "session not found",
+		Err:        state.ErrNotFound,
+	})
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("404 status = %d, want 404", rec404.Code)
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no error log for 4xx, got: %s", logBuf.String())
+	}
+
+	// 5xx coordinator errors must log the underlying error without leaking it in HTTP response.
+	req500 := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	rec500 := httptest.NewRecorder()
+	srv.writeCoordError(req500, rec500, &coordinator.Error{
+		Code:       "state_error",
+		HTTPStatus: http.StatusInternalServerError,
+		Message:    "failed to list sessions",
+		Err:        errors.New("geap 403 aiplatform.sessions.list denied"),
+	})
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("500 status = %d, want 500", rec500.Code)
+	}
+	if strings.Contains(rec500.Body.String(), "aiplatform.sessions.list") {
+		t.Fatalf("5xx response body must not leak internal error: %s", rec500.Body.String())
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "coordinator request failed") || !strings.Contains(logged, "aiplatform.sessions.list denied") {
+		t.Fatalf("expected 5xx underlying error in structured log, got: %s", logged)
 	}
 }
 

@@ -162,6 +162,40 @@ else
       --quiet >/dev/null
     echo "    Bound ${role}"
   done
+
+  # Grant least-privilege GEAP Sessions & Memory Bank permissions (including aiplatform.sessions.list)
+  # scoped directly to the passive ReasoningEngine resource.
+  RE_IAM_BASE="${BASE_URL}/reasoningEngines/${ENGINE_ID}"
+  RE_POLICY="$(curl -fsSL -X POST \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "x-goog-user-project: ${PROJECT_ID}" \
+    -H "Content-Type: application/json" \
+    "${RE_IAM_BASE}:getIamPolicy" \
+    -d '{}')"
+  UPDATED_RE_POLICY="$(RE_POLICY="${RE_POLICY}" AGENT_PRINCIPAL="${AGENT_PRINCIPAL}" python3 - <<'PY'
+import json, os
+policy = json.loads(os.environ["RE_POLICY"])
+member = os.environ["AGENT_PRINCIPAL"]
+role = "roles/aiplatform.agentContextEditor"
+bindings = policy.setdefault("bindings", [])
+for b in bindings:
+    if b.get("role") == role:
+        members = b.setdefault("members", [])
+        if member not in members:
+            members.append(member)
+        break
+else:
+    bindings.append({"role": role, "members": [member]})
+print(json.dumps({"policy": policy}))
+PY
+)"
+  curl -fsSL -X POST \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "x-goog-user-project: ${PROJECT_ID}" \
+    -H "Content-Type: application/json" \
+    "${RE_IAM_BASE}:setIamPolicy" \
+    -d "${UPDATED_RE_POLICY}" >/dev/null
+  echo "    Bound roles/aiplatform.agentContextEditor on reasoningEngines/${ENGINE_ID}"
 fi
 
 MA_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${REGION}/templates/${MODEL_ARMOR_TEMPLATE_ID}"
