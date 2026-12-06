@@ -377,7 +377,7 @@ func TestSkillProvenanceSpansAndTurnSummary(t *testing.T) {
 	prov.GenAI.RecordEvaluation(ctx, EvalResultParams{
 		SessionID:     "sess-skill123",
 		ResponseModel: "gemini-4-hydrogen-medium",
-		Evaluator:     "sampled:vertex:gemini-2.5-flash",
+		Evaluator:     "sampled:vertex:gemini-4-hydrogen",
 		Category:      "llm_judge",
 		Metric:        "groundedness",
 		Score:         0.95,
