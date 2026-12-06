@@ -592,7 +592,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	requireApproval, _ := params.Metadata["require_plan_approval"].(bool)
 	a2aOpts := turnOptions{
 		OverrideModel:       overrideModel,
-		ExecutionMode:       rawExecMode,
+		ExecutionMode:       execMode,
 		MaxIterations:       maxIter,
 		RequirePlanApproval: requireApproval,
 		Caller:              caller,
@@ -648,7 +648,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		return
 	}
 
-	memories, memErr := s.deps.Memories.RetrieveMemories(r.Context(), sess.Scope, text, 5)
+	memories, memErr := s.deps.Memories.RetrieveMemories(r.Context(), memoryScopeForSession(sess), text, 5)
 	if memErr != nil {
 		s.deps.Logger.WarnContext(r.Context(), "memory retrieval failed", "session_id", sess.SessionID, "error", memErr)
 		memories = nil
@@ -657,6 +657,23 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	taskID := strings.TrimSpace(params.Message.TaskID)
 	if taskID == "" {
 		taskID = newPrefixedID("task-")
+	} else {
+		if len(taskID) > 128 || strings.ContainsAny(taskID, " \t\r\n") {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32602, Message: "invalid taskId format"},
+			})
+			return
+		}
+		if s.isTaskOwnedByOther(taskID, caller.Subject) {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32003, Message: "forbidden: task belongs to a different caller"},
+			})
+			return
+		}
 	}
 
 	if !streaming {
@@ -797,10 +814,22 @@ func (s *Server) handleA2AGetTask(w http.ResponseWriter, req a2aRPCRequest, call
 	})
 }
 
+func (s *Server) isTaskOwnedByOther(taskID, callerSubject string) bool {
+	s.taskMu.RLock()
+	existing, ok := s.tasks[taskID]
+	s.taskMu.RUnlock()
+	return ok && existing.ownerSubject != "" && existing.ownerSubject != strings.TrimSpace(callerSubject)
+}
+
 func (s *Server) recordA2ATask(task a2aTask, ownerSubject string) {
+	owner := strings.TrimSpace(ownerSubject)
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
-	if _, exists := s.tasks[task.ID]; !exists {
+	if existing, exists := s.tasks[task.ID]; exists {
+		if existing.ownerSubject != "" && existing.ownerSubject != owner {
+			return
+		}
+	} else {
 		if len(s.taskOrder) >= maxTrackedA2ATasks {
 			evict := s.taskOrder[0]
 			s.taskOrder = s.taskOrder[1:]
@@ -808,7 +837,7 @@ func (s *Server) recordA2ATask(task a2aTask, ownerSubject string) {
 		}
 		s.taskOrder = append(s.taskOrder, task.ID)
 	}
-	s.tasks[task.ID] = trackedA2ATask{task: task, ownerSubject: strings.TrimSpace(ownerSubject)}
+	s.tasks[task.ID] = trackedA2ATask{task: task, ownerSubject: owner}
 }
 
 func buildA2ATask(taskID string, outcome turnOutcome) a2aTask {

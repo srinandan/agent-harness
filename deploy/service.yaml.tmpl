@@ -57,7 +57,7 @@ spec:
             - name: SANDBOX_TEMPLATE
               value: "hands-python"
             - name: SANDBOX_ALLOW_EGRESS
-              value: "true"
+              value: "${SANDBOX_ALLOW_EGRESS}"
             - name: SANDBOX_WORKSPACE_ROOT
               value: "/workspaces"
             - name: STATIC_SKILLS_DIR
@@ -66,12 +66,33 @@ spec:
               value: "${STATIC_MCP_CONFIG}"
             - name: MCP_API_KEY_HEADERS_CONFIG
               value: "${MCP_API_KEY_HEADERS_CONFIG}"
+            - name: PUBLIC_BASE_URL
+              value: "${PUBLIC_BASE_URL}"
+            - name: CALLER_VERIFY_JWT_AUDIENCE
+              value: "${CALLER_VERIFY_JWT_AUDIENCE}"
             - name: OBO_PROVIDER
               value: "${OBO_PROVIDER}"
+            - name: OBO_ALLOW_UNVERIFIED_CALLER
+              value: "${OBO_ALLOW_UNVERIFIED_CALLER}"
             - name: OBO_AUTH_MANAGER_LOCATION
               value: "${REGION}"
+            - name: OBO_AUTH_MANAGER_DEFAULT_PROVIDER
+              value: "${OBO_AUTH_MANAGER_DEFAULT_PROVIDER}"
+            - name: OBO_AUTH_MANAGER_CONTINUE_URI
+              value: "${OBO_AUTH_MANAGER_CONTINUE_URI}"
+            - name: OBO_STS_TOKEN_ENDPOINT
+              value: "${OBO_STS_TOKEN_ENDPOINT}"
+            - name: OBO_STS_AUDIENCE
+              value: "${OBO_STS_AUDIENCE}"
+            - name: OBO_STS_CLIENT_ID
+              value: "${OBO_STS_CLIENT_ID}"
+            - name: OBO_STS_SUBJECT_TOKEN_TYPE
+              value: "${OBO_STS_SUBJECT_TOKEN_TYPE}"
+            - name: OBO_TRUSTED_ASSERTION_SUBJECTS
+              value: "${OBO_TRUSTED_ASSERTION_SUBJECTS}"
+            # For confidential OBO STS clients, mount OBO_STS_CLIENT_SECRET via Secret Manager (valueFrom.secretKeyRef).
             - name: AGENT_REGISTRY_ENABLED
-              value: "true"
+              value: "${AGENT_REGISTRY_ENABLED}"
             - name: AGENT_REGISTRY_LOCATION
               value: "${AGENT_REGISTRY_LOCATION}"
             - name: AGENT_REGISTRY_BINDINGS_LOCATION

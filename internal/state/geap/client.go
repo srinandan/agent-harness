@@ -448,6 +448,12 @@ func (c *Client) waitLRO(ctx context.Context, op lroResponse) error {
 			return fmt.Errorf("decode lro status: %w", err)
 		}
 	}
+	if op.Done {
+		if len(op.Error) > 0 {
+			return fmt.Errorf("operation %s failed: %v", op.Name, op.Error)
+		}
+		return nil
+	}
 	return fmt.Errorf("operation %s did not complete within poll limit", op.Name)
 }
 

@@ -142,6 +142,7 @@ func TestGoogleOIDCVerifier(t *testing.T) {
 		map[string]any{
 			"iss": "accounts.google.com",
 			"aud": []string{"https://other.example", "https://agent-harness.example.run.app"},
+			"sub": "sub-array-aud",
 			"exp": now.Add(5 * time.Minute).Unix(),
 		},
 	)
@@ -182,6 +183,11 @@ func TestGoogleOIDCVerifier(t *testing.T) {
 			"not yet valid",
 		},
 		{
+			"missing sub rejected",
+			signTestJWT(t, key1, map[string]any{"alg": "RS256", "kid": "kid-1"}, map[string]any{"iss": "https://accounts.google.com", "aud": "https://agent-harness.example.run.app", "exp": now.Add(5 * time.Minute).Unix()}),
+			"missing jwt sub claim",
+		},
+		{
 			"tampered signature",
 			validTok[:len(validTok)-4] + "AAAA",
 			"signature verification failed",
@@ -209,6 +215,7 @@ func TestGoogleOIDCVerifier(t *testing.T) {
 		map[string]any{
 			"iss": "https://accounts.google.com",
 			"aud": "https://agent-harness.example.run.app",
+			"sub": "sub-rotated",
 			"exp": now.Add(10 * time.Minute).Unix(),
 		},
 	)
@@ -223,5 +230,68 @@ func TestGoogleOIDCVerifier(t *testing.T) {
 func TestNewGoogleOIDCVerifierValidation(t *testing.T) {
 	if _, err := NewGoogleOIDCVerifier(OIDCVerifierConfig{}); err == nil {
 		t.Fatal("expected error when audience is empty")
+	}
+
+	// Reject weak RSA keys (< 2048 bits) in JWKS.
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakJWK := rsaJWK("weak-kid", &weakKey.PublicKey)
+	if _, err := parseRSAPublicKey(weakJWK["n"].(string), weakJWK["e"].(string)); err == nil || !strings.Contains(err.Error(), "too small") {
+		t.Fatalf("parseRSAPublicKey(1024-bit) = %v, want modulus too small error", err)
+	}
+
+	// Concurrent initial verification must coalesce onto a single JWKS fetch.
+	strongKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{rsaJWK("k1", &strongKey.PublicKey)},
+		})
+	}))
+	defer srv.Close()
+
+	v, err := NewGoogleOIDCVerifier(OIDCVerifierConfig{
+		Audience:   "https://app.example",
+		JWKSURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := signTestJWT(t, strongKey,
+		map[string]any{"alg": "RS256", "kid": "k1"},
+		map[string]any{
+			"iss": "https://accounts.google.com",
+			"aud": "https://app.example",
+			"sub": "user-1",
+			"exp": time.Now().Add(10 * time.Minute).Unix(),
+		},
+	)
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := v.Verify(context.Background(), tok); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent Verify failed: %v", e)
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("concurrent JWKS fetches = %d, want 1 (coalesced)", fetches.Load())
 	}
 }

@@ -43,6 +43,7 @@ const (
 	minRefreshInterval = 10 * time.Second
 	jwtClockSkew       = 60 * time.Second
 	maxJWKSBytes       = 1 << 20 // 1 MiB
+	minRSAModulusBits  = 2048
 )
 
 // OIDCVerifierConfig configures GoogleOIDCVerifier.
@@ -62,6 +63,7 @@ type GoogleOIDCVerifier struct {
 	nowFn      func() time.Time
 
 	mu          sync.RWMutex
+	refreshMu   sync.Mutex
 	keys        map[string]*rsa.PublicKey
 	expiresAt   time.Time
 	lastRefresh time.Time
@@ -189,6 +191,11 @@ func (v *GoogleOIDCVerifier) VerifyClaims(ctx context.Context, rawToken string) 
 		return VerifiedClaims{}, errors.New("jwt not yet valid")
 	}
 
+	sub := strings.TrimSpace(claims.Sub)
+	if sub == "" {
+		return VerifiedClaims{}, errors.New("missing jwt sub claim")
+	}
+
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return VerifiedClaims{}, errors.New("invalid jwt signature encoding")
@@ -204,7 +211,7 @@ func (v *GoogleOIDCVerifier) VerifyClaims(ctx context.Context, rawToken string) 
 		return VerifiedClaims{}, errors.New("jwt signature verification failed")
 	}
 	return VerifiedClaims{
-		Subject: strings.TrimSpace(claims.Sub),
+		Subject: sub,
 		Email:   strings.TrimSpace(claims.Email),
 	}, nil
 }
@@ -217,6 +224,23 @@ func (v *GoogleOIDCVerifier) keyForID(ctx context.Context, kid string) (*rsa.Pub
 	canForceRefresh := now.Sub(v.lastRefresh) >= minRefreshInterval
 	v.mu.RUnlock()
 
+	if valid && key != nil {
+		return key, nil
+	}
+	if valid && key == nil && !canForceRefresh {
+		return nil, fmt.Errorf("unknown jwt key id %q", kid)
+	}
+
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
+	// Re-check after acquiring refreshMu so concurrent misses coalesce onto one refresh.
+	now = v.nowFn()
+	v.mu.RLock()
+	valid = now.Before(v.expiresAt)
+	key = v.keys[kid]
+	canForceRefresh = now.Sub(v.lastRefresh) >= minRefreshInterval
+	v.mu.RUnlock()
 	if valid && key != nil {
 		return key, nil
 	}
@@ -312,8 +336,12 @@ func parseRSAPublicKey(nStr, eStr string) (*rsa.PublicKey, error) {
 	if e < 2 {
 		return nil, errors.New("invalid jwk exponent value")
 	}
+	modulus := new(big.Int).SetBytes(nBytes)
+	if modulus.BitLen() < minRSAModulusBits {
+		return nil, fmt.Errorf("jwk rsa modulus too small (%d bits < %d)", modulus.BitLen(), minRSAModulusBits)
+	}
 	return &rsa.PublicKey{
-		N: new(big.Int).SetBytes(nBytes),
+		N: modulus,
 		E: e,
 	}, nil
 }

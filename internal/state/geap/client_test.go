@@ -361,3 +361,36 @@ func TestSessionUseRegistryPersistenceAndFallback(t *testing.T) {
 		t.Fatalf("GetSession(s-legacy) = (use_registry=%v, err=%v), want true, nil", legacy.UseRegistry, err)
 	}
 }
+
+func TestWaitLROChecksFinalPollResult(t *testing.T) {
+	polls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		polls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"name": "projects/demo-proj/locations/us-central1/operations/op-final",
+			"done": polls >= lroMaxPolls,
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL,
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.pollInterval = time.Millisecond
+
+	if err := client.waitLRO(context.Background(), lroResponse{
+		Name: "projects/demo-proj/locations/us-central1/operations/op-final",
+		Done: false,
+	}); err != nil {
+		t.Fatalf("waitLRO failed even though final poll (%d) returned done=true: %v", lroMaxPolls, err)
+	}
+}

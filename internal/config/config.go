@@ -79,6 +79,7 @@ type Config struct {
 	CallerVerifyJWTAudience       string
 	A2AJWKSURL                    string
 	OBOProvider                   string
+	OBOAllowUnverifiedCaller      bool
 	OBOAuthManagerBaseURL         string
 	OBOAuthManagerLocation        string
 	OBOAuthManagerDefaultProvider string
@@ -90,6 +91,7 @@ type Config struct {
 	OBOSTSClientSecret            string
 	OBOSTSSubjectTokenType        string
 	OBOUserAssertionHeader        string
+	OBOTrustedAssertionSubjects   []string
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -146,9 +148,25 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 
 	serviceName := envOrDefault(getenv, "OTEL_SERVICE_NAME", envOrDefault(getenv, "K_SERVICE", "agent-harness"))
 
-	maEnabled, err := parseBoolEnv(getenv, "MODEL_ARMOR_ENABLED", true)
+	maLocation := resolveRegionalLocation(getenv, "MODEL_ARMOR_LOCATION")
+	maTemplate := strings.TrimSpace(getenv("MODEL_ARMOR_TEMPLATE"))
+	maTemplateID := strings.TrimSpace(getenv("MODEL_ARMOR_TEMPLATE_ID"))
+	rawMAEnabled := strings.TrimSpace(getenv("MODEL_ARMOR_ENABLED"))
+	maEnabledDefault := maTemplate != "" || maTemplateID != ""
+	maEnabled, err := parseBoolEnv(getenv, "MODEL_ARMOR_ENABLED", maEnabledDefault)
 	if err != nil {
 		return Config{}, err
+	}
+	if maTemplate == "" && maTemplateID != "" {
+		if maEnabled && gcpProject == "" {
+			return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT is required when MODEL_ARMOR_TEMPLATE_ID is set")
+		}
+		if gcpProject != "" {
+			maTemplate = fmt.Sprintf("projects/%s/locations/%s/templates/%s", gcpProject, maLocation, maTemplateID)
+		}
+	}
+	if rawMAEnabled != "" && maEnabled && maTemplate == "" {
+		return Config{}, fmt.Errorf("MODEL_ARMOR_TEMPLATE or MODEL_ARMOR_TEMPLATE_ID is required when MODEL_ARMOR_ENABLED=true")
 	}
 	maFailClosed, err := parseBoolEnv(getenv, "MODEL_ARMOR_FAIL_CLOSED", true)
 	if err != nil {
@@ -191,22 +209,14 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	agentFile := resolveAgentFile(getenv)
-	maLocation := resolveModelArmorLocation(getenv)
-	maTemplate := strings.TrimSpace(getenv("MODEL_ARMOR_TEMPLATE"))
-	if maTemplate == "" {
-		if tmplID := strings.TrimSpace(getenv("MODEL_ARMOR_TEMPLATE_ID")); tmplID != "" {
-			if maEnabled && gcpProject == "" {
-				return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT is required when MODEL_ARMOR_TEMPLATE_ID is set")
-			}
-			if gcpProject != "" {
-				maTemplate = fmt.Sprintf("projects/%s/locations/%s/templates/%s", gcpProject, maLocation, tmplID)
-			}
-		}
-	}
 
 	oboProvider := strings.ToLower(envOrDefault(getenv, "OBO_PROVIDER", "none"))
 	if oboProvider != "none" && oboProvider != "auth_manager" && oboProvider != "sts" {
 		return Config{}, fmt.Errorf("invalid OBO_PROVIDER %q: must be \"none\", \"auth_manager\", or \"sts\"", oboProvider)
+	}
+	oboAllowUnverified, err := parseBoolEnv(getenv, "OBO_ALLOW_UNVERIFIED_CALLER", false)
+	if err != nil {
+		return Config{}, err
 	}
 	oboSTSTokenEndpoint := strings.TrimSpace(getenv("OBO_STS_TOKEN_ENDPOINT"))
 	if oboProvider == "sts" && oboSTSTokenEndpoint == "" {
@@ -216,6 +226,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	callerAud := strings.TrimSpace(getenv("CALLER_VERIFY_JWT_AUDIENCE"))
 	if callerAud == "" {
 		callerAud = a2aAud
+	}
+	if oboProvider != "none" && callerAud == "" && !oboAllowUnverified {
+		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE is required when OBO_PROVIDER=%s (set OBO_ALLOW_UNVERIFIED_CALLER=true for local dev only)", oboProvider)
 	}
 
 	return Config{
@@ -273,8 +286,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		CallerVerifyJWTAudience:       callerAud,
 		A2AJWKSURL:                    strings.TrimSpace(getenv("A2A_JWKS_URL")),
 		OBOProvider:                   oboProvider,
+		OBOAllowUnverifiedCaller:      oboAllowUnverified,
 		OBOAuthManagerBaseURL:         strings.TrimSpace(getenv("OBO_AUTH_MANAGER_BASE_URL")),
-		OBOAuthManagerLocation:        envOrDefault(getenv, "OBO_AUTH_MANAGER_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "global")),
+		OBOAuthManagerLocation:        resolveRegionalLocation(getenv, "OBO_AUTH_MANAGER_LOCATION"),
 		OBOAuthManagerDefaultProvider: strings.TrimSpace(getenv("OBO_AUTH_MANAGER_DEFAULT_PROVIDER")),
 		OBOAuthManagerContinueURI:     strings.TrimSpace(getenv("OBO_AUTH_MANAGER_CONTINUE_URI")),
 		MCPAPIKeyHeadersConfig:        strings.TrimSpace(getenv("MCP_API_KEY_HEADERS_CONFIG")),
@@ -284,6 +298,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OBOSTSClientSecret:            getenv("OBO_STS_CLIENT_SECRET"),
 		OBOSTSSubjectTokenType:        strings.TrimSpace(getenv("OBO_STS_SUBJECT_TOKEN_TYPE")),
 		OBOUserAssertionHeader:        envOrDefault(getenv, "OBO_USER_ASSERTION_HEADER", "X-User-Assertion"),
+		OBOTrustedAssertionSubjects:   parseCSVEnv(getenv("OBO_TRUSTED_ASSERTION_SUBJECTS")),
 	}, nil
 }
 
@@ -321,8 +336,8 @@ func parseBoolEnv(getenv func(string) string, key string, fallback bool) (bool, 
 	return val, nil
 }
 
-func resolveModelArmorLocation(getenv func(string) string) string {
-	if loc := strings.TrimSpace(getenv("MODEL_ARMOR_LOCATION")); loc != "" {
+func resolveRegionalLocation(getenv func(string) string, primaryKey string) string {
+	if loc := strings.TrimSpace(getenv(primaryKey)); loc != "" {
 		return loc
 	}
 	if loc := strings.TrimSpace(getenv("GEAP_LOCATION")); loc != "" {
@@ -332,6 +347,19 @@ func resolveModelArmorLocation(getenv func(string) string) string {
 		return loc
 	}
 	return "us-central1"
+}
+
+func parseCSVEnv(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func resolveEvalLocation(getenv func(string) string) string {

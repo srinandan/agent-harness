@@ -18,9 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -91,11 +93,22 @@ func readWorkspaceFile(root, sessionID, relPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	target, err := ResolvePath(dir, relPath)
-	if err != nil {
+	if _, err := ResolvePath(dir, relPath); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(target)
+	rfs, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
+	defer func() { _ = rfs.Close() }()
+
+	cleanRel := filepath.Clean(relPath)
+	f, err := rfs.Open(cleanRel)
+	if err != nil {
+		return nil, fmt.Errorf("read workspace file %q: %w", relPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("read workspace file %q: %w", relPath, err)
 	}
@@ -107,15 +120,51 @@ func writeWorkspaceFile(root, sessionID, relPath string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	target, err := ResolvePath(dir, relPath)
-	if err != nil {
+	if _, err := ResolvePath(dir, relPath); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return fmt.Errorf("create parent dir for %q: %w", relPath, err)
+	rfs, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open workspace root: %w", err)
 	}
-	if err := os.WriteFile(target, data, 0o644); err != nil {
+	defer func() { _ = rfs.Close() }()
+
+	cleanRel := filepath.Clean(relPath)
+	if parent := filepath.Dir(cleanRel); parent != "." && parent != "" {
+		if err := mkdirAllInRoot(rfs, parent); err != nil {
+			return fmt.Errorf("create parent dir for %q: %w", relPath, err)
+		}
+	}
+	f, err := rfs.OpenFile(cleanRel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
 		return fmt.Errorf("write workspace file %q: %w", relPath, err)
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return fmt.Errorf("write workspace file %q: %w", relPath, writeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("write workspace file %q: %w", relPath, closeErr)
+	}
+	return nil
+}
+
+func mkdirAllInRoot(rfs *os.Root, relDir string) error {
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(relDir)), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		if err := rfs.Mkdir(cur, 0o755); err != nil && !os.IsExist(err) {
+			return err
+		}
 	}
 	return nil
 }

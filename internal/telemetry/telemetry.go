@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"github.com/srinandan/agent-harness/internal/version"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
@@ -53,9 +54,8 @@ import (
 )
 
 const (
-	instrumentationName    = "github.com/srinandan/agent-harness"
-	instrumentationVersion = "0.1.0"
-	defaultOTLPEndpoint    = "https://telemetry.googleapis.com"
+	instrumentationName = "github.com/srinandan/agent-harness"
+	defaultOTLPEndpoint = "https://telemetry.googleapis.com"
 )
 
 // Config controls OpenTelemetry initialization for traces, metrics, and logs.
@@ -102,7 +102,7 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 		cfg.ServiceNamespace = "agent-harness"
 	}
 	if cfg.ServiceVersion == "" {
-		cfg.ServiceVersion = instrumentationVersion
+		cfg.ServiceVersion = version.Version
 	}
 	if cfg.ServiceInstanceID == "" {
 		cfg.ServiceInstanceID = resolveInstanceID()
@@ -297,9 +297,9 @@ func newProvider(
 	otel.SetMeterProvider(mp)
 	global.SetLoggerProvider(lp)
 
-	tracer := tp.Tracer(instrumentationName, trace.WithInstrumentationVersion(instrumentationVersion))
-	meter := mp.Meter(instrumentationName, metric.WithInstrumentationVersion(instrumentationVersion))
-	otelLogger := lp.Logger(instrumentationName, otellog.WithInstrumentationVersion(instrumentationVersion))
+	tracer := tp.Tracer(instrumentationName, trace.WithInstrumentationVersion(version.Version))
+	meter := mp.Meter(instrumentationName, metric.WithInstrumentationVersion(version.Version))
+	otelLogger := lp.Logger(instrumentationName, otellog.WithInstrumentationVersion(version.Version))
 
 	genAI, err := NewGenAI(tracer, meter, otelLogger, cfg.ServiceName, cfg.CaptureContent)
 	if err != nil {

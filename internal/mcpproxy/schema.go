@@ -20,7 +20,10 @@ import (
 	"strings"
 )
 
-const maxSchemaRefDepth = 16
+const (
+	maxSchemaRefDepth     = 16
+	maxSchemaVisitedNodes = 2048
+)
 
 // inlineToolsListSchemaRefs dereferences JSON Schema `$defs`/`definitions` and
 // `#/$defs/...` `$ref` pointers inside MCP `tools/list` tool `inputSchema`
@@ -94,38 +97,50 @@ func inlineSchemaDefs(schema map[string]any) (map[string]any, bool) {
 		}
 		root[k] = v
 	}
-	resolved := resolveSchemaNode(root, defs, 0, map[string]bool{})
+	budget := maxSchemaVisitedNodes
+	resolved := resolveSchemaNode(root, defs, 0, map[string]bool{}, &budget)
 	if m, ok := resolved.(map[string]any); ok {
 		return m, true
 	}
 	return root, true
 }
 
-func resolveSchemaNode(node any, defs map[string]any, depth int, active map[string]bool) any {
+func resolveSchemaNode(node any, defs map[string]any, depth int, active map[string]bool, budget *int) any {
+	if budget != nil {
+		if *budget <= 0 {
+			return stripLocalRefFallback(node)
+		}
+		*budget--
+	}
 	if depth > maxSchemaRefDepth {
-		return node
+		return stripLocalRefFallback(node)
 	}
 	switch v := node.(type) {
 	case map[string]any:
 		if ref, ok := v["$ref"].(string); ok {
 			if name, ok := localDefName(ref); ok {
-				if target, exists := defs[name]; exists && !active[name] {
-					active[name] = true
-					resolvedTarget := resolveSchemaNode(target, defs, depth+1, active)
-					delete(active, name)
-					if tm, ok := resolvedTarget.(map[string]any); ok {
-						merged := make(map[string]any, len(tm)+len(v))
-						maps.Copy(merged, tm)
-						// Preserve sibling annotations (e.g. description) from the referring site.
-						for sk, sv := range v {
-							if sk == "$ref" {
-								continue
+				if target, exists := defs[name]; exists {
+					if !active[name] && depth < maxSchemaRefDepth && (budget == nil || *budget > 0) {
+						active[name] = true
+						resolvedTarget := resolveSchemaNode(target, defs, depth+1, active, budget)
+						delete(active, name)
+						if tm, ok := resolvedTarget.(map[string]any); ok {
+							merged := make(map[string]any, len(tm)+len(v))
+							maps.Copy(merged, tm)
+							// Preserve sibling annotations (e.g. description) from the referring site.
+							for sk, sv := range v {
+								if sk == "$ref" {
+									continue
+								}
+								merged[sk] = resolveSchemaNode(sv, defs, depth+1, active, budget)
 							}
-							merged[sk] = resolveSchemaNode(sv, defs, depth+1, active)
+							return merged
 						}
-						return merged
+						return resolvedTarget
 					}
-					return resolvedTarget
+					// Recursive cycle or expansion budget hit: strip dangling local
+					// $ref so stripped $defs never leave unresolved pointers.
+					return stripLocalRefFallback(v)
 				}
 			}
 		}
@@ -134,18 +149,43 @@ func resolveSchemaNode(node any, defs map[string]any, depth int, active map[stri
 			if k == "$defs" || k == "definitions" {
 				continue
 			}
-			out[k] = resolveSchemaNode(val, defs, depth+1, active)
+			out[k] = resolveSchemaNode(val, defs, depth+1, active, budget)
 		}
 		return out
 	case []any:
 		out := make([]any, len(v))
 		for i, elem := range v {
-			out[i] = resolveSchemaNode(elem, defs, depth+1, active)
+			out[i] = resolveSchemaNode(elem, defs, depth+1, active, budget)
 		}
 		return out
 	default:
 		return node
 	}
+}
+
+func stripLocalRefFallback(node any) any {
+	m, ok := node.(map[string]any)
+	if !ok {
+		return node
+	}
+	ref, hasRef := m["$ref"].(string)
+	if !hasRef {
+		return node
+	}
+	if _, isLocal := localDefName(ref); !isLocal {
+		return node
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == "$ref" || k == "$defs" || k == "definitions" {
+			continue
+		}
+		out[k] = v
+	}
+	if _, hasType := out["type"]; !hasType {
+		out["type"] = "object"
+	}
+	return out
 }
 
 func localDefName(ref string) (string, bool) {

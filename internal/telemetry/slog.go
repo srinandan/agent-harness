@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/srinandan/agent-harness/internal/version"
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -53,7 +54,7 @@ func NewLogger(w io.Writer, level slog.Level, projectID string, lp otellog.Logge
 	otelHandler := otelslog.NewHandler(
 		instrumentationName,
 		otelslog.WithLoggerProvider(lp),
-		otelslog.WithVersion(instrumentationVersion),
+		otelslog.WithVersion(version.Version),
 	)
 	return slog.New(&fanoutHandler{handlers: []slog.Handler{correlated, otelHandler}})
 }

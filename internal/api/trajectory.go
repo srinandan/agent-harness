@@ -131,12 +131,28 @@ func (r *trajectoryRecorder) recordGuardrailBlock(stage guardrails.Stage, reason
 	})
 }
 
+func (r *trajectoryRecorder) stepCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.traj.Steps)
+}
+
 func (r *trajectoryRecorder) snapshot(status, responseModel, finalText string, usage brain.TokenUsage) brain.Trajectory {
+	return r.snapshotFrom(0, status, responseModel, finalText, usage)
+}
+
+func (r *trajectoryRecorder) snapshotFrom(stepOffset int, status, responseModel, finalText string, usage brain.TokenUsage) brain.Trajectory {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	snap := r.traj
 	snap.StagedSkills = append([]brain.SkillProvenance(nil), r.traj.StagedSkills...)
-	snap.Steps = append([]brain.TrajectoryStep(nil), r.traj.Steps...)
+	if stepOffset < 0 {
+		stepOffset = 0
+	}
+	if stepOffset > len(r.traj.Steps) {
+		stepOffset = len(r.traj.Steps)
+	}
+	snap.Steps = append([]brain.TrajectoryStep(nil), r.traj.Steps[stepOffset:]...)
 	snap.Status = status
 	snap.ResponseModel = responseModel
 	snap.FinalText = finalText

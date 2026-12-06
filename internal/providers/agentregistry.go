@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +41,15 @@ const (
 	defaultAgentRegistryMCPURL          = "https://agentregistry.googleapis.com/mcp"
 	maxArchiveBytes                     = 16 << 20 // 16 MiB archive cap
 	maxExtractedFileBytes               = 4 << 20  // 4 MiB per file cap
+	maxExtractedTotalBytes              = 16 << 20 // 16 MiB total uncompressed cap
+	maxExtractedFiles                   = 256      // max regular file entries per skill archive
 	defaultMaxCachedRevisions           = 64
+)
+
+var (
+	skillShortIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	skillFullPattern    = regexp.MustCompile(`^projects/([a-zA-Z0-9._-]+)/locations/([a-zA-Z0-9._-]+)/skills/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
+	revisionNamePattern = regexp.MustCompile(`^projects/([a-zA-Z0-9._-]+)/locations/([a-zA-Z0-9._-]+)/skills/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})/revisions/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
 )
 
 // AgentRegistryConfig configures the Agent Registry REST and MCP provider.
@@ -214,7 +223,10 @@ func (p *AgentRegistryProvider) GetSkill(ctx context.Context, skillID string) (S
 		return Skill{}, fmt.Errorf("agent registry skill %q: %w", skillID, ErrSkillNotFound)
 	}
 
-	candidates := p.skillResourceCandidates(id)
+	candidates, err := p.skillResourceCandidates(id)
+	if err != nil {
+		return Skill{}, fmt.Errorf("agent registry skill %q: %w", skillID, err)
+	}
 	var item arSkill
 	var found bool
 	for _, resName := range candidates {
@@ -251,15 +263,22 @@ func (p *AgentRegistryProvider) GetSkill(ctx context.Context, skillID string) (S
 	}, nil
 }
 
-func (p *AgentRegistryProvider) skillResourceCandidates(id string) []string {
+func (p *AgentRegistryProvider) skillResourceCandidates(id string) ([]string, error) {
 	if strings.HasPrefix(id, "projects/") {
-		return []string{id}
+		m := skillFullPattern.FindStringSubmatch(id)
+		if m == nil || m[1] != p.projectID || m[2] != p.location {
+			return nil, fmt.Errorf("invalid skill resource name (must belong to projects/%s/locations/%s): %w", p.projectID, p.location, ErrSkillNotFound)
+		}
+		return []string{id}, nil
+	}
+	if !skillShortIDPattern.MatchString(id) || id == "." || id == ".." || strings.Contains(id, "..") {
+		return nil, fmt.Errorf("invalid skill_id format: %w", ErrSkillNotFound)
 	}
 	prefix := fmt.Sprintf("projects/%s/locations/%s/skills/", p.projectID, p.location)
 	if strings.HasPrefix(id, "private-") {
-		return []string{prefix + id}
+		return []string{prefix + id}, nil
 	}
-	return []string{prefix + id, prefix + "private-" + id}
+	return []string{prefix + id, prefix + "private-" + id}, nil
 }
 
 type httpStatusError struct {
@@ -586,16 +605,20 @@ func (p *AgentRegistryProvider) ListMCPServers(ctx context.Context) ([]brain.MCP
 }
 
 func (p *AgentRegistryProvider) fetchRevisionFiles(ctx context.Context, revision string) (map[string][]byte, error) {
+	rev := strings.TrimLeft(strings.TrimSpace(revision), "/")
+	if m := revisionNamePattern.FindStringSubmatch(rev); m == nil || m[1] != p.projectID || m[2] != p.location {
+		return nil, fmt.Errorf("invalid skill revision resource name %q", revision)
+	}
 	p.cacheMu.Lock()
-	if cached, ok := p.cache[revision]; ok {
-		p.touchCacheOrderLocked(revision)
+	if cached, ok := p.cache[rev]; ok {
+		p.touchCacheOrderLocked(rev)
 		cloned := cloneFileMap(cached)
 		p.cacheMu.Unlock()
 		return cloned, nil
 	}
 	p.cacheMu.Unlock()
 
-	mediaURL := fmt.Sprintf("%s/%s?alt=media", p.baseURL, strings.TrimLeft(revision, "/"))
+	mediaURL := fmt.Sprintf("%s/%s?alt=media", p.baseURL, rev)
 	body, err := p.doGet(ctx, mediaURL)
 	if err != nil {
 		return nil, err
@@ -606,13 +629,13 @@ func (p *AgentRegistryProvider) fetchRevisionFiles(ctx context.Context, revision
 	}
 
 	p.cacheMu.Lock()
-	if _, exists := p.cache[revision]; !exists && len(p.cacheOrder) >= p.maxCachedRevisions {
+	if _, exists := p.cache[rev]; !exists && len(p.cacheOrder) >= p.maxCachedRevisions {
 		evict := p.cacheOrder[0]
 		p.cacheOrder = p.cacheOrder[1:]
 		delete(p.cache, evict)
 	}
-	p.cache[revision] = cloneFileMap(files)
-	p.touchCacheOrderLocked(revision)
+	p.cache[rev] = cloneFileMap(files)
+	p.touchCacheOrderLocked(rev)
 	p.cacheMu.Unlock()
 	return files, nil
 }
@@ -677,16 +700,20 @@ func (p *AgentRegistryProvider) doGet(ctx context.Context, reqURL string) ([]byt
 }
 
 // extractZipSafely unpacks a skill revision ZIP archive in memory, rejecting
-// Zip Slip traversals, absolute paths, symlinks, and oversized entries.
+// Zip Slip traversals, absolute paths, symlinks, oversized entries, and zip bombs.
 func extractZipSafely(zipBytes []byte) (map[string][]byte, error) {
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		return nil, fmt.Errorf("open skill zip archive: %w", err)
 	}
 	rawFiles := make(map[string][]byte)
+	var totalBytes int64
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
+		}
+		if len(rawFiles) >= maxExtractedFiles {
+			return nil, fmt.Errorf("zip archive exceeds maximum file count (%d)", maxExtractedFiles)
 		}
 		if f.Mode()&0o170000 == 0o120000 { // symlink
 			return nil, fmt.Errorf("zip archive contains disallowed symlink %q", f.Name)
@@ -699,13 +726,22 @@ func extractZipSafely(zipBytes []byte) (map[string][]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("open zip entry %q: %w", f.Name, err)
 		}
-		data, readErr := io.ReadAll(io.LimitReader(rc, maxExtractedFileBytes+1))
+		remBudget := maxExtractedTotalBytes - totalBytes
+		readCap := int64(maxExtractedFileBytes)
+		if remBudget < readCap {
+			readCap = remBudget
+		}
+		data, readErr := io.ReadAll(io.LimitReader(rc, readCap+1))
 		_ = rc.Close()
 		if readErr != nil {
 			return nil, fmt.Errorf("read zip entry %q: %w", f.Name, readErr)
 		}
 		if len(data) > maxExtractedFileBytes {
 			return nil, fmt.Errorf("zip entry %q exceeds %d bytes", f.Name, maxExtractedFileBytes)
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > maxExtractedTotalBytes {
+			return nil, fmt.Errorf("zip archive total uncompressed size exceeds %d bytes", maxExtractedTotalBytes)
 		}
 		rawFiles[clean] = data
 	}

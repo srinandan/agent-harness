@@ -137,7 +137,10 @@ func run() error {
 	}
 
 	var guardrail guardrails.Guardrail = guardrails.Noop{}
-	if cfg.ModelArmorEnabled && cfg.ModelArmorTemplate != "" {
+	if cfg.ModelArmorEnabled {
+		if cfg.ModelArmorTemplate == "" {
+			return fmt.Errorf("MODEL_ARMOR_ENABLED=true requires MODEL_ARMOR_TEMPLATE or MODEL_ARMOR_TEMPLATE_ID")
+		}
 		maClient, err := modelarmor.NewClient(modelarmor.Config{
 			PromptTemplate:   cfg.ModelArmorTemplate,
 			ResponseTemplate: cfg.ModelArmorResponseTemplate,
@@ -204,6 +207,7 @@ func run() error {
 			AgentProfile:      agentProfile,
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
 			SessionMaxAge:     cfg.HarnessSessionMaxAge,
+			Env:               agy.SanitizedHarnessEnv(os.Environ()),
 			Logger:            logger,
 		})
 	}
@@ -258,10 +262,12 @@ func run() error {
 	}
 
 	mcpProxy, err := mcpproxy.StartProxy(mcpproxy.Options{
-		OBOProvider:  oboProvider,
-		QuotaProject: cfg.GoogleCloudProject,
-		GenAI:        tel.GenAI,
-		Logger:       logger,
+		OBOProvider:       oboProvider,
+		Guardrail:         toolGuardrail,
+		GuardrailFailOpen: !cfg.ModelArmorFailClosed,
+		QuotaProject:      cfg.GoogleCloudProject,
+		GenAI:             tel.GenAI,
+		Logger:            logger,
 	})
 	if err != nil {
 		return fmt.Errorf("start loopback mcp auth proxy: %w", err)
@@ -303,7 +309,7 @@ func run() error {
 	if cfg.EvalEnabled {
 		det := eval.NewDeterministicEvaluator(eval.DeterministicConfig{})
 		var judge eval.Evaluator
-		if cfg.EvalSampleRate > 0 && vertexJudge != nil {
+		if (cfg.EvalSampleRate > 0 || cfg.EvalSampleOnAnomaly) && vertexJudge != nil {
 			judge = vertexJudge
 		}
 		evaluator = eval.NewSampledEvaluator(eval.SampledConfig{
@@ -320,34 +326,35 @@ func run() error {
 	}
 
 	apiServer := api.NewServer(api.Dependencies{
-		Logger:                logger,
-		Sessions:              sessionStore,
-		Memories:              memoryStore,
-		Hands:                 handsExec,
-		HandsMCP:              mcpServer,
-		MCPProxy:              mcpProxy,
-		Harness:               harness,
-		StaticSkills:          staticSkills,
-		DynamicSkills:         dynamicSkills,
-		StaticTools:           staticTools,
-		BoundTools:            boundTools,
-		RegistryMCP:           registryMCP,
-		Guardrail:             guardrail,
-		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
-		Evaluator:             evaluator,
-		Reviewer:              reviewer,
-		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
-		A2ATokenVerifier:      a2aTokenVerifier,
-		UserAssertionHeader:   cfg.OBOUserAssertionHeader,
-		Telemetry:             tel,
-		ContextHints:          contextHints,
-		AgentName:             agentName,
-		AgentDescription:      agentDescription,
-		PublicBaseURL:         cfg.PublicBaseURL,
-		DefaultModel:          cfg.HarnessModel,
-		HandsMode:             cfg.HandsMode,
-		StateMode:             cfg.StateStoreMode,
-		OTelMode:              cfg.OTelMode,
+		Logger:                  logger,
+		Sessions:                sessionStore,
+		Memories:                memoryStore,
+		Hands:                   handsExec,
+		HandsMCP:                mcpServer,
+		MCPProxy:                mcpProxy,
+		Harness:                 harness,
+		StaticSkills:            staticSkills,
+		DynamicSkills:           dynamicSkills,
+		StaticTools:             staticTools,
+		BoundTools:              boundTools,
+		RegistryMCP:             registryMCP,
+		Guardrail:               guardrail,
+		GuardrailFailOpen:       !cfg.ModelArmorFailClosed,
+		Evaluator:               evaluator,
+		Reviewer:                reviewer,
+		AsyncMemoryGeneration:   cfg.AsyncMemoryGeneration,
+		A2ATokenVerifier:        a2aTokenVerifier,
+		UserAssertionHeader:     cfg.OBOUserAssertionHeader,
+		TrustedAssertionCallers: cfg.OBOTrustedAssertionSubjects,
+		Telemetry:               tel,
+		ContextHints:            contextHints,
+		AgentName:               agentName,
+		AgentDescription:        agentDescription,
+		PublicBaseURL:           cfg.PublicBaseURL,
+		DefaultModel:            cfg.HarnessModel,
+		HandsMode:               cfg.HandsMode,
+		StateMode:               cfg.StateStoreMode,
+		OTelMode:                cfg.OTelMode,
 	})
 
 	httpServer := &http.Server{
@@ -370,12 +377,15 @@ func run() error {
 	select {
 	case sig := <-sigCh:
 		logger.Info("shutdown signal received", "signal", sig.String())
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		httpErr := httpServer.Shutdown(ctx)
-		if closeErr := apiServer.Close(ctx); closeErr != nil {
-			logger.Warn("async memory worker drain timed out", "error", closeErr)
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		httpErr := httpServer.Shutdown(httpCtx)
+		httpCancel()
+
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if closeErr := apiServer.Close(closeCtx); closeErr != nil {
+			logger.Warn("async memory/eval worker drain timed out", "error", closeErr)
 		}
+		closeCancel()
 		return httpErr
 	case err := <-errCh:
 		return fmt.Errorf("http server: %w", err)
