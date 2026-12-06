@@ -25,14 +25,11 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/hands"
-	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
+	"github.com/srinandan/agent-harness/internal/version"
 )
 
-const (
-	a2aAgentVersion    = "0.3.0"
-	a2aProtocolVersion = "1.0.0"
-)
+const a2aProtocolVersion = "1.0.0"
 
 // A2A v1.0 Agent Card types aligned with Google Cloud Agent Registry schema
 // validation (omitting deprecated v0.3-only top-level fields).
@@ -85,6 +82,8 @@ type a2aCardSkill struct {
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
 	Tags        []string `json:"tags"`
+	InputModes  []string `json:"inputModes,omitempty"`
+	OutputModes []string `json:"outputModes,omitempty"`
 }
 
 // A2A JSON-RPC 2.0 wire types.
@@ -189,7 +188,7 @@ func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, card)
 }
 
-func (s *Server) buildAgentCardWithAuth(r *http.Request, includeDynamicSkills bool, schemeKey string, httpScheme a2aHTTPAuthSecurityScheme, authenticated bool) a2aAgentCard {
+func (s *Server) buildAgentCardWithAuth(r *http.Request, extended bool, schemeKey string, httpScheme a2aHTTPAuthSecurityScheme, authenticated bool) a2aAgentCard {
 	name := strings.TrimSpace(s.deps.AgentName)
 	if name == "" {
 		name = "agent-harness"
@@ -199,11 +198,11 @@ func (s *Server) buildAgentCardWithAuth(r *http.Request, includeDynamicSkills bo
 		desc = "Headless Cloud Run agent harness with isolated sandboxed Hands."
 	}
 
-	skills := s.buildAgentCardSkills(r.Context(), name, desc, includeDynamicSkills)
+	skills := s.buildAgentCardSkills(r.Context(), name, desc, extended)
 	card := a2aAgentCard{
 		Name:        name,
 		Description: desc,
-		Version:     a2aAgentVersion,
+		Version:     version.Version,
 		SupportedInterfaces: []a2aInterface{
 			{
 				URL:             s.resolveA2AEndpointURL(r),
@@ -308,67 +307,124 @@ func (s *Server) resolveA2AEndpointURL(r *http.Request) string {
 	return fmt.Sprintf("%s://%s/a2a", scheme, host)
 }
 
-func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string, includeDynamic bool) []a2aCardSkill {
+func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string, extended bool) []a2aCardSkill {
 	var out []a2aCardSkill
 	seen := make(map[string]struct{})
-	appendSkills := func(p providers.SkillProvider) {
-		if p == nil {
-			return
-		}
+	extraTags := s.extendedCapabilityTags()
+
+	if s.deps.StaticSkills != nil {
 		listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-
-		var (
-			listed []providers.Skill
-			err    error
-		)
-		if ml, ok := p.(providers.SkillMetadataLister); ok {
-			listed, err = ml.ListSkillMetadata(listCtx)
-		} else {
-			listed, err = p.ListSkills(listCtx)
-		}
+		listed, err := s.deps.StaticSkills.ListSkills(listCtx)
+		cancel()
 		if err != nil {
-			s.deps.Logger.WarnContext(ctx, "agent card skill listing failed", "error", err)
-			return
-		}
-		for _, sk := range listed {
-			if _, dup := seen[sk.Name]; dup {
-				continue
+			s.deps.Logger.WarnContext(ctx, "agent card static skill listing failed", "error", err)
+		} else {
+			for _, sk := range listed {
+				if _, dup := seen[sk.Name]; dup {
+					continue
+				}
+				seen[sk.Name] = struct{}{}
+				skName := strings.TrimSpace(sk.DisplayName)
+				if skName == "" {
+					skName = sk.Name
+				}
+				skDesc := strings.TrimSpace(sk.Description)
+				if skDesc == "" {
+					skDesc = extractSkillDescription(sk.Files["SKILL.md"])
+				}
+				if skDesc == "" {
+					skDesc = "Skill " + skName
+				}
+				tags := []string{"agent-harness", sk.Name}
+				cardSkill := a2aCardSkill{
+					ID:          sk.Name,
+					Name:        skName,
+					Description: skDesc,
+					Tags:        tags,
+				}
+				if extended {
+					cardSkill.Tags = append(tags, extraTags...)
+					cardSkill.InputModes = []string{"text/plain"}
+					cardSkill.OutputModes = []string{"text/plain"}
+				}
+				out = append(out, cardSkill)
 			}
-			seen[sk.Name] = struct{}{}
-			skName := strings.TrimSpace(sk.DisplayName)
-			if skName == "" {
-				skName = sk.Name
-			}
-			skDesc := strings.TrimSpace(sk.Description)
-			if skDesc == "" {
-				skDesc = extractSkillDescription(sk.Files["SKILL.md"])
-			}
-			if skDesc == "" {
-				skDesc = "Skill " + skName
-			}
-			out = append(out, a2aCardSkill{
-				ID:          sk.Name,
-				Name:        skName,
-				Description: skDesc,
-				Tags:        []string{"agent-harness", sk.Name},
-			})
 		}
 	}
 
-	appendSkills(s.deps.StaticSkills)
-	if includeDynamic {
-		appendSkills(s.deps.DynamicSkills)
-	}
 	if len(out) == 0 {
-		out = append(out, a2aCardSkill{
+		fallback := a2aCardSkill{
 			ID:          agentName,
 			Name:        agentName,
 			Description: agentDesc,
 			Tags:        []string{"agent-harness", "general"},
-		})
+		}
+		if extended {
+			fallback.Tags = append(fallback.Tags, extraTags...)
+			fallback.InputModes = []string{"text/plain"}
+			fallback.OutputModes = []string{"text/plain"}
+		}
+		out = append(out, fallback)
+	}
+
+	// Extended Agent Card reveals richer detail about this agent's own runtime
+	// capabilities (never dumping external catalog items from Agent Registry).
+	if extended {
+		out = append(out, s.buildExtendedSelfCapabilitySkill(extraTags))
 	}
 	return out
+}
+
+func (s *Server) extendedCapabilityTags() []string {
+	tags := []string{}
+	if mode := strings.TrimSpace(s.deps.HandsMode); mode != "" {
+		tags = append(tags, "hands:"+mode)
+	}
+	if mode := strings.TrimSpace(s.deps.StateMode); mode != "" {
+		tags = append(tags, "state:"+mode)
+	}
+	if s.deps.Guardrail != nil && s.deps.Guardrail.Enabled() {
+		tags = append(tags, "model-armor")
+	}
+	if s.deps.RegistryMCP != nil {
+		tags = append(tags, "dynamic-skill-discovery")
+	}
+	return tags
+}
+
+func (s *Server) buildExtendedSelfCapabilitySkill(capTags []string) a2aCardSkill {
+	model := strings.TrimSpace(s.deps.DefaultModel)
+	if model == "" {
+		model = "auto"
+	}
+	harnessName := "acp"
+	if s.deps.Harness != nil && strings.TrimSpace(s.deps.Harness.Name()) != "" {
+		harnessName = s.deps.Harness.Name()
+	}
+	handsMode := strings.TrimSpace(s.deps.HandsMode)
+	if handsMode == "" {
+		handsMode = "local"
+	}
+	stateMode := strings.TrimSpace(s.deps.StateMode)
+	if stateMode == "" {
+		stateMode = "memory"
+	}
+	guardrailStatus := "disabled"
+	if s.deps.Guardrail != nil && s.deps.Guardrail.Enabled() {
+		guardrailStatus = "enabled"
+	}
+	tags := append([]string{"agent-harness", "runtime-capabilities"}, capTags...)
+	return a2aCardSkill{
+		ID:   "agent-runtime-capabilities",
+		Name: "Agent Runtime Capabilities",
+		Description: fmt.Sprintf(
+			"ACP harness=%s, default_model=%s, hands_mode=%s, state_mode=%s, model_armor=%s, dynamic_discovery=%t.",
+			harnessName, model, handsMode, stateMode, guardrailStatus, s.deps.RegistryMCP != nil,
+		),
+		Tags:        tags,
+		InputModes:  []string{"text/plain"},
+		OutputModes: []string{"text/plain"},
+	}
 }
 
 func extractSkillDescription(skillMD []byte) string {

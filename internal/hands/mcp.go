@@ -29,6 +29,7 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/telemetry"
+	"github.com/srinandan/agent-harness/internal/version"
 )
 
 // StagedSkillResult describes a skill materialized into a session workspace
@@ -76,6 +77,16 @@ func WithGuardrail(g guardrails.Guardrail, failOpen bool, logger *slog.Logger) M
 	}
 }
 
+// WithSandboxTemplate configures the sandbox template label attached to
+// OpenTelemetry sandbox_exec spans and metrics (for example "hands-python").
+func WithSandboxTemplate(template string) MCPServerOption {
+	return func(s *MCPServer) {
+		if t := strings.TrimSpace(template); t != "" {
+			s.sandboxTemplate = t
+		}
+	}
+}
+
 // MCPServer exposes sandbox_exec, sandbox_read_file, sandbox_write_file, and
 // (when configured) stage_skill over loopback Streamable HTTP on 127.0.0.1
 // with an ephemeral bearer token.
@@ -85,6 +96,7 @@ type MCPServer struct {
 	genAI             *telemetry.GenAI
 	guardrail         guardrails.Guardrail
 	guardrailFailOpen bool
+	sandboxTemplate   string
 	logger            *slog.Logger
 	token             string
 	listener          net.Listener
@@ -103,11 +115,12 @@ func StartMCPServer(executor Executor, opts ...MCPServerOption) (*MCPServer, err
 	}
 
 	s := &MCPServer{
-		executor:  executor,
-		guardrail: guardrails.Noop{},
-		logger:    slog.Default(),
-		token:     token,
-		listener:  ln,
+		executor:        executor,
+		guardrail:       guardrails.Noop{},
+		sandboxTemplate: "local",
+		logger:          slog.Default(),
+		token:           token,
+		listener:        ln,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -198,7 +211,7 @@ func (s *MCPServer) dispatch(ctx context.Context, sessionID string, req rpcReque
 			Result: map[string]any{
 				"protocolVersion": "2025-03-26",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "hands", "version": "0.1.0"},
+				"serverInfo":      map[string]any{"name": "hands", "version": version.Version},
 			},
 		}
 	case "tools/list":
@@ -251,7 +264,7 @@ func (s *MCPServer) callSandboxExec(ctx context.Context, sessionID string, id an
 	}
 	var endSpan func(int, bool, error)
 	if s.genAI != nil {
-		ctx, endSpan = s.genAI.StartSandboxExec(ctx, sessionID, "hands", args.Command)
+		ctx, endSpan = s.genAI.StartSandboxExec(ctx, sessionID, s.sandboxTemplate, args.Command)
 	}
 	res, err := s.executor.Exec(ctx, sessionID, ExecRequest{
 		Command: args.Command,

@@ -48,8 +48,8 @@ To keep the repository focused on the reusable harness rather than application l
 
 To interoperate with Agent Registry, Gemini Enterprise, and ADK `RemoteA2aAgent`:
 
-1. `GET /.well-known/agent-card.json` publishes an A2A v1.0 Agent Card describing the loaded agent profile, streaming capabilities, JSON-RPC interface URL (`/a2a`), and available skills.
-2. `POST /a2a` handles JSON-RPC 2.0 `message/send` (`SendMessage`), `message/stream` (`SendStreamingMessage`), and `tasks/get` (`GetTask`) using the same session coordinator, Model Armor zero-leak guardrails, and GEAP persistence as `/v1/sessions/{id}/messages`.
+1. `GET /.well-known/agent-card.json` publishes an A2A v1.0 Agent Card describing the loaded agent profile, streaming capabilities, JSON-RPC interface URL (`/a2a`), and this agent's own public skills (plus `securitySchemes`/`securityRequirements` and `capabilities.extendedAgentCard: true` when authenticated). `GET /extendedAgentCard` and JSON-RPC `GetExtendedAgentCard` return fuller details about this agent's own skills and runtime capabilities to authenticated callers without enumerating external Agent Registry catalog items.
+2. `POST /a2a` handles JSON-RPC 2.0 `message/send` (`SendMessage`), `message/stream` (`SendStreamingMessage`), `tasks/get` (`GetTask`), and `GetExtendedAgentCard` using the same session coordinator, Model Armor zero-leak guardrails, and GEAP persistence as `/v1/sessions/{id}/messages`.
 
 ## Local development and offline testing
 

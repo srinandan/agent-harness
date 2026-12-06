@@ -36,7 +36,7 @@ flowchart TD
         Brain -.->|"Host shell request"| PermDeny["ACP Permission Gate (DENY)"]
     end
 
-    HandsExec -->|"sandbox run --template=hands-python --template-var=SESSION_DIR=..."| Sandbox["Cloud Run Sandbox (Hands)"]
+    HandsExec -->|"sandbox do --stdin=false --template=hands-python --template-var=SESSION_DIR=..."| Sandbox["Cloud Run Sandbox (Hands)"]
     Sandbox <-->|"emptyDir subPath"| Vol["Isolated Session Workspace"]
     Coord <-->|"stage skills & read artifacts"| Vol
 
@@ -55,7 +55,7 @@ Every external or swappable dependency sits behind a small Go interface under `i
 2. `hands.Executor` (`internal/hands`) runs commands and file operations inside an isolated workspace (`Exec`, `ReadFile`, `WriteFile`). `CloudRunSandboxExecutor` invokes `sandbox run` with `--template` and `--template-var=SESSION_DIR=<session_id>`, while `LocalExecutor` runs against a confined local directory for offline development and tests.
 3. `providers.SkillProvider` and `providers.ToolProvider` (`internal/providers`) list and fetch skill bundles and MCP server specs. `StaticSkillProvider` and `StaticToolProvider` load local files, `AgentRegistryProvider` handles Agent Registry downloads and the hosted MCP endpoint, and `Composite*Provider` combines them.
 4. `state.SessionStore` and `state.MemoryStore` (`internal/state`) store session events and manage semantic memories. `geap.Store` calls GEAP Sessions and Memory Bank over REST against a passive Agent Runtime resource, while `MemoryStore` keeps everything in memory for local dev and CI.
-5. `guardrails.Guardrail` (`internal/guardrails`) screens user prompts and completed model responses at the control-plane boundary (`Enabled`, `ScreenUserPrompt`, `ScreenModelResponse`). `modelarmor.Client` calls Google Cloud Model Armor over REST using `internal/gcpauth.TokenProvider`, while `guardrails.Noop` passes requests through when guardrails are disabled or unconfigured.
+5. `guardrails.Guardrail` (`internal/guardrails`) screens user prompts, untrusted sandbox tool outputs, and completed model responses at the control-plane boundary (`Enabled`, `ScreenUserPrompt`, `ScreenToolOutput`, `ScreenModelResponse`). `modelarmor.Client` calls Google Cloud Model Armor over REST using `internal/gcpauth.TokenProvider`, while `guardrails.Noop` passes requests through when guardrails are disabled or unconfigured.
 
 ## Cloud Run Sandbox topology
 

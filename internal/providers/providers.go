@@ -44,12 +44,6 @@ type Skill struct {
 	Files       map[string][]byte `json:"-"`
 }
 
-// SkillMetadataLister is optionally implemented by SkillProviders that can
-// return lightweight skill metadata without downloading full skill archives.
-type SkillMetadataLister interface {
-	ListSkillMetadata(ctx context.Context) ([]Skill, error)
-}
-
 // SkillProvider lists and resolves available skills from a backing source
 // (local disk, Agent Registry, etc.).
 type SkillProvider interface {

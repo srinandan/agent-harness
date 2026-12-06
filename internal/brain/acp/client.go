@@ -29,6 +29,7 @@ import (
 	"sync/atomic"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/version"
 )
 
 const maxScannerBytes = 4 << 20 // 4 MiB max single JSON-RPC line
@@ -121,7 +122,7 @@ func (c *Client) Initialize(ctx context.Context) (InitializeResult, error) {
 	params := InitializeParams{
 		ProtocolVersion:    protocolVersion,
 		ClientCapabilities: map[string]any{},
-		ClientInfo:         ClientInfo{Name: "agent-harness", Version: "0.1.0"},
+		ClientInfo:         ClientInfo{Name: "agent-harness", Version: version.Version},
 	}
 	var res InitializeResult
 	if err := c.call(ctx, "initialize", params, &res); err != nil {
