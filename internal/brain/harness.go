@@ -53,6 +53,7 @@ type MCPServerSpec struct {
 	HeaderName     string            `json:"header_name,omitempty"`
 	Audience       string            `json:"audience,omitempty"`
 	Scopes         []string          `json:"scopes,omitempty"`
+	ContinueURI    string            `json:"continue_uri,omitempty"`
 	QuotaProject   string            `json:"quota_project,omitempty"`
 }
 

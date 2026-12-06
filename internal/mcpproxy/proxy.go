@@ -83,6 +83,7 @@ type upstreamTarget struct {
 	HeaderName     string
 	Audience       string
 	Scopes         []string
+	ContinueURI    string
 	QuotaProject   string
 	StaticHeaders  map[string]string
 }
@@ -252,6 +253,7 @@ func (p *Proxy) EndpointForSession(sessionID string, spec brain.MCPServerSpec) (
 		HeaderName:     strings.TrimSpace(spec.HeaderName),
 		Audience:       strings.TrimSpace(spec.Audience),
 		Scopes:         append([]string(nil), spec.Scopes...),
+		ContinueURI:    strings.TrimSpace(spec.ContinueURI),
 		QuotaProject:   strings.TrimSpace(spec.QuotaProject),
 		StaticHeaders:  staticHeaders,
 	}
@@ -494,6 +496,7 @@ func (p *Proxy) resolveAuth(
 			HeaderName:             target.HeaderName,
 			Audience:               target.Audience,
 			Scopes:                 target.Scopes,
+			ContinueURI:            target.ContinueURI,
 			ForceRefreshToken:      forceRefreshToken,
 			AllowAgentUserFallback: target.AuthMode == auth.ModeAuthManager,
 		})

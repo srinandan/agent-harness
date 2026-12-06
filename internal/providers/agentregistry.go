@@ -35,11 +35,12 @@ import (
 )
 
 const (
-	defaultAgentRegistryBaseURL = "https://agentregistry.googleapis.com/v1alpha"
-	defaultAgentRegistryMCPURL  = "https://agentregistry.googleapis.com/mcp"
-	maxArchiveBytes             = 16 << 20 // 16 MiB archive cap
-	maxExtractedFileBytes       = 4 << 20  // 4 MiB per file cap
-	defaultMaxCachedRevisions   = 64
+	defaultAgentRegistryBaseURL         = "https://agentregistry.googleapis.com/v1alpha"
+	defaultAgentRegistryBindingsBaseURL = "https://agentregistry.googleapis.com/v1"
+	defaultAgentRegistryMCPURL          = "https://agentregistry.googleapis.com/mcp"
+	maxArchiveBytes                     = 16 << 20 // 16 MiB archive cap
+	maxExtractedFileBytes               = 4 << 20  // 4 MiB per file cap
+	defaultMaxCachedRevisions           = 64
 )
 
 // AgentRegistryConfig configures the Agent Registry REST and MCP provider.
@@ -47,6 +48,10 @@ type AgentRegistryConfig struct {
 	ProjectID          string
 	Location           string
 	BaseURL            string
+	BindingsBaseURL    string // defaults to v1 GA endpoint for bindings/agents/mcpServers
+	BindingsLocation   string // regional location holding Cloud Run agents & bindings (e.g. us-central1)
+	SourceAgentURN     string // optional explicit source urn:agent:... for bindings:fetchAvailable
+	SourceServiceName  string // optional Cloud Run service name for auto-discovering source urn:agent:...
 	MCPURL             string
 	MaxCachedRevisions int // defaults to 64
 	HTTPClient         *http.Client
@@ -60,10 +65,16 @@ type AgentRegistryProvider struct {
 	projectID          string
 	location           string
 	baseURL            string
+	bindingsBaseURL    string
+	bindingsLocation   string
+	sourceServiceName  string
 	mcpURL             string
 	maxCachedRevisions int
 	httpClient         *http.Client
 	tokens             gcpauth.TokenProvider
+
+	sourceURNMu sync.RWMutex
+	sourceURN   string
 
 	cacheMu    sync.Mutex
 	cache      map[string]map[string][]byte // immutable revision name -> extracted files
@@ -82,6 +93,18 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if baseURL == "" {
 		baseURL = defaultAgentRegistryBaseURL
+	}
+	bindingsBaseURL := strings.TrimRight(strings.TrimSpace(cfg.BindingsBaseURL), "/")
+	if bindingsBaseURL == "" {
+		if strings.TrimSpace(cfg.BaseURL) != "" {
+			bindingsBaseURL = baseURL
+		} else {
+			bindingsBaseURL = defaultAgentRegistryBindingsBaseURL
+		}
+	}
+	bindingsLoc := strings.TrimSpace(cfg.BindingsLocation)
+	if bindingsLoc == "" {
+		bindingsLoc = loc
 	}
 	mcpURL := strings.TrimSpace(cfg.MCPURL)
 	if mcpURL == "" {
@@ -103,6 +126,10 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 		projectID:          cfg.ProjectID,
 		location:           loc,
 		baseURL:            baseURL,
+		bindingsBaseURL:    bindingsBaseURL,
+		bindingsLocation:   bindingsLoc,
+		sourceURN:          strings.TrimSpace(cfg.SourceAgentURN),
+		sourceServiceName:  strings.TrimSpace(cfg.SourceServiceName),
 		mcpURL:             mcpURL,
 		maxCachedRevisions: maxCached,
 		httpClient:         client,
@@ -252,6 +279,7 @@ type arListMCPServersResponse struct {
 
 type arMCPServer struct {
 	Name        string        `json:"name"`
+	MCPServerID string        `json:"mcpServerId"`
 	DisplayName string        `json:"displayName"`
 	Interfaces  []arInterface `json:"interfaces"`
 }
@@ -259,6 +287,229 @@ type arMCPServer struct {
 type arInterface struct {
 	URL             string `json:"url"`
 	ProtocolBinding string `json:"protocolBinding"`
+}
+
+type arListAgentsResponse struct {
+	Agents        []arAgent `json:"agents"`
+	NextPageToken string    `json:"nextPageToken"`
+}
+
+type arAgent struct {
+	Name        string                     `json:"name"`
+	AgentID     string                     `json:"agentId"`
+	DisplayName string                     `json:"displayName"`
+	Attributes  map[string]json.RawMessage `json:"attributes"`
+}
+
+type arFetchAvailableBindingsResponse struct {
+	Bindings      []arBinding `json:"bindings"`
+	NextPageToken string      `json:"nextPageToken"`
+}
+
+type arBinding struct {
+	Name                string                 `json:"name"`
+	DisplayName         string                 `json:"displayName"`
+	Source              *arBindingEndpoint     `json:"source"`
+	Target              *arBindingEndpoint     `json:"target"`
+	AuthProviderBinding *arAuthProviderBinding `json:"authProviderBinding"`
+}
+
+type arBindingEndpoint struct {
+	Identifier string `json:"identifier"`
+}
+
+type arAuthProviderBinding struct {
+	AuthProvider string   `json:"authProvider"`
+	Scopes       []string `json:"scopes"`
+	ContinueURI  string   `json:"continueUri"`
+}
+
+// BoundToolProvider returns a ToolProvider backed by Agent Registry Bindings
+// (`bindings:fetchAvailable`) for this agent's source URN, joining each bound
+// `urn:mcp:...` target with its MCP server URL and `authProviderBinding`.
+func (p *AgentRegistryProvider) BoundToolProvider() ToolProvider {
+	return boundMCPToolProvider{p: p}
+}
+
+type boundMCPToolProvider struct {
+	p *AgentRegistryProvider
+}
+
+func (b boundMCPToolProvider) ListMCPServers(ctx context.Context) ([]brain.MCPServerSpec, error) {
+	return b.p.ListBoundMCPServers(ctx)
+}
+
+// ListBoundMCPServers queries Agent Registry `bindings:fetchAvailable` for this
+// agent's source URN and resolves bound `urn:mcp:...` targets into
+// MCPServerSpecs populated with AuthProviderID, Scopes, ContinueURI, and
+// AuthMode ("obo" for scoped/3LO bindings, "auth_manager" for API-key/2LO
+// bindings, "none" when no authProviderBinding is attached).
+func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]brain.MCPServerSpec, error) {
+	sourceURN, err := p.resolveSourceAgentURN(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if sourceURN == "" {
+		return []brain.MCPServerSpec{}, nil
+	}
+
+	bindings, err := p.fetchAvailableBindings(ctx, sourceURN)
+	if err != nil {
+		return nil, err
+	}
+	var mcpBindings []arBinding
+	for _, b := range bindings {
+		if b.Target != nil && strings.HasPrefix(strings.TrimSpace(b.Target.Identifier), "urn:mcp:") {
+			mcpBindings = append(mcpBindings, b)
+		}
+	}
+	if len(mcpBindings) == 0 {
+		return []brain.MCPServerSpec{}, nil
+	}
+
+	serversByURN, err := p.indexMCPServersByURN(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]brain.MCPServerSpec, 0, len(mcpBindings))
+	for _, b := range mcpBindings {
+		targetURN := strings.TrimSpace(b.Target.Identifier)
+		srv, ok := serversByURN[targetURN]
+		if !ok {
+			continue
+		}
+		httpURL := firstHTTPURL(srv.Interfaces)
+		if httpURL == "" {
+			continue
+		}
+		spec := brain.MCPServerSpec{
+			Name: normalizeMCPName(shortResourceID(srv.Name)),
+			URL:  httpURL,
+		}
+		if b.AuthProviderBinding != nil && strings.TrimSpace(b.AuthProviderBinding.AuthProvider) != "" {
+			spec.AuthProviderID = strings.TrimSpace(b.AuthProviderBinding.AuthProvider)
+			spec.Scopes = append([]string(nil), b.AuthProviderBinding.Scopes...)
+			spec.ContinueURI = strings.TrimSpace(b.AuthProviderBinding.ContinueURI)
+			if len(spec.Scopes) > 0 || spec.ContinueURI != "" {
+				spec.AuthMode = "obo"
+			} else {
+				spec.AuthMode = "auth_manager"
+			}
+		}
+		out = append(out, spec)
+	}
+	return out, nil
+}
+
+func (p *AgentRegistryProvider) resolveSourceAgentURN(ctx context.Context) (string, error) {
+	p.sourceURNMu.RLock()
+	cached := p.sourceURN
+	p.sourceURNMu.RUnlock()
+	if cached != "" {
+		return cached, nil
+	}
+	if p.sourceServiceName == "" {
+		return "", nil
+	}
+
+	endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/agents", p.bindingsBaseURL, p.projectID, p.bindingsLocation)
+	pageToken := ""
+	svcSuffix := "/services/" + p.sourceServiceName
+	for {
+		var page arListAgentsResponse
+		if err := p.getJSON(ctx, endpoint, pageToken, &page); err != nil {
+			return "", fmt.Errorf("agent registry list agents for source URN: %w", err)
+		}
+		for _, ag := range page.Agents {
+			if strings.TrimSpace(ag.AgentID) == "" {
+				continue
+			}
+			if matchesServiceAgent(ag, p.sourceServiceName, svcSuffix) {
+				p.sourceURNMu.Lock()
+				p.sourceURN = strings.TrimSpace(ag.AgentID)
+				p.sourceURNMu.Unlock()
+				return strings.TrimSpace(ag.AgentID), nil
+			}
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		pageToken = page.NextPageToken
+	}
+	return "", nil
+}
+
+func matchesServiceAgent(ag arAgent, serviceName, svcSuffix string) bool {
+	if rawRef, ok := ag.Attributes["agentregistry.googleapis.com/system/RuntimeReference"]; ok {
+		var ref struct {
+			URI string `json:"uri"`
+		}
+		if json.Unmarshal(rawRef, &ref) == nil && strings.HasSuffix(strings.TrimRight(ref.URI, "/"), svcSuffix) {
+			return true
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(ag.DisplayName), serviceName) ||
+		strings.EqualFold(shortResourceID(ag.Name), serviceName)
+}
+
+func (p *AgentRegistryProvider) fetchAvailableBindings(ctx context.Context, sourceURN string) ([]arBinding, error) {
+	base := fmt.Sprintf("%s/projects/%s/locations/%s/bindings:fetchAvailable", p.bindingsBaseURL, p.projectID, p.bindingsLocation)
+	var out []arBinding
+	pageToken := ""
+	for {
+		q := url.Values{}
+		q.Set("sourceIdentifier", sourceURN)
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		var page arFetchAvailableBindingsResponse
+		body, err := p.doGet(ctx, base+"?"+q.Encode())
+		if err != nil {
+			return nil, fmt.Errorf("agent registry fetchAvailableBindings: %w", err)
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, fmt.Errorf("decode agent registry bindings: %w", err)
+		}
+		out = append(out, page.Bindings...)
+		if page.NextPageToken == "" {
+			break
+		}
+		pageToken = page.NextPageToken
+	}
+	return out, nil
+}
+
+func (p *AgentRegistryProvider) indexMCPServersByURN(ctx context.Context) (map[string]arMCPServer, error) {
+	index := make(map[string]arMCPServer)
+	locations := []string{p.bindingsLocation}
+	if p.location != "" && p.location != p.bindingsLocation {
+		locations = append(locations, p.location)
+	}
+	for _, loc := range locations {
+		endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/mcpServers", p.bindingsBaseURL, p.projectID, loc)
+		pageToken := ""
+		for {
+			var page arListMCPServersResponse
+			if err := p.getJSON(ctx, endpoint, pageToken, &page); err != nil {
+				return nil, fmt.Errorf("agent registry list mcpServers (%s): %w", loc, err)
+			}
+			for _, srv := range page.MCPServers {
+				if id := strings.TrimSpace(srv.MCPServerID); id != "" {
+					index[id] = srv
+				}
+			}
+			if page.NextPageToken == "" {
+				break
+			}
+			pageToken = page.NextPageToken
+		}
+	}
+	return index, nil
+}
+
+func normalizeMCPName(id string) string {
+	return strings.ReplaceAll(strings.TrimSpace(id), "-", "_")
 }
 
 // ListMCPServers fetches registered MCP server endpoints from Agent Registry.

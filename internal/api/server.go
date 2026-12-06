@@ -64,6 +64,7 @@ type Dependencies struct {
 	StaticSkills          providers.SkillProvider
 	DynamicSkills         providers.SkillProvider
 	StaticTools           providers.ToolProvider
+	BoundTools            providers.ToolProvider
 	DynamicTools          providers.ToolProvider
 	RegistryMCP           RegistryMCPProvider
 	Guardrail             guardrails.Guardrail
@@ -1246,6 +1247,11 @@ func (s *Server) buildSessionMCPSpecs(ctx context.Context, sessionID string, use
 		}
 	}
 	toolProviders := []providers.ToolProvider{s.deps.StaticTools}
+	// Always attach explicitly bound MCP servers resolved from Agent Registry
+	// Bindings (agent URN -> MCP URN -> AuthProvider) when registry is enabled.
+	if useRegistry && s.deps.BoundTools != nil {
+		toolProviders = append(toolProviders, s.deps.BoundTools)
+	}
 	// Fallback to eager dynamic MCP listing only when lazy RegistryMCP is not attached.
 	if useRegistry && s.deps.DynamicTools != nil && s.deps.RegistryMCP == nil {
 		toolProviders = append(toolProviders, s.deps.DynamicTools)

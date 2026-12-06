@@ -106,19 +106,25 @@ func run() error {
 	staticSkills := providers.NewStaticSkillProvider(cfg.StaticSkillsDir)
 	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
 	var dynamicSkills providers.SkillProvider
+	var boundTools providers.ToolProvider
 	var dynamicTools providers.ToolProvider
 	var registryMCP api.RegistryMCPProvider
 	if cfg.AgentRegistryEnabled {
 		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
-			ProjectID: cfg.GoogleCloudProject,
-			Location:  cfg.AgentRegistryLocation,
-			BaseURL:   cfg.AgentRegistryBaseURL,
-			MCPURL:    cfg.AgentRegistryMCPURL,
+			ProjectID:         cfg.GoogleCloudProject,
+			Location:          cfg.AgentRegistryLocation,
+			BaseURL:           cfg.AgentRegistryBaseURL,
+			BindingsBaseURL:   cfg.AgentRegistryBindingsBaseURL,
+			BindingsLocation:  cfg.AgentRegistryBindingsLocation,
+			SourceAgentURN:    cfg.AgentRegistrySourceAgentURN,
+			SourceServiceName: cfg.OTelServiceName,
+			MCPURL:            cfg.AgentRegistryMCPURL,
 		})
 		if err != nil {
 			return fmt.Errorf("init agent registry provider: %w", err)
 		}
 		dynamicSkills = arProvider
+		boundTools = arProvider.BoundToolProvider()
 		dynamicTools = arProvider
 		registryMCP = arProvider
 	}
@@ -317,6 +323,7 @@ func run() error {
 		StaticSkills:          staticSkills,
 		DynamicSkills:         dynamicSkills,
 		StaticTools:           staticTools,
+		BoundTools:            boundTools,
 		DynamicTools:          dynamicTools,
 		RegistryMCP:           registryMCP,
 		Guardrail:             guardrail,
