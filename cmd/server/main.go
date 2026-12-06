@@ -371,6 +371,9 @@ func run() error {
 		HandsMode:             cfg.HandsMode,
 		StateMode:             cfg.StateStoreMode,
 		OTelMode:              cfg.OTelMode,
+		TurnTimeout:           cfg.TurnTimeout,
+		MaxToolCallsPerTurn:   cfg.MaxToolCallsPerTurn,
+		MaxTokensPerTurn:      cfg.MaxTokensPerTurn,
 	})
 
 	apiServer := api.NewServer(api.Dependencies{

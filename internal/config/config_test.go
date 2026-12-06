@@ -53,6 +53,9 @@ func TestLoadFromEnv(t *testing.T) {
 				if cfg.HarnessMaxActiveSessions != 2 {
 					t.Fatalf("HarnessMaxActiveSessions = %d, want 2", cfg.HarnessMaxActiveSessions)
 				}
+				if cfg.TurnTimeout != 240*time.Second || cfg.MaxToolCallsPerTurn != 25 || cfg.MaxTokensPerTurn != 0 {
+					t.Fatalf("unexpected budget defaults: timeout=%s maxTools=%d maxTokens=%d", cfg.TurnTimeout, cfg.MaxToolCallsPerTurn, cfg.MaxTokensPerTurn)
+				}
 			},
 		},
 		{
@@ -118,6 +121,34 @@ func TestLoadFromEnv(t *testing.T) {
 			name:    "invalid log level",
 			env:     map[string]string{"LOG_LEVEL": "verbose"},
 			wantErr: "invalid LOG_LEVEL",
+		},
+		{
+			name:    "invalid turn timeout",
+			env:     map[string]string{"TURN_TIMEOUT": "0s"},
+			wantErr: "invalid TURN_TIMEOUT",
+		},
+		{
+			name:    "invalid max tool calls",
+			env:     map[string]string{"MAX_TOOL_CALLS_PER_TURN": "-1"},
+			wantErr: "invalid MAX_TOOL_CALLS_PER_TURN",
+		},
+		{
+			name:    "invalid max tokens",
+			env:     map[string]string{"MAX_TOKENS_PER_TURN": "-10"},
+			wantErr: "invalid MAX_TOKENS_PER_TURN",
+		},
+		{
+			name: "custom turn budgets",
+			env: map[string]string{
+				"TURN_TIMEOUT":            "90s",
+				"MAX_TOOL_CALLS_PER_TURN": "10",
+				"MAX_TOKENS_PER_TURN":     "50000",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.TurnTimeout != 90*time.Second || cfg.MaxToolCallsPerTurn != 10 || cfg.MaxTokensPerTurn != 50000 {
+					t.Fatalf("unexpected custom budgets: %s %d %d", cfg.TurnTimeout, cfg.MaxToolCallsPerTurn, cfg.MaxTokensPerTurn)
+				}
+			},
 		},
 		{
 			name:    "invalid hands mode",

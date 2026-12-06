@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,6 +99,9 @@ type Dependencies struct {
 	HandsMode             string
 	StateMode             string
 	OTelMode              string
+	TurnTimeout           time.Duration
+	MaxToolCallsPerTurn   int
+	MaxTokensPerTurn      int
 }
 
 // Server serves the headless REST + SSE control plane API and A2A endpoint,
@@ -147,6 +152,9 @@ func NewServer(deps Dependencies) *Server {
 			HandsMode:             deps.HandsMode,
 			StateMode:             deps.StateMode,
 			OTelMode:              deps.OTelMode,
+			TurnTimeout:           deps.TurnTimeout,
+			MaxToolCallsPerTurn:   deps.MaxToolCallsPerTurn,
+			MaxTokensPerTurn:      deps.MaxTokensPerTurn,
 		})
 	}
 	s := &Server{
@@ -166,6 +174,8 @@ func NewServer(deps Dependencies) *Server {
 	s.mux.HandleFunc("GET /v1/sessions/{session_id}", s.handleGetSession)
 	s.mux.HandleFunc("DELETE /v1/sessions/{session_id}", s.handleDeleteSession)
 	s.mux.HandleFunc("POST /v1/sessions/{session_id}/messages", s.handlePostMessage)
+	s.mux.HandleFunc("PUT /v1/sessions/{session_id}/files/{path...}", s.handlePutSessionFile)
+	s.mux.HandleFunc("GET /v1/sessions/{session_id}/files/{path...}", s.handleGetSessionFile)
 	s.mux.HandleFunc("POST /v1/auth/finalize", s.handleAuthFinalize)
 	s.mux.HandleFunc("GET /v1/auth/callback", s.handleAuthCallback)
 	return s
@@ -395,6 +405,73 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 	s.evictSessionTasks(sessionID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handlePutSessionFile(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireRESTCaller(w, r)
+	if !ok {
+		return
+	}
+	sessionID := r.PathValue("session_id")
+	relPath := r.PathValue("path")
+	if err := hands.ValidateSessionID(sessionID); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
+		return
+	}
+
+	limited := http.MaxBytesReader(w, r.Body, coordinator.MaxWorkspaceFileBytes)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "file_too_large", fmt.Sprintf("file exceeds maximum size of %d bytes", coordinator.MaxWorkspaceFileBytes))
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", "failed to read file body")
+		return
+	}
+
+	cleanRel, err := s.coord.WriteSessionFile(r.Context(), sessionID, relPath, data, caller)
+	if err != nil {
+		writeCoordError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id": sessionID,
+		"path":       cleanRel,
+		"bytes":      len(data),
+	})
+}
+
+func (s *Server) handleGetSessionFile(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireRESTCaller(w, r)
+	if !ok {
+		return
+	}
+	sessionID := r.PathValue("session_id")
+	relPath := r.PathValue("path")
+	if err := hands.ValidateSessionID(sessionID); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
+		return
+	}
+
+	data, cleanRel, err := s.coord.ReadSessionFile(r.Context(), sessionID, relPath, caller)
+	if err != nil {
+		writeCoordError(w, err)
+		return
+	}
+
+	ct := mime.TypeByExtension(path.Ext(cleanRel))
+	if ct == "" {
+		ct = http.DetectContentType(data)
+	}
+	baseName := strings.NewReplacer(`"`, "", `\`, "", "\r", "", "\n", "").Replace(path.Base(cleanRel))
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, baseName))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 type postMessageRequest struct {

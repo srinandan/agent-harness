@@ -98,6 +98,20 @@ Response (`200 OK`):
 }
 ```
 
+### `PUT /v1/sessions/{session_id}/files/{path...}`
+
+Uploads raw file bytes (max 10 MiB per file) into the session's confined workspace via `Hands.WriteFile` (`*os.Root` + traversal/symlink rejection). Writes under `.agents/` are rejected with `400 Bad Request` so staged skills cannot be tampered with via file upload.
+
+- Returns `200 OK` with `{"session_id": "...", "path": "...", "bytes": N}`.
+- Returns `400 Bad Request` on invalid session ID or unsafe path, `403 Forbidden` on cross-owner access, `404 Not Found` if the session does not exist, and `413 Request Entity Too Large` if the body exceeds 10 MiB.
+
+### `GET /v1/sessions/{session_id}/files/{path...}`
+
+Downloads a file (max 10 MiB) from the session's confined workspace via `Hands.ReadFile`, setting `Content-Type`, `Content-Disposition: attachment`, and `X-Content-Type-Options: nosniff`.
+
+- Returns `200 OK` with raw file bytes.
+- Returns `400 Bad Request` on invalid path/traversal, `403 Forbidden` on cross-owner access, `404 Not Found` when the session or file does not exist, and `413 Request Entity Too Large` if the file exceeds 10 MiB.
+
 ### `DELETE /v1/sessions/{session_id}`
 
 Closes any active ACP session worker for `session_id`, removes its isolated per-session workspace directory, and deletes the session record from `SessionStore`.
@@ -143,7 +157,7 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `text_delta` | `delta` | Streaming assistant response text (buffered until response screening and any active review loop complete) |
 | `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (or fails closed on screening error) |
 | `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional), `review` (optional) | Turn finished cleanly (`usage` reports token accounting; `review` reports `execution_mode`, `iterations`, `verdict`, `critique` when run in `plan_execute_review` mode) |
-| `error` | `code`, `message` | Terminal or recoverable turn error |
+| `error` | `code`, `message` | Terminal or recoverable turn error (e.g., `harness_error`, `state_error`, `budget_exceeded` when `TURN_TIMEOUT`, `MAX_TOOL_CALLS_PER_TURN`, or `MAX_TOKENS_PER_TURN` is exceeded) |
 
 ### `POST /v1/auth/finalize`
 
@@ -210,8 +224,8 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
       }
     }
   ],
-  "defaultInputModes": ["text/plain"],
-  "defaultOutputModes": ["text/plain"],
+  "defaultInputModes": ["text/plain", "application/octet-stream"],
+  "defaultOutputModes": ["text/plain", "application/octet-stream"],
   "skills": [
     {
       "id": "weather-briefing",
@@ -234,7 +248,7 @@ When `CALLER_VERIFY_JWT_AUDIENCE` or `A2A_VERIFY_JWT_AUDIENCE` is set, the serve
 JSON-RPC 2.0 A2A endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry.
 
 Supported methods:
-- `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `input-required` for plan approval or 3LO `auth_required` consent with `metadata.auth_required.consent_url`, `rejected` on guardrail block, or `failed`).
+- `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed; staging any inline base64 `FilePart` attachments up to 5 MiB each into `uploads/<name>`) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `input-required` for plan approval or 3LO `auth_required` consent with `metadata.auth_required.consent_url`, `rejected` on guardrail block, `canceled`, or `failed` with `metadata.error_code` on errors such as `budget_exceeded`). Callers may also pass `params.metadata.output_files` (array of relative workspace paths, max 5 MiB each) to attach generated workspace files as `FilePart` artifacts on the completed task.
 - `message/stream` / `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames (`TaskStatusUpdateEvent` + `TaskArtifactUpdateEvent`, buffering final answer text until Model Armor approves the response).
 - `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` across memory cache and durable `SessionStore` state (O(1) direct session lookup for harness-generated `task_<session_id>_<hex>` IDs, with a bounded session-list fallback for custom caller-supplied `taskId`s; returns JSON-RPC `-32001` when unknown or `-32003` if owned by another caller).
 - `tasks/cancel` / `CancelTask`: cancels an active in-flight or non-terminal (`working`, `input-required`) A2A `Task` by `params.id`, cancels any active turn context, clears any pending plan on the session, persists `status.state: "canceled"`, and returns the updated `Task` (returns `-32001` if unknown, `-32003` if owned by another caller, or `-32004` if the task is already terminal).

@@ -23,8 +23,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
@@ -76,6 +79,9 @@ type Dependencies struct {
 	HandsMode             string
 	StateMode             string
 	OTelMode              string
+	TurnTimeout           time.Duration
+	MaxToolCallsPerTurn   int
+	MaxTokensPerTurn      int
 }
 
 // Error is a structured domain error returned by Coordinator operations so
@@ -179,7 +185,87 @@ const (
 	maxConcurrentEvalJobs   = 4
 	asyncEvalTimeout        = 20 * time.Second
 	stateKeyPendingConsent  = "pending_consent"
+
+	// MaxWorkspaceFileBytes caps HTTP workspace file uploads/downloads (10 MiB).
+	MaxWorkspaceFileBytes = 10 << 20
+	// DefaultTurnTimeout is the default per-turn wall-clock timeout.
+	DefaultTurnTimeout = 240 * time.Second
 )
+
+type turnBudget struct {
+	timeout      time.Duration
+	maxToolCalls int
+	maxTokens    int
+	toolCalls    atomic.Int32
+	reason       atomic.Value // string
+	cancel       context.CancelFunc
+}
+
+func (c *Coordinator) startTurnBudget(parent context.Context) (context.Context, *turnBudget, func()) {
+	timeout := c.deps.TurnTimeout
+	if timeout <= 0 {
+		timeout = DefaultTurnTimeout
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	b := &turnBudget{
+		timeout:      timeout,
+		maxToolCalls: c.deps.MaxToolCallsPerTurn,
+		maxTokens:    c.deps.MaxTokensPerTurn,
+		cancel:       cancel,
+	}
+	return ctx, b, cancel
+}
+
+func (b *turnBudget) recordToolCall() bool {
+	if b == nil || b.maxToolCalls <= 0 {
+		return false
+	}
+	n := int(b.toolCalls.Add(1))
+	if n > b.maxToolCalls {
+		b.setReason(fmt.Sprintf("turn exceeded max_tool_calls_per_turn budget (%d)", b.maxToolCalls))
+		b.cancel()
+		return true
+	}
+	return false
+}
+
+func (b *turnBudget) setReason(msg string) {
+	if b == nil || msg == "" {
+		return
+	}
+	if existing, _ := b.reason.Load().(string); existing == "" {
+		b.reason.Store(msg)
+	}
+}
+
+func (b *turnBudget) exceededReason(parent context.Context, err error) (string, bool) {
+	if b == nil {
+		return "", false
+	}
+	if r, _ := b.reason.Load().(string); r != "" {
+		return r, true
+	}
+	if err != nil && errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
+		return fmt.Sprintf("turn exceeded turn_timeout budget (%s)", b.timeout), true
+	}
+	return "", false
+}
+
+func (b *turnBudget) checkTokens(usage brain.TokenUsage) (string, bool) {
+	if b == nil || b.maxTokens <= 0 {
+		return "", false
+	}
+	total := usage.TotalTokens
+	if total <= 0 {
+		total = usage.InputTokens + usage.OutputTokens
+	}
+	if total > int64(b.maxTokens) {
+		msg := fmt.Sprintf("turn exceeded max_tokens_per_turn budget (%d > %d)", total, b.maxTokens)
+		b.setReason(msg)
+		return msg, true
+	}
+	return "", false
+}
 
 // PendingConsent stores durable 3LO consent handshake metadata persisted on a
 // session while awaiting caller finalization.
@@ -568,6 +654,77 @@ func (c *Coordinator) PrepareTurn(ctx context.Context, sess state.Session, messa
 	return workDir, memories, nil
 }
 
+// WriteSessionFile writes raw bytes (up to MaxWorkspaceFileBytes) into relPath
+// inside sessionID's confined workspace after verifying ownership and rejecting
+// traversal or writes into staged skill directories (.agents/).
+func (c *Coordinator) WriteSessionFile(ctx context.Context, sessionID, relPath string, data []byte, caller auth.CallerIdentity) (string, error) {
+	if _, err := c.GetSession(ctx, sessionID, caller); err != nil {
+		return "", err
+	}
+	if len(data) > MaxWorkspaceFileBytes {
+		return "", &Error{Code: "file_too_large", HTTPStatus: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("file exceeds maximum size of %d bytes", MaxWorkspaceFileBytes)}
+	}
+	cleanRel, err := sanitizeWorkspaceRelPath(relPath, true)
+	if err != nil {
+		return "", &Error{Code: "invalid_path", HTTPStatus: http.StatusBadRequest, Message: err.Error(), Err: err}
+	}
+	if err := c.deps.Hands.WriteFile(ctx, sessionID, cleanRel, data); err != nil {
+		if errors.Is(err, hands.ErrPathEscape) {
+			return "", &Error{Code: "invalid_path", HTTPStatus: http.StatusBadRequest, Message: "invalid workspace file path", Err: err}
+		}
+		c.deps.Logger.ErrorContext(ctx, "write session file failed", "session_id", sessionID, "path", cleanRel, "error", err)
+		return "", &Error{Code: "workspace_error", HTTPStatus: http.StatusInternalServerError, Message: "failed to write workspace file", Err: err}
+	}
+	return cleanRel, nil
+}
+
+// ReadSessionFile reads raw bytes (up to MaxWorkspaceFileBytes) from relPath
+// inside sessionID's confined workspace after verifying ownership.
+func (c *Coordinator) ReadSessionFile(ctx context.Context, sessionID, relPath string, caller auth.CallerIdentity) ([]byte, string, error) {
+	if _, err := c.GetSession(ctx, sessionID, caller); err != nil {
+		return nil, "", err
+	}
+	cleanRel, err := sanitizeWorkspaceRelPath(relPath, false)
+	if err != nil {
+		return nil, "", &Error{Code: "invalid_path", HTTPStatus: http.StatusBadRequest, Message: err.Error(), Err: err}
+	}
+	data, err := c.deps.Hands.ReadFile(ctx, sessionID, cleanRel)
+	if err != nil {
+		switch {
+		case errors.Is(err, hands.ErrPathEscape):
+			return nil, "", &Error{Code: "invalid_path", HTTPStatus: http.StatusBadRequest, Message: "invalid workspace file path", Err: err}
+		case errors.Is(err, os.ErrNotExist):
+			return nil, "", &Error{Code: "not_found", HTTPStatus: http.StatusNotFound, Message: "workspace file not found", Err: err}
+		default:
+			c.deps.Logger.ErrorContext(ctx, "read session file failed", "session_id", sessionID, "path", cleanRel, "error", err)
+			return nil, "", &Error{Code: "workspace_error", HTTPStatus: http.StatusInternalServerError, Message: "failed to read workspace file", Err: err}
+		}
+	}
+	if len(data) > MaxWorkspaceFileBytes {
+		return nil, "", &Error{Code: "file_too_large", HTTPStatus: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("file exceeds maximum size of %d bytes", MaxWorkspaceFileBytes)}
+	}
+	return data, cleanRel, nil
+}
+
+func sanitizeWorkspaceRelPath(raw string, forbidAgentsDir bool) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.ContainsRune(p, 0) {
+		return "", errors.New("file path is required")
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") {
+		return "", errors.New("file path must be relative to workspace")
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
+		return "", errors.New("invalid workspace file path")
+	}
+	slashed := filepath.ToSlash(cleaned)
+	if forbidAgentsDir && (slashed == ".agents" || strings.HasPrefix(slashed, ".agents/")) {
+		return "", errors.New("writes under .agents/ are not permitted")
+	}
+	return slashed, nil
+}
+
 // ExecuteTurn runs a single turn in either `direct` or `plan_execute_review`
 // execution mode, enforcing Model Armor zero-leak screening, OTel telemetry,
 // trajectory capture, and async memory/eval workers.
@@ -592,6 +749,10 @@ func (c *Coordinator) ExecuteTurn(
 	overrideModel := opts.OverrideModel
 	refreshProviders := opts.RefreshProviders
 	requestedModel := c.resolveRequestedModel(sess, overrideModel)
+
+	parentCtx := ctx
+	ctx, budget, cancelBudget := c.startTurnBudget(parentCtx)
+	defer cancelBudget()
 
 	var genAI *telemetry.GenAI
 	if c.deps.Telemetry != nil {
@@ -693,6 +854,11 @@ func (c *Coordinator) ExecuteTurn(
 		MCPServers:     mcpSpecs,
 		RefreshSession: refreshProviders,
 	}, func(ev brain.Event) {
+		if ev.Type == brain.EventToolCall {
+			if budget.recordToolCall() {
+				return
+			}
+		}
 		recorder.recordEvent(ev)
 		if genAI != nil {
 			switch ev.Type {
@@ -747,6 +913,20 @@ func (c *Coordinator) ExecuteTurn(
 		}
 	}
 
+	if reason, exceeded := budget.exceededReason(parentCtx, err); exceeded {
+		budgetErr := errors.New(reason)
+		turnSpan.End(requestedModel, "", budgetErr)
+		c.deps.Logger.WarnContext(parentCtx, "turn budget exceeded", "session_id", sess.SessionID, "reason", reason)
+		return TurnOutcome{
+			SessionID:  sess.SessionID,
+			Model:      requestedModel,
+			Usage:      result.Usage,
+			Trajectory: recorder.finish("budget_exceeded", requestedModel, "", result.Usage, budgetErr),
+			ErrCode:    "budget_exceeded",
+			Err:        budgetErr,
+		}
+	}
+
 	if err != nil {
 		turnSpan.End(requestedModel, "", err)
 		c.deps.Logger.ErrorContext(ctx, "harness turn failed", "session_id", sess.SessionID, "error", err)
@@ -756,6 +936,20 @@ func (c *Coordinator) ExecuteTurn(
 			Trajectory: recorder.finish("error", requestedModel, "", brain.TokenUsage{}, err),
 			ErrCode:    "harness_error",
 			Err:        err,
+		}
+	}
+
+	if reason, exceeded := budget.checkTokens(result.Usage); exceeded {
+		budgetErr := errors.New(reason)
+		turnSpan.End(requestedModel, "", budgetErr)
+		c.deps.Logger.WarnContext(parentCtx, "turn token budget exceeded", "session_id", sess.SessionID, "reason", reason)
+		return TurnOutcome{
+			SessionID:  sess.SessionID,
+			Model:      requestedModel,
+			Usage:      result.Usage,
+			Trajectory: recorder.finish("budget_exceeded", requestedModel, "", result.Usage, budgetErr),
+			ErrCode:    "budget_exceeded",
+			Err:        budgetErr,
 		}
 	}
 
