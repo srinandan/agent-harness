@@ -37,6 +37,12 @@ const (
 	ExecutionModeDirect            = "direct"
 	ExecutionModePlanExecuteReview = "plan_execute_review"
 
+	PlanDecisionApprove = "approve"
+	PlanDecisionReject  = "reject"
+	PlanDecisionRevise  = "revise"
+
+	stateKeyPendingPlan = "pending_plan"
+
 	defaultPlanIterations  = 2
 	MaxPlanIterations      = 3
 	minIterationTimeMargin = 15 * time.Second
@@ -87,31 +93,69 @@ func resolveMaxIterations(requested int) int {
 	return requested
 }
 
-func (c *Coordinator) setPendingPlan(sessionID string, p PendingPlan) {
-	c.pendingPlansMu.Lock()
-	c.pendingPlans[sessionID] = p
-	c.pendingPlansMu.Unlock()
+// NormalizePlanDecision validates and canonicalizes a structured PlanDecision.
+func NormalizePlanDecision(d *PlanDecision) (*PlanDecision, error) {
+	if d == nil {
+		return nil, nil
+	}
+	decision := strings.ToLower(strings.TrimSpace(d.Decision))
+	switch decision {
+	case PlanDecisionApprove, PlanDecisionReject, PlanDecisionRevise:
+		return &PlanDecision{
+			Decision: decision,
+			Feedback: strings.TrimSpace(d.Feedback),
+		}, nil
+	default:
+		return nil, fmt.Errorf("invalid plan_decision.decision %q: must be %q, %q, or %q", d.Decision, PlanDecisionApprove, PlanDecisionReject, PlanDecisionRevise)
+	}
 }
 
-func (c *Coordinator) peekPendingPlan(sessionID string) (PendingPlan, bool) {
-	c.pendingPlansMu.RLock()
-	p, ok := c.pendingPlans[sessionID]
-	c.pendingPlansMu.RUnlock()
-	return p, ok
+// PendingPlanFromSession extracts a durable PendingPlan persisted in
+// sess.State["pending_plan"], if present.
+func PendingPlanFromSession(sess state.Session) (PendingPlan, bool) {
+	if sess.State == nil {
+		return PendingPlan{}, false
+	}
+	raw, ok := sess.State[stateKeyPendingPlan]
+	if !ok || raw == nil {
+		return PendingPlan{}, false
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return PendingPlan{}, false
+	}
+	var p PendingPlan
+	if err := json.Unmarshal(data, &p); err != nil {
+		return PendingPlan{}, false
+	}
+	if strings.TrimSpace(p.OriginalGoal) == "" && len(p.Plan.Steps) == 0 && strings.TrimSpace(p.Plan.RawText) == "" {
+		return PendingPlan{}, false
+	}
+	return p, true
 }
 
-// HasPendingPlan reports whether sessionID currently has a plan awaiting caller approval.
-func (c *Coordinator) HasPendingPlan(sessionID string) bool {
-	c.pendingPlansMu.RLock()
-	_, ok := c.pendingPlans[sessionID]
-	c.pendingPlansMu.RUnlock()
+func (c *Coordinator) savePendingPlan(ctx context.Context, sessionID string, p PendingPlan) error {
+	return c.deps.Sessions.UpdateSessionState(ctx, sessionID, map[string]any{
+		stateKeyPendingPlan: p,
+	})
+}
+
+// ClearPendingPlan removes any persisted pending plan on sessionID.
+func (c *Coordinator) ClearPendingPlan(ctx context.Context, sessionID string) error {
+	return c.deps.Sessions.UpdateSessionState(ctx, sessionID, map[string]any{
+		stateKeyPendingPlan: nil,
+	})
+}
+
+// HasPendingPlan reports whether sessionID currently has a persisted plan
+// awaiting caller approval in SessionStore.
+func (c *Coordinator) HasPendingPlan(ctx context.Context, sessionID string) bool {
+	sess, err := c.deps.Sessions.GetSession(ctx, sessionID)
+	if err != nil {
+		return false
+	}
+	_, ok := PendingPlanFromSession(sess)
 	return ok
-}
-
-func (c *Coordinator) deletePendingPlan(sessionID string) {
-	c.pendingPlansMu.Lock()
-	delete(c.pendingPlans, sessionID)
-	c.pendingPlansMu.Unlock()
 }
 
 func isPlanRejection(msg string) bool {
@@ -150,12 +194,21 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 	requestedModel := c.resolveRequestedModel(sess, opts.OverrideModel)
 	maxIter := resolveMaxIterations(opts.MaxIterations)
 
-	resumed, hasPending := c.peekPendingPlan(sess.SessionID)
+	resumed, hasPending := PendingPlanFromSession(sess)
 	if hasPending && strings.TrimSpace(opts.OverrideModel) == "" && strings.TrimSpace(resumed.Model) != "" {
 		requestedModel = resumed.Model
 	}
 	if hasPending && opts.MaxIterations <= 0 && resumed.MaxIterations > 0 {
 		maxIter = resolveMaxIterations(resumed.MaxIterations)
+	}
+
+	screenInput := strings.TrimSpace(message)
+	if opts.PlanDecision != nil && strings.TrimSpace(opts.PlanDecision.Feedback) != "" {
+		if screenInput == "" {
+			screenInput = strings.TrimSpace(opts.PlanDecision.Feedback)
+		} else {
+			screenInput = screenInput + "\n" + strings.TrimSpace(opts.PlanDecision.Feedback)
+		}
 	}
 
 	var genAI *telemetry.GenAI
@@ -168,26 +221,52 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		Harness:          c.deps.Harness.Name(),
 		HandsMode:        c.deps.HandsMode,
 		MemoriesInjected: len(memories),
-		UserMessage:      message,
+		UserMessage:      screenInput,
 	})
 	defer func() {
 		if outcome.Trajectory.SessionID != "" {
 			c.scheduleEvaluation(ctx, outcome.Trajectory)
 		}
 	}()
-	recorder := newTrajectoryRecorder(ctx, sess.SessionID, sess.Scope, requestedModel, message, len(memories))
+	recorder := newTrajectoryRecorder(ctx, sess.SessionID, sess.Scope, requestedModel, screenInput, len(memories))
 
-	if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, message, ""); blocked {
-		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
-		turnSpan.End(requestedModel, "", nil)
-		block.SessionID = sess.SessionID
-		block.Model = requestedModel
-		block.Trajectory = recorder.finish("guardrail_blocked", requestedModel, "", brain.TokenUsage{}, nil)
-		return block
+	if screenInput != "" {
+		if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, screenInput, ""); blocked {
+			recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
+			turnSpan.End(requestedModel, "", nil)
+			block.SessionID = sess.SessionID
+			block.Model = requestedModel
+			block.Trajectory = recorder.finish("guardrail_blocked", requestedModel, "", brain.TokenUsage{}, nil)
+			return block
+		}
 	}
 
-	if hasPending && isPlanRejection(message) {
-		c.deletePendingPlan(sess.SessionID)
+	rejected := false
+	approved := false
+	reviseFeedback := strings.TrimSpace(message)
+	if hasPending {
+		if opts.PlanDecision != nil {
+			switch strings.ToLower(strings.TrimSpace(opts.PlanDecision.Decision)) {
+			case PlanDecisionReject:
+				rejected = true
+			case PlanDecisionApprove:
+				approved = true
+			case PlanDecisionRevise:
+				if fb := strings.TrimSpace(opts.PlanDecision.Feedback); fb != "" {
+					reviseFeedback = fb
+				}
+			}
+		} else if isPlanRejection(message) {
+			rejected = true
+		} else if isPlanApproval(message) {
+			approved = true
+		}
+	}
+
+	if hasPending && rejected {
+		if err := c.ClearPendingPlan(ctx, sess.SessionID); err != nil {
+			c.deps.Logger.WarnContext(ctx, "clear pending plan failed", "session_id", sess.SessionID, "error", err)
+		}
 		cancelMsg := "Plan canceled. Send a new request whenever you are ready."
 		turnSpan.End(requestedModel, cancelMsg, nil)
 		return TurnOutcome{
@@ -226,13 +305,13 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 	resolvedModel := requestedModel
 	approvedResume := false
 
-	if hasPending && isPlanApproval(message) {
+	if hasPending && approved {
 		approvedResume = true
 		goal = resumed.OriginalGoal
 		plan = resumed.Plan
 	} else {
 		if hasPending {
-			goal = fmt.Sprintf("%s\n\nCaller plan feedback: %s", resumed.OriginalGoal, message)
+			goal = fmt.Sprintf("%s\n\nCaller plan feedback: %s", resumed.OriginalGoal, reviseFeedback)
 			requireApproval = opts.RequirePlanApproval || resumed.RequirePlanApproval
 		}
 
@@ -308,13 +387,24 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 
 		if requireApproval {
-			c.setPendingPlan(sess.SessionID, PendingPlan{
+			if err := c.savePendingPlan(ctx, sess.SessionID, PendingPlan{
 				OriginalGoal:        goal,
 				Plan:                plan,
 				MaxIterations:       maxIter,
 				Model:               resolvedModel,
 				RequirePlanApproval: true,
-			})
+			}); err != nil {
+				c.deps.Logger.ErrorContext(ctx, "persist pending plan failed", "session_id", sess.SessionID, "error", err)
+				turnSpan.End(resolvedModel, "", err)
+				return TurnOutcome{
+					SessionID:  sess.SessionID,
+					Model:      resolvedModel,
+					Usage:      totalUsage,
+					Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, err),
+					ErrCode:    "state_error",
+					Err:        errors.New("failed to persist pending plan"),
+				}
+			}
 			turnSpan.End(resolvedModel, plan.RawText, nil)
 			return TurnOutcome{
 				SessionID:           sess.SessionID,
@@ -471,7 +561,9 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 	}
 
 	if approvedResume || hasPending {
-		c.deletePendingPlan(sess.SessionID)
+		if err := c.ClearPendingPlan(ctx, sess.SessionID); err != nil {
+			c.deps.Logger.WarnContext(ctx, "clear pending plan failed", "session_id", sess.SessionID, "error", err)
+		}
 	}
 
 	if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, finalText); blocked {

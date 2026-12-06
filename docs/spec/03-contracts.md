@@ -55,6 +55,31 @@ Response (`201 Created`):
 }
 ```
 
+### `GET /v1/sessions`
+
+Lists sessions owned by the authenticated caller (or all sessions when JWT caller verification is disabled). Supports optional query parameters: `scope`, `limit` (default `20`, max `100`), and `page_token`.
+
+Response (`200 OK`):
+```json
+{
+  "sessions": [
+    {
+      "session_id": "sess-01J...",
+      "scope": "default",
+      "owner_subject": "user-sub",
+      "model": "auto",
+      "use_registry": true,
+      "execution_mode": "direct",
+      "loaded_skills": ["weather-briefing"],
+      "loaded_mcp_servers": ["hands", "agentregistry"],
+      "has_pending_plan": false,
+      "created_at": "2026-12-05T18:00:00Z"
+    }
+  ],
+  "next_page_token": "..."
+}
+```
+
 ### `GET /v1/sessions/{session_id}`
 
 Returns session metadata and recorded turn history from `SessionStore`.
@@ -93,9 +118,15 @@ Request:
   "refresh_providers": false,
   "execution_mode": "direct",
   "max_iterations": 2,
-  "require_plan_approval": false
+  "require_plan_approval": false,
+  "plan_decision": {
+    "decision": "approve",
+    "feedback": ""
+  }
 }
 ```
+
+When resuming a paused plan, callers may send structured `plan_decision` (`decision`: `"approve"`, `"reject"`, or `"revise"` with optional `feedback`; `message` may be omitted for `"approve"`/`"reject"`) or a plain text reply for backwards compatibility.
 
 Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 
@@ -182,7 +213,8 @@ JSON-RPC 2.0 A2A endpoint sharing the control plane's session coordinator, Model
 Supported methods:
 - `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `input-required` for plan approval or 3LO `auth_required` consent with `metadata.auth_required.consent_url`, `rejected` on guardrail block, or `failed`).
 - `message/stream` / `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames (`TaskStatusUpdateEvent` + `TaskArtifactUpdateEvent`, buffering final answer text until Model Armor approves the response).
-- `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` (or JSON-RPC `-32001` when unknown, or `-32003` if owned by another caller).
+- `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` across memory cache and durable `SessionStore` state (O(1) direct session lookup for harness-generated `task_<session_id>_<hex>` IDs, with a bounded session-list fallback for custom caller-supplied `taskId`s; returns JSON-RPC `-32001` when unknown or `-32003` if owned by another caller).
+- `tasks/cancel` / `CancelTask`: cancels an active in-flight or non-terminal (`working`, `input-required`) A2A `Task` by `params.id`, cancels any active turn context, clears any pending plan on the session, persists `status.state: "canceled"`, and returns the updated `Task` (returns `-32001` if unknown, `-32003` if owned by another caller, or `-32004` if the task is already terminal).
 - `GetExtendedAgentCard` / `agent/getAuthenticatedExtendedCard`: returns the authenticated Extended Agent Card when an `Authorization` header is present (or JSON-RPC `-32002` when unauthenticated).
 
 ## 2. Core Go seam interfaces
@@ -224,6 +256,8 @@ type ToolProvider interface {
 type SessionStore interface {
     CreateSession(ctx context.Context, session Session) error
     GetSession(ctx context.Context, sessionID string) (Session, error)
+    ListSessions(ctx context.Context, opts ListSessionsOptions) (ListSessionsResult, error)
+    UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error
     AppendEvent(ctx context.Context, sessionID string, event TurnEvent) error
     DeleteSession(ctx context.Context, sessionID string) error
 }

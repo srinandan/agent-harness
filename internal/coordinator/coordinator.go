@@ -124,6 +124,13 @@ type CreateSessionRequest struct {
 	ExecutionMode   string
 }
 
+// PlanDecision carries an explicit caller decision when resuming a paused
+// Plan-Execute-Review turn (`require_plan_approval: true`).
+type PlanDecision struct {
+	Decision string `json:"decision"` // "approve", "reject", or "revise"
+	Feedback string `json:"feedback,omitempty"`
+}
+
 // TurnOptions carries per-turn execution overrides shared by REST and A2A.
 type TurnOptions struct {
 	OverrideModel       string
@@ -131,6 +138,7 @@ type TurnOptions struct {
 	ExecutionMode       string
 	MaxIterations       int
 	RequirePlanApproval bool
+	PlanDecision        *PlanDecision
 	Caller              auth.CallerIdentity
 }
 
@@ -187,9 +195,6 @@ type Coordinator struct {
 
 	sessionSkillsMu sync.RWMutex
 	sessionSkills   map[string][]brain.SkillProvenance
-
-	pendingPlansMu sync.RWMutex
-	pendingPlans   map[string]PendingPlan
 }
 
 // New constructs a Coordinator over the injected seams.
@@ -213,7 +218,6 @@ func New(deps Dependencies) *Coordinator {
 		turnLockCh:    make(chan struct{}),
 		activeTurns:   make(map[string]struct{}),
 		sessionSkills: make(map[string][]brain.SkillProvenance),
-		pendingPlans:  make(map[string]PendingPlan),
 	}
 }
 
@@ -338,6 +342,35 @@ func (c *Coordinator) GetSession(ctx context.Context, sessionID string, caller a
 	return sess, nil
 }
 
+// ListSessions returns owner-scoped paginated session summaries.
+func (c *Coordinator) ListSessions(ctx context.Context, caller auth.CallerIdentity, scope string, limit int, pageToken string) (state.ListSessionsResult, error) {
+	res, err := c.deps.Sessions.ListSessions(ctx, state.ListSessionsOptions{
+		OwnerSubject: strings.TrimSpace(caller.Subject),
+		Scope:        strings.TrimSpace(scope),
+		Limit:        limit,
+		PageToken:    strings.TrimSpace(pageToken),
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "invalid page_token") {
+			return state.ListSessionsResult{}, &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: err.Error(), Err: err}
+		}
+		return state.ListSessionsResult{}, &Error{Code: "state_error", HTTPStatus: http.StatusInternalServerError, Message: "failed to list sessions", Err: err}
+	}
+	return res, nil
+}
+
+// UpdateSessionState merges control-plane metadata keys into the durable
+// session state map (a nil value deletes that key).
+func (c *Coordinator) UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error {
+	if err := c.deps.Sessions.UpdateSessionState(ctx, sessionID, patch); err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			return &Error{Code: "not_found", HTTPStatus: http.StatusNotFound, Message: "session not found", Err: err}
+		}
+		return &Error{Code: "state_error", HTTPStatus: http.StatusInternalServerError, Message: "failed to update session state", Err: err}
+	}
+	return nil
+}
+
 // DeleteSession serializes against any active turn on sessionID, checks
 // ownership, removes state/skills/pending plans/proxy upstreams, closes any
 // warm ACP session, and removes the isolated workspace.
@@ -372,7 +405,6 @@ func (c *Coordinator) DeleteSession(ctx context.Context, sessionID string, calle
 	}
 
 	c.deleteSessionSkills(sessionID)
-	c.deletePendingPlan(sessionID)
 	c.deps.MCPProxy.RemoveSession(sessionID)
 
 	if closer, ok := c.deps.Harness.(brain.SessionCloser); ok {
@@ -419,7 +451,8 @@ func (c *Coordinator) ExecuteTurn(
 		rawMode = strings.TrimSpace(sess.ExecutionMode)
 	}
 	mode, _ := NormalizeExecutionMode(rawMode)
-	if mode == ExecutionModePlanExecuteReview || c.HasPendingPlan(sess.SessionID) {
+	_, hasPending := PendingPlanFromSession(sess)
+	if mode == ExecutionModePlanExecuteReview || hasPending {
 		return c.executePlanExecuteReviewTurn(ctx, sess, workDir, message, opts, memories, cb)
 	}
 	overrideModel := opts.OverrideModel

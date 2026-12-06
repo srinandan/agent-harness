@@ -174,6 +174,109 @@ func TestClientSessionsAndEvents(t *testing.T) {
 	}
 }
 
+func TestClientUpdateSessionStateAndListSessions(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	sessionState := map[string]any{
+		"scope":         "finance",
+		"owner_subject": "alice",
+		"model":         "auto",
+	}
+	var patchCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-patch-1":
+			_ = json.NewEncoder(w).Encode(geapSessionDTO{
+				Name:         base + "/sessions/sess-patch-1",
+				UserID:       "finance",
+				CreateTime:   "2026-12-06T12:00:00Z",
+				SessionState: sessionState,
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == base+"/sessions/sess-patch-1":
+			if r.URL.Query().Get("updateMask") != "sessionState" {
+				http.Error(w, "missing updateMask=sessionState", http.StatusBadRequest)
+				return
+			}
+			var body struct {
+				SessionState map[string]any `json:"sessionState"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sessionState = body.SessionState
+			patchCount.Add(1)
+			_ = json.NewEncoder(w).Encode(geapSessionDTO{
+				Name:         base + "/sessions/sess-patch-1",
+				SessionState: sessionState,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions":
+			if r.URL.Query().Get("pageToken") == "" {
+				_ = json.NewEncoder(w).Encode(geapListSessionsResponse{
+					Sessions: []geapSessionDTO{
+						{Name: base + "/sessions/sess-bob", UserID: "finance", CreateTime: "2026-12-06T12:01:00Z", SessionState: map[string]any{"scope": "finance", "owner_subject": "bob"}},
+						{Name: base + "/sessions/sess-patch-1", UserID: "finance", CreateTime: "2026-12-06T12:00:00Z", SessionState: sessionState},
+					},
+					NextPageToken: "p2",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(geapListSessionsResponse{
+				Sessions: []geapSessionDTO{
+					{Name: base + "/sessions/sess-alice-2", UserID: "weather", CreateTime: "2026-12-06T12:02:00Z", SessionState: map[string]any{"scope": "weather", "owner_subject": "alice"}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	if err := client.UpdateSessionState(ctx, "sess-patch-1", map[string]any{
+		"pending_plan": map[string]any{"original_goal": "audit Q4"},
+	}); err != nil {
+		t.Fatalf("UpdateSessionState set failed: %v", err)
+	}
+	if patchCount.Load() != 1 || sessionState["owner_subject"] != "alice" || sessionState["pending_plan"] == nil {
+		t.Fatalf("unexpected patched sessionState: %+v", sessionState)
+	}
+
+	// ListSessions filters by owner without calling /events.
+	listed, err := client.ListSessions(ctx, state.ListSessionsOptions{OwnerSubject: "alice", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListSessions failed: %v", err)
+	}
+	if len(listed.Sessions) != 2 || listed.Sessions[0].SessionID != "sess-patch-1" || listed.Sessions[0].State["pending_plan"] == nil {
+		t.Fatalf("unexpected listed sessions: %+v", listed.Sessions)
+	}
+
+	// Clearing key with nil deletes it while preserving core metadata.
+	if err := client.UpdateSessionState(ctx, "sess-patch-1", map[string]any{"pending_plan": nil}); err != nil {
+		t.Fatalf("UpdateSessionState clear failed: %v", err)
+	}
+	if _, exists := sessionState["pending_plan"]; exists || sessionState["scope"] != "finance" {
+		t.Fatalf("expected pending_plan removed and scope preserved: %+v", sessionState)
+	}
+
+	// Missing session returns ErrNotFound.
+	if err := client.UpdateSessionState(ctx, "missing", map[string]any{"k": "v"}); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("UpdateSessionState missing = %v, want ErrNotFound", err)
+	}
+}
+
 func TestClientMemoriesRetrieveAndGenerate(t *testing.T) {
 	var seenSimilarity bool
 	var seenSimple bool
