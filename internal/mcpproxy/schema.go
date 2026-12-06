@@ -1,0 +1,163 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mcpproxy
+
+import (
+	"encoding/json"
+	"maps"
+	"strings"
+)
+
+const maxSchemaRefDepth = 16
+
+// inlineToolsListSchemaRefs dereferences JSON Schema `$defs`/`definitions` and
+// `#/$defs/...` `$ref` pointers inside MCP `tools/list` tool `inputSchema`
+// objects. Many ACP / Gemini tool converters (including `agy acp`) drop MCP
+// tools whose `inputSchema` contains unresolved `$defs`/`$ref` (emitted by
+// Google Cloud OneMCP / ESF servers such as `mapstools.googleapis.com/mcp`).
+//
+// Returns (rewrittenJSON, true) only when at least one tool's `inputSchema`
+// was modified; otherwise returns (raw, false) untouched.
+func inlineToolsListSchemaRefs(raw []byte) ([]byte, bool) {
+	if !strings.Contains(string(raw), `"$defs"`) && !strings.Contains(string(raw), `"definitions"`) {
+		return raw, false
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw, false
+	}
+	result, ok := doc["result"].(map[string]any)
+	if !ok {
+		return raw, false
+	}
+	tools, ok := result["tools"].([]any)
+	if !ok || len(tools) == 0 {
+		return raw, false
+	}
+
+	changed := false
+	for _, item := range tools {
+		tool, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		schema, ok := tool["inputSchema"].(map[string]any)
+		if !ok {
+			continue
+		}
+		inlined, modified := inlineSchemaDefs(schema)
+		if modified {
+			tool["inputSchema"] = inlined
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+func inlineSchemaDefs(schema map[string]any) (map[string]any, bool) {
+	defs := map[string]any{}
+	hasDefs := false
+	for _, key := range []string{"$defs", "definitions"} {
+		if m, ok := schema[key].(map[string]any); ok {
+			hasDefs = true
+			maps.Copy(defs, m)
+		}
+	}
+	if !hasDefs {
+		return schema, false
+	}
+
+	root := make(map[string]any, len(schema))
+	for k, v := range schema {
+		if k == "$defs" || k == "definitions" {
+			continue
+		}
+		root[k] = v
+	}
+	resolved := resolveSchemaNode(root, defs, 0, map[string]bool{})
+	if m, ok := resolved.(map[string]any); ok {
+		return m, true
+	}
+	return root, true
+}
+
+func resolveSchemaNode(node any, defs map[string]any, depth int, active map[string]bool) any {
+	if depth > maxSchemaRefDepth {
+		return node
+	}
+	switch v := node.(type) {
+	case map[string]any:
+		if ref, ok := v["$ref"].(string); ok {
+			if name, ok := localDefName(ref); ok {
+				if target, exists := defs[name]; exists && !active[name] {
+					active[name] = true
+					resolvedTarget := resolveSchemaNode(target, defs, depth+1, active)
+					delete(active, name)
+					if tm, ok := resolvedTarget.(map[string]any); ok {
+						merged := make(map[string]any, len(tm)+len(v))
+						maps.Copy(merged, tm)
+						// Preserve sibling annotations (e.g. description) from the referring site.
+						for sk, sv := range v {
+							if sk == "$ref" {
+								continue
+							}
+							merged[sk] = resolveSchemaNode(sv, defs, depth+1, active)
+						}
+						return merged
+					}
+					return resolvedTarget
+				}
+			}
+		}
+		out := make(map[string]any, len(v))
+		for k, val := range v {
+			if k == "$defs" || k == "definitions" {
+				continue
+			}
+			out[k] = resolveSchemaNode(val, defs, depth+1, active)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, elem := range v {
+			out[i] = resolveSchemaNode(elem, defs, depth+1, active)
+		}
+		return out
+	default:
+		return node
+	}
+}
+
+func localDefName(ref string) (string, bool) {
+	for _, prefix := range []string{"#/$defs/", "#/definitions/"} {
+		if name, ok := strings.CutPrefix(ref, prefix); ok && name != "" && !strings.Contains(name, "/") {
+			return unescapeJSONPointer(name), true
+		}
+	}
+	return "", false
+}
+
+func unescapeJSONPointer(token string) string {
+	token = strings.ReplaceAll(token, "~1", "/")
+	return strings.ReplaceAll(token, "~0", "~")
+}

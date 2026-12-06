@@ -431,8 +431,30 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = resp.Body.Close() }()
 
 	copySafeHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	streamResponseBody(w, resp.Body)
+	if isJSONRPC && rpcReq.Method == "tools/list" && resp.StatusCode == http.StatusOK &&
+		strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") &&
+		resp.Header.Get("Content-Encoding") == "" {
+		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
+		if readErr == nil && len(rawResp) <= maxProxyBodyBytes {
+			if rewritten, modified := inlineToolsListSchemaRefs(rawResp); modified {
+				w.Header().Del("Content-Length")
+				w.WriteHeader(resp.StatusCode)
+				_, _ = w.Write(rewritten)
+			} else {
+				w.WriteHeader(resp.StatusCode)
+				_, _ = w.Write(rawResp)
+			}
+		} else {
+			w.WriteHeader(resp.StatusCode)
+			if len(rawResp) > 0 {
+				_, _ = w.Write(rawResp)
+			}
+			streamResponseBody(w, resp.Body)
+		}
+	} else {
+		w.WriteHeader(resp.StatusCode)
+		streamResponseBody(w, resp.Body)
+	}
 
 	var spanErr error
 	if resp.StatusCode >= 500 {
@@ -604,6 +626,11 @@ func (p *Proxy) roundTrip(
 	}
 
 	copySafeHeaders(outReq.Header, inReq.Header)
+	if strings.EqualFold(inReq.Method, http.MethodPost) && isToolsListRequest(bodyBytes) {
+		// Ensure upstream returns uncompressed JSON for tools/list so the proxy
+		// can inline JSON Schema $defs/$ref for ACP tool compatibility.
+		outReq.Header.Del("Accept-Encoding")
+	}
 	outReq.Header.Del(ProxyTokenHeader)
 	outReq.Header.Del("Authorization")
 	outReq.Header.Del("Proxy-Authorization")
@@ -774,4 +801,12 @@ func randomHexToken(numBytes int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+func isToolsListRequest(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	var hdr jsonRPCHeader
+	return json.Unmarshal(body, &hdr) == nil && hdr.Method == "tools/list"
 }
