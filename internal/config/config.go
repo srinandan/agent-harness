@@ -20,6 +20,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds validated runtime settings for the control plane.
@@ -32,6 +33,7 @@ type Config struct {
 	HarnessModel               string
 	HarnessAgentFile           string
 	HarnessMaxActiveSessions   int
+	HarnessSessionMaxAge       time.Duration
 	HandsMode                  string
 	SandboxBin                 string
 	SandboxTemplate            string
@@ -139,6 +141,10 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	sessionMaxAge, err := parseSessionMaxAge(envOrDefault(getenv, "HARNESS_SESSION_MAX_AGE", "45m"))
+	if err != nil {
+		return Config{}, err
+	}
 	agentFile := resolveAgentFile(getenv)
 	maLocation := resolveModelArmorLocation(getenv)
 	maTemplate := strings.TrimSpace(getenv("MODEL_ARMOR_TEMPLATE"))
@@ -162,6 +168,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		HarnessModel:               envOrDefault(getenv, "HARNESS_MODEL", "auto"),
 		HarnessAgentFile:           agentFile,
 		HarnessMaxActiveSessions:   maxActiveSessions,
+		HarnessSessionMaxAge:       sessionMaxAge,
 		HandsMode:                  handsMode,
 		SandboxBin:                 envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
 		SandboxTemplate:            sandboxTemplate,
@@ -257,6 +264,18 @@ func parsePositiveInt(raw, key string) (int, error) {
 		return 0, fmt.Errorf("invalid %s %q: must be a positive integer", key, raw)
 	}
 	return n, nil
+}
+
+func parseSessionMaxAge(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "0" || trimmed == "0s" {
+		return -1, nil // explicitly disable TTL refresh
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid HARNESS_SESSION_MAX_AGE %q: must be a non-negative duration (e.g. 45m, 0)", raw)
+	}
+	return d, nil
 }
 
 func resolveAgentFile(getenv func(string) string) string {

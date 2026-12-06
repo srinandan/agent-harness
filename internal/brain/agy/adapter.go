@@ -24,12 +24,18 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/brain/acp"
 )
 
-const defaultProcessPerSessionLimit = 2
+const (
+	defaultProcessPerSessionLimit = 2
+	// defaultSessionMaxAge forces warm ACP sessions to refresh before Google
+	// OAuth2 access tokens (60m lifetime) attached to MCP server headers expire.
+	defaultSessionMaxAge = 45 * time.Minute
+)
 
 // Options configures the ACP Brain adapter (defaults to `agy acp`).
 type Options struct {
@@ -38,10 +44,19 @@ type Options struct {
 	AuthMethod        string
 	DefaultModel      string
 	AgentProfile      *brain.AgentProfile
-	AgentHomeDir      string // optional override for tests; defaults to os.UserHomeDir()
-	MaxActiveSessions int    // defaults to 2 when --process-per-session is enabled
+	AgentHomeDir      string        // optional override for tests; defaults to os.UserHomeDir()
+	MaxActiveSessions int           // defaults to 2 when --process-per-session is enabled
+	SessionMaxAge     time.Duration // defaults to 45m; negative disables automatic TTL refresh
+	Now               func() time.Time
 	Env               []string
 	Logger            *slog.Logger
+}
+
+type activeSession struct {
+	acpID     string
+	model     string
+	createdAt time.Time
+	inFlight  int
 }
 
 // Adapter implements brain.Harness over an ACP stdio subprocess (agy acp by
@@ -50,11 +65,11 @@ type Adapter struct {
 	opts   Options
 	logger *slog.Logger
 
-	mu            sync.Mutex
-	client        *acp.Client
-	sessions      map[string]string // logical session_id -> ACP sessionId
-	sessionModels map[string]string // logical session_id -> resolved active model ID
-	sessionOrder  []string          // LRU order of active logical session IDs (oldest first)
+	mu           sync.Mutex
+	stateCh      chan struct{} // closed and replaced on in-flight or session-table transitions
+	client       *acp.Client
+	sessions     map[string]*activeSession // logical session_id -> active ACP session
+	sessionOrder []string                  // LRU order of active logical session IDs (oldest first)
 }
 
 // NewAdapter constructs an ACP Brain adapter with sane defaults.
@@ -68,10 +83,10 @@ func NewAdapter(opts Options) *Adapter {
 		logger = slog.Default()
 	}
 	return &Adapter{
-		opts:          opts,
-		logger:        logger,
-		sessions:      make(map[string]string),
-		sessionModels: make(map[string]string),
+		opts:     opts,
+		logger:   logger,
+		stateCh:  make(chan struct{}),
+		sessions: make(map[string]*activeSession),
 	}
 }
 
@@ -118,10 +133,11 @@ func (a *Adapter) Start(ctx context.Context) error {
 // RunTurn executes a single user turn over ACP, lazily creating or re-hydrating
 // the ACP session and streaming progress events to emit.
 func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-	client, acpSessionID, activeModel, coldStart, err := a.prepareSession(ctx, req)
+	client, entry, activeModel, coldStart, err := a.acquireSession(ctx, req)
 	if err != nil {
 		return brain.TurnResult{}, err
 	}
+	defer a.releaseSession(req.SessionID, entry)
 
 	promptText := BuildHydratedPrompt(req, coldStart)
 
@@ -137,7 +153,7 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 		}
 	}
 
-	promptRes, err := client.Prompt(ctx, acpSessionID, promptText, wrappedEmit)
+	promptRes, err := client.Prompt(ctx, entry.acpID, promptText, wrappedEmit)
 	if err != nil {
 		if !client.Alive() {
 			a.invalidateClient()
@@ -167,15 +183,17 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 func (a *Adapter) CloseSession(ctx context.Context, sessionID string) error {
 	a.mu.Lock()
 	client := a.client
-	acpID, ok := a.sessions[sessionID]
+	entry, ok := a.sessions[sessionID]
+	var acpID string
 	if ok {
+		acpID = entry.acpID
 		delete(a.sessions, sessionID)
-		delete(a.sessionModels, sessionID)
 		a.removeOrderLocked(sessionID)
+		a.notifyLocked()
 	}
 	a.mu.Unlock()
 
-	if !ok || client == nil || !client.Alive() {
+	if !ok || acpID == "" || client == nil || !client.Alive() {
 		return nil
 	}
 	return client.CloseSession(ctx, acpID)
@@ -187,14 +205,21 @@ func (a *Adapter) Close() error {
 	client := a.client
 	a.client = nil
 	clear(a.sessions)
-	clear(a.sessionModels)
 	a.sessionOrder = nil
+	a.notifyLocked()
 	a.mu.Unlock()
 
 	if client != nil {
 		return client.Close()
 	}
 	return nil
+}
+
+func (a *Adapter) now() time.Time {
+	if a.opts.Now != nil {
+		return a.opts.Now()
+	}
+	return time.Now()
 }
 
 func (a *Adapter) effectiveMaxSessions() int {
@@ -207,74 +232,199 @@ func (a *Adapter) effectiveMaxSessions() int {
 	return 0
 }
 
-func (a *Adapter) prepareSession(ctx context.Context, req brain.TurnRequest) (*acp.Client, string, string, bool, error) {
+func (a *Adapter) effectiveSessionMaxAge() time.Duration {
+	if a.opts.SessionMaxAge < 0 {
+		return 0
+	}
+	if a.opts.SessionMaxAge == 0 {
+		return defaultSessionMaxAge
+	}
+	return a.opts.SessionMaxAge
+}
+
+func (a *Adapter) notifyLocked() {
+	close(a.stateCh)
+	a.stateCh = make(chan struct{})
+}
+
+func (a *Adapter) releaseSession(sessionID string, entry *activeSession) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	client, err := a.ensureClientLocked(ctx)
-	if err != nil {
-		return nil, "", "", false, err
+	if entry != nil && entry.inFlight > 0 {
+		entry.inFlight--
 	}
+	if a.sessions[sessionID] == entry {
+		a.touchOrderLocked(sessionID)
+	}
+	a.notifyLocked()
+	a.mu.Unlock()
+}
 
-	if req.RefreshSession {
-		if oldACPID, ok := a.sessions[req.SessionID]; ok {
-			a.closeSessionBestEffort(ctx, client, oldACPID, req.SessionID)
-			delete(a.sessions, req.SessionID)
-			delete(a.sessionModels, req.SessionID)
-			a.removeOrderLocked(req.SessionID)
+func (a *Adapter) dropReservation(sessionID string, entry *activeSession) {
+	a.mu.Lock()
+	if a.sessions[sessionID] == entry {
+		delete(a.sessions, sessionID)
+		a.removeOrderLocked(sessionID)
+	}
+	if entry != nil && entry.inFlight > 0 {
+		entry.inFlight--
+	}
+	a.notifyLocked()
+	a.mu.Unlock()
+}
+
+func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*acp.Client, *activeSession, string, bool, error) {
+	for {
+		a.mu.Lock()
+		client, err := a.ensureClientLocked(ctx)
+		if err != nil {
+			a.mu.Unlock()
+			return nil, nil, "", false, err
 		}
-	}
 
-	acpID, existing := a.sessions[req.SessionID]
-	coldStart := !existing
-	if !existing {
-		a.evictIfAtCapacityLocked(ctx, client)
+		if entry, exists := a.sessions[req.SessionID]; exists {
+			if entry.inFlight > 0 {
+				waitCh := a.stateCh
+				a.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, "", false, ctx.Err()
+				}
+			}
+			maxAge := a.effectiveSessionMaxAge()
+			age := a.now().Sub(entry.createdAt)
+			expired := maxAge > 0 && age >= maxAge
+			if req.RefreshSession || expired {
+				if expired && !req.RefreshSession {
+					a.logger.InfoContext(ctx, "refreshing expired acp session for fresh MCP credentials",
+						"session_id", req.SessionID,
+						"acp_session_id", entry.acpID,
+						"age", age.String(),
+					)
+				}
+				oldACPID := entry.acpID
+				delete(a.sessions, req.SessionID)
+				a.removeOrderLocked(req.SessionID)
+				a.notifyLocked()
+				a.mu.Unlock()
+				if oldACPID != "" {
+					a.closeSessionBestEffort(ctx, client, oldACPID, req.SessionID)
+				}
+				continue
+			}
+
+			entry.inFlight++
+			a.touchOrderLocked(req.SessionID)
+			acpID := entry.acpID
+			activeModel := entry.model
+			a.mu.Unlock()
+
+			activeModel, err = a.ensureModel(ctx, client, entry, acpID, activeModel, req.Model)
+			if err != nil {
+				a.releaseSession(req.SessionID, entry)
+				return nil, nil, "", false, err
+			}
+			return client, entry, activeModel, false, nil
+		}
+
+		// Cold start: enforce capacity by evicting only idle (inFlight == 0)
+		// sessions. If every slot has an active turn in flight, wait for one
+		// to complete rather than killing a live turn mid-flight.
+		limit := a.effectiveMaxSessions()
+		if limit > 0 && len(a.sessions) >= limit {
+			evictLogical, evictACPID, found := a.popOldestIdleLocked()
+			if !found {
+				waitCh := a.stateCh
+				a.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, "", false, ctx.Err()
+				}
+			}
+			a.notifyLocked()
+			a.mu.Unlock()
+			if evictACPID != "" {
+				a.closeSessionBestEffort(ctx, client, evictACPID, evictLogical)
+			}
+			continue
+		}
+
+		// Reserve slot while session/new runs so concurrent callers serialize
+		// cleanly instead of racing duplicate session creation.
+		entry := &activeSession{inFlight: 1, createdAt: a.now()}
+		a.sessions[req.SessionID] = entry
+		a.touchOrderLocked(req.SessionID)
+		a.mu.Unlock()
+
 		res, err := client.NewSessionWithInfo(ctx, req.WorkDir, convertMCPServers(req.MCPServers))
 		if err != nil {
-			return nil, "", "", false, fmt.Errorf("create acp session: %w", err)
+			a.dropReservation(req.SessionID, entry)
+			return nil, nil, "", false, fmt.Errorf("create acp session: %w", err)
 		}
-		acpID = res.SessionID
-		a.sessions[req.SessionID] = acpID
-		a.touchOrderLocked(req.SessionID)
-		if res.Models != nil && res.Models.CurrentModelID != "" {
-			a.sessionModels[req.SessionID] = res.Models.CurrentModelID
-		}
-	} else {
-		a.touchOrderLocked(req.SessionID)
-	}
 
-	desired := strings.TrimSpace(req.Model)
+		a.mu.Lock()
+		if a.sessions[req.SessionID] != entry {
+			// Session was closed concurrently while session/new was in flight.
+			entry.inFlight--
+			a.notifyLocked()
+			a.mu.Unlock()
+			a.closeSessionBestEffort(ctx, client, res.SessionID, req.SessionID)
+			return nil, nil, "", false, fmt.Errorf("acp session %q closed during initialization", req.SessionID)
+		}
+		entry.acpID = res.SessionID
+		entry.createdAt = a.now()
+		if res.Models != nil && res.Models.CurrentModelID != "" {
+			entry.model = res.Models.CurrentModelID
+		}
+		activeModel := entry.model
+		a.mu.Unlock()
+
+		activeModel, err = a.ensureModel(ctx, client, entry, res.SessionID, activeModel, req.Model)
+		if err != nil {
+			a.releaseSession(req.SessionID, entry)
+			return nil, nil, "", false, err
+		}
+		return client, entry, activeModel, true, nil
+	}
+}
+
+func (a *Adapter) ensureModel(ctx context.Context, client *acp.Client, entry *activeSession, acpID, activeModel, requested string) (string, error) {
+	desired := strings.TrimSpace(requested)
 	if desired == "" {
 		desired = strings.TrimSpace(a.opts.DefaultModel)
 	}
-	activeModel := a.sessionModels[req.SessionID]
 	if desired != "" && !strings.EqualFold(desired, "auto") && desired != activeModel {
 		if err := client.SetModel(ctx, acpID, desired); err != nil {
-			return nil, "", "", false, fmt.Errorf("set acp model %q: %w", desired, err)
+			return "", fmt.Errorf("set acp model %q: %w", desired, err)
 		}
 		activeModel = desired
-		a.sessionModels[req.SessionID] = activeModel
+		a.mu.Lock()
+		entry.model = activeModel
+		a.mu.Unlock()
 	}
 	if activeModel == "" {
 		activeModel = "auto"
 	}
-	return client, acpID, activeModel, coldStart, nil
+	return activeModel, nil
 }
 
-func (a *Adapter) evictIfAtCapacityLocked(ctx context.Context, client *acp.Client) {
-	limit := a.effectiveMaxSessions()
-	if limit <= 0 {
-		return
-	}
-	for len(a.sessions) >= limit && len(a.sessionOrder) > 0 {
-		oldestLogical := a.sessionOrder[0]
-		a.sessionOrder = a.sessionOrder[1:]
-		if oldACPID, ok := a.sessions[oldestLogical]; ok {
-			a.closeSessionBestEffort(ctx, client, oldACPID, oldestLogical)
-			delete(a.sessions, oldestLogical)
-			delete(a.sessionModels, oldestLogical)
+func (a *Adapter) popOldestIdleLocked() (string, string, bool) {
+	for i, logical := range a.sessionOrder {
+		entry, ok := a.sessions[logical]
+		if !ok {
+			continue
 		}
+		if entry.inFlight > 0 {
+			continue
+		}
+		a.sessionOrder = append(a.sessionOrder[:i], a.sessionOrder[i+1:]...)
+		delete(a.sessions, logical)
+		return logical, entry.acpID, true
 	}
+	return "", "", false
 }
 
 func (a *Adapter) closeSessionBestEffort(ctx context.Context, client *acp.Client, acpSessionID, logicalSessionID string) {
@@ -306,7 +456,6 @@ func (a *Adapter) ensureClientLocked(ctx context.Context) (*acp.Client, error) {
 		return a.client, nil
 	}
 	clear(a.sessions)
-	clear(a.sessionModels)
 	a.sessionOrder = nil
 
 	if a.opts.AgentProfile != nil {
@@ -368,8 +517,8 @@ func (a *Adapter) invalidateClient() {
 	defer a.mu.Unlock()
 	a.client = nil
 	clear(a.sessions)
-	clear(a.sessionModels)
 	a.sessionOrder = nil
+	a.notifyLocked()
 }
 
 func supportsAuthMethod(methods []acp.AuthMethod, target string) bool {

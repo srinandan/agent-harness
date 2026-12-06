@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -130,6 +131,7 @@ func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
 	endpoint := fmt.Sprintf("%s/%s/sessions?sessionId=%s", c.baseURL, c.engineParent(), url.QueryEscape(sess.SessionID))
 	sessionState := map[string]any{
 		"scope":              scope,
+		"use_registry":       sess.UseRegistry,
 		"loaded_skills":      sess.LoadedSkills,
 		"loaded_mcp_servers": sess.LoadedMCPServers,
 	}
@@ -209,12 +211,20 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Sessio
 		scope = dto.UserID
 	}
 
+	loadedMCPServers := stringSliceFromState(dto.SessionState, "loaded_mcp_servers")
+	useRegistry, hasUseRegistry := boolFromState(dto.SessionState, "use_registry")
+	if !hasUseRegistry {
+		// Backwards compatibility for sessions created before use_registry was persisted.
+		useRegistry = slices.Contains(loadedMCPServers, "agentregistry")
+	}
+
 	return state.Session{
 		SessionID:        sessionID,
 		Scope:            scope,
 		Model:            stringFromState(dto.SessionState, "model"),
+		UseRegistry:      useRegistry,
 		LoadedSkills:     stringSliceFromState(dto.SessionState, "loaded_skills"),
-		LoadedMCPServers: stringSliceFromState(dto.SessionState, "loaded_mcp_servers"),
+		LoadedMCPServers: loadedMCPServers,
 		CreatedAt:        createdAt,
 		Events:           events,
 	}, nil
@@ -511,6 +521,14 @@ func stringFromState(m map[string]any, key string) string {
 	}
 	v, _ := m[key].(string)
 	return v
+}
+
+func boolFromState(m map[string]any, key string) (bool, bool) {
+	if m == nil {
+		return false, false
+	}
+	v, ok := m[key].(bool)
+	return v, ok
 }
 
 func stringSliceFromState(m map[string]any, key string) []string {

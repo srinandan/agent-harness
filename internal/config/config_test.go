@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadFromEnv(t *testing.T) {
@@ -228,6 +229,33 @@ func TestLoadFromEnv(t *testing.T) {
 			name:    "invalid max active sessions",
 			env:     map[string]string{"HARNESS_MAX_ACTIVE_SESSIONS": "0"},
 			wantErr: "invalid HARNESS_MAX_ACTIVE_SESSIONS",
+		},
+		{
+			name: "session max age default and custom and disabled",
+			env: map[string]string{
+				"HARNESS_SESSION_MAX_AGE": "30m",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessSessionMaxAge != 30*time.Minute {
+					t.Fatalf("HarnessSessionMaxAge = %v, want 30m", cfg.HarnessSessionMaxAge)
+				}
+			},
+		},
+		{
+			name: "session max age zero disables refresh",
+			env: map[string]string{
+				"HARNESS_SESSION_MAX_AGE": "0",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessSessionMaxAge >= 0 {
+					t.Fatalf("HarnessSessionMaxAge = %v, want negative (disabled)", cfg.HarnessSessionMaxAge)
+				}
+			},
+		},
+		{
+			name:    "invalid session max age",
+			env:     map[string]string{"HARNESS_SESSION_MAX_AGE": "-5m"},
+			wantErr: "invalid HARNESS_SESSION_MAX_AGE",
 		},
 	}
 

@@ -28,6 +28,7 @@ type Session struct {
 	SessionID        string      `json:"session_id"`
 	Scope            string      `json:"scope"`
 	Model            string      `json:"model,omitempty"`
+	UseRegistry      bool        `json:"use_registry"`
 	LoadedSkills     []string    `json:"loaded_skills"`
 	LoadedMCPServers []string    `json:"loaded_mcp_servers"`
 	CreatedAt        time.Time   `json:"created_at"`
