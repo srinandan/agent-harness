@@ -19,10 +19,27 @@ set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://localhost:8080}"
 SCOPE="${SMOKE_SCOPE:-weather-smoke}"
+SMOKE_IMPERSONATE_SA="${SMOKE_IMPERSONATE_SA:-}"
+IAP_TOKEN_AUDIENCE="${IAP_TOKEN_AUDIENCE:-}"
 
 AUTH_HEADER=()
 if [[ "${BASE_URL}" == https://* ]]; then
-  ID_TOKEN="$(gcloud auth print-identity-token)"
+  if [[ -n "${SMOKE_IMPERSONATE_SA}" ]]; then
+    AUD="${IAP_TOKEN_AUDIENCE}"
+    if [[ -z "${AUD}" ]]; then
+      PROJ="${GOOGLE_CLOUD_PROJECT:-$(gcloud config get-value project 2>/dev/null || true)}"
+      AUD="$(gcloud iam service-accounts describe "${SMOKE_IMPERSONATE_SA}" \
+        ${PROJ:+--project="${PROJ}"} \
+        --format='value(oauth2ClientId)' 2>/dev/null || true)"
+      AUD="${AUD:-${BASE_URL}}"
+    fi
+    ID_TOKEN="$(gcloud auth print-identity-token \
+      --impersonate-service-account="${SMOKE_IMPERSONATE_SA}" \
+      --audiences="${AUD}" \
+      --include-email)"
+  else
+    ID_TOKEN="$(gcloud auth print-identity-token)"
+  fi
   AUTH_HEADER=(-H "Authorization: Bearer ${ID_TOKEN}")
 fi
 

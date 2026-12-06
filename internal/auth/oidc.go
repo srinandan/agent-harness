@@ -21,15 +21,31 @@ import (
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 )
 
-// GoogleOIDCCallerVerifier adapts gcpauth.GoogleOIDCVerifier to return a
-// structured CallerIdentity from verified OIDC ID tokens.
+type claimsVerifier interface {
+	VerifyClaims(ctx context.Context, rawToken string) (gcpauth.VerifiedClaims, error)
+}
+
+// GoogleOIDCCallerVerifier adapts gcpauth token verifiers (GoogleOIDCVerifier
+// and IAPVerifier) to return a structured CallerIdentity.
 type GoogleOIDCCallerVerifier struct {
-	verifier *gcpauth.GoogleOIDCVerifier
+	verifier claimsVerifier
 }
 
 // NewGoogleOIDCCallerVerifier wraps a GoogleOIDCVerifier for caller identity
 // extraction.
 func NewGoogleOIDCCallerVerifier(v *gcpauth.GoogleOIDCVerifier) *GoogleOIDCCallerVerifier {
+	if v == nil {
+		return &GoogleOIDCCallerVerifier{}
+	}
+	return &GoogleOIDCCallerVerifier{verifier: v}
+}
+
+// NewIAPCallerVerifier wraps an IAPVerifier for Google Cloud IAP
+// X-Goog-IAP-JWT-Assertion caller identity extraction.
+func NewIAPCallerVerifier(v *gcpauth.IAPVerifier) *GoogleOIDCCallerVerifier {
+	if v == nil {
+		return &GoogleOIDCCallerVerifier{}
+	}
 	return &GoogleOIDCCallerVerifier{verifier: v}
 }
 

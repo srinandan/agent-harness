@@ -1,0 +1,238 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gcpauth
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func signES256JWT(t *testing.T, priv *ecdsa.PrivateKey, header map[string]any, payload map[string]any) string {
+	t.Helper()
+	hdrJSON, err := json.Marshal(header)
+	if err != nil {
+		t.Fatalf("marshal header: %v", err)
+	}
+	payJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	hEnc := base64.RawURLEncoding.EncodeToString(hdrJSON)
+	pEnc := base64.RawURLEncoding.EncodeToString(payJSON)
+	signingInput := hEnc + "." + pEnc
+	digest := sha256.Sum256([]byte(signingInput))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.Sign: %v", err)
+	}
+	sig := make([]byte, es256SigBytes)
+	rBytes := r.Bytes()
+	sBytes := s.Bytes()
+	copy(sig[es256CoordBytes-len(rBytes):es256CoordBytes], rBytes)
+	copy(sig[es256SigBytes-len(sBytes):es256SigBytes], sBytes)
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func padP256Coord(v *big.Int) string {
+	buf := make([]byte, es256CoordBytes)
+	b := v.Bytes()
+	copy(buf[es256CoordBytes-len(b):], b)
+	return base64.RawURLEncoding.EncodeToString(buf)
+}
+
+func TestIAPVerifier_VerifyClaimsAndRejections(t *testing.T) {
+	priv1, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate P-256 key 1: %v", err)
+	}
+	priv2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate P-256 key 2: %v", err)
+	}
+
+	var jwksHits atomic.Int32
+	var serveKey2 atomic.Bool
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jwksHits.Add(1)
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		keys := []ecJWKEntry{
+			{
+				Kty: "EC",
+				Crv: "P-256",
+				Kid: "iap-key-1",
+				X:   padP256Coord(priv1.PublicKey.X),
+				Y:   padP256Coord(priv1.PublicKey.Y),
+			},
+			// Off-curve entry must be silently ignored rather than breaking JWKS parsing.
+			{
+				Kty: "EC",
+				Crv: "P-256",
+				Kid: "bad-curve-key",
+				X:   base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
+				Y:   base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
+			},
+		}
+		if serveKey2.Load() {
+			keys = append(keys, ecJWKEntry{
+				Kty: "EC",
+				Crv: "P-256",
+				Kid: "iap-key-2",
+				X:   padP256Coord(priv2.PublicKey.X),
+				Y:   padP256Coord(priv2.PublicKey.Y),
+			})
+		}
+		_ = json.NewEncoder(w).Encode(ecJWKSDocument{Keys: keys})
+	}))
+	defer jwksSrv.Close()
+
+	now := time.Date(2026, 12, 6, 22, 0, 0, 0, time.UTC)
+	nowVal := now
+	const aud = "/projects/123456789012/locations/us-central1/services/agent-harness"
+
+	if _, err := NewIAPVerifier(IAPVerifierConfig{}); err == nil {
+		t.Fatalf("expected error when audience is empty")
+	}
+
+	v, err := NewIAPVerifier(IAPVerifierConfig{
+		Audience:   aud,
+		JWKSURL:    jwksSrv.URL,
+		HTTPClient: jwksSrv.Client(),
+		Now:        func() time.Time { return nowVal },
+	})
+	if err != nil {
+		t.Fatalf("NewIAPVerifier: %v", err)
+	}
+
+	validTok := signES256JWT(t, priv1,
+		map[string]any{"alg": "ES256", "kid": "iap-key-1", "typ": "JWT"},
+		map[string]any{
+			"iss":   DefaultGoogleIAPIssuer,
+			"aud":   aud,
+			"sub":   "accounts.google.com:114548187492005631208",
+			"email": "alice@example.com",
+			"iat":   now.Add(-1 * time.Minute).Unix(),
+			"exp":   now.Add(10 * time.Minute).Unix(),
+		},
+	)
+
+	claims, err := v.VerifyClaims(context.Background(), validTok)
+	if err != nil {
+		t.Fatalf("VerifyClaims valid token failed: %v", err)
+	}
+	if claims.Subject != "accounts.google.com:114548187492005631208" || claims.Email != "alice@example.com" {
+		t.Fatalf("VerifyClaims = %+v, want sub+email", claims)
+	}
+	if err := v.Verify(context.Background(), validTok); err != nil {
+		t.Fatalf("Verify valid token failed: %v", err)
+	}
+	if got := jwksHits.Load(); got != 1 {
+		t.Fatalf("expected 1 cached JWKS fetch, got %d", got)
+	}
+
+	// Table of security-boundary negative cases.
+	parts := strings.Split(validTok, ".")
+	tamperedSig := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(make([]byte, 64))
+	shortSig := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString([]byte("short"))
+
+	badCases := []struct {
+		name string
+		tok  string
+		want string
+	}{
+		{name: "malformed", tok: "not-a-jwt", want: "format"},
+		{name: "wrong alg RS256", tok: signES256JWT(t, priv1, map[string]any{"alg": "RS256", "kid": "iap-key-1"}, map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": aud, "sub": "u1", "exp": now.Add(time.Minute).Unix()}), want: "alg"},
+		{name: "missing kid", tok: signES256JWT(t, priv1, map[string]any{"alg": "ES256"}, map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": aud, "sub": "u1", "exp": now.Add(time.Minute).Unix()}), want: "kid"},
+		{name: "wrong issuer", tok: signES256JWT(t, priv1, map[string]any{"alg": "ES256", "kid": "iap-key-1"}, map[string]any{"iss": "https://accounts.google.com", "aud": aud, "sub": "u1", "exp": now.Add(time.Minute).Unix()}), want: "issuer"},
+		{name: "wrong audience", tok: signES256JWT(t, priv1, map[string]any{"alg": "ES256", "kid": "iap-key-1"}, map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": "/projects/999/locations/us-central1/services/other", "sub": "u1", "exp": now.Add(time.Minute).Unix()}), want: "audience"},
+		{name: "missing exp", tok: signES256JWT(t, priv1, map[string]any{"alg": "ES256", "kid": "iap-key-1"}, map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": aud, "sub": "u1"}), want: "exp"},
+		{name: "expired", tok: signES256JWT(t, priv1, map[string]any{"alg": "ES256", "kid": "iap-key-1"}, map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": aud, "sub": "u1", "exp": now.Add(-5 * time.Minute).Unix()}), want: "expired"},
+		{name: "future nbf", tok: signES256JWT(t, priv1, map[string]any{"alg": "ES256", "kid": "iap-key-1"}, map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": aud, "sub": "u1", "nbf": now.Add(5 * time.Minute).Unix(), "exp": now.Add(10 * time.Minute).Unix()}), want: "not yet valid"},
+		{name: "missing sub", tok: signES256JWT(t, priv1, map[string]any{"alg": "ES256", "kid": "iap-key-1"}, map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": aud, "exp": now.Add(time.Minute).Unix()}), want: "sub"},
+		{name: "zero r/s signature", tok: tamperedSig, want: "signature values"},
+		{name: "short signature", tok: shortSig, want: "signature length"},
+		{name: "wrong signing key", tok: signES256JWT(t, priv2, map[string]any{"alg": "ES256", "kid": "iap-key-1"}, map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": aud, "sub": "u1", "exp": now.Add(time.Minute).Unix()}), want: "signature verification failed"},
+		{name: "off-curve jwk key", tok: signES256JWT(t, priv1, map[string]any{"alg": "ES256", "kid": "bad-curve-key"}, map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": aud, "sub": "u1", "exp": now.Add(time.Minute).Unix()}), want: "unknown iap jwt key id"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := v.VerifyClaims(context.Background(), tc.tok)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("VerifyClaims(%s) err = %v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+
+	// Key rotation: advance clock past minRefreshInterval and publish key 2.
+	serveKey2.Store(true)
+	nowVal = now.Add(15 * time.Second)
+	rotatedTok := signES256JWT(t, priv2,
+		map[string]any{"alg": "ES256", "kid": "iap-key-2"},
+		map[string]any{
+			"iss":   DefaultGoogleIAPIssuer,
+			"aud":   aud,
+			"sub":   "accounts.google.com:smoke-sa",
+			"email": "agent-harness-smoke@proj.iam.gserviceaccount.com",
+			"exp":   nowVal.Add(10 * time.Minute).Unix(),
+		},
+	)
+	claims2, err := v.VerifyClaims(context.Background(), rotatedTok)
+	if err != nil {
+		t.Fatalf("VerifyClaims after key rotation failed: %v", err)
+	}
+	if claims2.Email != "agent-harness-smoke@proj.iam.gserviceaccount.com" {
+		t.Fatalf("claims2 = %+v", claims2)
+	}
+	if got := jwksHits.Load(); got != 2 {
+		t.Fatalf("expected 2 JWKS fetches after rotation, got %d", got)
+	}
+}
+
+func TestIAPVerifier_JWKSErrors(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	now := time.Now()
+	const aud = "/projects/1/locations/us-central1/services/s"
+	tok := signES256JWT(t, priv,
+		map[string]any{"alg": "ES256", "kid": "k1"},
+		map[string]any{"iss": DefaultGoogleIAPIssuer, "aud": aud, "sub": "u1", "exp": now.Add(time.Minute).Unix()},
+	)
+
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusBadGateway)
+	}))
+	defer errSrv.Close()
+
+	v, err := NewIAPVerifier(IAPVerifierConfig{Audience: aud, JWKSURL: errSrv.URL, HTTPClient: errSrv.Client()})
+	if err != nil {
+		t.Fatalf("NewIAPVerifier: %v", err)
+	}
+	if _, err := v.VerifyClaims(context.Background(), tok); err == nil || !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("expected HTTP 502 error, got %v", err)
+	}
+}

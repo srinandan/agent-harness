@@ -39,10 +39,49 @@ All remote MCP servers route through the Go control plane's loopback MCP Auth Pr
 3. Deploy with `OBO_PROVIDER=auth_manager` (and `AGENT_REGISTRY_BINDINGS_LOCATION` set to the region holding your Bindings, already wired to `${REGION}` in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl)). At runtime, the harness queries `FetchAvailableBindings` (`bindings:fetchAvailable`) and attaches only the MCP servers explicitly granted to its agent identity, never unbound catalog entries.
 4. Use [`scripts/setup_maps_mcp.sh`](../scripts/setup_maps_mcp.sh) (`make setup-maps-mcp`) as a template for your own domain MCP provisioning script.
 
-### RFC 8693 STS and caller verification
+### Caller authentication: IAP vs. Cloud Run IAM vs. container-only OIDC
 
-- If your organization brokers user tokens through an enterprise IdP or `sts.googleapis.com` instead of Auth Manager, set `OBO_PROVIDER=sts`, `OBO_STS_TOKEN_ENDPOINT`, and optional `OBO_STS_AUDIENCE` / `OBO_STS_CLIENT_ID` / `OBO_STS_CLIENT_SECRET`, and mark your MCP entries `auth_mode: "obo"`.
-- If your fork serves multiple end users (or calls 3LO `auth_mode: "obo"` MCP servers), set `CALLER_VERIFY_JWT_AUDIENCE` (or `A2A_VERIFY_JWT_AUDIENCE`) to your Cloud Run service URL. The control plane cryptographically verifies incoming Bearer JWTs, binds `owner_subject` on every `state.Session`, rejects cross-user session/task access (`403` / A2A `-32003`), reads optional delegated assertions from `X-User-Assertion` (never forwarding raw Cloud Run transport tokens), and emits SSE `auth_required` / A2A `input-required` events when 3LO user consent is required.
+When `OBO_PROVIDER` is enabled (`auth_manager` or `sts`), the control plane requires cryptographic caller verification (`IAP_VERIFY_JWT_AUDIENCE` or `CALLER_VERIFY_JWT_AUDIENCE`) so every `state.Session`, Memory Bank namespace, and 3LO consent record binds to a verified `owner_subject` (`OBO_ALLOW_UNVERIFIED_CALLER=true` is for local development only).
+
+> **Cloud Run IAM signature stripping (`SIGNATURE_REMOVED_BY_GOOGLE`):** On a Cloud Run service deployed with `--no-allow-unauthenticated`, Google Front End (GFE) validates incoming Google OIDC ID tokens in `Authorization: Bearer <jwt>` and replaces the signature segment with `SIGNATURE_REMOVED_BY_GOOGLE` before forwarding the request to your container. As a result, setting `CALLER_VERIFY_JWT_AUDIENCE` on a `--no-allow-unauthenticated` Cloud Run service will reject `gcloud auth print-identity-token` requests with `401 invalid_token`. Choose one of the caller-authentication patterns below based on your architecture (see [ADR-0015](adr/0015-cloud-run-iap-caller-verification.md)):
+
+| Pattern | How it works | Pros | Cons / Caveats |
+|---|---|---|---|
+| **Native Cloud Run IAP (`IAP_ENABLED=true`)** *(Recommended for multi-user, UI, and OBO)* | Enables IAP directly on Cloud Run (`run.googleapis.com/iap-enabled: "true"`). IAP authenticates callers at the edge and injects a freshly signed ES256 JWT in `X-Goog-IAP-JWT-Assertion`. The server verifies it via `IAP_VERIFY_JWT_AUDIENCE=/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE_NAME>`. | Edge protection plus full cryptographic verification inside the container; real human `sub`/`email` for browser UIs and `GET /v1/auth/callback` 3LO redirects; zero signature-stripping issues. | CLI/CI and `make smoke-test` cannot use human `gcloud auth print-identity-token` credentials and must authenticate via a Service Account (`roles/iap.httpsResourceAccessor`); cross-origin pure browser SPAs (without a BFF or shared LB) hit cookie and login-redirect friction; external A2A callers need IAP access. |
+| **Cloud Run IAM only (`IAP_ENABLED=false`, `OBO_PROVIDER=none`)** *(Default quickstart)* | Cloud Run IAM (`--no-allow-unauthenticated`) gates traffic at the edge using `roles/run.invoker`. No in-container JWT verifier is configured. | Fastest 5-minute setup; works directly with `gcloud auth print-identity-token` and `make smoke-test`. | No per-user `owner_subject` isolation or multi-user 3LO OBO; cannot run `OBO_PROVIDER=auth_manager` or `sts` without setting `OBO_ALLOW_UNVERIFIED_CALLER=true` (local dev only). |
+| **Container-only OIDC (`--allow-unauthenticated` + `CALLER_VERIFY_JWT_AUDIENCE`)** | Disables Cloud Run IAM at the edge so GFE forwards `Authorization: Bearer <jwt>` intact; the Go server verifies RS256 tokens directly against Google JWKS. | Standard `Authorization: Bearer` works for A2A clients, SPAs, and CLIs with full RS256 verification. | Removes edge IAM protection (often blocked by GCP org policies forbidding `allUsers`); unauthenticated traffic reaches the container. |
+| **BFF / Gateway + `X-User-Assertion`** | A trusted Backend-for-Frontend (BFF) authenticates to the agent (via IAP or container OIDC) using its Service Account, and forwards the end user's signed JWT in `X-User-Assertion` (allowlisted via `OBO_TRUSTED_ASSERTION_SUBJECTS`). | Cleanly decouples frontend UX and third-party IdPs from the agent backend; preserves per-user isolation and 3LO OBO across hops. | Requires running a BFF service in front of the agent. |
+
+#### Choosing a UI topology with IAP
+
+- **UI and agent behind the same Load Balancer or origin:** Works seamlessly. Users sign in once with Google, and every REST, SSE, and `/v1/auth/callback` request carries a verified `X-Goog-IAP-JWT-Assertion`.
+- **Separate UI with a BFF:** Works cleanly. Grant the BFF's Service Account `roles/iap.httpsResourceAccessor` on the agent, add the BFF Service Account to `OBO_TRUSTED_ASSERTION_SUBJECTS`, and forward the end user's JWT in `X-User-Assertion`.
+- **Standalone cross-origin SPA (no BFF, no shared proxy):** Avoid pairing directly with IAP. Cross-origin `fetch()` and `EventSource` calls fail against IAP's third-party cookie rules and `302` Google Sign-In redirects; place a BFF or shared Load Balancer in front instead.
+
+#### Setting up native Cloud Run IAP and a smoke-test Service Account
+
+To enable IAP on your Cloud Run service and run automated smoke tests (and CLI debugging) through an impersonated Service Account:
+
+```bash
+# 1. Provision IAP API, smoke-test Service Account, roles/iap.httpsResourceAccessor,
+#    IAP programmaticClients entry, and roles/iam.serviceAccountTokenCreator for your account
+make setup-iap
+
+# 2. Deploy with native Cloud Run IAP + Auth Manager OBO
+#    (scripts/deploy.sh sets IAP_VERIFY_JWT_AUDIENCE automatically when IAP_ENABLED=true)
+make deploy IAP_ENABLED=true OBO_PROVIDER=auth_manager
+
+# 3. Run the end-to-end smoke test under the smoke-test Service Account
+#    (scripts/smoke_test.sh auto-resolves the SA oauth2ClientId audience and passes --include-email)
+PROJ="$(gcloud config get-value project)"
+SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region=us-central1 --format='value(status.url)')"
+SMOKE_SA="${SERVICE_NAME}-smoke@${PROJ}.iam.gserviceaccount.com"
+BASE_URL="${SERVICE_URL}" SMOKE_IMPERSONATE_SA="${SMOKE_SA}" make smoke-test
+```
+
+### RFC 8693 STS
+
+- If your organization brokers user tokens through an enterprise IdP or `sts.googleapis.com` instead of Auth Manager, set `OBO_PROVIDER=sts`, `OBO_STS_TOKEN_ENDPOINT`, and optional `OBO_STS_AUDIENCE` / `OBO_STS_CLIENT_ID` / `OBO_STS_CLIENT_SECRET`, and mark your MCP entries `auth_mode: "obo"`. Pair with `IAP_VERIFY_JWT_AUDIENCE` (plus `X-User-Assertion` from a BFF, since IAP JWTs are not upstream IdP tokens for STS) or `CALLER_VERIFY_JWT_AUDIENCE`.
 
 ### MCP proxy protocol compatibility
 
@@ -95,10 +134,15 @@ If your skill scripts require extra Python libraries or CLI tools inside the iso
    make build
    make register-skills   # omit if AGENT_REGISTRY_ENABLED=false
    make deploy
-   # Optional: bind authenticated MCP servers out of band (e.g., Google Maps MCP template) and enable Auth Manager
+   # Optional: bind authenticated MCP servers out of band (e.g., Google Maps MCP template),
+   # provision native Cloud Run IAP + smoke-test Service Account, and enable Auth Manager
    make setup-maps-mcp
-   make deploy OBO_PROVIDER=auth_manager
-   BASE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region=us-central1 --format='value(status.url)')" make smoke-test
+   make setup-iap
+   make deploy IAP_ENABLED=true OBO_PROVIDER=auth_manager
+   PROJ="$(gcloud config get-value project)"
+   BASE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region=us-central1 --format='value(status.url)')" \
+     SMOKE_IMPERSONATE_SA="${SERVICE_NAME}-smoke@${PROJ}.iam.gserviceaccount.com" \
+     make smoke-test
    ```
 
 ---
@@ -273,7 +317,7 @@ Notice how both MCP servers share the same loopback proxy with zero secrets in t
    - `HARNESS_AGENT_FILE=/app/agents/analyst.md`
    - `OBO_PROVIDER=auth_manager`
    - `OBO_AUTH_MANAGER_LOCATION=us-central1`
-   - `CALLER_VERIFY_JWT_AUDIENCE=https://<your-cloud-run-service-url>` (required for multi-user 3LO so every session is cryptographically bound to the analyst's `owner_subject`)
+   - `IAP_ENABLED=true` (recommended on Cloud Run so IAP handles Google Sign-In and injects a signed `X-Goog-IAP-JWT-Assertion`, which `scripts/deploy.sh` wires to `IAP_VERIFY_JWT_AUDIENCE=/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE_NAME>`; alternatively set `CALLER_VERIFY_JWT_AUDIENCE=https://<your-cloud-run-service-url>` if running container-only OIDC auth)
    - `SANDBOX_ALLOW_EGRESS=false`
    - `AGENT_REGISTRY_ENABLED=true` and `AGENT_REGISTRY_BINDINGS_LOCATION=us-central1`
 
@@ -290,14 +334,14 @@ make build PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" AR_REPO="${AR_REPO}"
 # 3. Deploy the Cloud Run service (initial deploy registers the service in Agent Registry)
 make deploy PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
   AR_REPO="${AR_REPO}" HARNESS_AGENT_FILE=/app/agents/analyst.md \
-  OBO_PROVIDER=auth_manager SANDBOX_ALLOW_EGRESS=false
+  SANDBOX_ALLOW_EGRESS=false
 
-# 4. Run Step 3c above to bind bigquery-mcp + google-maps, then enable caller JWT verification
-SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)')"
+# 4. Run Step 3c above to bind bigquery-mcp + google-maps, provision IAP + smoke SA,
+#    then enable native Cloud Run IAP + Auth Manager OBO
+make setup-iap PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" SERVICE_NAME="${SERVICE_NAME}"
 make deploy PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
   AR_REPO="${AR_REPO}" HARNESS_AGENT_FILE=/app/agents/analyst.md \
-  OBO_PROVIDER=auth_manager SANDBOX_ALLOW_EGRESS=false \
-  CALLER_VERIFY_JWT_AUDIENCE="${SERVICE_URL}"
+  IAP_ENABLED=true OBO_PROVIDER=auth_manager SANDBOX_ALLOW_EGRESS=false
 ```
 
 #### End-to-end 3LO runtime flow (`curl`)

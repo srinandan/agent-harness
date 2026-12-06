@@ -85,6 +85,7 @@ Use the Makefile targets for cloud infrastructure setup and deployments instead 
 ```bash
 make setup-infra      # Enable APIs, create Artifact Registry & GEAP Agent Runtime, grant Agent Identity IAM
 make setup-all        # Alias for make setup-infra
+make setup-iap        # Provision native Cloud Run IAP access and smoke-test Service Account
 make build            # Build and push Brain & Hands images to Artifact Registry
 make deploy           # Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1 scale)
 make register-skills  # Register sample runtime skills in Agent Registry

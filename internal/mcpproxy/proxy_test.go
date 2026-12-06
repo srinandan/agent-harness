@@ -182,6 +182,9 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer RAW_CLOUD_RUN_ID_TOKEN_MUST_NOT_LEAK")
 		req.Header.Set("X-User-Assertion", "RAW_ASSERTION_MUST_NOT_LEAK")
+		req.Header.Set("X-Goog-IAP-JWT-Assertion", "RAW_IAP_JWT_MUST_NOT_LEAK")
+		req.Header.Set("X-Goog-Authenticated-User-Email", "accounts.google.com:alice@example.com")
+		req.Header.Set("X-Goog-Authenticated-User-Id", "accounts.google.com:12345")
 		for k, v := range spec.Headers {
 			req.Header.Set(k, v)
 		}
@@ -202,7 +205,10 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 	if platformHeaders.Get("Authorization") != "Bearer SECRET_AGENT_ADC_TOKEN" ||
 		platformHeaders.Get("x-goog-user-project") != "demo-proj" ||
 		platformHeaders.Get(ProxyTokenHeader) != "" ||
-		platformHeaders.Get("X-User-Assertion") != "" {
+		platformHeaders.Get("X-User-Assertion") != "" ||
+		platformHeaders.Get("X-Goog-IAP-JWT-Assertion") != "" ||
+		platformHeaders.Get("X-Goog-Authenticated-User-Email") != "" ||
+		platformHeaders.Get("X-Goog-Authenticated-User-Id") != "" {
 		t.Fatalf("unexpected platform upstream headers: %+v", platformHeaders)
 	}
 	mu.Unlock()

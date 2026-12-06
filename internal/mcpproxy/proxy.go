@@ -755,6 +755,9 @@ func (p *Proxy) roundTrip(
 	outReq.Header.Del("Authorization")
 	outReq.Header.Del("Proxy-Authorization")
 	outReq.Header.Del("X-User-Assertion")
+	outReq.Header.Del("X-Goog-IAP-JWT-Assertion")
+	outReq.Header.Del("X-Goog-Authenticated-User-Email")
+	outReq.Header.Del("X-Goog-Authenticated-User-Id")
 	outReq.Header.Del("X-Goog-Api-Key")
 
 	for k, v := range target.StaticHeaders {
