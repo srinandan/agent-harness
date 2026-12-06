@@ -168,21 +168,28 @@ type a2aTaskArtifactUpdateEvent struct {
 }
 
 func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
-	card := s.buildAgentCard(r, false)
+	schemeKey, httpScheme, authenticated, _ := s.authenticateA2A(r)
+	card := s.buildAgentCardWithAuth(r, false, schemeKey, httpScheme, authenticated)
 	writeJSON(w, http.StatusOK, card)
 }
 
 func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request) {
-	if _, _, authenticated := detectAuthScheme(r); !authenticated {
+	schemeKey, httpScheme, authenticated, authErr := s.authenticateA2A(r)
+	if !authenticated {
+		if authErr != nil {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness", error="invalid_token"`)
+			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid Authorization bearer token")
+			return
+		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "Authorization header is required for extended agent card")
 		return
 	}
-	card := s.buildAgentCard(r, true)
+	card := s.buildAgentCardWithAuth(r, true, schemeKey, httpScheme, authenticated)
 	writeJSON(w, http.StatusOK, card)
 }
 
-func (s *Server) buildAgentCard(r *http.Request, includeDynamicSkills bool) a2aAgentCard {
+func (s *Server) buildAgentCardWithAuth(r *http.Request, includeDynamicSkills bool, schemeKey string, httpScheme a2aHTTPAuthSecurityScheme, authenticated bool) a2aAgentCard {
 	name := strings.TrimSpace(s.deps.AgentName)
 	if name == "" {
 		name = "agent-harness"
@@ -192,7 +199,6 @@ func (s *Server) buildAgentCard(r *http.Request, includeDynamicSkills bool) a2aA
 		desc = "Headless Cloud Run agent harness with isolated sandboxed Hands."
 	}
 
-	schemeKey, httpScheme, authenticated := detectAuthScheme(r)
 	skills := s.buildAgentCardSkills(r.Context(), name, desc, includeDynamicSkills)
 	card := a2aAgentCard{
 		Name:        name,
@@ -227,6 +233,30 @@ func (s *Server) buildAgentCard(r *http.Request, includeDynamicSkills bool) a2aA
 		}
 	}
 	return card
+}
+
+// authenticateA2A checks Authorization header presence and, when an
+// A2ATokenVerifier is configured (A2A_VERIFY_JWT_AUDIENCE), cryptographically
+// verifies the Bearer JWT against Google OIDC JWKS.
+func (s *Server) authenticateA2A(r *http.Request) (string, a2aHTTPAuthSecurityScheme, bool, error) {
+	schemeKey, httpScheme, present := detectAuthScheme(r)
+	if !present {
+		return "", a2aHTTPAuthSecurityScheme{}, false, nil
+	}
+	if s.deps.A2ATokenVerifier == nil {
+		return schemeKey, httpScheme, true, nil
+	}
+	raw := strings.TrimSpace(r.Header.Get("Authorization"))
+	scheme, token, hasToken := strings.Cut(raw, " ")
+	token = strings.TrimSpace(token)
+	if !hasToken || !strings.EqualFold(strings.TrimSpace(scheme), "Bearer") || token == "" {
+		return "", a2aHTTPAuthSecurityScheme{}, false, errors.New("bearer token required")
+	}
+	if err := s.deps.A2ATokenVerifier.Verify(r.Context(), token); err != nil {
+		s.deps.Logger.WarnContext(r.Context(), "a2a jwt verification failed", "error", err)
+		return "", a2aHTTPAuthSecurityScheme{}, false, err
+	}
+	return schemeKey, httpScheme, true, nil
 }
 
 // detectAuthScheme inspects only the Authorization header's presence and HTTP
@@ -389,6 +419,25 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var (
+		authSchemeKey  string
+		authHTTPScheme a2aHTTPAuthSecurityScheme
+		authenticated  bool
+	)
+	if s.deps.A2ATokenVerifier != nil {
+		var ok bool
+		authSchemeKey, authHTTPScheme, ok, _ = s.authenticateA2A(r)
+		if !ok {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32002, Message: "valid Bearer JWT authentication required"},
+			})
+			return
+		}
+		authenticated = true
+	}
+
 	switch req.Method {
 	case "message/send", "SendMessage":
 		s.handleA2ASend(w, r, req, false)
@@ -397,7 +446,7 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 	case "tasks/get", "GetTask":
 		s.handleA2AGetTask(w, req)
 	case "GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard":
-		s.handleA2AGetExtendedAgentCard(w, r, req)
+		s.handleA2AGetExtendedAgentCard(w, r, req, authSchemeKey, authHTTPScheme, authenticated)
 	default:
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
@@ -407,8 +456,11 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleA2AGetExtendedAgentCard(w http.ResponseWriter, r *http.Request, req a2aRPCRequest) {
-	if _, _, authenticated := detectAuthScheme(r); !authenticated {
+func (s *Server) handleA2AGetExtendedAgentCard(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, schemeKey string, httpScheme a2aHTTPAuthSecurityScheme, authenticated bool) {
+	if !authenticated {
+		schemeKey, httpScheme, authenticated, _ = s.authenticateA2A(r)
+	}
+	if !authenticated {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -419,7 +471,7 @@ func (s *Server) handleA2AGetExtendedAgentCard(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, a2aRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
-		Result:  s.buildAgentCard(r, true),
+		Result:  s.buildAgentCardWithAuth(r, true, schemeKey, httpScheme, authenticated),
 	})
 }
 

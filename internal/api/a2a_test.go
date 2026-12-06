@@ -412,3 +412,98 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 		}
 	})
 }
+
+type stubTokenVerifier struct {
+	wantToken string
+}
+
+func (v stubTokenVerifier) Verify(_ context.Context, rawToken string) error {
+	if rawToken != v.wantToken {
+		return errors.New("invalid token")
+	}
+	return nil
+}
+
+func TestA2AJWTVerification(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := NewServer(Dependencies{
+		Sessions:         store,
+		Memories:         store,
+		Hands:            exec,
+		Harness:          brain.StubHarness{},
+		StaticSkills:     providers.NewStaticSkillProvider("../../skills"),
+		DynamicSkills:    stubSkillProvider{skills: []providers.Skill{{Name: "dyn-skill", Description: "Dynamic"}}},
+		A2ATokenVerifier: stubTokenVerifier{wantToken: "good.jwt.token"},
+		AgentName:        "agent-harness-default",
+		HandsMode:        "local",
+		StateMode:        "memory",
+	})
+	handler := srv.Handler()
+
+	// 1. /.well-known/agent-card.json with forged token stays plain (extendedAgentCard: false).
+	req := httptest.NewRequest(http.MethodGet, "https://harness.example.run.app/.well-known/agent-card.json", nil)
+	req.Header.Set("Authorization", "Bearer forged.jwt.token")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	var forgedCard map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &forgedCard)
+	if caps := forgedCard["capabilities"].(map[string]any); caps["extendedAgentCard"] != false {
+		t.Fatalf("forged token should not unlock extendedAgentCard: %s", rec.Body.String())
+	}
+	if _, has := forgedCard["securitySchemes"]; has {
+		t.Fatalf("forged token should not expose authenticated securitySchemes: %s", rec.Body.String())
+	}
+
+	// 2. /.well-known/agent-card.json with valid token advertises authenticated card.
+	req = httptest.NewRequest(http.MethodGet, "https://harness.example.run.app/.well-known/agent-card.json", nil)
+	req.Header.Set("Authorization", "Bearer good.jwt.token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	var validCard map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &validCard)
+	if caps := validCard["capabilities"].(map[string]any); caps["extendedAgentCard"] != true {
+		t.Fatalf("valid token should advertise extendedAgentCard=true: %s", rec.Body.String())
+	}
+
+	// 3. GET /extendedAgentCard rejects missing (401 unauthenticated) and invalid (401 invalid_token) tokens.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/extendedAgentCard", nil))
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"unauthenticated"`) {
+		t.Fatalf("missing auth /extendedAgentCard = %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/extendedAgentCard", nil)
+	req.Header.Set("Authorization", "Bearer bad.jwt")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Header().Get("WWW-Authenticate"), `error="invalid_token"`) {
+		t.Fatalf("invalid token /extendedAgentCard = %d hdr=%q body=%s", rec.Code, rec.Header().Get("WWW-Authenticate"), rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/extendedAgentCard", nil)
+	req.Header.Set("Authorization", "Bearer good.jwt.token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dyn-skill"`) {
+		t.Fatalf("valid token /extendedAgentCard = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. POST /a2a rejects missing or forged Bearer tokens with -32002 and allows valid tokens.
+	sendBody := `{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"role":"user","parts":[{"text":"hi"}]}}}`
+	req = httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(sendBody))
+	req.Header.Set("Authorization", "Bearer bad.jwt")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `-32002`) {
+		t.Fatalf("forged /a2a SendMessage = %s, want -32002", rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(sendBody))
+	req.Header.Set("Authorization", "Bearer good.jwt.token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `"state":"completed"`) {
+		t.Fatalf("valid /a2a SendMessage = %s, want completed", rec.Body.String())
+	}
+}

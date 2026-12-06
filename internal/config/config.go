@@ -65,6 +65,8 @@ type Config struct {
 	ModelArmorFailClosed       bool
 	AsyncMemoryGeneration      bool
 	PublicBaseURL              string
+	A2AVerifyJWTAudience       string
+	A2AJWKSURL                 string
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -200,6 +202,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		ModelArmorFailClosed:       maFailClosed,
 		AsyncMemoryGeneration:      asyncMemory,
 		PublicBaseURL:              strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
+		A2AVerifyJWTAudience:       strings.TrimSpace(getenv("A2A_VERIFY_JWT_AUDIENCE")),
+		A2AJWKSURL:                 strings.TrimSpace(getenv("A2A_JWKS_URL")),
 	}, nil
 }
 

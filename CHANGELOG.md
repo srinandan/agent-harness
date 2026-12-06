@@ -4,6 +4,9 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+- Optional pure-Go Google OIDC RS256 JWT verification (`A2A_VERIFY_JWT_AUDIENCE`) against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`) with cached key rotation for `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, and `POST /a2a` (#40).
+
 ### Fixed
 - Serialized concurrent turns per `session_id` in the HTTP/A2A control plane and pinned in-flight ACP sessions in `agy.Adapter` so LRU eviction never closes an active turn under `containerConcurrency: 8` (#34).
 - Persisted `use_registry` on `state.Session` (in-memory and GEAP `sessionState`, with backwards-compatible fallback) and honored it during turn execution and provider refresh instead of hardcoding `true` (#35).
