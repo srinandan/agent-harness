@@ -24,10 +24,11 @@ import (
 // development and table-driven unit tests, supporting static tokens, expiry,
 // and simulated 3LO ConsentRequiredError flows.
 type StaticFakeProvider struct {
-	mu          sync.RWMutex
-	tokens      map[string]TokenResult // key: "subject|server" or "server"
-	errs        map[string]error       // key: "subject|server" or "server"
-	resolveFunc func(ctx context.Context, req OBOContext) (TokenResult, error)
+	mu           sync.RWMutex
+	tokens       map[string]TokenResult // key: "subject|server" or "server"
+	errs         map[string]error       // key: "subject|server" or "server"
+	resolveFunc  func(ctx context.Context, req OBOContext) (TokenResult, error)
+	finalizeFunc func(ctx context.Context, req FinalizeConsentRequest) error
 }
 
 // NewStaticFakeProvider constructs an empty deterministic fake OBO provider.
@@ -67,6 +68,24 @@ func (p *StaticFakeProvider) SetResolveFunc(fn func(ctx context.Context, req OBO
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.resolveFunc = fn
+}
+
+// SetFinalizeFunc configures a callback invoked by Finalize during 3LO tests.
+func (p *StaticFakeProvider) SetFinalizeFunc(fn func(ctx context.Context, req FinalizeConsentRequest) error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.finalizeFunc = fn
+}
+
+// Finalize implements ConsentFinalizer for deterministic 3LO tests.
+func (p *StaticFakeProvider) Finalize(ctx context.Context, req FinalizeConsentRequest) error {
+	p.mu.RLock()
+	fn := p.finalizeFunc
+	p.mu.RUnlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return nil
 }
 
 // Resolve looks up the configured token or error for (Caller.Subject, ServerName),

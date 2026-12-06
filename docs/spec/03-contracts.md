@@ -136,7 +136,7 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `thought` | `delta` | Streaming reasoning chunk from ACP harness |
 | `plan` | `entries` (ACP) or `iteration`, `steps`, `acceptance_criteria`, `raw_plan` (Plan mode) | Structured plan emitted by ACP harness or Plan-Execute-Review planning phase |
 | `plan_pending_approval` | `session_id`, `steps`, `acceptance_criteria`, `message` | Terminal pause event emitted when `require_plan_approval: true` awaits caller approval before executing |
-| `auth_required` | `session_id`, `server_name`, `consent_url`, `message` | Terminal pause event emitted when an OBO data-plane MCP server requires 3-legged OAuth user consent |
+| `auth_required` | `session_id`, `server_name`, `consent_url`, `auth_provider_id` (optional), `consent_nonce` (optional), `uid` (optional), `message` | Terminal pause event emitted when an OBO data-plane MCP server requires 3-legged OAuth user consent |
 | `tool_call` | `call_id`, `name`, `args` | Brain invoked a tool (MCP or built-in) |
 | `tool_result` | `call_id`, `name`, `status`, `output` | Tool execution result returned to Brain |
 | `review` | `iteration`, `verdict`, `score`, `critique`, `missing_items` | Independent reviewer verdict (`pass` or `revise`) emitted during `plan_execute_review` mode |
@@ -144,6 +144,29 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (or fails closed on screening error) |
 | `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional), `review` (optional) | Turn finished cleanly (`usage` reports token accounting; `review` reports `execution_mode`, `iterations`, `verdict`, `critique` when run in `plan_execute_review` mode) |
 | `error` | `code`, `message` | Terminal or recoverable turn error |
+
+### `POST /v1/auth/finalize`
+
+Completes a 3-legged OAuth (3LO) consent flow with Agent Identity Auth Manager (`credentials:finalize`) after the end user is redirected back from the provider consent page.
+
+Request:
+```json
+{
+  "auth_provider_id": "projects/<project>/locations/<region>/authProviders/bigquery-mcp-3lo",
+  "user_id_validation_state": "<encrypted state returned by consent redirect>",
+  "consent_nonce": "<consent_nonce from auth_required event>",
+  "session_id": "sess-01J..."
+}
+```
+
+- When `session_id` is supplied, `auth_provider_id` and `consent_nonce` may be omitted and are resolved from the session's persisted pending consent metadata (after verifying session ownership).
+- When JWT caller verification is enabled, `userId` is taken strictly from the verified caller's JWT `sub` claim.
+- Returns `200 OK` with `{"status": "finalized", "auth_provider_id": "..."}` once credentials are vaulted and any cached per-user OBO token entry is evicted so the next turn retry succeeds immediately.
+- Returns `400 Bad Request` on missing fields, `401 Unauthorized` when unauthenticated, `403 Forbidden` if `session_id` belongs to another caller, `501 Not Implemented` if the active `OBO_PROVIDER` does not support finalization, or `502 Bad Gateway` if Auth Manager rejects finalization.
+
+### `GET /v1/auth/callback`
+
+Optional browser redirect target for public or IAP/auth-proxy-fronted deployments where `continue_uri` points directly to the harness. Accepts `userIdValidationState` (or `user_id_validation_state`), optional `session_id`, and optional `auth_provider_id` / `consent_nonce` query parameters, enforces the same caller authentication and ownership checks as `POST /v1/auth/finalize`, calls `credentials:finalize`, and returns a static HTML confirmation page (or JSON when `Accept: application/json` is sent).
 
 ### `GET /.well-known/agent-card.json`
 
@@ -292,6 +315,12 @@ type Reviewer interface {
 type OBOTokenProvider interface {
     Name() string
     Resolve(ctx context.Context, req OBOContext) (TokenResult, error)
+}
+
+// Optional interface implemented by OBO providers (such as AuthManagerProvider)
+// that finalize interactive 3LO consent handshakes.
+type ConsentFinalizer interface {
+    Finalize(ctx context.Context, req FinalizeConsentRequest) error
 }
 ```
 

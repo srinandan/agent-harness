@@ -246,6 +246,41 @@ func (p *Proxy) OBOProviderName() string {
 	return p.oboProvider.Name()
 }
 
+// FinalizeConsent delegates a 3LO consent completion request to the configured
+// OBOTokenProvider when it implements auth.ConsentFinalizer, and evicts any
+// cached per-subject tokens so the caller's next turn fetches the newly
+// vaulted credential immediately.
+func (p *Proxy) FinalizeConsent(ctx context.Context, req auth.FinalizeConsentRequest) error {
+	if p == nil || p.oboProvider == nil {
+		return auth.ErrProviderDisabled
+	}
+	finalizer, ok := p.oboProvider.(auth.ConsentFinalizer)
+	if !ok {
+		return fmt.Errorf("OBO provider %q does not support 3LO consent finalization: %w", p.oboProvider.Name(), auth.ErrProviderDisabled)
+	}
+	if err := finalizer.Finalize(ctx, req); err != nil {
+		return err
+	}
+	if sub := strings.TrimSpace(req.Caller.Subject); sub != "" {
+		p.evictSubjectTokens(sub)
+	}
+	return nil
+}
+
+func (p *Proxy) evictSubjectTokens(subject string) {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	kept := p.cacheOrder[:0]
+	for _, k := range p.cacheOrder {
+		if k.subject == subject {
+			delete(p.cache, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	p.cacheOrder = kept
+}
+
 // EndpointForSession registers spec as an upstream target for sessionID and
 // returns a rewritten loopback brain.MCPServerSpec carrying zero upstream
 // Authorization or OBO tokens.
