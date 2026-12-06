@@ -4,6 +4,8 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [v0.4] - 2026-12-06
+
 ### Added
 - Optional pure-Go Google OIDC RS256 JWT verification (`A2A_VERIFY_JWT_AUDIENCE`) against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`) with cached key rotation for `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, and `POST /a2a` (#40).
 
