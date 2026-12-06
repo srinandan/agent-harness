@@ -4,6 +4,17 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [v0.5] - 2026-12-06
+
+### Added
+- On-Behalf-Of (OBO) MCP auth, loopback MCP Auth Proxy (`internal/mcpproxy`), and pluggable `internal/auth.OBOTokenProvider` seam supporting Google Cloud Agent Identity Auth Manager (`OBO_PROVIDER=auth_manager`) and RFC 8693 STS (`OBO_PROVIDER=sts`), with out-of-band Agent Registry Binding discovery (`bindings:fetchAvailable`), declarative API-key header mapping (`deploy/mcp-api-key-headers.json`), local JSON Schema `$defs`/`$ref` inlining on `tools/list`, caller JWT verification (`CALLER_VERIFY_JWT_AUDIENCE`) with `owner_subject` enforcement, 3LO `auth_required` SSE / A2A `input-required` consent handoff, and the Google Maps MCP reference provisioning script (`make setup-maps-mcp`) (`ADR-0014`, #52, #53, #54).
+- Canonical per-turn `Trajectory` capture, immutable Agent Registry skill `uid`/`revision` provenance on `skill.stage` spans and logs, and loopback Hands MCP trace correlation (`ADR-0011`, #44, #47, #48).
+- Pluggable online evaluation seam (`internal/eval`) with deterministic trajectory checks and sampled async Vertex AI LLM-as-judge (`internal/eval/vertex`, defaulting to `gemini-4-hydrogen` at `locations/global` with `LOW` thinking) emitting OTel `gen_ai.evaluation.result` events and metrics (`ADR-0012`, #45, #47, #49, #51).
+- Opt-in control-plane `execution_mode: "plan_execute_review"` with read-only Hands planning enforcement, bounded iterate-and-review loop via `eval.Reviewer`, and optional interactive plan approval (`plan_pending_approval` SSE / A2A `input-required`) (`ADR-0013`, #46, #47, #50).
+
+### Changed
+- Bumped `internal/version.Version` to `0.5.0` (#55).
+
 ## [v0.4] - 2026-12-06
 
 ### Added
@@ -24,19 +35,19 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 ## [v0.3] - 2026-12-05
 
 ### Added
-- **A2A protocol endpoint and Agent Card (`ADR-0010`, #26, #29)**:
+- A2A protocol endpoint and Agent Card (`ADR-0010`, #26, #29):
   - Added `GET /.well-known/agent-card.json` serving a strict A2A v1.0 Agent Card compliant with Agent Registry schema validation (plain card when unauthenticated; advertises A2A v1.0 `securitySchemes`, `securityRequirements`, and `capabilities.extendedAgentCard: true` when an `Authorization` header is present).
   - Added Authenticated Extended Agent Card support via `GET /extendedAgentCard` and JSON-RPC `GetExtendedAgentCard` / `agent/getAuthenticatedExtendedCard` (merging dynamic skills alongside static skills for authenticated callers).
   - Added JSON-RPC 2.0 `POST /a2a` supporting both A2A v0.3 (`message/send`, `message/stream`, `tasks/get`) and v1.0 (`SendMessage`, `SendStreamingMessage`, `GetTask`) over the shared control-plane turn coordinator, Model Armor zero-leak guardrails, OTel telemetry, and GEAP state seams.
-- **ACP token usage -> OpenTelemetry GenAI metrics & SSE `done` (#24, #29)**:
+- ACP token usage -> OpenTelemetry GenAI metrics & SSE `done` (#24, #29):
   - Parsed per-turn `usage` (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`) from ACP `PromptResult` and context window occupancy (`used`, `size`) from `usage_update` notifications.
   - Emitted `gen_ai.client.token.usage` histograms, `gen_ai.usage.*` span attributes, and optional `usage` payloads on SSE `done` and A2A task metadata.
-- **Model Armor `ScreenToolOutput` for indirect prompt injection on Hands MCP (#25, #29)**:
+- Model Armor `ScreenToolOutput` for indirect prompt injection on Hands MCP (#25, #29):
   - Extended `guardrails.Guardrail` with `ScreenToolOutput` (`stage: "tool_output"`), implemented in `modelarmor.Client` via `:sanitizeUserPrompt` so prompt-injection, SDP, RAI, and malicious-URI filters screen untrusted `sandbox_exec` and `sandbox_read_file` outputs before they enter Brain context (`MODEL_ARMOR_SCREEN_TOOL_OUTPUT=true`, `MODEL_ARMOR_TOOL_TEMPLATE`).
-- **Async memory generation & `DELETE /v1/sessions/{id}` cleanup (#27, #29)**:
+- Async memory generation & `DELETE /v1/sessions/{id}` cleanup (#27, #29):
   - Added `DELETE /v1/sessions/{session_id}` (`204 No Content`), backed by `SessionStore.DeleteSession` (in-memory + GEAP REST), traversal/symlink-safe `Hands.RemoveWorkspace`, and optional `brain.SessionCloser` (`session/close`) on `agy.Adapter`.
   - Added bounded async `GenerateMemories` worker (`ASYNC_MEMORY_GENERATION=true`) drained cleanly on server shutdown (`Server.Close`).
-- **Verified container supply chain (#28, #29)**:
+- Verified container supply chain (#28, #29):
   - Added `options.requestedVerifyOption: VERIFIED` to `deploy/cloudbuild.yaml` for Cloud Build SLSA Build Level 3 in-toto provenance.
   - Enabled `containerscanning.googleapis.com` in `scripts/setup_infra.sh` (`SETUP_SUPPLY_CHAIN=true`) and automatic signed SPDX 2.3 SBOM export in `scripts/build.sh` (`EXPORT_SBOM=true`).
 
@@ -48,16 +59,16 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 ## [v0.2] - 2026-12-05
 
 ### Added
-- **Model Armor dual-layer guardrails (`ADR-0008`, #19, #20)**:
+- Model Armor dual-layer guardrails (`ADR-0008`, #19, #20):
   - Pluggable `internal/guardrails` seam (`Guardrail` interface + `Noop` fallback) and pure-Go Model Armor v1 REST client (`internal/guardrails/modelarmor`) reusing `internal/gcpauth.TokenProvider` with zero extra SDK dependencies.
   - Strict zero-leak prompt and response screening in `internal/api/server.go`: screens user prompts before `SessionStore`/`Harness.RunTurn`, buffers `text_delta` while streaming `thought`/`tool_call`/`tool_result` live, emits SSE `guardrail_block` on policy hit or fail-closed error (`MODEL_ARMOR_FAIL_CLOSED=true`), and skips persistence on block.
   - Automated Layer 1 (project-wide Floor Settings across `AI_PLATFORM` and `GOOGLE_MCP_SERVER`) and Layer 2 (regional Cloud DLP inspect template `agent-harness-secrets` with canary regex + regional Model Armor template `agent-harness`) provisioning in `scripts/setup_infra.sh`, plus `roles/modelarmor.user` IAM binding.
   - OpenTelemetry child `guardrail.check` spans, `harness.guardrail.checks` and `harness.guardrail.duration` metrics, `model_armor_enabled` on `GET /v1/health`, and live prompt + split-canary zero-leak response checks in `scripts/smoke_test.sh`.
-- **Forkable agent profiles and custom system prompts (`ADR-0009`, #21, #22)**:
+- Forkable agent profiles and custom system prompts (`ADR-0009`, #21, #22):
   - Declarative non-coding Markdown agent profile (`agents/default.md`, `tools: []`, `inheritMcp: true`, `inheritCustomizations: true`) configurable via `HARNESS_AGENT_FILE` (or `none` to opt out), baked into `/app/agents/` in `deploy/Dockerfile.brain`.
   - Pure-Go `brain.LoadAgentProfile` loader (`internal/brain/profile.go`), ACP `session/close` support (`internal/brain/acp`), automatic `$HOME/.gemini/config/agents/<name>.md` staging with `agy acp --process-per-session --agent <name>`, and bounded LRU worker eviction (`HARNESS_MAX_ACTIVE_SESSIONS`, default `2`) in `internal/brain/agy`.
   - Active `"agent"` profile reported on `GET /v1/health`.
-  - Step-by-step forking guide (`docs/forking.md`), updated `README.md` architecture diagram, and a dedicated **Security posture** section in `README.md`.
+  - Step-by-step forking guide (`docs/forking.md`), updated `README.md` architecture diagram, and a dedicated Security posture section in `README.md`.
 
 ## [v0.1] - 2026-12-05
 

@@ -6,11 +6,11 @@ Accepted.
 
 ## Context
 
-Agent Harness deploys to Cloud Run with `--functional-type=agent` and `--identity-type=agent-identity`, which enables automatic registration in Google Cloud Agent Registry. Prior to this ADR, the control plane only exposed its custom REST + SSE API (`/v1/sessions`, `/v1/sessions/{id}/messages`). While convenient for direct `curl` callers, downstream orchestrators—such as Gemini Enterprise, ADK `RemoteA2aAgent`, and other agents discovering this service through Agent Registry—speak the open Agent2Agent (A2A) protocol:
+Agent Harness deploys to Cloud Run with `--functional-type=agent` and `--identity-type=agent-identity`, which enables automatic registration in Google Cloud Agent Registry. Prior to this ADR, the control plane only exposed its custom REST + SSE API (`/v1/sessions`, `/v1/sessions/{id}/messages`). While convenient for direct `curl` callers, downstream orchestrators (such as Gemini Enterprise, ADK `RemoteA2aAgent`, and other agents discovering this service through Agent Registry) speak the open Agent2Agent (A2A) protocol:
 
 1. Discovery relies on `GET /.well-known/agent-card.json` conforming to the A2A v1.0 Agent Card schema validated by Agent Registry (`supportedInterfaces` with `protocolBinding: "JSONRPC"`, `protocolVersion: "1.0.0"`, `capabilities`, `defaultInputModes`, `defaultOutputModes`, and non-empty `skills`).
 2. Invocation uses JSON-RPC 2.0 on `POST /a2a` for unary (`message/send`, `SendMessage`), streaming SSE (`message/stream`, `SendStreamingMessage`), and task lookup (`tasks/get`, `GetTask`).
-3. Adding A2A must not duplicate session hydration, Model Armor zero-leak screening, ACP execution, OpenTelemetry GenAI instrumentation, or GEAP persistence logic—and must not introduce heavy external SDK dependencies.
+3. Adding A2A must not duplicate session hydration, Model Armor zero-leak screening, ACP execution, OpenTelemetry GenAI instrumentation, or GEAP persistence logic, and must not introduce heavy external SDK dependencies.
 
 ## Decision
 
@@ -32,6 +32,6 @@ Add a pure Go stdlib A2A protocol adapter directly on the control plane HTTP ser
 
 ## Consequences
 
-- **Positive**: Any Agent Harness deployment or fork is immediately discoverable by Agent Registry and callable by Gemini Enterprise, ADK `RemoteA2aAgent`, and standard A2A clients without extra sidecars or third-party dependencies.
-- **Positive**: Security invariants (Model Armor zero-leak screening, `ValidateSessionID` confinement, Brain/Hands isolation) are enforced identically across REST and A2A via one shared turn coordinator.
-- **Trade-off**: `tasks/get` reads from an in-memory bounded task map (re-hydrating task history across cold restarts via `SessionStore` if `contextId` is reused); full durable multi-replica task storage remains out of scope while Cloud Run stays bounded to `maxScale: 1`.
+- Any Agent Harness deployment or fork is immediately discoverable by Agent Registry and callable by Gemini Enterprise, ADK `RemoteA2aAgent`, and standard A2A clients without extra sidecars or third-party dependencies.
+- Security invariants (Model Armor zero-leak screening, `ValidateSessionID` confinement, Brain/Hands isolation) are enforced identically across REST and A2A via one shared turn coordinator.
+- As a trade-off, `tasks/get` reads from an in-memory bounded task map (re-hydrating task history across cold restarts via `SessionStore` if `contextId` is reused); full durable multi-replica task storage remains out of scope while Cloud Run stays bounded to `maxScale: 1`.

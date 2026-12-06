@@ -119,14 +119,14 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 
 Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registry's schema validation.
 
-- **Unauthenticated (no `Authorization` header, e.g., local dev or unauthenticated Cloud Run)**: returns the plain Agent Card with `capabilities.extendedAgentCard: false` and omits `securitySchemes` / `securityRequirements`.
-- **Authenticated (`Authorization` header present, e.g., Cloud Run with `--no-allow-unauthenticated`)**: sets `capabilities.extendedAgentCard: true` and includes A2A v1.0 `securitySchemes` (`httpAuthSecurityScheme` for the detected HTTP auth scheme such as `Bearer`/`JWT`, never echoing the token) and `securityRequirements`.
+- When unauthenticated (no `Authorization` header, e.g., local dev or unauthenticated Cloud Run), the server returns the plain Agent Card with `capabilities.extendedAgentCard: false` and omits `securitySchemes` and `securityRequirements`.
+- When authenticated (`Authorization` header present, e.g., Cloud Run with `--no-allow-unauthenticated`), the server sets `capabilities.extendedAgentCard: true` and includes A2A v1.0 `securitySchemes` (`httpAuthSecurityScheme` for the detected HTTP auth scheme such as `Bearer`/`JWT`, never echoing the token) and `securityRequirements`.
 
 ```json
 {
   "name": "agent-harness-default",
   "description": "Headless Cloud Run agent harness...",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "supportedInterfaces": [
     {
       "url": "https://<service-url>/a2a",
@@ -172,7 +172,7 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 
 ### `GET /extendedAgentCard`
 
-Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an `Authorization` header (returns `401 Unauthorized` with `WWW-Authenticate: Bearer` when absent or invalid) and returns richer detail about **this agent itself** — its own static skills enriched with `inputModes`/`outputModes` and runtime capability tags, plus an `agent-runtime-capabilities` self-description (never enumerating unrelated external catalog skills from Agent Registry).
+Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an `Authorization` header (returns `401 Unauthorized` with `WWW-Authenticate: Bearer` when absent or invalid) and returns richer detail about this agent itself: its own static skills enriched with `inputModes`/`outputModes` and runtime capability tags, plus an `agent-runtime-capabilities` self-description (never enumerating unrelated external catalog skills from Agent Registry).
 
 When `CALLER_VERIFY_JWT_AUDIENCE` or `A2A_VERIFY_JWT_AUDIENCE` is set, the server cryptographically verifies incoming `Authorization: Bearer <jwt>` tokens as Google OIDC RS256 ID tokens against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`, validating signature, `iss`, `aud`, `exp`, and `nbf`) across `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, `POST /a2a`, and `/v1/sessions*`, extracts `CallerIdentity` (`sub`, `email`, and optional delegated `X-User-Assertion`), and enforces `owner_subject` matching on existing sessions (`403 Forbidden` on REST, JSON-RPC `-32003` on A2A). When unset, authentication is delegated to Cloud Run IAM (`--no-allow-unauthenticated`).
 
