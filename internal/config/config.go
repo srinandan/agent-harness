@@ -89,6 +89,9 @@ type Config struct {
 	OBOSTSSubjectTokenType        string
 	OBOUserAssertionHeader        string
 	OBOTrustedAssertionSubjects   []string
+	TurnTimeout                   time.Duration
+	MaxToolCallsPerTurn           int
+	MaxTokensPerTurn              int
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -228,6 +231,19 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE is required when OBO_PROVIDER=%s (set OBO_ALLOW_UNVERIFIED_CALLER=true for local dev only)", oboProvider)
 	}
 
+	turnTimeout, err := parsePositiveDuration(envOrDefault(getenv, "TURN_TIMEOUT", "240s"), "TURN_TIMEOUT")
+	if err != nil {
+		return Config{}, err
+	}
+	maxToolCallsPerTurn, err := parseNonNegativeInt(envOrDefault(getenv, "MAX_TOOL_CALLS_PER_TURN", "25"), "MAX_TOOL_CALLS_PER_TURN")
+	if err != nil {
+		return Config{}, err
+	}
+	maxTokensPerTurn, err := parseNonNegativeInt(envOrDefault(getenv, "MAX_TOKENS_PER_TURN", "0"), "MAX_TOKENS_PER_TURN")
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		Port:                          port,
 		LogLevel:                      level,
@@ -293,6 +309,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OBOSTSSubjectTokenType:        strings.TrimSpace(getenv("OBO_STS_SUBJECT_TOKEN_TYPE")),
 		OBOUserAssertionHeader:        envOrDefault(getenv, "OBO_USER_ASSERTION_HEADER", "X-User-Assertion"),
 		OBOTrustedAssertionSubjects:   parseCSVEnv(getenv("OBO_TRUSTED_ASSERTION_SUBJECTS")),
+		TurnTimeout:                   turnTimeout,
+		MaxToolCallsPerTurn:           maxToolCallsPerTurn,
+		MaxTokensPerTurn:              maxTokensPerTurn,
 	}, nil
 }
 
@@ -395,6 +414,22 @@ func parsePositiveInt(raw, key string) (int, error) {
 		return 0, fmt.Errorf("invalid %s %q: must be a positive integer", key, raw)
 	}
 	return n, nil
+}
+
+func parseNonNegativeInt(raw, key string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be a non-negative integer", key, raw)
+	}
+	return n, nil
+}
+
+func parsePositiveDuration(raw, key string) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be a positive duration (e.g. 240s)", key, raw)
+	}
+	return d, nil
 }
 
 func parseSessionMaxAge(raw string) (time.Duration, error) {

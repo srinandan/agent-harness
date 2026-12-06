@@ -44,6 +44,12 @@ spec:
               value: "${HARNESS_MAX_ACTIVE_SESSIONS}"
             - name: HARNESS_SESSION_MAX_AGE
               value: "45m"
+            - name: TURN_TIMEOUT
+              value: "${TURN_TIMEOUT}"
+            - name: MAX_TOOL_CALLS_PER_TURN
+              value: "${MAX_TOOL_CALLS_PER_TURN}"
+            - name: MAX_TOKENS_PER_TURN
+              value: "${MAX_TOKENS_PER_TURN}"
             - name: AGY_ADC_AUTH
               value: "true"
             - name: OTEL_MODE

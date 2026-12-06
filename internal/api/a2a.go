@@ -16,11 +16,14 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
+	"path"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -37,6 +40,9 @@ const (
 	a2aProtocolVersion          = "1.0.0"
 	stateKeyA2ATasks            = "a2a_tasks"
 	maxPersistedTasksPerSession = 20
+	maxA2AFilePartBytes         = 5 << 20 // 5 MiB decoded per inline FilePart
+	maxA2AFileParts             = 5
+	maxA2ARequestBodyBytes      = 12 << 20 // accommodates base64 FileParts up to 5 MiB
 )
 
 // A2A v1.0 Agent Card types aligned with Google Cloud Agent Registry schema
@@ -130,10 +136,21 @@ type a2aMessage struct {
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
+type a2aFile struct {
+	Name     string `json:"name,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Bytes    string `json:"bytes,omitempty"`
+	URI      string `json:"uri,omitempty"`
+}
+
 type a2aPart struct {
-	Kind string `json:"kind,omitempty"`
-	Type string `json:"type,omitempty"`
-	Text string `json:"text,omitempty"`
+	Kind      string   `json:"kind,omitempty"`
+	Type      string   `json:"type,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	File      *a2aFile `json:"file,omitempty"`
+	Raw       string   `json:"raw,omitempty"`
+	Filename  string   `json:"filename,omitempty"`
+	MediaType string   `json:"mediaType,omitempty"`
 }
 
 type a2aTask struct {
@@ -237,8 +254,8 @@ func (s *Server) buildAgentCardWithAuth(r *http.Request, extended bool, schemeKe
 			PushNotifications: false,
 			ExtendedAgentCard: authenticated,
 		},
-		DefaultInputModes:  []string{"text/plain"},
-		DefaultOutputModes: []string{"text/plain"},
+		DefaultInputModes:  []string{"text/plain", "application/octet-stream"},
+		DefaultOutputModes: []string{"text/plain", "application/octet-stream"},
 		Skills:             skills,
 	}
 	if authenticated {
@@ -484,7 +501,7 @@ func extractSkillDescription(skillMD []byte) string {
 
 func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 	var req a2aRPCRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxA2ARequestBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
 			Error:   &a2aRPCError{Code: -32700, Message: "invalid JSON-RPC request"},
@@ -575,8 +592,19 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	}
 
 	text := extractA2AText(params.Message.Parts)
+	fileParts, fileErr := extractA2AFileParts(params.Message.Parts)
+	if fileErr != nil {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32602, Message: fileErr.Error()},
+		})
+		return
+	}
 	if text == "" {
 		switch {
+		case len(fileParts) > 0:
+			text = "Process the attached workspace file(s)."
 		case planDecision != nil && (planDecision.Decision == coordinator.PlanDecisionApprove || planDecision.Decision == coordinator.PlanDecisionReject):
 			// Structured approve/reject decisions do not require a text part.
 		case planDecision != nil && planDecision.Decision == coordinator.PlanDecisionRevise && planDecision.Feedback != "":
@@ -585,7 +613,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
-				Error:   &a2aRPCError{Code: -32602, Message: "message must contain at least one non-empty text part"},
+				Error:   &a2aRPCError{Code: -32602, Message: "message must contain at least one non-empty text or file part"},
 			})
 			return
 		}
@@ -692,6 +720,20 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		return
 	}
 
+	if len(fileParts) > 0 {
+		stagedPaths, stageErr := s.stageA2AInputFiles(r.Context(), sess.SessionID, fileParts, caller)
+		if stageErr != nil {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32602, Message: stageErr.Error()},
+			})
+			return
+		}
+		text = text + "\n\n[Attached workspace files: " + strings.Join(stagedPaths, ", ") + "]"
+	}
+	outputFiles := parseA2AOutputFiles(params.Metadata)
+
 	taskID := strings.TrimSpace(params.Message.TaskID)
 	if taskID == "" {
 		taskID = newA2ATaskID(sess.SessionID)
@@ -724,6 +766,9 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	if !streaming {
 		outcome := s.coord.ExecuteTurn(turnCtx, sess, workDir, text, a2aOpts, memories, coordinator.TurnCallbacks{})
 		task := buildA2ATask(taskID, outcome, activeTask.canceled.Load())
+		if task.Status.State == "completed" && len(outputFiles) > 0 {
+			task.Artifacts = append(task.Artifacts, s.loadA2AOutputArtifacts(r.Context(), sess.SessionID, outputFiles, caller)...)
+		}
 		persistCtx, cancelPersist := context.WithTimeout(context.Background(), 5*time.Second)
 		s.recordA2ATask(persistCtx, sess, task)
 		cancelPersist()
@@ -801,17 +846,20 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	})
 
 	task := buildA2ATask(taskID, outcome, activeTask.canceled.Load())
+	if task.Status.State == "completed" && len(outputFiles) > 0 {
+		task.Artifacts = append(task.Artifacts, s.loadA2AOutputArtifacts(r.Context(), sess.SessionID, outputFiles, caller)...)
+	}
 	persistCtx, cancelPersist := context.WithTimeout(context.Background(), 5*time.Second)
 	s.recordA2ATask(persistCtx, sess, task)
 	cancelPersist()
 
-	if len(task.Artifacts) > 0 {
+	for i, art := range task.Artifacts {
 		emitFrame(a2aTaskArtifactUpdateEvent{
 			Kind:      "artifact-update",
 			TaskID:    task.ID,
 			ContextID: task.ContextID,
-			Artifact:  task.Artifacts[0],
-			LastChunk: true,
+			Artifact:  art,
+			LastChunk: i == len(task.Artifacts)-1,
 		})
 	}
 	emitFrame(a2aTaskStatusUpdateEvent{
@@ -1320,6 +1368,9 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 	}
 
 	if outcome.Err != nil {
+		if outcome.ErrCode != "" {
+			meta["error_code"] = outcome.ErrCode
+		}
 		return a2aTask{
 			Kind:      "task",
 			ID:        taskID,
@@ -1375,4 +1426,133 @@ func extractA2AText(parts []a2aPart) string {
 		}
 	}
 	return strings.Join(texts, "\n")
+}
+
+type decodedA2AFile struct {
+	name string
+	data []byte
+}
+
+func extractA2AFileParts(parts []a2aPart) ([]decodedA2AFile, error) {
+	var out []decodedA2AFile
+	for i, p := range parts {
+		var (
+			rawB64 string
+			name   string
+		)
+		if p.File != nil {
+			rawB64 = strings.TrimSpace(p.File.Bytes)
+			name = strings.TrimSpace(p.File.Name)
+		} else if strings.TrimSpace(p.Raw) != "" {
+			rawB64 = strings.TrimSpace(p.Raw)
+			name = strings.TrimSpace(p.Filename)
+		} else if strings.EqualFold(p.Kind, "file") || strings.EqualFold(p.Type, "file") {
+			return nil, errors.New("file part must include inline base64 bytes")
+		} else {
+			continue
+		}
+		if len(out) >= maxA2AFileParts {
+			return nil, fmt.Errorf("too many file parts: maximum %d per message", maxA2AFileParts)
+		}
+		if rawB64 == "" {
+			return nil, errors.New("file part must include inline base64 bytes (remote URIs are not fetched)")
+		}
+		// Quick pre-decode upper bound check to avoid allocating huge buffers.
+		if base64.StdEncoding.DecodedLen(len(rawB64)) > maxA2AFilePartBytes+3 {
+			return nil, fmt.Errorf("file part exceeds maximum size of %d bytes", maxA2AFilePartBytes)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid base64 in file part %d", i)
+		}
+		if len(decoded) > maxA2AFilePartBytes {
+			return nil, fmt.Errorf("file part exceeds maximum size of %d bytes", maxA2AFilePartBytes)
+		}
+		safeName := sanitizeA2AFilename(name, i)
+		out = append(out, decodedA2AFile{name: safeName, data: decoded})
+	}
+	return out, nil
+}
+
+func sanitizeA2AFilename(raw string, idx int) string {
+	base := path.Base(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return fmt.Sprintf("attachment-%d.bin", idx+1)
+	}
+	var b strings.Builder
+	for _, r := range base {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('_')
+		}
+	}
+	cleaned := strings.TrimLeft(b.String(), ".")
+	if cleaned == "" {
+		return fmt.Sprintf("attachment-%d.bin", idx+1)
+	}
+	return cleaned
+}
+
+func (s *Server) stageA2AInputFiles(ctx context.Context, sessionID string, files []decodedA2AFile, caller auth.CallerIdentity) ([]string, error) {
+	staged := make([]string, 0, len(files))
+	for _, f := range files {
+		relPath, err := s.coord.WriteSessionFile(ctx, sessionID, "uploads/"+f.name, f.data, caller)
+		if err != nil {
+			return nil, err
+		}
+		staged = append(staged, relPath)
+	}
+	return staged, nil
+}
+
+func parseA2AOutputFiles(meta map[string]any) []string {
+	if meta == nil {
+		return nil
+	}
+	raw, ok := meta["output_files"]
+	if !ok || raw == nil {
+		return nil
+	}
+	slice, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, min(len(slice), maxA2AFileParts))
+	for _, item := range slice {
+		if len(out) >= maxA2AFileParts {
+			break
+		}
+		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
+}
+
+func (s *Server) loadA2AOutputArtifacts(ctx context.Context, sessionID string, paths []string, caller auth.CallerIdentity) []a2aArtifact {
+	var artifacts []a2aArtifact
+	for _, relPath := range paths {
+		data, cleanRel, err := s.coord.ReadSessionFile(ctx, sessionID, relPath, caller)
+		if err != nil || len(data) > maxA2AFilePartBytes {
+			continue
+		}
+		ct := mime.TypeByExtension(path.Ext(cleanRel))
+		if ct == "" {
+			ct = http.DetectContentType(data)
+		}
+		artifacts = append(artifacts, a2aArtifact{
+			ArtifactID: newPrefixedID("art-"),
+			Name:       path.Base(cleanRel),
+			Parts: []a2aPart{{
+				Kind: "file",
+				File: &a2aFile{
+					Name:     path.Base(cleanRel),
+					MimeType: ct,
+					Bytes:    base64.StdEncoding.EncodeToString(data),
+				},
+			}},
+		})
+	}
+	return artifacts
 }

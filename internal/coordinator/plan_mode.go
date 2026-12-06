@@ -185,11 +185,9 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 	memories []state.Memory,
 	cb TurnCallbacks,
 ) (outcome TurnOutcome) {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultPlanTurnTimeout)
-		defer cancel()
-	}
+	parentCtx := ctx
+	ctx, budget, cancelBudget := c.startTurnBudget(parentCtx)
+	defer cancelBudget()
 
 	requestedModel := c.resolveRequestedModel(sess, opts.OverrideModel)
 	maxIter := resolveMaxIterations(opts.MaxIterations)
@@ -336,7 +334,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				planConsentMu.Unlock()
 			},
 		})
-		planRes, err := c.runHarnessPhase(planCtx, genAI, recorder, sess, workDir, buildPlanningPrompt(goal), requestedModel, loadedSkills, mcpSpecs, memories, false, cb, nil)
+		planRes, err := c.runHarnessPhase(planCtx, genAI, recorder, sess, workDir, buildPlanningPrompt(goal), requestedModel, loadedSkills, mcpSpecs, memories, false, cb, nil, budget)
 		unbindPlanProxy()
 		unbindRO()
 		planConsentMu.Lock()
@@ -352,6 +350,19 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				Usage:        addTokenUsage(totalUsage, planRes.Usage),
 				AuthRequired: consent,
 				Trajectory:   recorder.finish("auth_required", resolvedModel, "", addTokenUsage(totalUsage, planRes.Usage), nil),
+			}
+		}
+		if reason, exceeded := budget.exceededReason(parentCtx, err); exceeded {
+			budgetErr := errors.New(reason)
+			endPlanSpan("budget_exceeded", budgetErr)
+			turnSpan.End(requestedModel, "", budgetErr)
+			return TurnOutcome{
+				SessionID:  sess.SessionID,
+				Model:      requestedModel,
+				Usage:      addTokenUsage(totalUsage, planRes.Usage),
+				Trajectory: recorder.finish("budget_exceeded", requestedModel, "", addTokenUsage(totalUsage, planRes.Usage), budgetErr),
+				ErrCode:    "budget_exceeded",
+				Err:        budgetErr,
 			}
 		}
 		if err != nil {
@@ -370,6 +381,19 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 			resolvedModel = planRes.Model
 		}
 		totalUsage = addTokenUsage(totalUsage, planRes.Usage)
+		if reason, exceeded := budget.checkTokens(totalUsage); exceeded {
+			budgetErr := errors.New(reason)
+			endPlanSpan("budget_exceeded", budgetErr)
+			turnSpan.End(resolvedModel, "", budgetErr)
+			return TurnOutcome{
+				SessionID:  sess.SessionID,
+				Model:      resolvedModel,
+				Usage:      totalUsage,
+				Trajectory: recorder.finish("budget_exceeded", resolvedModel, "", totalUsage, budgetErr),
+				ErrCode:    "budget_exceeded",
+				Err:        budgetErr,
+			}
+		}
 		plan = eval.ParsePlan(planRes.FinalText)
 		endPlanSpan("planned", nil)
 
@@ -465,7 +489,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		})
 		execPrompt := buildExecutePrompt(goal, plan, iter, lastVerdict)
 		var iterDeltas []brain.Event
-		execRes, err := c.runHarnessPhase(execCtx, genAI, recorder, sess, workDir, execPrompt, requestedModel, loadedSkills, mcpSpecs, memories, opts.RefreshProviders && iter == 1, cb, &iterDeltas)
+		execRes, err := c.runHarnessPhase(execCtx, genAI, recorder, sess, workDir, execPrompt, requestedModel, loadedSkills, mcpSpecs, memories, opts.RefreshProviders && iter == 1, cb, &iterDeltas, budget)
 		unbindExecProxy()
 		unbindExec()
 		execConsentMu.Lock()
@@ -481,6 +505,19 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				Usage:        addTokenUsage(totalUsage, execRes.Usage),
 				AuthRequired: consent,
 				Trajectory:   recorder.finish("auth_required", resolvedModel, "", addTokenUsage(totalUsage, execRes.Usage), nil),
+			}
+		}
+		if reason, exceeded := budget.exceededReason(parentCtx, err); exceeded {
+			budgetErr := errors.New(reason)
+			endExecSpan("budget_exceeded", budgetErr)
+			turnSpan.End(resolvedModel, "", budgetErr)
+			return TurnOutcome{
+				SessionID:  sess.SessionID,
+				Model:      resolvedModel,
+				Usage:      addTokenUsage(totalUsage, execRes.Usage),
+				Trajectory: recorder.finish("budget_exceeded", resolvedModel, "", addTokenUsage(totalUsage, execRes.Usage), budgetErr),
+				ErrCode:    "budget_exceeded",
+				Err:        budgetErr,
 			}
 		}
 		if err != nil {
@@ -501,6 +538,18 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 			resolvedModel = execRes.Model
 		}
 		totalUsage = addTokenUsage(totalUsage, execRes.Usage)
+		if reason, exceeded := budget.checkTokens(totalUsage); exceeded {
+			budgetErr := errors.New(reason)
+			turnSpan.End(resolvedModel, "", budgetErr)
+			return TurnOutcome{
+				SessionID:  sess.SessionID,
+				Model:      resolvedModel,
+				Usage:      totalUsage,
+				Trajectory: recorder.finish("budget_exceeded", resolvedModel, "", totalUsage, budgetErr),
+				ErrCode:    "budget_exceeded",
+				Err:        budgetErr,
+			}
+		}
 		finalText = execRes.FinalText
 		if finalText == "" && len(iterDeltas) > 0 {
 			finalText = joinTextDeltas(iterDeltas)
@@ -637,6 +686,7 @@ func (c *Coordinator) runHarnessPhase(
 	refreshSession bool,
 	cb TurnCallbacks,
 	captureDeltas *[]brain.Event,
+	budget *turnBudget,
 ) (brain.TurnResult, error) {
 	openTools := make(map[string]func(string, any, error))
 	closeRemaining := func() {
@@ -657,6 +707,11 @@ func (c *Coordinator) runHarnessPhase(
 		MCPServers:     mcpSpecs,
 		RefreshSession: refreshSession,
 	}, func(ev brain.Event) {
+		if ev.Type == brain.EventToolCall {
+			if budget.recordToolCall() {
+				return
+			}
+		}
 		recorder.recordEvent(ev)
 		if genAI != nil {
 			switch ev.Type {

@@ -333,5 +333,9 @@ curl -fsS -X POST "${SERVICE_URL}/v1/auth/finalize" \
 curl -N -X POST "${SERVICE_URL}/v1/sessions/${SID}/messages" \
   -H "Authorization: Bearer ${ANALYST_JWT}" \
   -H "Content-Type: application/json" \
-  -d '{"message":"Which West Coast stores dropped >10% YoY in Q4 in retail_ops.store_revenue, and what transit is near the bottom 3?"}'
+  -d '{"message":"Which West Coast stores dropped >10% YoY in Q4 in retail_ops.store_revenue, and what transit is near the bottom 3? Also save a CSV summary to outputs/q4_variance.csv."}'
+
+# 5. (Optional) Download the generated CSV artifact from the isolated session workspace
+curl -fsS -H "Authorization: Bearer ${ANALYST_JWT}" \
+  "${SERVICE_URL}/v1/sessions/${SID}/files/outputs/q4_variance.csv" -o q4_variance.csv
 ```
