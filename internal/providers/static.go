@@ -175,9 +175,16 @@ func (p *StaticToolProvider) ListMCPServers(_ context.Context) ([]brain.MCPServe
 	if err := json.Unmarshal(data, &specs); err != nil {
 		return nil, fmt.Errorf("parse static MCP config %q: %w", p.configPath, err)
 	}
-	for _, s := range specs {
+	for i, s := range specs {
 		if strings.TrimSpace(s.Name) == "" || strings.TrimSpace(s.URL) == "" {
 			return nil, fmt.Errorf("static MCP config %q has entry missing name or url", p.configPath)
+		}
+		mode := strings.ToLower(strings.TrimSpace(s.AuthMode))
+		switch mode {
+		case "", "none", "platform_adc", "auth_manager", "obo":
+			specs[i].AuthMode = mode
+		default:
+			return nil, fmt.Errorf("static MCP config %q entry %q has invalid auth_mode %q", p.configPath, s.Name, s.AuthMode)
 		}
 	}
 	return specs, nil

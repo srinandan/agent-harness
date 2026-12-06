@@ -20,12 +20,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
@@ -46,6 +49,7 @@ type turnOptions struct {
 	ExecutionMode       string
 	MaxIterations       int
 	RequirePlanApproval bool
+	Caller              auth.CallerIdentity
 }
 
 // reviewSummary records Plan-Execute-Review loop telemetry returned in SSE
@@ -236,8 +240,38 @@ func (s *Server) executePlanExecuteReviewTurn(
 			recorder.recordSkill(prov)
 			turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
 		})
+		var (
+			planConsentMu sync.Mutex
+			planConsent   *auth.ConsentRequiredError
+		)
+		unbindPlanProxy := s.deps.MCPProxy.BindSessionTurn(sess.SessionID, planCtx, mcpproxy.TurnBinding{
+			Caller: opts.Caller,
+			OnConsentRequired: func(c auth.ConsentRequiredError) {
+				planConsentMu.Lock()
+				if planConsent == nil {
+					cp := c
+					planConsent = &cp
+				}
+				planConsentMu.Unlock()
+			},
+		})
 		planRes, err := s.runHarnessPhase(planCtx, genAI, recorder, sess, workDir, buildPlanningPrompt(goal), requestedModel, loadedSkills, mcpSpecs, memories, false, cb, nil)
+		unbindPlanProxy()
 		unbindRO()
+		planConsentMu.Lock()
+		consent := planConsent
+		planConsentMu.Unlock()
+		if consent != nil {
+			endPlanSpan("auth_required", nil)
+			turnSpan.End(resolvedModel, "", nil)
+			return turnOutcome{
+				SessionID:    sess.SessionID,
+				Model:        resolvedModel,
+				Usage:        addTokenUsage(totalUsage, planRes.Usage),
+				AuthRequired: consent,
+				Trajectory:   recorder.finish("auth_required", resolvedModel, "", addTokenUsage(totalUsage, planRes.Usage), nil),
+			}
+		}
 		if err != nil {
 			endPlanSpan("", err)
 			turnSpan.End(requestedModel, "", err)
@@ -318,10 +352,40 @@ func (s *Server) executePlanExecuteReviewTurn(
 			recorder.recordSkill(prov)
 			turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
 		})
+		var (
+			execConsentMu sync.Mutex
+			execConsent   *auth.ConsentRequiredError
+		)
+		unbindExecProxy := s.deps.MCPProxy.BindSessionTurn(sess.SessionID, execCtx, mcpproxy.TurnBinding{
+			Caller: opts.Caller,
+			OnConsentRequired: func(c auth.ConsentRequiredError) {
+				execConsentMu.Lock()
+				if execConsent == nil {
+					cp := c
+					execConsent = &cp
+				}
+				execConsentMu.Unlock()
+			},
+		})
 		execPrompt := buildExecutePrompt(goal, plan, iter, lastVerdict)
 		var iterDeltas []brain.Event
 		execRes, err := s.runHarnessPhase(execCtx, genAI, recorder, sess, workDir, execPrompt, requestedModel, loadedSkills, mcpSpecs, memories, opts.RefreshProviders && iter == 1, cb, &iterDeltas)
+		unbindExecProxy()
 		unbindExec()
+		execConsentMu.Lock()
+		consent := execConsent
+		execConsentMu.Unlock()
+		if consent != nil {
+			endExecSpan("auth_required", nil)
+			turnSpan.End(resolvedModel, "", nil)
+			return turnOutcome{
+				SessionID:    sess.SessionID,
+				Model:        resolvedModel,
+				Usage:        addTokenUsage(totalUsage, execRes.Usage),
+				AuthRequired: consent,
+				Trajectory:   recorder.finish("auth_required", resolvedModel, "", addTokenUsage(totalUsage, execRes.Usage), nil),
+			}
+		}
 		if err != nil {
 			endExecSpan("", err)
 			turnSpan.End(resolvedModel, "", err)

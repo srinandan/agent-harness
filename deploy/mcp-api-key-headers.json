@@ -1,0 +1,6 @@
+{
+  "hosts": {
+    "*.googleapis.com": "X-Goog-Api-Key"
+  },
+  "servers": {}
+}

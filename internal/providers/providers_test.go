@@ -315,9 +315,12 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 		t.Fatal("expected ErrSkillNotFound for unknown skill")
 	}
 
-	// MCPServerSpec attaches hosted Agent Registry MCP with ADC bearer token.
+	// MCPServerSpec attaches hosted Agent Registry MCP using platform_adc mode
+	// with zero frozen Authorization headers (ADR-0014 loopback proxy injects
+	// fresh ADC credentials per request).
 	mcpSpec, err := p.MCPServerSpec(ctx)
-	if err != nil || mcpSpec.Name != "agentregistry" || mcpSpec.URL != defaultAgentRegistryMCPURL || mcpSpec.Headers["Authorization"] != "Bearer test-adc-tok" {
+	if err != nil || mcpSpec.Name != "agentregistry" || mcpSpec.URL != defaultAgentRegistryMCPURL ||
+		mcpSpec.AuthMode != "platform_adc" || mcpSpec.QuotaProject != "demo-proj" || len(mcpSpec.Headers) != 0 {
 		t.Fatalf("MCPServerSpec = (%+v, %v)", mcpSpec, err)
 	}
 
@@ -330,6 +333,119 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 	// Missing project ID error.
 	if _, err := NewAgentRegistryProvider(AgentRegistryConfig{}); err == nil {
 		t.Fatal("expected error for missing project_id")
+	}
+
+	// Verify shipped batteries-included deploy/mcp-maps.json parses cleanly.
+	mapsProvider := NewStaticToolProvider("../../deploy/mcp-maps.json")
+	mapsSpecs, err := mapsProvider.ListMCPServers(context.Background())
+	if err != nil || len(mapsSpecs) != 1 || mapsSpecs[0].Name != "google_maps" || mapsSpecs[0].AuthMode != "auth_manager" || mapsSpecs[0].HeaderName != "X-Goog-Api-Key" {
+		t.Fatalf("deploy/mcp-maps.json specs = (%+v, %v)", mapsSpecs, err)
+	}
+}
+
+func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/projects/demo-proj/locations/us-central1/agents":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"agents": []map[string]any{{
+					"name":        "projects/demo-proj/locations/us-central1/agents/run-agent-1",
+					"agentId":     "urn:agent:run:demo-proj:agent-harness",
+					"displayName": "agent-harness",
+					"attributes": map[string]any{
+						"agentregistry.googleapis.com/system/RuntimeReference": map[string]string{
+							"uri": "//run.googleapis.com/projects/123/locations/us-central1/services/agent-harness",
+						},
+					},
+				}},
+			})
+		case r.URL.Path == "/v1/projects/demo-proj/locations/us-central1/bindings:fetchAvailable":
+			if got := r.URL.Query().Get("sourceIdentifier"); got != "urn:agent:run:demo-proj:agent-harness" {
+				http.Error(w, "wrong sourceIdentifier: "+got, http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"bindings": []map[string]any{
+					{
+						"name":        "projects/demo-proj/locations/us-central1/bindings/maps-binding",
+						"displayName": "Maps Binding",
+						"source":      map[string]string{"identifier": "urn:agent:run:demo-proj:agent-harness"},
+						"target":      map[string]string{"identifier": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:google-maps"},
+						"authProviderBinding": map[string]any{
+							"authProvider": "projects/demo-proj/locations/us-central1/authProviders/google-maps",
+						},
+					},
+					{
+						"name":        "projects/demo-proj/locations/us-central1/bindings/bq-3lo-binding",
+						"displayName": "BigQuery 3LO Binding",
+						"source":      map[string]string{"identifier": "urn:agent:run:demo-proj:agent-harness"},
+						"target":      map[string]string{"identifier": "urn:mcp:custom:demo-proj:bigquery-data"},
+						"authProviderBinding": map[string]any{
+							"authProvider": "projects/demo-proj/locations/us-central1/authProviders/bq-oauth",
+							"scopes":       []string{"https://www.googleapis.com/auth/bigquery.readonly"},
+							"continueUri":  "https://app.example/callback",
+						},
+					},
+					{
+						// Non-MCP binding (target is another agent) must be ignored.
+						"name":   "projects/demo-proj/locations/us-central1/bindings/a2a-binding",
+						"source": map[string]string{"identifier": "urn:agent:run:demo-proj:agent-harness"},
+						"target": map[string]string{"identifier": "urn:agent:run:demo-proj:other-agent"},
+					},
+				},
+			})
+		case r.URL.Path == "/v1/projects/demo-proj/locations/us-central1/mcpServers":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"mcpServers": []map[string]any{
+					{
+						"name":        "projects/demo-proj/locations/us-central1/mcpServers/agentregistry-00000000-0000-0000-e65f-ae1aca0e9244",
+						"mcpServerId": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:google-maps",
+						"displayName": "Google Maps MCP",
+						"interfaces":  []map[string]string{{"url": "https://mapstools.googleapis.com/mcp", "protocolBinding": "jsonrpc"}},
+					},
+					{
+						"name":        "projects/demo-proj/locations/us-central1/mcpServers/bigquery-data",
+						"mcpServerId": "urn:mcp:custom:demo-proj:bigquery-data",
+						"interfaces":  []map[string]string{{"url": "https://bq-mcp.example/mcp", "protocolBinding": "jsonrpc"}},
+					},
+				},
+			})
+		case r.URL.Path == "/v1/projects/demo-proj/locations/global/mcpServers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"mcpServers": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:         "demo-proj",
+		Location:          "global",
+		BaseURL:           srv.URL + "/v1alpha",
+		BindingsBaseURL:   srv.URL + "/v1",
+		BindingsLocation:  "us-central1",
+		SourceServiceName: "agent-harness",
+		HTTPClient:        srv.Client(),
+		Tokens:            gcpauth.StaticTokenProvider("adc-tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	specs, err := p.BoundToolProvider().ListMCPServers(context.Background())
+	if err != nil {
+		t.Fatalf("ListBoundMCPServers failed: %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("expected 2 bound MCP servers, got %+v", specs)
+	}
+	if specs[0].Name != "google_maps" || specs[0].URL != "https://mapstools.googleapis.com/mcp" ||
+		specs[0].AuthMode != "auth_manager" || specs[0].AuthProviderID != "projects/demo-proj/locations/us-central1/authProviders/google-maps" {
+		t.Fatalf("unexpected google_maps bound spec: %+v", specs[0])
+	}
+	if specs[1].Name != "bigquery_data" || specs[1].AuthMode != "obo" ||
+		len(specs[1].Scopes) != 1 || specs[1].ContinueURI != "https://app.example/callback" {
+		t.Fatalf("unexpected bigquery_data bound spec: %+v", specs[1])
 	}
 }
 

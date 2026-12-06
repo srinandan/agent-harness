@@ -1,0 +1,358 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/srinandan/agent-harness/internal/auth"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/mcpproxy"
+	"github.com/srinandan/agent-harness/internal/state"
+)
+
+type mapTokenVerifier map[string]auth.CallerIdentity
+
+func (m mapTokenVerifier) Verify(_ context.Context, rawToken string) (auth.CallerIdentity, error) {
+	if id, ok := m[rawToken]; ok {
+		return id, nil
+	}
+	return auth.CallerIdentity{}, errors.New("invalid jwt")
+}
+
+func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	handsMCP, err := hands.StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
+
+	verifier := mapTokenVerifier{
+		"alice-jwt": {Subject: "sub-alice", Email: "alice@example.com"},
+		"bob-jwt":   {Subject: "sub-bob", Email: "bob@example.com"},
+	}
+
+	srv := NewServer(Dependencies{
+		Sessions:         store,
+		Memories:         store,
+		Hands:            exec,
+		HandsMCP:         handsMCP,
+		Harness:          brain.StubHarness{},
+		A2ATokenVerifier: verifier,
+	})
+	handler := srv.Handler()
+
+	// 1. Unauthenticated REST session create rejected with 401.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /v1/sessions = %d, want 401", rec.Code)
+	}
+
+	// 2. Alice creates a session -> owner_subject persisted.
+	createReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"finance"}`))
+	createReq.Header.Set("Authorization", "Bearer alice-jwt")
+	createRec := httptest.NewRecorder()
+	handler.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("alice POST /v1/sessions = %d %s, want 201", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		SessionID    string `json:"session_id"`
+		OwnerSubject string `json:"owner_subject"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.OwnerSubject != "sub-alice" {
+		t.Fatalf("owner_subject = %q, want sub-alice", created.OwnerSubject)
+	}
+
+	// 3. Bob cannot GET, POST message to, or DELETE Alice's session (403 Forbidden).
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/sessions/" + created.SessionID, ""},
+		{http.MethodPost, "/v1/sessions/" + created.SessionID + "/messages", `{"message":"steal workspace"}`},
+		{http.MethodDelete, "/v1/sessions/" + created.SessionID, ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer bob-jwt")
+		r := httptest.NewRecorder()
+		handler.ServeHTTP(r, req)
+		if r.Code != http.StatusForbidden {
+			t.Fatalf("bob %s %s = %d %s, want 403", tc.method, tc.path, r.Code, r.Body.String())
+		}
+	}
+
+	// 4. Bob also cannot hijack Alice's session via A2A SendMessage (-32003).
+	a2aBody := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","contextId":"` + created.SessionID + `","parts":[{"text":"hi"}]}}}`
+	a2aBobReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(a2aBody))
+	a2aBobReq.Header.Set("Authorization", "Bearer bob-jwt")
+	a2aBobRec := httptest.NewRecorder()
+	handler.ServeHTTP(a2aBobRec, a2aBobReq)
+	if !strings.Contains(a2aBobRec.Body.String(), `-32003`) {
+		t.Fatalf("bob A2A cross-user session access = %s, want -32003", a2aBobRec.Body.String())
+	}
+
+	// 5. Alice can invoke A2A SendMessage on her own session, and Bob cannot read her task via GetTask.
+	a2aAliceReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(a2aBody))
+	a2aAliceReq.Header.Set("Authorization", "Bearer alice-jwt")
+	a2aAliceRec := httptest.NewRecorder()
+	handler.ServeHTTP(a2aAliceRec, a2aAliceReq)
+	var a2aResp struct {
+		Result a2aTask `json:"result"`
+	}
+	if err := json.Unmarshal(a2aAliceRec.Body.Bytes(), &a2aResp); err != nil || a2aResp.Result.Status.State != "completed" {
+		t.Fatalf("alice A2A SendMessage = %s", a2aAliceRec.Body.String())
+	}
+
+	getTaskBody := `{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"` + a2aResp.Result.ID + `"}}`
+	bobTaskReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(getTaskBody))
+	bobTaskReq.Header.Set("Authorization", "Bearer bob-jwt")
+	bobTaskRec := httptest.NewRecorder()
+	handler.ServeHTTP(bobTaskRec, bobTaskReq)
+	if !strings.Contains(bobTaskRec.Body.String(), `-32003`) {
+		t.Fatalf("bob A2A GetTask on Alice's task = %s, want -32003", bobTaskRec.Body.String())
+	}
+
+	// 6. Alice can GET and DELETE her own session.
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/sessions/"+created.SessionID, nil)
+	getReq.Header.Set("Authorization", "Bearer alice-jwt")
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("alice GET session = %d, want 200", getRec.Code)
+	}
+
+	delReq := httptest.NewRequest(http.MethodDelete, "/v1/sessions/"+created.SessionID, nil)
+	delReq.Header.Set("Authorization", "Bearer alice-jwt")
+	delRec := httptest.NewRecorder()
+	handler.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("alice DELETE session = %d, want 204", delRec.Code)
+	}
+}
+
+func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	handsMCP, err := hands.StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
+
+	// Upstream data-plane MCP server captures outbound Authorization header.
+	var lastUpstreamAuth string
+	upstreamMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastUpstreamAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"rows=42"}],"isError":false}}`))
+	}))
+	defer upstreamMCP.Close()
+
+	// Dynamic OBO provider: requires 3LO consent on attempt 1, then issues OBO token on attempt 2.
+	var consented atomic.Bool
+	var seenAssertion string
+	fakeOBO := auth.NewStaticFakeProvider()
+	fakeOBO.SetResolveFunc(func(_ context.Context, req auth.OBOContext) (auth.TokenResult, error) {
+		seenAssertion = req.Caller.Assertion
+		if !consented.Load() {
+			return auth.TokenResult{}, &auth.ConsentRequiredError{
+				ServerName: req.ServerName,
+				ConsentURL: "https://consent.example/authorize?user=alice",
+				Message:    "Please grant BigQuery access",
+			}
+		}
+		return auth.TokenResult{
+			AccessToken: "alice-bq-obo-token",
+			ExpiresAt:   time.Now().Add(10 * time.Minute),
+		}, nil
+	})
+
+	proxy, err := mcpproxy.StartProxy(mcpproxy.Options{OBOProvider: fakeOBO})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close(context.Background()) })
+
+	// Harness fake simulates agy acp calling the loopback MCP proxy URL passed in TurnRequest.MCPServers.
+	var observedSpecs []brain.MCPServerSpec
+	harness := &trajectoryTestHarness{
+		runFn: func(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
+			observedSpecs = append([]brain.MCPServerSpec(nil), req.MCPServers...)
+			var bqSpec brain.MCPServerSpec
+			for _, s := range req.MCPServers {
+				if s.Name == "bigquery" {
+					bqSpec = s
+				}
+			}
+			if bqSpec.URL == "" {
+				return brain.TurnResult{}, errors.New("missing bigquery MCP spec")
+			}
+			httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, bqSpec.URL,
+				strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query"}}`))
+			for k, v := range bqSpec.Headers {
+				httpReq.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(httpReq)
+			if err != nil {
+				return brain.TurnResult{}, err
+			}
+			defer func() { _ = resp.Body.Close() }()
+			emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "Query returned 42 rows."}})
+			return brain.TurnResult{FinalText: "Query returned 42 rows."}, nil
+		},
+	}
+
+	srv := NewServer(Dependencies{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		HandsMCP: handsMCP,
+		MCPProxy: proxy,
+		Harness:  harness,
+		StaticTools: stubToolProvider{specs: []brain.MCPServerSpec{{
+			Name:           "bigquery",
+			URL:            upstreamMCP.URL + "/mcp",
+			AuthMode:       auth.ModeOBO,
+			AuthProviderID: "bq-auth",
+		}}},
+		A2ATokenVerifier: mapTokenVerifier{
+			"cloud-run-transport-id-tok": {Subject: "sub-alice", Email: "alice@example.com"},
+		},
+	})
+	handler := srv.Handler()
+
+	// Health endpoint surfaces mcp_proxy_enabled + obo_provider.
+	hRec := httptest.NewRecorder()
+	handler.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	if !strings.Contains(hRec.Body.String(), `"mcp_proxy_enabled":true`) || !strings.Contains(hRec.Body.String(), `"obo_provider":"fake"`) {
+		t.Fatalf("unexpected /v1/health response: %s", hRec.Body.String())
+	}
+
+	// Create session as Alice.
+	cReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	cReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	cRec := httptest.NewRecorder()
+	handler.ServeHTTP(cRec, cReq)
+	var created struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(cRec.Body.Bytes(), &created)
+
+	// Turn 1 (SSE): 3LO consent required -> emits `auth_required` SSE event with ConsentURL, skips persistence.
+	msgReq1 := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages",
+		strings.NewReader(`{"message":"Run BQ query"}`))
+	msgReq1.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	msgReq1.Header.Set("X-User-Assertion", "Bearer delegated-user-assertion-jwt")
+	msgRec1 := httptest.NewRecorder()
+	handler.ServeHTTP(msgRec1, msgReq1)
+
+	sse1 := msgRec1.Body.String()
+	if !strings.Contains(sse1, "event: auth_required\n") || !strings.Contains(sse1, "https://consent.example/authorize?user=alice") {
+		t.Fatalf("expected auth_required SSE event, got:\n%s", sse1)
+	}
+	if strings.Contains(sse1, "event: done\n") {
+		t.Fatalf("auth_required turn should pause without done event:\n%s", sse1)
+	}
+	// Delegated X-User-Assertion must take precedence over Cloud Run transport Authorization token.
+	if seenAssertion != "delegated-user-assertion-jwt" {
+		t.Fatalf("OBO assertion = %q, want delegated-user-assertion-jwt", seenAssertion)
+	}
+	// Verify Brain ACP received loopback URL and ZERO Authorization header for remote MCP server.
+	for _, spec := range observedSpecs {
+		if spec.Name == "bigquery" {
+			if !strings.HasPrefix(spec.URL, "http://127.0.0.1:") {
+				t.Fatalf("bigquery URL should be proxied to loopback, got %q", spec.URL)
+			}
+			if _, hasAuth := spec.Headers["Authorization"]; hasAuth {
+				t.Fatalf("remote MCP spec passed to Brain must not contain Authorization header: %+v", spec.Headers)
+			}
+		}
+	}
+
+	// Turn 1 (A2A): also maps 3LO consent required to A2A `input-required` with metadata.auth_required.
+	a2aBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "SendMessage",
+		"params": map[string]any{
+			"message": map[string]any{
+				"role":      "user",
+				"contextId": created.SessionID,
+				"parts":     []map[string]string{{"kind": "text", "text": "Run BQ query"}},
+			},
+		},
+	})
+	a2aReq := httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(a2aBody))
+	a2aReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	a2aRec := httptest.NewRecorder()
+	handler.ServeHTTP(a2aRec, a2aReq)
+	if !strings.Contains(a2aRec.Body.String(), `"state":"input-required"`) ||
+		!strings.Contains(a2aRec.Body.String(), `"consent_url":"https://consent.example/authorize?user=alice"`) {
+		t.Fatalf("expected A2A input-required with consent_url, got: %s", a2aRec.Body.String())
+	}
+
+	// Simulate user completing consent in browser -> Turn 2 succeeds and injects Alice's OBO token upstream!
+	consented.Store(true)
+	msgReq2 := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages",
+		strings.NewReader(`{"message":"Retry BQ query"}`))
+	msgReq2.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	msgReq2.Header.Set("X-User-Assertion", "delegated-user-assertion-jwt")
+	msgRec2 := httptest.NewRecorder()
+	handler.ServeHTTP(msgRec2, msgReq2)
+
+	sse2 := msgRec2.Body.String()
+	if !strings.Contains(sse2, "event: done\n") || !strings.Contains(sse2, "Query returned 42 rows.") {
+		t.Fatalf("expected completed turn after consent, got:\n%s", sse2)
+	}
+	if lastUpstreamAuth != "Bearer alice-bq-obo-token" {
+		t.Fatalf("upstream Authorization = %q, want Bearer alice-bq-obo-token", lastUpstreamAuth)
+	}
+}
+
+func TestHandsZeroOBOCredentialInvariant(t *testing.T) {
+	t.Setenv("OBO_STS_CLIENT_SECRET", "top-secret-sts-cred")
+	t.Setenv("GEMINI_API_KEY", "top-secret-gemini-key")
+
+	exec := hands.NewLocalExecutor(t.TempDir())
+	res, err := exec.Exec(context.Background(), "sess-hands-sec", hands.ExecRequest{
+		Command: []string{"env"},
+	})
+	if err != nil {
+		t.Fatalf("Hands local exec failed: %v", err)
+	}
+	for _, forbidden := range []string{"OBO_STS_CLIENT_SECRET", "top-secret-sts-cred", "GEMINI_API_KEY", "top-secret-gemini-key"} {
+		if strings.Contains(res.Stdout, forbidden) {
+			t.Fatalf("Hands sandbox leaked secret %q in env:\n%s", forbidden, res.Stdout)
+		}
+	}
+}

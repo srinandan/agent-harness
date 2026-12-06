@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/api"
+	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/brain/agy"
 	"github.com/srinandan/agent-harness/internal/config"
@@ -34,6 +35,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/guardrails/modelarmor"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/state/geap"
@@ -104,20 +106,24 @@ func run() error {
 	staticSkills := providers.NewStaticSkillProvider(cfg.StaticSkillsDir)
 	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
 	var dynamicSkills providers.SkillProvider
-	var dynamicTools providers.ToolProvider
+	var boundTools providers.ToolProvider
 	var registryMCP api.RegistryMCPProvider
 	if cfg.AgentRegistryEnabled {
 		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
-			ProjectID: cfg.GoogleCloudProject,
-			Location:  cfg.AgentRegistryLocation,
-			BaseURL:   cfg.AgentRegistryBaseURL,
-			MCPURL:    cfg.AgentRegistryMCPURL,
+			ProjectID:         cfg.GoogleCloudProject,
+			Location:          cfg.AgentRegistryLocation,
+			BaseURL:           cfg.AgentRegistryBaseURL,
+			BindingsBaseURL:   cfg.AgentRegistryBindingsBaseURL,
+			BindingsLocation:  cfg.AgentRegistryBindingsLocation,
+			SourceAgentURN:    cfg.AgentRegistrySourceAgentURN,
+			SourceServiceName: cfg.OTelServiceName,
+			MCPURL:            cfg.AgentRegistryMCPURL,
 		})
 		if err != nil {
 			return fmt.Errorf("init agent registry provider: %w", err)
 		}
 		dynamicSkills = arProvider
-		dynamicTools = arProvider
+		boundTools = arProvider.BoundToolProvider()
 		registryMCP = arProvider
 	}
 
@@ -214,16 +220,68 @@ func run() error {
 		)
 	}
 
+	var oboProvider auth.OBOTokenProvider = auth.DisabledProvider{}
+	switch cfg.OBOProvider {
+	case "auth_manager":
+		var apiKeyHeaders auth.APIKeyHeaderMap
+		if cfg.MCPAPIKeyHeadersConfig != "" {
+			loaded, err := auth.LoadAPIKeyHeaderMap(cfg.MCPAPIKeyHeadersConfig)
+			if err != nil {
+				return fmt.Errorf("init auth manager api-key headers: %w", err)
+			}
+			apiKeyHeaders = loaded
+		}
+		am, err := auth.NewAuthManagerProvider(auth.AuthManagerConfig{
+			ProjectID:             cfg.GoogleCloudProject,
+			Location:              cfg.OBOAuthManagerLocation,
+			BaseURL:               cfg.OBOAuthManagerBaseURL,
+			DefaultAuthProviderID: cfg.OBOAuthManagerDefaultProvider,
+			ContinueURI:           cfg.OBOAuthManagerContinueURI,
+			APIKeyHeaders:         apiKeyHeaders,
+		})
+		if err != nil {
+			return fmt.Errorf("init auth manager obo provider: %w", err)
+		}
+		oboProvider = am
+	case "sts":
+		sts, err := auth.NewSTSProvider(auth.STSConfig{
+			TokenEndpoint:    cfg.OBOSTSTokenEndpoint,
+			Audience:         cfg.OBOSTSAudience,
+			ClientID:         cfg.OBOSTSClientID,
+			ClientSecret:     cfg.OBOSTSClientSecret,
+			SubjectTokenType: cfg.OBOSTSSubjectTokenType,
+		})
+		if err != nil {
+			return fmt.Errorf("init sts obo provider: %w", err)
+		}
+		oboProvider = sts
+	}
+
+	mcpProxy, err := mcpproxy.StartProxy(mcpproxy.Options{
+		OBOProvider:  oboProvider,
+		QuotaProject: cfg.GoogleCloudProject,
+		GenAI:        tel.GenAI,
+		Logger:       logger,
+	})
+	if err != nil {
+		return fmt.Errorf("start loopback mcp auth proxy: %w", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = mcpProxy.Close(ctx)
+	}()
+
 	var a2aTokenVerifier api.TokenVerifier
-	if cfg.A2AVerifyJWTAudience != "" {
+	if cfg.CallerVerifyJWTAudience != "" {
 		verifier, err := gcpauth.NewGoogleOIDCVerifier(gcpauth.OIDCVerifierConfig{
-			Audience: cfg.A2AVerifyJWTAudience,
+			Audience: cfg.CallerVerifyJWTAudience,
 			JWKSURL:  cfg.A2AJWKSURL,
 		})
 		if err != nil {
-			return fmt.Errorf("init a2a oidc verifier: %w", err)
+			return fmt.Errorf("init caller oidc verifier: %w", err)
 		}
-		a2aTokenVerifier = verifier
+		a2aTokenVerifier = auth.NewGoogleOIDCCallerVerifier(verifier)
 	}
 
 	var vertexJudge *evalvertex.Judge
@@ -267,11 +325,12 @@ func run() error {
 		Memories:              memoryStore,
 		Hands:                 handsExec,
 		HandsMCP:              mcpServer,
+		MCPProxy:              mcpProxy,
 		Harness:               harness,
 		StaticSkills:          staticSkills,
 		DynamicSkills:         dynamicSkills,
 		StaticTools:           staticTools,
-		DynamicTools:          dynamicTools,
+		BoundTools:            boundTools,
 		RegistryMCP:           registryMCP,
 		Guardrail:             guardrail,
 		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
@@ -279,6 +338,7 @@ func run() error {
 		Reviewer:              reviewer,
 		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
 		A2ATokenVerifier:      a2aTokenVerifier,
+		UserAssertionHeader:   cfg.OBOUserAssertionHeader,
 		Telemetry:             tel,
 		ContextHints:          contextHints,
 		AgentName:             agentName,

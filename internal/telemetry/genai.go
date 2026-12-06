@@ -813,6 +813,55 @@ func (g *GenAI) RecordEvaluation(ctx context.Context, p EvalResultParams) {
 	g.emitEvent(ctx, "gen_ai.evaluation.result", eventAttrs...)
 }
 
+// MCPProxyCallParams describes one outbound MCP request routed through the
+// loopback MCP Auth Proxy (ADR-0014). Only non-secret metadata is recorded.
+type MCPProxyCallParams struct {
+	SessionID   string
+	ServerName  string
+	AuthMode    string
+	OBOProvider string
+	SubjectHash string
+}
+
+// StartMCPProxyCall opens a child `mcp.proxy.call` span nested under
+// `invoke_agent` with strictly non-secret auth attributes (never raw PII or
+// bearer tokens).
+func (g *GenAI) StartMCPProxyCall(ctx context.Context, p MCPProxyCallParams) (context.Context, func(statusCode int, consentRequired bool, err error)) {
+	if g == nil {
+		return ctx, func(int, bool, error) {}
+	}
+	attrs := []attribute.KeyValue{
+		attribute.String(AttrGenAIConversationID, p.SessionID),
+		attribute.String("harness.mcp.server", p.ServerName),
+		attribute.String("harness.mcp.auth_mode", p.AuthMode),
+	}
+	if p.OBOProvider != "" {
+		attrs = append(attrs, attribute.String("harness.mcp.obo_provider", p.OBOProvider))
+	}
+	if p.SubjectHash != "" {
+		attrs = append(attrs, attribute.String("harness.caller.subject_hash", p.SubjectHash))
+	}
+
+	ctx, span := g.tracer.Start(ctx, "mcp.proxy.call",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attrs...),
+	)
+	return ctx, func(statusCode int, consentRequired bool, err error) {
+		span.SetAttributes(attribute.Bool("harness.mcp.consent_required", consentRequired))
+		if statusCode > 0 {
+			span.SetAttributes(attribute.Int("http.response.status_code", statusCode))
+		}
+		if err != nil {
+			span.SetAttributes(attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		} else {
+			span.SetStatus(codes.Ok, "")
+		}
+		span.End()
+	}
+}
+
 // StartPlanPhaseSpan opens a child span (`plan_execute_review.<phase>`) nested
 // under `invoke_agent` for Plan-Execute-Review orchestration (ADR-0013).
 func (g *GenAI) StartPlanPhaseSpan(ctx context.Context, sessionID, phase string, iteration, maxIterations int) (context.Context, func(verdict string, err error)) {

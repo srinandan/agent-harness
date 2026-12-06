@@ -26,9 +26,10 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
   |     - Guardrail Seam (zero-leak prompt & response screening)                  |
   |     - ACP Client (JSON-RPC stdio, --process-per-session, host shell denied)   |
   |     - Local Hands MCP Server (bridges tool calls -> sandbox CLI)              |
+  |     - Loopback MCP Auth Proxy (per-request ADC / Auth Manager / OBO auth)     |
   |     - Pluggable Providers & State Adapters                                    |
   |         |                  |                 |                      |         |
-  |   [ACP stdio]      [Guardrail Seam]  [Tool/Skill Seams]   [Session/Memory]    |
+  |   [ACP stdio]      [Guardrail Seam]  [MCP Proxy & Reg.]   [Session/Memory]    |
   |         v                  |                 |                      |         |
   |   +------------------+     |                 |                      |         |
   |   |      Brain       |     |                 |                      |         |
@@ -41,12 +42,12 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
   +------------|---------------|-----------------|----------------------|---------+
                | sandbox run   |                 |                      |
                | (subPath)     v                 v                      v
-               v        +--------------+  +---------------+  +--------------------+
-       +--------------+ | Model Armor  |  |Agent Registry |  | GEAP Sessions &    |
-       |    Hands     | | Template+DLP |  | Dynamic Tools |  | Memory Bank (REST) |
-       |  Cloud Run   | | + Floor Set. |  | & Skills      |  | + Local In-Memory  |
-       |   Sandbox    | | (+ Noop dev) |  | + Static      |  +--------------------+
-       |(zero secrets)| +--------------+  +---------------+
+               v        +--------------+  +------------------+  +--------------------+
+       +--------------+ | Model Armor  |  | Agent Registry   |  | GEAP Sessions &    |
+       |    Hands     | | Template+DLP |  | Bindings/Skills  |  | Memory Bank (REST) |
+       |  Cloud Run   | | + Floor Set. |  | & Auth Manager / |  | + Local In-Memory  |
+       |   Sandbox    | | (+ Noop dev) |  | Data-Plane MCPs  |  +--------------------+
+       |(zero secrets)| +--------------+  +------------------+
        +--------------+
 ```
 
@@ -56,7 +57,8 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 |---|---|
 | Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface with a declarative Markdown agent profile ([`agents/default.md`](agents/default.md)) that strips host coding tools and sets the domain system prompt, so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
 | Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Scripts, shell commands, and code run inside ephemeral Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
-| Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy discovery through the hosted Agent Registry MCP server and a control-plane `stage_skill` bridge. |
+| Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy skill discovery via the hosted Agent Registry MCP server (`stage_skill`) and out-of-band authorized MCP servers resolved through Agent Registry `FetchAvailableBindings`. |
+| Dual-identity MCP auth & OBO proxy | Routes remote MCP servers through an in-process loopback MCP Auth Proxy (`internal/mcpproxy`) backed by a pluggable `OBOTokenProvider` seam (Agent Identity Auth Manager, RFC 8693 STS, or local fake): platform MCPs use Agent Identity (ADC), vaulted API-key/2LO MCPs use Auth Manager, and user-data MCPs resolve per-user OBO credentials with 3LO `auth_required` / A2A `input-required` consent handoff. |
 | Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run (with non-blocking async memory generation and `DELETE /v1/sessions/{id}` cleanup), and switches to an in-memory store for offline development and unit tests. |
 | Dual-layer Model Armor guardrails | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt, tool-output, and response screening behind a pluggable `Guardrail` seam (`MODEL_ARMOR_ENABLED=false` disables it cleanly). |
 | A2A protocol & Agent Card | Publishes an Agent Registry-compliant A2A v1.0 Agent Card at `GET /.well-known/agent-card.json` and a JSON-RPC 2.0 endpoint at `POST /a2a` (`message/send`, `message/stream`, `tasks/get`) sharing the exact same guardrails, telemetry, and state seams. |
@@ -68,7 +70,8 @@ Agent Harness enforces defense-in-depth across the Brain, Hands, and model I/O b
 
 - **No host coding tools declared**: [`agents/default.md`](agents/default.md) sets `tools: []`, removing built-in shell and file-editing tools (`run_command`, `read_file`, `write_file`, `edit_file`) from the model's function-calling schema so prompt injection cannot invoke them. Each active session runs in an isolated `agy` worker (`--process-per-session`) bounded by LRU `session/close` eviction.
 - **ACP permission gate + distroless Brain**: The Go ACP client denies host shell and filesystem execution requests as a second backstop, and the Brain container runs on `gcr.io/distroless/base-debian12:nonroot` with no shell binary.
-- **Credential-free sandboxed Hands**: Untrusted scripts and commands run inside ephemeral Cloud Run Sandboxes mounted only to an isolated per-session `subPath` workspace (rejecting `..` traversal), with zero model API keys or GCP credentials in the sandbox environment.
+- **Credential-free sandboxed Hands**: Untrusted scripts and commands run inside ephemeral Cloud Run Sandboxes mounted only to an isolated per-session `subPath` workspace (rejecting `..` traversal), with zero model API keys, user OBO tokens, or GCP credentials in the sandbox environment.
+- **Zero-token Brain MCP proxy & session ownership**: `agy acp` never holds raw OAuth, API-key, or user OBO credentials. All remote MCP traffic routes through the loopback MCP Auth Proxy, which injects fresh per-request credentials (strictly scoped to out-of-band Agent Registry `Bindings` or static config), strips credentials from logs and OTel spans, and enforces `owner_subject` matching on sessions and A2A tasks when JWT verification (`CALLER_VERIFY_JWT_AUDIENCE` / `A2A_VERIFY_JWT_AUDIENCE`) is enabled.
 - **Dual-layer Model Armor guardrails**: Project-wide Floor Settings (`AI_PLATFORM`, `GOOGLE_MCP_SERVER`) pair with a regional Model Armor template backed by Cloud DLP inspect templates to screen prompts, untrusted Hands tool outputs (`sandbox_exec` and `sandbox_read_file` for indirect prompt injection), and responses (buffering `text_delta` for zero-leak output blocking and failing closed by default; opt out with `MODEL_ARMOR_ENABLED=false`).
 - **Least-privilege SPIFFE Agent Identity**: Cloud Run deploys with `--functional-type=agent` and `--identity-type=agent-identity` (no static service-account keys), granted only scoped IAM roles (`aiplatform.user`, `agentregistry.viewer`, `mcp.toolUser`, `modelarmor.user`, `logging.logWriter`, `telemetry.writer`, `serviceusage.serviceUsageConsumer`).
 - **Verified container supply chain**: [`deploy/cloudbuild.yaml`](deploy/cloudbuild.yaml) sets `options.requestedVerifyOption: VERIFIED` so Cloud Build attaches signed SLSA build provenance to both Brain and Hands images, and `make build` exports SPDX SBOMs via Artifact Analysis (`EXPORT_SBOM=true`).
@@ -116,7 +119,11 @@ make register-skills
 # 4. Deploy Cloud Run service (--functional-type=agent, --identity-type=agent-identity, 0..1 scale, Cloud Run Sandbox)
 make deploy
 
-# 5. Run end-to-end smoke test against the deployed Cloud Run service
+# 5. (Optional) Provision batteries-included Google Maps MCP via Agent Identity Auth Manager + Agent Registry Binding
+make setup-maps-mcp
+make deploy OBO_PROVIDER=auth_manager
+
+# 6. Run end-to-end smoke test against the deployed Cloud Run service
 BASE_URL="$(gcloud run services describe agent-harness --region=us-central1 --format='value(status.url)')" make smoke-test
 
 # Teardown Cloud Run service

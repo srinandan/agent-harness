@@ -6,7 +6,9 @@ This document defines the API-visible behavior of Agent Harness. Update this spe
 
 The service exposes a headless REST and SSE HTTP API on Cloud Run.
 
-In v1, the service is not user-scoped. One or more callers can create sessions and send messages using a server-generated `session_id` and an optional `scope` tag for grouping memories.
+When JWT caller verification is disabled (local dev or single-tenant deployments), callers can create sessions and send messages using a server-generated `session_id` and an optional `scope` tag for grouping memories.
+
+When JWT caller verification is enabled (`CALLER_VERIFY_JWT_AUDIENCE` or `A2A_VERIFY_JWT_AUDIENCE`), every session is bound to the verified caller's `owner_subject`. Reading, deleting, or sending messages to a session belonging to a different caller is rejected (`403 Forbidden` on REST, JSON-RPC `-32003` on A2A) so warm ACP workers and per-session workspaces cannot leak across users.
 
 ## Core flows
 
@@ -28,11 +30,18 @@ Callers send prompts to `POST /v1/sessions/{id}/messages`:
 5. When guardrails are enabled, the server screens the completed model response before sending answer text or persisting the turn. On block, it emits `guardrail_block` (`stage: "model_response"`), skips `SessionStore` and `MemoryStore` writes, and delivers zero unsafe `text_delta` bytes. Otherwise, buffered `text_delta` chunks flush, the server appends the user and assistant events to `SessionStore`, and triggers memory extraction in `MemoryStore`.
 6. Callers may opt into a bounded **Plan → Execute → Review** control-plane loop by setting `execution_mode: "plan_execute_review"` (with optional `max_iterations` up to 3 and `require_plan_approval: true`) on session creation, message submission, or A2A metadata. Standard `"direct"` execution remains the default. When `require_plan_approval: true`, planning runs under a read-only Hands policy and pauses (`plan_pending_approval` SSE event / A2A `input-required` task state) until the caller approves or revises the plan. An independent reviewer (`eval.Reviewer`) evaluates each execution trajectory outside the executor's ACP context and drives bounded revisions before final Model Armor response screening.
 
-### 3. Static and dynamic skill loading
+### 3. Static and dynamic skill loading and dual-identity MCP auth
 
 Predetermined skills placed under `STATIC_SKILLS_DIR` (default `./skills`) and MCP endpoints listed in `STATIC_MCP_CONFIG` work without external registry calls.
 
 When `AGENT_REGISTRY_ENABLED=true`, the control plane attaches the hosted Agent Registry MCP server (`https://agentregistry.googleapis.com/mcp`) to the ACP session with read-only permission guardrails. The Brain searches the catalog lazily via `search_skills` or `search_mcp_servers`, then calls `stage_skill` on the local Hands MCP server so the Go control plane downloads, validates, and unzips the chosen skill into the credential-less Hands workspace.
+
+All remote MCP servers (including `agentregistry` and configured data-plane MCP servers) route through a loopback MCP Auth Proxy inside the Go control plane so the ACP Brain subprocess never holds raw OAuth or OBO tokens and credentials refresh per request:
+
+- **Platform MCPs (`auth_mode: "platform_adc"`)**, such as `agentregistry`, authenticate with the Brain's Agent Identity (ADC).
+- **Vaulted Auth Manager MCPs (`auth_mode: "auth_manager"`)** retrieve agent-scoped vaulted API keys or 2LO tokens from Agent Identity Auth Manager (for example, the batteries-included Google Maps MCP `https://mapstools.googleapis.com/mcp` injecting `X-Goog-Api-Key`) without exposing API keys to `agy acp` or Hands sandboxes. When an **Agent Registry Binding** links the deployed agent's `urn:agent:...` to a target `urn:mcp:...` and `authProviderBinding`, the control plane discovers the target MCP server and Auth Manager provider automatically via `bindings:fetchAvailable` (with `deploy/mcp-maps.json` available as a static fallback).
+- **Data-plane OBO MCPs (`auth_mode: "obo"`)** resolve strict per-user On-Behalf-Of (OBO) credentials scoped to the verified caller and target server via the pluggable `OBOTokenProvider` seam (Agent Identity Auth Manager 3LO, RFC 8693 STS, or local test fake). Raw inbound Cloud Run transport ID tokens are never forwarded directly to third-party MCP servers.
+- **Interactive 3LO consent handoff**: When an `obo` MCP call requires 3-legged OAuth user consent (`ConsentRequiredError`), the proxy halts tool retries and the control plane emits a terminal SSE `auth_required` event (or A2A `input-required` task state) containing the `consent_url`. Once the user completes consent and sends a follow-up turn, the next credential lookup succeeds automatically.
 
 Because discovery runs per session without restarting the container, adding or removing a skill in Agent Registry takes effect on subsequent sessions.
 

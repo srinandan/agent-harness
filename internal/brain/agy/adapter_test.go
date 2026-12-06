@@ -431,6 +431,38 @@ func TestAdapterSessionTTLRefreshesMCPHeaders(t *testing.T) {
 	}
 }
 
+func TestConvertMCPServersStripsSensitiveHeadersOnRemoteAuthModes(t *testing.T) {
+	specs := []brain.MCPServerSpec{
+		{
+			Name:     "hands",
+			URL:      "http://127.0.0.1:41234/mcp/sess-1",
+			AuthMode: "platform_adc",
+			Headers:  map[string]string{"Authorization": "Bearer loopback-ephemeral"},
+		},
+		{
+			Name:     "bigquery",
+			URL:      "https://bigquery-mcp.example/mcp",
+			AuthMode: "obo",
+			Headers: map[string]string{
+				"Authorization":    "Bearer must-be-stripped",
+				"X-User-Assertion": "raw-jwt-must-be-stripped",
+				"X-Custom-Tag":     "safe-value",
+			},
+		},
+	}
+
+	got := convertMCPServers(specs)
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	if len(got[0].Headers) != 1 || got[0].Headers[0].Name != "Authorization" {
+		t.Fatalf("loopback server should keep ephemeral auth header: %+v", got[0].Headers)
+	}
+	if len(got[1].Headers) != 1 || got[1].Headers[0].Name != "X-Custom-Tag" {
+		t.Fatalf("remote OBO server must strip sensitive headers, got: %+v", got[1].Headers)
+	}
+}
+
 func TestAdapterConcurrentSameSessionAndInFlightLRUGuard(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

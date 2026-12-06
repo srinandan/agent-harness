@@ -113,15 +113,20 @@ func TestGoogleOIDCVerifier(t *testing.T) {
 	validTok := signTestJWT(t, key1,
 		map[string]any{"alg": "RS256", "kid": "kid-1", "typ": "JWT"},
 		map[string]any{
-			"iss": "https://accounts.google.com",
-			"aud": "https://agent-harness.example.run.app",
-			"sub": "12345",
-			"exp": now.Add(10 * time.Minute).Unix(),
-			"nbf": now.Add(-1 * time.Minute).Unix(),
+			"iss":   "https://accounts.google.com",
+			"aud":   "https://agent-harness.example.run.app",
+			"sub":   "12345",
+			"email": "alice@example.com",
+			"exp":   now.Add(10 * time.Minute).Unix(),
+			"nbf":   now.Add(-1 * time.Minute).Unix(),
 		},
 	)
-	if err := verifier.Verify(ctx, validTok); err != nil {
-		t.Fatalf("expected valid token to pass, got %v", err)
+	claims, err := verifier.VerifyClaims(ctx, validTok)
+	if err != nil {
+		t.Fatalf("expected valid token to pass VerifyClaims, got %v", err)
+	}
+	if claims.Subject != "12345" || claims.Email != "alice@example.com" {
+		t.Fatalf("VerifyClaims = %+v, want sub=12345 email=alice@example.com", claims)
 	}
 	// Second verification should hit cached JWKS (no additional HTTP request).
 	if err := verifier.Verify(ctx, validTok); err != nil {

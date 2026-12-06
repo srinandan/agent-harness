@@ -88,6 +88,7 @@ func TestClientSessionsAndEvents(t *testing.T) {
 				CreateTime: "2026-12-05T18:00:00Z",
 				SessionState: map[string]any{
 					"scope":              "weather",
+					"owner_subject":      "user-alice",
 					"model":              "gemini-4-hydrogen-medium",
 					"loaded_skills":      []string{"weather-briefing"},
 					"loaded_mcp_servers": []string{"hands", "agentregistry"},
@@ -131,6 +132,7 @@ func TestClientSessionsAndEvents(t *testing.T) {
 	err = client.CreateSession(ctx, state.Session{
 		SessionID:        "sess-abc12345",
 		Scope:            "weather",
+		OwnerSubject:     "user-alice",
 		Model:            "gemini-4-hydrogen-medium",
 		LoadedSkills:     []string{"weather-briefing"},
 		LoadedMCPServers: []string{"hands", "agentregistry"},
@@ -156,7 +158,7 @@ func TestClientSessionsAndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSession failed: %v", err)
 	}
-	if got.Scope != "weather" || got.Model != "gemini-4-hydrogen-medium" || len(got.LoadedSkills) != 1 || len(got.Events) != 2 {
+	if got.Scope != "weather" || got.OwnerSubject != "user-alice" || got.Model != "gemini-4-hydrogen-medium" || len(got.LoadedSkills) != 1 || len(got.Events) != 2 {
 		t.Fatalf("unexpected fetched session: %+v", got)
 	}
 	if got.Events[1].Role != "assistant" || got.Events[1].Text != "Sunny 22C" {

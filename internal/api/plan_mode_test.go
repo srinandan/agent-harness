@@ -229,7 +229,7 @@ func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 
 	// 3. Verify REST SSE pause + cancel path.
 	calls.Store(0)
-	sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess-rest-cancel", "default", nil, "", false, ExecutionModePlanExecuteReview)
+	sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess-rest-cancel", "default", "", nil, "", false, ExecutionModePlanExecuteReview)
 	pauseRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(pauseRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
 		strings.NewReader(`{"message":"Do risky work","require_plan_approval":true}`)))
@@ -278,7 +278,7 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 				},
 			},
 		})
-		sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess-cap-guard", "default", nil, "", false, ExecutionModePlanExecuteReview)
+		sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess-cap-guard", "default", "", nil, "", false, ExecutionModePlanExecuteReview)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"test cap","max_iterations":99}`)))
@@ -313,7 +313,7 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 			t.Fatalf("expected -32602 for invalid A2A execution_mode, got %s", badA2A.Body.String())
 		}
 
-		sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess-rev-err", "default", nil, "", false, ExecutionModePlanExecuteReview)
+		sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess-rev-err", "default", "", nil, "", false, ExecutionModePlanExecuteReview)
 		okRec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(okRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages", strings.NewReader(`{"message":"hello"}`)))
 		if !strings.Contains(okRec.Body.String(), "event: done\n") {

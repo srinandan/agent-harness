@@ -20,7 +20,9 @@ Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/healt
   "state_mode": "geap",
   "otel_mode": "otlp",
   "model_armor_enabled": true,
-  "eval_enabled": false
+  "eval_enabled": false,
+  "mcp_proxy_enabled": true,
+  "obo_provider": "auth_manager"
 }
 ```
 
@@ -103,6 +105,7 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `thought` | `delta` | Streaming reasoning chunk from ACP harness |
 | `plan` | `entries` (ACP) or `iteration`, `steps`, `acceptance_criteria`, `raw_plan` (Plan mode) | Structured plan emitted by ACP harness or Plan-Execute-Review planning phase |
 | `plan_pending_approval` | `session_id`, `steps`, `acceptance_criteria`, `message` | Terminal pause event emitted when `require_plan_approval: true` awaits caller approval before executing |
+| `auth_required` | `session_id`, `server_name`, `consent_url`, `message` | Terminal pause event emitted when an OBO data-plane MCP server requires 3-legged OAuth user consent |
 | `tool_call` | `call_id`, `name`, `args` | Brain invoked a tool (MCP or built-in) |
 | `sandbox_exec` | `template`, `command`, `exit_code`, `duration_ms` | Hands executed a command in Cloud Run Sandbox |
 | `tool_result` | `call_id`, `name`, `status`, `output` | Tool execution result returned to Brain |
@@ -171,16 +174,16 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 
 Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an `Authorization` header (returns `401 Unauthorized` with `WWW-Authenticate: Bearer` when absent or invalid) and returns richer detail about **this agent itself** — its own static skills enriched with `inputModes`/`outputModes` and runtime capability tags, plus an `agent-runtime-capabilities` self-description (never enumerating unrelated external catalog skills from Agent Registry).
 
-When `A2A_VERIFY_JWT_AUDIENCE` is set, the server cryptographically verifies incoming `Authorization: Bearer <jwt>` tokens as Google OIDC RS256 ID tokens against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`, validating signature, `iss`, `aud`, `exp`, and `nbf`) across `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, and `POST /a2a`. When `A2A_VERIFY_JWT_AUDIENCE` is unset, authentication is delegated to Cloud Run IAM (`--no-allow-unauthenticated`).
+When `CALLER_VERIFY_JWT_AUDIENCE` or `A2A_VERIFY_JWT_AUDIENCE` is set, the server cryptographically verifies incoming `Authorization: Bearer <jwt>` tokens as Google OIDC RS256 ID tokens against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`, validating signature, `iss`, `aud`, `exp`, and `nbf`) across `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, `POST /a2a`, and `/v1/sessions*`, extracts `CallerIdentity` (`sub`, `email`, and optional delegated `X-User-Assertion`), and enforces `owner_subject` matching on existing sessions (`403 Forbidden` on REST, JSON-RPC `-32003` on A2A). When unset, authentication is delegated to Cloud Run IAM (`--no-allow-unauthenticated`).
 
 ### `POST /a2a`
 
 JSON-RPC 2.0 A2A endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry.
 
 Supported methods:
-- `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `rejected` on guardrail block, or `failed`).
+- `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `input-required` for plan approval or 3LO `auth_required` consent with `metadata.auth_required.consent_url`, `rejected` on guardrail block, or `failed`).
 - `message/stream` / `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames (`TaskStatusUpdateEvent` + `TaskArtifactUpdateEvent`, buffering final answer text until Model Armor approves the response).
-- `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` (or JSON-RPC `-32001` when unknown).
+- `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` (or JSON-RPC `-32001` when unknown, or `-32003` if owned by another caller).
 - `GetExtendedAgentCard` / `agent/getAuthenticatedExtendedCard`: returns the authenticated Extended Agent Card when an `Authorization` header is present (or JSON-RPC `-32002` when unauthenticated).
 
 ## 2. Core Go seam interfaces
@@ -249,6 +252,12 @@ type Reviewer interface {
     Name() string
     Enabled() bool
     Review(ctx context.Context, req ReviewRequest) (ReviewVerdict, error)
+}
+
+// internal/auth
+type OBOTokenProvider interface {
+    Name() string
+    Resolve(ctx context.Context, req OBOContext) (TokenResult, error)
 }
 ```
 

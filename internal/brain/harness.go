@@ -41,10 +41,20 @@ type Event struct {
 }
 
 // MCPServerSpec describes an MCP server attached to an ACP session.
+// AuthMode ("none", "platform_adc", "auth_manager", or "obo") and related
+// fields are consumed by the loopback MCP Auth Proxy and never forwarded to
+// the ACP subprocess.
 type MCPServerSpec struct {
-	Name    string            `json:"name"`
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers,omitempty"`
+	Name           string            `json:"name"`
+	URL            string            `json:"url"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	AuthMode       string            `json:"auth_mode,omitempty"`
+	AuthProviderID string            `json:"auth_provider_id,omitempty"`
+	HeaderName     string            `json:"header_name,omitempty"`
+	Audience       string            `json:"audience,omitempty"`
+	Scopes         []string          `json:"scopes,omitempty"`
+	ContinueURI    string            `json:"continue_uri,omitempty"`
+	QuotaProject   string            `json:"quota_project,omitempty"`
 }
 
 // TurnRequest holds all inputs needed by a Harness to execute one turn.

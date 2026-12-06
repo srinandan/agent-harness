@@ -530,8 +530,12 @@ func supportsAuthMethod(methods []acp.AuthMethod, target string) bool {
 func convertMCPServers(specs []brain.MCPServerSpec) []acp.MCPServer {
 	out := make([]acp.MCPServer, 0, len(specs))
 	for _, s := range specs {
+		stripAuth := shouldStripSensitiveHeaders(s)
 		keys := make([]string, 0, len(s.Headers))
 		for k := range s.Headers {
+			if stripAuth && isSensitiveMCPHeader(k) {
+				continue
+			}
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
@@ -548,6 +552,27 @@ func convertMCPServers(specs []brain.MCPServerSpec) []acp.MCPServer {
 		})
 	}
 	return out
+}
+
+// shouldStripSensitiveHeaders enforces ADR-0014 defense-in-depth so raw OBO or
+// platform OAuth headers are never frozen inside ACP session/new when a remote
+// server carries an AuthMode. Loopback control-plane URLs (127.0.0.1) retain
+// their ephemeral process-local auth header.
+func shouldStripSensitiveHeaders(s brain.MCPServerSpec) bool {
+	mode := strings.ToLower(strings.TrimSpace(s.AuthMode))
+	if mode != "obo" && mode != "platform_adc" && mode != "auth_manager" {
+		return false
+	}
+	return !strings.HasPrefix(strings.TrimSpace(s.URL), "http://127.0.0.1:")
+}
+
+func isSensitiveMCPHeader(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "authorization", "proxy-authorization", "x-user-assertion", "x-goog-api-key":
+		return true
+	default:
+		return false
+	}
 }
 
 // BuildHydratedPrompt formats the user prompt with retrieved long-term

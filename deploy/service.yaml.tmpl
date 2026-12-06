@@ -62,10 +62,20 @@ spec:
               value: "/workspaces"
             - name: STATIC_SKILLS_DIR
               value: "/app/skills"
+            - name: STATIC_MCP_CONFIG
+              value: "${STATIC_MCP_CONFIG}"
+            - name: MCP_API_KEY_HEADERS_CONFIG
+              value: "${MCP_API_KEY_HEADERS_CONFIG}"
+            - name: OBO_PROVIDER
+              value: "${OBO_PROVIDER}"
+            - name: OBO_AUTH_MANAGER_LOCATION
+              value: "${REGION}"
             - name: AGENT_REGISTRY_ENABLED
               value: "true"
             - name: AGENT_REGISTRY_LOCATION
               value: "${AGENT_REGISTRY_LOCATION}"
+            - name: AGENT_REGISTRY_BINDINGS_LOCATION
+              value: "${REGION}"
             - name: AGENT_REGISTRY_MCP_URL
               value: "https://agentregistry.googleapis.com/mcp"
             - name: STATE_STORE_MODE

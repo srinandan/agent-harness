@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
@@ -424,13 +425,19 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 
 type stubTokenVerifier struct {
 	wantToken string
+	subject   string
+	email     string
 }
 
-func (v stubTokenVerifier) Verify(_ context.Context, rawToken string) error {
+func (v stubTokenVerifier) Verify(_ context.Context, rawToken string) (auth.CallerIdentity, error) {
 	if rawToken != v.wantToken {
-		return errors.New("invalid token")
+		return auth.CallerIdentity{}, errors.New("invalid token")
 	}
-	return nil
+	sub := v.subject
+	if sub == "" {
+		sub = "user-default"
+	}
+	return auth.CallerIdentity{Subject: sub, Email: v.email}, nil
 }
 
 func TestA2AJWTVerification(t *testing.T) {

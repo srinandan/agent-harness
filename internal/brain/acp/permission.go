@@ -106,20 +106,26 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 		}
 	}
 	for server := range p.allowedMCPServers {
-		prefixes := []string{
-			"mcp_" + server + "_",
-			"mcp__" + server + "__",
-			"mcp(" + server + "/",
-			server + ":",
-			server + "/",
+		candidates := []string{server}
+		if alt := strings.ReplaceAll(server, "-", "_"); alt != server {
+			candidates = append(candidates, alt)
 		}
-		for _, pref := range prefixes {
-			if strings.HasPrefix(normalized, pref) {
-				if server == "agentregistry" {
-					toolName := stripSessionHashPrefix(strings.TrimPrefix(normalized, pref))
-					return isReadOnlyRegistryTool(toolName)
+		for _, srv := range candidates {
+			prefixes := []string{
+				"mcp_" + srv + "_",
+				"mcp__" + srv + "__",
+				"mcp(" + srv + "/",
+				srv + ":",
+				srv + "/",
+			}
+			for _, pref := range prefixes {
+				if strings.HasPrefix(normalized, pref) {
+					if server == "agentregistry" {
+						toolName := stripSessionHashPrefix(strings.TrimPrefix(normalized, pref))
+						return isReadOnlyRegistryTool(toolName)
+					}
+					return true
 				}
-				return true
 			}
 		}
 	}
