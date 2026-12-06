@@ -111,22 +111,16 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 	}, nil
 }
 
-// MCPServerSpec returns an ADC-authenticated MCPServerSpec for the hosted
-// Agent Registry MCP server so the Brain can search skills and MCP servers
-// lazily on demand.
-func (p *AgentRegistryProvider) MCPServerSpec(ctx context.Context) (brain.MCPServerSpec, error) {
-	tok, err := p.tokens.AccessToken(ctx)
-	if err != nil {
-		return brain.MCPServerSpec{}, fmt.Errorf("agent registry mcp auth token: %w", err)
-	}
-	headers := map[string]string{
-		"Authorization":       "Bearer " + tok,
-		"x-goog-user-project": p.projectID,
-	}
+// MCPServerSpec returns the hosted Agent Registry MCP server specification
+// using platform_adc authentication so the loopback MCP Auth Proxy injects a
+// fresh Agent Identity bearer token per request instead of freezing static
+// Authorization headers inside ACP session/new (ADR-0014).
+func (p *AgentRegistryProvider) MCPServerSpec(_ context.Context) (brain.MCPServerSpec, error) {
 	return brain.MCPServerSpec{
-		Name:    "agentregistry",
-		URL:     p.mcpURL,
-		Headers: headers,
+		Name:         "agentregistry",
+		URL:          p.mcpURL,
+		AuthMode:     "platform_adc",
+		QuotaProject: p.projectID,
 	}, nil
 }
 

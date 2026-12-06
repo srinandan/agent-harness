@@ -27,6 +27,7 @@ var ErrNotFound = errors.New("session not found")
 type Session struct {
 	SessionID        string      `json:"session_id"`
 	Scope            string      `json:"scope"`
+	OwnerSubject     string      `json:"owner_subject,omitempty"`
 	Model            string      `json:"model,omitempty"`
 	UseRegistry      bool        `json:"use_registry"`
 	ExecutionMode    string      `json:"execution_mode,omitempty"`

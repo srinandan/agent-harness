@@ -9,13 +9,15 @@ MODEL_ARMOR_TEMPLATE_ID ?= agent-harness
 MODEL_ARMOR_FAIL_CLOSED ?= true
 SETUP_SUPPLY_CHAIN ?= true
 EXPORT_SBOM ?= true
+OBO_PROVIDER ?= none
+STATIC_MCP_CONFIG ?=
 _COMMIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 
-export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL HARNESS_AGENT_FILE HARNESS_MAX_ACTIVE_SESSIONS MODEL_ARMOR_ENABLED MODEL_ARMOR_TEMPLATE_ID MODEL_ARMOR_FAIL_CLOSED SETUP_SUPPLY_CHAIN EXPORT_SBOM _COMMIT_SHA
+export GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL HARNESS_AGENT_FILE HARNESS_MAX_ACTIVE_SESSIONS MODEL_ARMOR_ENABLED MODEL_ARMOR_TEMPLATE_ID MODEL_ARMOR_FAIL_CLOSED SETUP_SUPPLY_CHAIN EXPORT_SBOM OBO_PROVIDER STATIC_MCP_CONFIG _COMMIT_SHA
 
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 
-.PHONY: help setup-infra setup-all build deploy clean register-skills smoke-test \
+.PHONY: help setup-infra setup-all setup-maps-mcp build deploy clean register-skills smoke-test \
         local-build local-run local-clean lint test coverage check
 
 help:
@@ -24,6 +26,7 @@ help:
 	@echo "Cloud Operations (GCP / Cloud Run):"
 	@echo "  make setup-infra      - Provision APIs, Artifact Registry, GEAP Agent Runtime, Model Armor guardrails, and IAM"
 	@echo "  make setup-all        - Alias for setup-infra"
+	@echo "  make setup-maps-mcp   - Provision restricted Google Maps API key + Agent Identity Auth Manager provider"
 	@echo "  make build            - Build & push Brain and Hands container images to Artifact Registry"
 	@echo "  make deploy           - Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1)"
 	@echo "  make register-skills  - Register sample runtime skills in Agent Registry"
@@ -48,6 +51,10 @@ setup-infra:
 	./scripts/setup_infra.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
 
 setup-all: setup-infra
+
+setup-maps-mcp:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/setup_maps_mcp.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
 
 build:
 	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \

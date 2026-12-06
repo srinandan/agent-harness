@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/state"
@@ -166,14 +167,19 @@ type a2aTaskArtifactUpdateEvent struct {
 	LastChunk bool        `json:"lastChunk"`
 }
 
+type trackedA2ATask struct {
+	task         a2aTask
+	ownerSubject string
+}
+
 func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
-	schemeKey, httpScheme, authenticated, _ := s.authenticateA2A(r)
+	schemeKey, httpScheme, _, authenticated, _ := s.authenticateA2A(r)
 	card := s.buildAgentCardWithAuth(r, false, schemeKey, httpScheme, authenticated)
 	writeJSON(w, http.StatusOK, card)
 }
 
 func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request) {
-	schemeKey, httpScheme, authenticated, authErr := s.authenticateA2A(r)
+	schemeKey, httpScheme, _, authenticated, authErr := s.authenticateA2A(r)
 	if !authenticated {
 		if authErr != nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness", error="invalid_token"`)
@@ -235,27 +241,22 @@ func (s *Server) buildAgentCardWithAuth(r *http.Request, extended bool, schemeKe
 }
 
 // authenticateA2A checks Authorization header presence and, when an
-// A2ATokenVerifier is configured (A2A_VERIFY_JWT_AUDIENCE), cryptographically
-// verifies the Bearer JWT against Google OIDC JWKS.
-func (s *Server) authenticateA2A(r *http.Request) (string, a2aHTTPAuthSecurityScheme, bool, error) {
+// A2ATokenVerifier is configured, cryptographically verifies the Bearer JWT
+// and returns the verified CallerIdentity.
+func (s *Server) authenticateA2A(r *http.Request) (string, a2aHTTPAuthSecurityScheme, auth.CallerIdentity, bool, error) {
 	schemeKey, httpScheme, present := detectAuthScheme(r)
 	if !present {
-		return "", a2aHTTPAuthSecurityScheme{}, false, nil
+		return "", a2aHTTPAuthSecurityScheme{}, auth.CallerIdentity{}, false, nil
 	}
 	if s.deps.A2ATokenVerifier == nil {
-		return schemeKey, httpScheme, true, nil
+		caller, _, _ := s.authenticateCaller(r)
+		return schemeKey, httpScheme, caller, true, nil
 	}
-	raw := strings.TrimSpace(r.Header.Get("Authorization"))
-	scheme, token, hasToken := strings.Cut(raw, " ")
-	token = strings.TrimSpace(token)
-	if !hasToken || !strings.EqualFold(strings.TrimSpace(scheme), "Bearer") || token == "" {
-		return "", a2aHTTPAuthSecurityScheme{}, false, errors.New("bearer token required")
+	caller, ok, err := s.authenticateCaller(r)
+	if err != nil || !ok {
+		return "", a2aHTTPAuthSecurityScheme{}, auth.CallerIdentity{}, false, err
 	}
-	if err := s.deps.A2ATokenVerifier.Verify(r.Context(), token); err != nil {
-		s.deps.Logger.WarnContext(r.Context(), "a2a jwt verification failed", "error", err)
-		return "", a2aHTTPAuthSecurityScheme{}, false, err
-	}
-	return schemeKey, httpScheme, true, nil
+	return schemeKey, httpScheme, caller, true, nil
 }
 
 // detectAuthScheme inspects only the Authorization header's presence and HTTP
@@ -478,11 +479,12 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 	var (
 		authSchemeKey  string
 		authHTTPScheme a2aHTTPAuthSecurityScheme
+		caller         auth.CallerIdentity
 		authenticated  bool
 	)
 	if s.deps.A2ATokenVerifier != nil {
 		var ok bool
-		authSchemeKey, authHTTPScheme, ok, _ = s.authenticateA2A(r)
+		authSchemeKey, authHTTPScheme, caller, ok, _ = s.authenticateA2A(r)
 		if !ok {
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
 				JSONRPC: "2.0",
@@ -492,15 +494,17 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		authenticated = true
+	} else {
+		caller, _, _ = s.authenticateCaller(r)
 	}
 
 	switch req.Method {
 	case "message/send", "SendMessage":
-		s.handleA2ASend(w, r, req, false)
+		s.handleA2ASend(w, r, req, caller, false)
 	case "message/stream", "SendStreamingMessage":
-		s.handleA2ASend(w, r, req, true)
+		s.handleA2ASend(w, r, req, caller, true)
 	case "tasks/get", "GetTask":
-		s.handleA2AGetTask(w, req)
+		s.handleA2AGetTask(w, req, caller)
 	case "GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard":
 		s.handleA2AGetExtendedAgentCard(w, r, req, authSchemeKey, authHTTPScheme, authenticated)
 	default:
@@ -514,7 +518,7 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleA2AGetExtendedAgentCard(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, schemeKey string, httpScheme a2aHTTPAuthSecurityScheme, authenticated bool) {
 	if !authenticated {
-		schemeKey, httpScheme, authenticated, _ = s.authenticateA2A(r)
+		schemeKey, httpScheme, _, authenticated, _ = s.authenticateA2A(r)
 	}
 	if !authenticated {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
@@ -531,7 +535,7 @@ func (s *Server) handleA2AGetExtendedAgentCard(w http.ResponseWriter, r *http.Re
 	})
 }
 
-func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, streaming bool) {
+func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, caller auth.CallerIdentity, streaming bool) {
 	var params a2aSendMessageParams
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
@@ -591,6 +595,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		ExecutionMode:       rawExecMode,
 		MaxIterations:       maxIter,
 		RequirePlanApproval: requireApproval,
+		Caller:              caller,
 	}
 
 	releaseTurn, err := s.acquireSessionTurn(r.Context(), sessionID)
@@ -615,7 +620,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			return
 		}
 		var errCode, errMsg string
-		sess, errCode, _, errMsg = s.createSessionRecord(r.Context(), sessionID, scope, nil, overrideModel, true, execMode)
+		sess, errCode, _, errMsg = s.createSessionRecord(r.Context(), sessionID, scope, caller.Subject, nil, overrideModel, true, execMode)
 		if errCode != "" {
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
 				JSONRPC: "2.0",
@@ -624,6 +629,13 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			})
 			return
 		}
+	} else if !isSessionOwner(sess, caller) {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32003, Message: "forbidden: session belongs to a different caller"},
+		})
+		return
 	}
 
 	workDir, err := s.deps.Hands.PrepareWorkspace(r.Context(), sess.SessionID)
@@ -650,7 +662,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	if !streaming {
 		outcome := s.executeTurn(r.Context(), sess, workDir, text, a2aOpts, memories, turnCallbacks{})
 		task := buildA2ATask(taskID, outcome)
-		s.recordA2ATask(task)
+		s.recordA2ATask(task, sess.OwnerSubject)
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -725,7 +737,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	})
 
 	task := buildA2ATask(taskID, outcome)
-	s.recordA2ATask(task)
+	s.recordA2ATask(task, sess.OwnerSubject)
 
 	if len(task.Artifacts) > 0 {
 		emitFrame(a2aTaskArtifactUpdateEvent{
@@ -746,7 +758,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	})
 }
 
-func (s *Server) handleA2AGetTask(w http.ResponseWriter, req a2aRPCRequest) {
+func (s *Server) handleA2AGetTask(w http.ResponseWriter, req a2aRPCRequest, caller auth.CallerIdentity) {
 	var params struct {
 		ID string `json:"id"`
 	}
@@ -760,7 +772,7 @@ func (s *Server) handleA2AGetTask(w http.ResponseWriter, req a2aRPCRequest) {
 	}
 
 	s.taskMu.RLock()
-	task, ok := s.tasks[params.ID]
+	tracked, ok := s.tasks[params.ID]
 	s.taskMu.RUnlock()
 	if !ok {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
@@ -770,14 +782,22 @@ func (s *Server) handleA2AGetTask(w http.ResponseWriter, req a2aRPCRequest) {
 		})
 		return
 	}
+	if tracked.ownerSubject != "" && tracked.ownerSubject != caller.Subject {
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32003, Message: "forbidden: task belongs to a different caller"},
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, a2aRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
-		Result:  task,
+		Result:  tracked.task,
 	})
 }
 
-func (s *Server) recordA2ATask(task a2aTask) {
+func (s *Server) recordA2ATask(task a2aTask, ownerSubject string) {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
 	if _, exists := s.tasks[task.ID]; !exists {
@@ -788,7 +808,7 @@ func (s *Server) recordA2ATask(task a2aTask) {
 		}
 		s.taskOrder = append(s.taskOrder, task.ID)
 	}
-	s.tasks[task.ID] = task
+	s.tasks[task.ID] = trackedA2ATask{task: task, ownerSubject: strings.TrimSpace(ownerSubject)}
 }
 
 func buildA2ATask(taskID string, outcome turnOutcome) a2aTask {
@@ -846,6 +866,31 @@ func buildA2ATask(taskID string, outcome turnOutcome) a2aTask {
 					ContextID: outcome.SessionID,
 					TaskID:    taskID,
 					Parts:     []a2aPart{{Kind: "text", Text: outcome.FinalText}},
+				},
+			},
+			Metadata: meta,
+		}
+	}
+
+	if outcome.AuthRequired != nil {
+		meta["auth_required"] = map[string]any{
+			"server_name": outcome.AuthRequired.ServerName,
+			"consent_url": outcome.AuthRequired.ConsentURL,
+		}
+		return a2aTask{
+			Kind:      "task",
+			ID:        taskID,
+			ContextID: outcome.SessionID,
+			Status: a2aTaskStatus{
+				State:     "input-required",
+				Timestamp: now,
+				Message: &a2aMessage{
+					Kind:      "message",
+					MessageID: newPrefixedID("msg-"),
+					Role:      "agent",
+					ContextID: outcome.SessionID,
+					TaskID:    taskID,
+					Parts:     []a2aPart{{Kind: "text", Text: outcome.AuthRequired.Error()}},
 				},
 			},
 			Metadata: meta,

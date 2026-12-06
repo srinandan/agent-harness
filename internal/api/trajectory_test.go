@@ -176,7 +176,7 @@ func TestExecuteTurnAssemblesTrajectoryAndCorrelatesSkillProvenance(t *testing.T
 		StateMode:    "memory",
 	})
 
-	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-traj-001", "travel", nil, "", false, "")
+	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-traj-001", "travel", "", nil, "", false, "")
 	if errCode != "" {
 		t.Fatalf("createSessionRecord failed: %s", errCode)
 	}
@@ -298,7 +298,7 @@ func TestExecuteTurnGuardrailBlockRecordsTrajectory(t *testing.T) {
 			},
 		},
 	})
-	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-traj-blk", "default", nil, "", false, "")
+	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-traj-blk", "default", "", nil, "", false, "")
 	if errCode != "" {
 		t.Fatalf("createSessionRecord failed: %s", errCode)
 	}
@@ -373,7 +373,7 @@ func TestExecuteTurnRunsAsyncOnlineEvaluationAndDrainsOnClose(t *testing.T) {
 		t.Fatalf("expected eval_enabled=true in /v1/health, got %s", healthRec.Body.String())
 	}
 
-	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-eval-01", "default", nil, "", false, "")
+	sess, errCode, _, _ := srv.createSessionRecord(context.Background(), "sess-eval-01", "default", "", nil, "", false, "")
 	if errCode != "" {
 		t.Fatalf("createSessionRecord failed: %s", errCode)
 	}

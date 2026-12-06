@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (tracked in #52; complements ADR-0002, ADR-0006, ADR-0010, ADR-0011, ADR-0013, and #39).
+Accepted (tracked in #52; complements ADR-0002, ADR-0006, ADR-0010, ADR-0011, ADR-0013, and #39).
 
 ## Context
 

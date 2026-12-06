@@ -264,10 +264,54 @@ func TestLoadFromEnv(t *testing.T) {
 				"A2A_JWKS_URL":            "https://jwks.example/certs",
 			},
 			check: func(t *testing.T, cfg Config) {
-				if cfg.A2AVerifyJWTAudience != "https://agent-harness.run.app" || cfg.A2AJWKSURL != "https://jwks.example/certs" {
-					t.Fatalf("got aud=%q jwks=%q", cfg.A2AVerifyJWTAudience, cfg.A2AJWKSURL)
+				if cfg.A2AVerifyJWTAudience != "https://agent-harness.run.app" || cfg.CallerVerifyJWTAudience != "https://agent-harness.run.app" || cfg.A2AJWKSURL != "https://jwks.example/certs" {
+					t.Fatalf("got aud=%q callerAud=%q jwks=%q", cfg.A2AVerifyJWTAudience, cfg.CallerVerifyJWTAudience, cfg.A2AJWKSURL)
 				}
 			},
+		},
+		{
+			name: "obo auth_manager and caller jwt audience",
+			env: map[string]string{
+				"CALLER_VERIFY_JWT_AUDIENCE":        "https://caller.run.app",
+				"OBO_PROVIDER":                      "auth_manager",
+				"OBO_AUTH_MANAGER_LOCATION":         "us-central1",
+				"OBO_AUTH_MANAGER_DEFAULT_PROVIDER": "bq-oauth",
+				"OBO_AUTH_MANAGER_CONTINUE_URI":     "https://app.example/callback",
+				"OBO_USER_ASSERTION_HEADER":         "X-Delegated-JWT",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.CallerVerifyJWTAudience != "https://caller.run.app" ||
+					cfg.OBOProvider != "auth_manager" ||
+					cfg.OBOAuthManagerLocation != "us-central1" ||
+					cfg.OBOAuthManagerDefaultProvider != "bq-oauth" ||
+					cfg.OBOAuthManagerContinueURI != "https://app.example/callback" ||
+					cfg.OBOUserAssertionHeader != "X-Delegated-JWT" {
+					t.Fatalf("unexpected OBO config: %+v", cfg)
+				}
+			},
+		},
+		{
+			name: "obo sts valid",
+			env: map[string]string{
+				"OBO_PROVIDER":           "sts",
+				"OBO_STS_TOKEN_ENDPOINT": "https://sts.googleapis.com/v1/token",
+				"OBO_STS_AUDIENCE":       "https://mcp.example.com",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.OBOProvider != "sts" || cfg.OBOSTSTokenEndpoint != "https://sts.googleapis.com/v1/token" {
+					t.Fatalf("unexpected STS config: %+v", cfg)
+				}
+			},
+		},
+		{
+			name:    "obo sts missing endpoint",
+			env:     map[string]string{"OBO_PROVIDER": "sts"},
+			wantErr: "OBO_STS_TOKEN_ENDPOINT is required",
+		},
+		{
+			name:    "invalid obo provider",
+			env:     map[string]string{"OBO_PROVIDER": "bogus"},
+			wantErr: "invalid OBO_PROVIDER",
 		},
 		{
 			name: "online evaluation config valid with default gemini-4-hydrogen low thinking",

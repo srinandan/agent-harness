@@ -1,0 +1,283 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package auth
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/srinandan/agent-harness/internal/gcpauth"
+)
+
+const (
+	// DefaultAuthManagerBaseURL is the Google Cloud Agent Identity Credentials
+	// API endpoint for RetrieveCredentials.
+	DefaultAuthManagerBaseURL = "https://agentidentitycredentials.googleapis.com"
+	maxAuthResponseBytes      = 1 << 20 // 1 MiB
+)
+
+var defaultPendingBackoffs = []time.Duration{
+	500 * time.Millisecond,
+	1 * time.Second,
+	2 * time.Second,
+	4 * time.Second,
+}
+
+// AuthManagerConfig configures AuthManagerProvider.
+type AuthManagerConfig struct {
+	ProjectID             string
+	Location              string
+	BaseURL               string
+	DefaultAuthProviderID string
+	ContinueURI           string
+	HTTPClient            *http.Client
+	Tokens                gcpauth.TokenProvider
+	PendingBackoffs       []time.Duration
+}
+
+// AuthManagerProvider calls Google Cloud Agent Identity Auth Manager
+// (agentidentitycredentials.googleapis.com/v1/.../credentials:retrieve) using
+// the Brain's Agent Identity (ADC) and the verified caller's userId.
+type AuthManagerProvider struct {
+	projectID             string
+	location              string
+	baseURL               string
+	defaultAuthProviderID string
+	continueURI           string
+	httpClient            *http.Client
+	tokens                gcpauth.TokenProvider
+	pendingBackoffs       []time.Duration
+}
+
+// NewAuthManagerProvider constructs a validated Agent Identity Auth Manager
+// OBOTokenProvider.
+func NewAuthManagerProvider(cfg AuthManagerConfig) (*AuthManagerProvider, error) {
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = DefaultAuthManagerBaseURL
+	}
+	projectID := strings.TrimSpace(cfg.ProjectID)
+	location := strings.TrimSpace(cfg.Location)
+	if location == "" {
+		location = "global"
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	tokens := cfg.Tokens
+	if tokens == nil {
+		tokens = gcpauth.NewADCTokenProvider()
+	}
+	backoffs := cfg.PendingBackoffs
+	if len(backoffs) == 0 {
+		backoffs = defaultPendingBackoffs
+	}
+	return &AuthManagerProvider{
+		projectID:             projectID,
+		location:              location,
+		baseURL:               baseURL,
+		defaultAuthProviderID: strings.TrimSpace(cfg.DefaultAuthProviderID),
+		continueURI:           strings.TrimSpace(cfg.ContinueURI),
+		httpClient:            client,
+		tokens:                tokens,
+		pendingBackoffs:       backoffs,
+	}, nil
+}
+
+// Name returns "auth_manager".
+func (p *AuthManagerProvider) Name() string { return "auth_manager" }
+
+type retrieveCredentialsRequest struct {
+	UserID            string   `json:"userId"`
+	Scopes            []string `json:"scopes,omitempty"`
+	ContinueURI       string   `json:"continueUri,omitempty"`
+	ForceRefreshToken string   `json:"forceRefreshToken,omitempty"`
+}
+
+type retrieveCredentialsResponse struct {
+	Success            *authManagerSuccess `json:"success,omitempty"`
+	Pending            *struct{}           `json:"pending,omitempty"`
+	URIConsentRequired *authManagerConsent `json:"uriConsentRequired,omitempty"`
+	ConsentRejected    *struct{}           `json:"consentRejected,omitempty"`
+}
+
+type authManagerSuccess struct {
+	Token      string   `json:"token"`
+	Header     string   `json:"header"`
+	ExpireTime string   `json:"expireTime"`
+	Scopes     []string `json:"scopes"`
+}
+
+type authManagerConsent struct {
+	AuthorizationURI string `json:"authorizationUri"`
+	ConsentNonce     string `json:"consentNonce"`
+	UID              string `json:"uid"`
+}
+
+// Resolve retrieves a user-delegated (3LO), 2LO, or vaulted API key credential
+// from Agent Identity Auth Manager, retrying bounded exponential backoff when
+// the service returns a `pending` state.
+func (p *AuthManagerProvider) Resolve(ctx context.Context, req OBOContext) (TokenResult, error) {
+	userID := strings.TrimSpace(req.Caller.Subject)
+	if userID == "" {
+		if !req.AllowAgentUserFallback {
+			return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: %w", req.ServerName, ErrUnauthenticated)
+		}
+		// Auth Manager requires a non-empty userId even for agent-scoped API
+		// key and 2LO AuthProviders.
+		userID = "agent"
+	}
+	authProvider, err := p.resolveAuthProviderResource(req.AuthProviderID)
+	if err != nil {
+		return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: %w", req.ServerName, err)
+	}
+
+	continueURI := strings.TrimSpace(req.ContinueURI)
+	if continueURI == "" {
+		continueURI = p.continueURI
+	}
+	payload := retrieveCredentialsRequest{
+		UserID:            userID,
+		Scopes:            req.Scopes,
+		ContinueURI:       continueURI,
+		ForceRefreshToken: req.ForceRefreshToken,
+	}
+	endpoint := fmt.Sprintf("%s/v1/%s/credentials:retrieve", p.baseURL, strings.TrimLeft(authProvider, "/"))
+
+	maxAttempts := len(p.pendingBackoffs) + 1
+	for attempt := range maxAttempts {
+		resp, err := p.retrieveOnce(ctx, endpoint, payload)
+		if err != nil {
+			return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: %w", req.ServerName, err)
+		}
+		switch {
+		case resp.Success != nil:
+			if strings.TrimSpace(resp.Success.Token) == "" {
+				return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: empty credential token", req.ServerName)
+			}
+			var expiresAt time.Time
+			if ts := strings.TrimSpace(resp.Success.ExpireTime); ts != "" {
+				if parsed, parseErr := time.Parse(time.RFC3339Nano, ts); parseErr == nil {
+					expiresAt = parsed
+				}
+			}
+			header := strings.TrimSpace(resp.Success.Header)
+			if header == "" {
+				header = strings.TrimSpace(req.HeaderName)
+			}
+			if header == "" {
+				header = "Authorization"
+			}
+			return TokenResult{
+				AccessToken: resp.Success.Token,
+				TokenType:   "Bearer",
+				HeaderName:  header,
+				ExpiresAt:   expiresAt,
+			}, nil
+
+		case resp.URIConsentRequired != nil:
+			consentURL := strings.TrimSpace(resp.URIConsentRequired.AuthorizationURI)
+			if consentURL == "" {
+				return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: uriConsentRequired missing authorizationUri", req.ServerName)
+			}
+			return TokenResult{}, &ConsentRequiredError{
+				ServerName:   req.ServerName,
+				ConsentURL:   consentURL,
+				ConsentNonce: strings.TrimSpace(resp.URIConsentRequired.ConsentNonce),
+				UID:          strings.TrimSpace(resp.URIConsentRequired.UID),
+				Message:      fmt.Sprintf("Authorization required to access %s. Open the consent URL and retry your request.", req.ServerName),
+			}
+
+		case resp.ConsentRejected != nil:
+			return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: %w", req.ServerName, ErrConsentRejected)
+
+		case resp.Pending != nil:
+			if attempt >= len(p.pendingBackoffs) {
+				return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: credential retrieval remained pending after retries", req.ServerName)
+			}
+			select {
+			case <-ctx.Done():
+				return TokenResult{}, ctx.Err()
+			case <-time.After(p.pendingBackoffs[attempt]):
+			}
+		default:
+			return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: empty response oneof", req.ServerName)
+		}
+	}
+	return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: exhausted retries", req.ServerName)
+}
+
+func (p *AuthManagerProvider) resolveAuthProviderResource(requested string) (string, error) {
+	id := strings.TrimSpace(requested)
+	if id == "" {
+		id = p.defaultAuthProviderID
+	}
+	if id == "" {
+		return "", errors.New("auth_provider_id is required")
+	}
+	if strings.HasPrefix(id, "projects/") {
+		return id, nil
+	}
+	if p.projectID == "" {
+		return "", fmt.Errorf("project_id is required to expand short auth_provider_id %q", id)
+	}
+	return fmt.Sprintf("projects/%s/locations/%s/authProviders/%s", p.projectID, p.location, id), nil
+}
+
+func (p *AuthManagerProvider) retrieveOnce(ctx context.Context, endpoint string, payload retrieveCredentialsRequest) (retrieveCredentialsResponse, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return retrieveCredentialsResponse{}, fmt.Errorf("marshal request: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return retrieveCredentialsResponse{}, fmt.Errorf("build request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	adcTok, err := p.tokens.AccessToken(ctx)
+	if err != nil {
+		return retrieveCredentialsResponse{}, fmt.Errorf("agent identity token: %w", err)
+	}
+	gcpauth.ApplyAuthHeaders(httpReq, adcTok, p.projectID)
+
+	resp, err := p.httpClient.Do(httpReq)
+	if err != nil {
+		return retrieveCredentialsResponse{}, fmt.Errorf("http request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAuthResponseBytes))
+	if err != nil {
+		return retrieveCredentialsResponse{}, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return retrieveCredentialsResponse{}, fmt.Errorf("HTTP %d from auth manager", resp.StatusCode)
+	}
+
+	var out retrieveCredentialsResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return retrieveCredentialsResponse{}, fmt.Errorf("decode response: %w", err)
+	}
+	return out, nil
+}

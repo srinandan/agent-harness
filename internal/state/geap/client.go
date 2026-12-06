@@ -141,6 +141,9 @@ func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
 	if mode := strings.TrimSpace(sess.ExecutionMode); mode != "" {
 		sessionState["execution_mode"] = mode
 	}
+	if owner := strings.TrimSpace(sess.OwnerSubject); owner != "" {
+		sessionState["owner_subject"] = owner
+	}
 	body := map[string]any{
 		"userId":       scope,
 		"sessionState": sessionState,
@@ -224,6 +227,7 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Sessio
 	return state.Session{
 		SessionID:        sessionID,
 		Scope:            scope,
+		OwnerSubject:     stringFromState(dto.SessionState, "owner_subject"),
 		Model:            stringFromState(dto.SessionState, "model"),
 		UseRegistry:      useRegistry,
 		ExecutionMode:    stringFromState(dto.SessionState, "execution_mode"),

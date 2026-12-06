@@ -1,0 +1,9 @@
+[
+  {
+    "name": "google_maps",
+    "url": "https://mapstools.googleapis.com/mcp",
+    "auth_mode": "auth_manager",
+    "auth_provider_id": "google-maps",
+    "header_name": "X-Goog-Api-Key"
+  }
+]

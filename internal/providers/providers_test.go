@@ -315,9 +315,12 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 		t.Fatal("expected ErrSkillNotFound for unknown skill")
 	}
 
-	// MCPServerSpec attaches hosted Agent Registry MCP with ADC bearer token.
+	// MCPServerSpec attaches hosted Agent Registry MCP using platform_adc mode
+	// with zero frozen Authorization headers (ADR-0014 loopback proxy injects
+	// fresh ADC credentials per request).
 	mcpSpec, err := p.MCPServerSpec(ctx)
-	if err != nil || mcpSpec.Name != "agentregistry" || mcpSpec.URL != defaultAgentRegistryMCPURL || mcpSpec.Headers["Authorization"] != "Bearer test-adc-tok" {
+	if err != nil || mcpSpec.Name != "agentregistry" || mcpSpec.URL != defaultAgentRegistryMCPURL ||
+		mcpSpec.AuthMode != "platform_adc" || mcpSpec.QuotaProject != "demo-proj" || len(mcpSpec.Headers) != 0 {
 		t.Fatalf("MCPServerSpec = (%+v, %v)", mcpSpec, err)
 	}
 
@@ -330,6 +333,13 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 	// Missing project ID error.
 	if _, err := NewAgentRegistryProvider(AgentRegistryConfig{}); err == nil {
 		t.Fatal("expected error for missing project_id")
+	}
+
+	// Verify shipped batteries-included deploy/mcp-maps.json parses cleanly.
+	mapsProvider := NewStaticToolProvider("../../deploy/mcp-maps.json")
+	mapsSpecs, err := mapsProvider.ListMCPServers(context.Background())
+	if err != nil || len(mapsSpecs) != 1 || mapsSpecs[0].Name != "google_maps" || mapsSpecs[0].AuthMode != "auth_manager" || mapsSpecs[0].HeaderName != "X-Goog-Api-Key" {
+		t.Fatalf("deploy/mcp-maps.json specs = (%+v, %v)", mapsSpecs, err)
 	}
 }
 

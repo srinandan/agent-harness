@@ -27,10 +27,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
@@ -44,9 +46,10 @@ type RegistryMCPProvider interface {
 }
 
 // TokenVerifier validates a raw HTTP Bearer token (for example a Google OIDC
-// ID token when A2A_VERIFY_JWT_AUDIENCE is configured).
+// ID token when CALLER_VERIFY_JWT_AUDIENCE or A2A_VERIFY_JWT_AUDIENCE is
+// configured) and returns the verified CallerIdentity.
 type TokenVerifier interface {
-	Verify(ctx context.Context, rawToken string) error
+	Verify(ctx context.Context, rawToken string) (auth.CallerIdentity, error)
 }
 
 // Dependencies bundles the seams required by the HTTP/SSE control plane.
@@ -56,6 +59,7 @@ type Dependencies struct {
 	Memories              state.MemoryStore
 	Hands                 hands.Executor
 	HandsMCP              *hands.MCPServer
+	MCPProxy              *mcpproxy.Proxy
 	Harness               brain.Harness
 	StaticSkills          providers.SkillProvider
 	DynamicSkills         providers.SkillProvider
@@ -68,6 +72,7 @@ type Dependencies struct {
 	Reviewer              eval.Reviewer
 	AsyncMemoryGeneration bool
 	A2ATokenVerifier      TokenVerifier
+	UserAssertionHeader   string
 	Telemetry             *telemetry.Provider
 	ContextHints          []string
 	AgentName             string
@@ -101,7 +106,7 @@ type Server struct {
 	activeTurns map[string]struct{}
 
 	taskMu    sync.RWMutex
-	tasks     map[string]a2aTask
+	tasks     map[string]trackedA2ATask
 	taskOrder []string
 
 	sessionSkillsMu sync.RWMutex
@@ -132,7 +137,7 @@ func NewServer(deps Dependencies) *Server {
 		evalSem:       make(chan struct{}, maxConcurrentEvalJobs),
 		turnLockCh:    make(chan struct{}),
 		activeTurns:   make(map[string]struct{}),
-		tasks:         make(map[string]a2aTask),
+		tasks:         make(map[string]trackedA2ATask),
 		sessionSkills: make(map[string][]brain.SkillProvenance),
 		pendingPlans:  make(map[string]pendingPlan),
 	}
@@ -214,6 +219,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	if otelMode == "" {
 		otelMode = "noop"
 	}
+	oboProvider := auth.ModeNone
+	if s.deps.MCPProxy != nil {
+		oboProvider = s.deps.MCPProxy.OBOProviderName()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":              "ok",
 		"harness":             s.deps.Harness.Name(),
@@ -224,6 +233,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"otel_mode":           otelMode,
 		"model_armor_enabled": s.deps.Guardrail.Enabled(),
 		"eval_enabled":        s.deps.Evaluator.Enabled(),
+		"mcp_proxy_enabled":   s.deps.MCPProxy != nil,
+		"obo_provider":        oboProvider,
 	})
 }
 
@@ -236,6 +247,10 @@ type createSessionRequest struct {
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireRESTCaller(w, r)
+	if !ok {
+		return
+	}
 	var req createSessionRequest
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
@@ -254,13 +269,13 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sessionID := newPrefixedID("sess-")
-	sess, errCode, errStatus, errMsg := s.createSessionRecord(r.Context(), sessionID, scope, req.Skills, req.Model, req.UseRegistry, execMode)
+	sess, errCode, errStatus, errMsg := s.createSessionRecord(r.Context(), sessionID, scope, caller.Subject, req.Skills, req.Model, req.UseRegistry, execMode)
 	if errCode != "" {
 		writeError(w, errStatus, errCode, errMsg)
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"session_id":         sess.SessionID,
 		"scope":              sess.Scope,
 		"model":              sess.Model,
@@ -269,13 +284,18 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		"loaded_skills":      sess.LoadedSkills,
 		"loaded_mcp_servers": sess.LoadedMCPServers,
 		"created_at":         sess.CreatedAt.Format(time.RFC3339),
-	})
+	}
+	if sess.OwnerSubject != "" {
+		resp["owner_subject"] = sess.OwnerSubject
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 func (s *Server) createSessionRecord(
 	ctx context.Context,
 	sessionID string,
 	scope string,
+	ownerSubject string,
 	requestedSkills []string,
 	requestedModel string,
 	useRegistry bool,
@@ -310,6 +330,7 @@ func (s *Server) createSessionRecord(
 	sess := state.Session{
 		SessionID:        sessionID,
 		Scope:            scope,
+		OwnerSubject:     strings.TrimSpace(ownerSubject),
 		Model:            model,
 		UseRegistry:      useRegistry,
 		ExecutionMode:    execMode,
@@ -326,6 +347,10 @@ func (s *Server) createSessionRecord(
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireRESTCaller(w, r)
+	if !ok {
+		return
+	}
 	sessionID := r.PathValue("session_id")
 	if err := hands.ValidateSessionID(sessionID); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
@@ -340,13 +365,35 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "state_error", "failed to load session")
 		return
 	}
+	if !isSessionOwner(sess, caller) {
+		writeError(w, http.StatusForbidden, "forbidden", "session belongs to a different caller")
+		return
+	}
 	writeJSON(w, http.StatusOK, sess)
 }
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireRESTCaller(w, r)
+	if !ok {
+		return
+	}
 	sessionID := r.PathValue("session_id")
 	if err := hands.ValidateSessionID(sessionID); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
+		return
+	}
+	sess, err := s.deps.Sessions.GetSession(r.Context(), sessionID)
+	if err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		s.deps.Logger.ErrorContext(r.Context(), "load session before delete failed", "session_id", sessionID, "error", err)
+		writeError(w, http.StatusInternalServerError, "state_error", "failed to load session")
+		return
+	}
+	if !isSessionOwner(sess, caller) {
+		writeError(w, http.StatusForbidden, "forbidden", "session belongs to a different caller")
 		return
 	}
 	if err := s.deps.Sessions.DeleteSession(r.Context(), sessionID); err != nil {
@@ -383,6 +430,10 @@ type postMessageRequest struct {
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireRESTCaller(w, r)
+	if !ok {
+		return
+	}
 	sessionID := r.PathValue("session_id")
 	if err := hands.ValidateSessionID(sessionID); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
@@ -421,6 +472,10 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "state_error", "failed to load session")
 		return
 	}
+	if !isSessionOwner(sess, caller) {
+		writeError(w, http.StatusForbidden, "forbidden", "session belongs to a different caller")
+		return
+	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -446,6 +501,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		ExecutionMode:       req.ExecutionMode,
 		MaxIterations:       req.MaxIterations,
 		RequirePlanApproval: req.RequirePlanApproval,
+		Caller:              caller,
 	}, memories)
 }
 
@@ -459,6 +515,7 @@ type turnOutcome struct {
 	MemoriesUpdated     bool
 	PlanPendingApproval bool
 	PendingPlan         *eval.Plan
+	AuthRequired        *auth.ConsentRequiredError
 	ReviewSummary       *reviewSummary
 	Trajectory          brain.Trajectory
 
@@ -534,6 +591,15 @@ func (s *Server) streamTurn(
 			"steps":               outcome.PendingPlan.Steps,
 			"acceptance_criteria": outcome.PendingPlan.AcceptanceCriteria,
 			"message":             "Plan generated and awaiting approval. Reply \"approve\" to execute, \"cancel\" to abort, or send revised instructions.",
+		})
+		return
+	}
+	if outcome.AuthRequired != nil {
+		emitSSE("auth_required", map[string]any{
+			"session_id":  outcome.SessionID,
+			"server_name": outcome.AuthRequired.ServerName,
+			"consent_url": outcome.AuthRequired.ConsentURL,
+			"message":     outcome.AuthRequired.Error(),
 		})
 		return
 	}
@@ -644,6 +710,23 @@ func (s *Server) executeTurn(
 	})
 	defer unbindHandsTurn()
 
+	var (
+		consentMu      sync.Mutex
+		pendingConsent *auth.ConsentRequiredError
+	)
+	unbindProxyTurn := s.deps.MCPProxy.BindSessionTurn(sess.SessionID, ctx, mcpproxy.TurnBinding{
+		Caller: opts.Caller,
+		OnConsentRequired: func(c auth.ConsentRequiredError) {
+			consentMu.Lock()
+			if pendingConsent == nil {
+				cp := c
+				pendingConsent = &cp
+			}
+			consentMu.Unlock()
+		},
+	})
+	defer unbindProxyTurn()
+
 	if cb.onSessionReady != nil {
 		cb.onSessionReady(requestedModel, loadedSkills, len(memories))
 	}
@@ -705,6 +788,24 @@ func (s *Server) executeTurn(
 		}
 	})
 	closeRemainingTools()
+
+	consentMu.Lock()
+	consent := pendingConsent
+	consentMu.Unlock()
+	if consent != nil {
+		resolvedModel := result.Model
+		if resolvedModel == "" {
+			resolvedModel = requestedModel
+		}
+		turnSpan.End(resolvedModel, "", nil)
+		return turnOutcome{
+			SessionID:    sess.SessionID,
+			Model:        resolvedModel,
+			Usage:        result.Usage,
+			AuthRequired: consent,
+			Trajectory:   recorder.finish("auth_required", resolvedModel, "", result.Usage, nil),
+		}
+	}
 
 	if err != nil {
 		turnSpan.End(requestedModel, "", err)
@@ -1152,9 +1253,97 @@ func (s *Server) buildSessionMCPSpecs(ctx context.Context, sessionID string, use
 	discovered, err := providers.NewCompositeToolProvider(s.deps.Logger, toolProviders...).ListMCPServers(ctx)
 	if err != nil {
 		s.deps.Logger.Warn("tool provider discovery failed", "session_id", sessionID, "error", err)
+	} else {
+		specs = append(specs, discovered...)
+	}
+	if s.deps.MCPProxy == nil {
 		return specs
 	}
-	return append(specs, discovered...)
+	proxied := make([]brain.MCPServerSpec, 0, len(specs))
+	for _, spec := range specs {
+		if spec.Name == "hands" {
+			proxied = append(proxied, spec)
+			continue
+		}
+		rewritten, proxyErr := s.deps.MCPProxy.EndpointForSession(sessionID, spec)
+		if proxyErr != nil {
+			s.deps.Logger.WarnContext(ctx, "mcp proxy registration failed; skipping server",
+				"session_id", sessionID, "server_name", spec.Name, "error", proxyErr)
+			continue
+		}
+		proxied = append(proxied, rewritten)
+	}
+	return proxied
+}
+
+func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth.CallerIdentity, bool) {
+	caller, authenticated, authErr := s.authenticateCaller(r)
+	if s.deps.A2ATokenVerifier == nil {
+		return caller, true
+	}
+	if !authenticated {
+		if authErr != nil {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness", error="invalid_token"`)
+			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid Authorization bearer token")
+			return auth.CallerIdentity{}, false
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Authorization bearer token is required")
+		return auth.CallerIdentity{}, false
+	}
+	return caller, true
+}
+
+func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool, error) {
+	assertionHeader := strings.TrimSpace(s.deps.UserAssertionHeader)
+	if assertionHeader == "" {
+		assertionHeader = "X-User-Assertion"
+	}
+	delegatedAssertion := stripBearerScheme(r.Header.Get(assertionHeader))
+
+	if s.deps.A2ATokenVerifier == nil {
+		return auth.CallerIdentity{Assertion: delegatedAssertion}, false, nil
+	}
+
+	raw := strings.TrimSpace(r.Header.Get("Authorization"))
+	if raw == "" {
+		return auth.CallerIdentity{}, false, nil
+	}
+	scheme, token, hasToken := strings.Cut(raw, " ")
+	token = strings.TrimSpace(token)
+	if !hasToken || !strings.EqualFold(strings.TrimSpace(scheme), "Bearer") || token == "" {
+		return auth.CallerIdentity{}, false, errors.New("bearer token required")
+	}
+	caller, err := s.deps.A2ATokenVerifier.Verify(r.Context(), token)
+	if err != nil {
+		s.deps.Logger.WarnContext(r.Context(), "caller jwt verification failed", "error", err)
+		return auth.CallerIdentity{}, false, err
+	}
+	if delegatedAssertion != "" {
+		caller.Assertion = delegatedAssertion
+	} else if caller.Assertion == "" {
+		caller.Assertion = token
+	}
+	return caller, true, nil
+}
+
+func stripBearerScheme(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return ""
+	}
+	scheme, rest, ok := strings.Cut(val, " ")
+	if ok && strings.EqualFold(strings.TrimSpace(scheme), "Bearer") {
+		return strings.TrimSpace(rest)
+	}
+	return val
+}
+
+func isSessionOwner(sess state.Session, caller auth.CallerIdentity) bool {
+	if strings.TrimSpace(sess.OwnerSubject) == "" {
+		return true
+	}
+	return strings.TrimSpace(caller.Subject) != "" && sess.OwnerSubject == caller.Subject
 }
 
 func (s *Server) setSessionSkills(sessionID string, skills []brain.SkillProvenance) {

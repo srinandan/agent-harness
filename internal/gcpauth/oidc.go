@@ -101,10 +101,19 @@ type jwtHeader struct {
 }
 
 type jwtClaims struct {
-	Iss string      `json:"iss"`
-	Aud jwtAudience `json:"aud"`
-	Exp *int64      `json:"exp"`
-	Nbf *int64      `json:"nbf"`
+	Iss   string      `json:"iss"`
+	Aud   jwtAudience `json:"aud"`
+	Sub   string      `json:"sub"`
+	Email string      `json:"email"`
+	Exp   *int64      `json:"exp"`
+	Nbf   *int64      `json:"nbf"`
+}
+
+// VerifiedClaims holds the cryptographically verified caller claims extracted
+// from a Google OIDC RS256 ID token.
+type VerifiedClaims struct {
+	Subject string
+	Email   string
 }
 
 // jwtAudience handles RFC 7519 string or []string `aud` values.
@@ -127,67 +136,77 @@ func (a *jwtAudience) UnmarshalJSON(data []byte) error {
 // Verify validates rawToken as a Google OIDC RS256 ID token matching the
 // configured audience, valid issuer, time bounds, and RSA signature.
 func (v *GoogleOIDCVerifier) Verify(ctx context.Context, rawToken string) error {
+	_, err := v.VerifyClaims(ctx, rawToken)
+	return err
+}
+
+// VerifyClaims validates rawToken as a Google OIDC RS256 ID token and returns
+// the verified subject and email claims.
+func (v *GoogleOIDCVerifier) VerifyClaims(ctx context.Context, rawToken string) (VerifiedClaims, error) {
 	parts := strings.Split(strings.TrimSpace(rawToken), ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return errors.New("invalid jwt format")
+		return VerifiedClaims{}, errors.New("invalid jwt format")
 	}
 
 	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return errors.New("invalid jwt header encoding")
+		return VerifiedClaims{}, errors.New("invalid jwt header encoding")
 	}
 	var hdr jwtHeader
 	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
-		return errors.New("invalid jwt header json")
+		return VerifiedClaims{}, errors.New("invalid jwt header json")
 	}
 	if hdr.Alg != "RS256" {
-		return fmt.Errorf("unsupported jwt alg %q", hdr.Alg)
+		return VerifiedClaims{}, fmt.Errorf("unsupported jwt alg %q", hdr.Alg)
 	}
 	if strings.TrimSpace(hdr.Kid) == "" {
-		return errors.New("missing jwt kid")
+		return VerifiedClaims{}, errors.New("missing jwt kid")
 	}
 
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return errors.New("invalid jwt payload encoding")
+		return VerifiedClaims{}, errors.New("invalid jwt payload encoding")
 	}
 	var claims jwtClaims
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return errors.New("invalid jwt payload json")
+		return VerifiedClaims{}, errors.New("invalid jwt payload json")
 	}
 
 	if claims.Iss != "https://accounts.google.com" && claims.Iss != "accounts.google.com" {
-		return fmt.Errorf("invalid jwt issuer %q", claims.Iss)
+		return VerifiedClaims{}, fmt.Errorf("invalid jwt issuer %q", claims.Iss)
 	}
 	if !slices.Contains([]string(claims.Aud), v.audience) {
-		return errors.New("jwt audience mismatch")
+		return VerifiedClaims{}, errors.New("jwt audience mismatch")
 	}
 	if claims.Exp == nil {
-		return errors.New("missing jwt exp claim")
+		return VerifiedClaims{}, errors.New("missing jwt exp claim")
 	}
 	now := v.nowFn()
 	if now.After(time.Unix(*claims.Exp, 0).Add(jwtClockSkew)) {
-		return errors.New("jwt expired")
+		return VerifiedClaims{}, errors.New("jwt expired")
 	}
 	if claims.Nbf != nil && now.Add(jwtClockSkew).Before(time.Unix(*claims.Nbf, 0)) {
-		return errors.New("jwt not yet valid")
+		return VerifiedClaims{}, errors.New("jwt not yet valid")
 	}
 
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return errors.New("invalid jwt signature encoding")
+		return VerifiedClaims{}, errors.New("invalid jwt signature encoding")
 	}
 
 	pubKey, err := v.keyForID(ctx, hdr.Kid)
 	if err != nil {
-		return err
+		return VerifiedClaims{}, err
 	}
 
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	if err := rsa.VerifyPKCS1v15(pubKey, crypto.SHA256, digest[:], sigBytes); err != nil {
-		return errors.New("jwt signature verification failed")
+		return VerifiedClaims{}, errors.New("jwt signature verification failed")
 	}
-	return nil
+	return VerifiedClaims{
+		Subject: strings.TrimSpace(claims.Sub),
+		Email:   strings.TrimSpace(claims.Email),
+	}, nil
 }
 
 func (v *GoogleOIDCVerifier) keyForID(ctx context.Context, kid string) (*rsa.PublicKey, error) {
