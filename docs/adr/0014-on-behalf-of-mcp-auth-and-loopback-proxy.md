@@ -41,9 +41,9 @@ flowchart LR
 
 ### 1. Dual-identity split (Platform vs. OBO)
 
-- **Platform dependencies (`platform_adc`)**: Vertex AI / GEAP, Model Armor, Cloud Trace/Logging, and the hosted Agent Registry MCP server continue using the Brain's **Agent Identity** (ADC).
-- **Data-plane MCP servers (`obo`)**: Configured or discovered user-data MCP servers authenticate per turn on behalf of the invoking caller via `OBOTokenProvider`.
-- **Hands remains 100% credential-free**: User OBO tokens are never passed into Cloud Run Sandbox containers (`hands-python`) or their environment variables. When a workflow needs authenticated external data processed in a sandbox script, the Brain invokes the MCP tool through the loopback proxy and writes only the non-secret tool result into `/workspaces/<session_id>`.
+- Platform dependencies (`platform_adc`), including Vertex AI / GEAP, Model Armor, Cloud Trace/Logging, and the hosted Agent Registry MCP server, continue using the Brain's Agent Identity (ADC).
+- Data-plane MCP servers (`obo`) authenticate per turn on behalf of the invoking caller via `OBOTokenProvider`.
+- Hands remains 100% credential-free: user OBO tokens are never passed into Cloud Run Sandbox containers (`hands-python`) or their environment variables. When a workflow needs authenticated external data processed in a sandbox script, the Brain invokes the MCP tool through the loopback proxy and writes only the non-secret tool result into `/workspaces/<session_id>`.
 
 ### 2. Caller identity extraction and session ownership binding
 
@@ -130,11 +130,11 @@ Adapters behind this seam:
 
 ## Consequences
 
-- **Strong least-privilege boundary**: Platform operations use Agent Identity; user-data MCP operations run with user-delegated OBO credentials; Hands stays 100% credential-free; and `agy acp` never sees raw OBO tokens.
-- **Eliminates stale MCP token headers**: Per-request credential injection in the loopback proxy removes the need to tear down warm ACP sessions solely to rotate OAuth2 headers on MCP servers.
-- **Direct GCP integration without SWP overhead**: `AuthManagerProvider` leverages Google Cloud's managed Agent Identity Auth Manager vault and OAuth refresh engine immediately on Cloud Run.
-- **Clean migration path to Agent Gateway (#39)**: Swapping to `GatewayPassthroughProvider` later requires no changes to `internal/brain`, `internal/hands`, or session ownership enforcement.
-- **Phased rollout**:
-  - **Phase 1**: `CallerIdentity` + `owner_subject` session binding + `internal/auth` seam (`STSProvider` + fakes) + `internal/mcpproxy` loopback reverse proxy (migrating `agentregistry` MCP off frozen headers too).
-  - **Phase 2**: `AuthManagerProvider` (`agentidentitycredentials.googleapis.com` `RetrieveCredentials`) + 3LO `auth_required` SSE / A2A `input-required` consent flow.
-  - **Phase 3**: Optional `GatewayPassthroughProvider` adapter aligned with #39 when Agent Gateway OBO brokering is available on Cloud Run.
+- Platform operations use Agent Identity, user-data MCP operations run with user-delegated OBO credentials, Hands stays 100% credential-free, and `agy acp` never sees raw OBO tokens.
+- Per-request credential injection in the loopback proxy eliminates stale MCP token headers and removes the need to tear down warm ACP sessions solely to rotate OAuth2 headers on MCP servers.
+- `AuthManagerProvider` integrates directly with Google Cloud's managed Agent Identity Auth Manager vault and OAuth refresh engine on Cloud Run without SWP overhead.
+- Swapping to `GatewayPassthroughProvider` later (#39) requires no changes to `internal/brain`, `internal/hands`, or session ownership enforcement.
+- Rollout proceeds in three phases:
+  1. `CallerIdentity` + `owner_subject` session binding + `internal/auth` seam (`STSProvider` + fakes) + `internal/mcpproxy` loopback reverse proxy (migrating `agentregistry` MCP off frozen headers too).
+  2. `AuthManagerProvider` (`agentidentitycredentials.googleapis.com` `RetrieveCredentials`) + 3LO `auth_required` SSE / A2A `input-required` consent flow.
+  3. Optional `GatewayPassthroughProvider` adapter aligned with #39 when Agent Gateway OBO brokering is available on Cloud Run.

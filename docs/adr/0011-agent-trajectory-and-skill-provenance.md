@@ -49,7 +49,7 @@ Extend the control plane, skill providers, Hands MCP server, and OpenTelemetry G
 
 ## Consequences
 
-- **End-to-end skill traceability**: Every trace, structured log, and online evaluation score can be sliced by exact Agent Registry skill `uid` and immutable `revision`, enabling immediate root-cause analysis when a skill revision introduces a regression or policy issue.
-- **Unified trace trees**: Cloud Trace displays `invoke_agent` -> `execute_tool` -> `stage_skill` / `sandbox_exec` -> `guardrail.check` in one unbroken hierarchy without orphaned loopback spans.
-- **Privacy preserved by default**: Tool arguments and message contents remain gated behind `OTEL_GENAI_CAPTURE_CONTENT=true`, while structural metadata (skill `uid`, skill `revision`, tool names, statuses, latencies, and guardrail verdicts) is always captured safely.
-- **Foundation for eval and plan mode**: The canonical `Trajectory` struct unlocks ADR-0012 (online eval) and ADR-0013 (Plan-Execute-Review) with zero extra hot-path network calls.
+- Every trace, structured log, and online evaluation score can be sliced by exact Agent Registry skill `uid` and immutable `revision`, enabling immediate root-cause analysis when a skill revision introduces a regression or policy issue.
+- Cloud Trace displays `invoke_agent` -> `execute_tool` -> `stage_skill` / `sandbox_exec` -> `guardrail.check` in one unbroken hierarchy without orphaned loopback spans.
+- Tool arguments and message contents remain gated behind `OTEL_GENAI_CAPTURE_CONTENT=true`, while structural metadata (skill `uid`, skill `revision`, tool names, statuses, latencies, and guardrail verdicts) is always captured safely.
+- The canonical `Trajectory` struct unlocks ADR-0012 (online eval) and ADR-0013 (Plan-Execute-Review) with zero extra hot-path network calls.
