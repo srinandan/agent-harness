@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -283,21 +284,23 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bounded.cache["rev-1"] = map[string][]byte{"SKILL.md": []byte("1")}
-	bounded.cacheOrder = []string{"rev-1"}
-	bounded.cache["rev-2"] = map[string][]byte{"SKILL.md": []byte("2")}
-	bounded.cacheOrder = append(bounded.cacheOrder, "rev-2")
+	rev1 := "projects/demo-proj/locations/global/skills/s/revisions/rev-1"
+	rev2 := "projects/demo-proj/locations/global/skills/s/revisions/rev-2"
+	bounded.cache[rev1] = map[string][]byte{"SKILL.md": []byte("1")}
+	bounded.cacheOrder = []string{rev1}
+	bounded.cache[rev2] = map[string][]byte{"SKILL.md": []byte("2")}
+	bounded.cacheOrder = append(bounded.cacheOrder, rev2)
 	// Touch rev-1 via fetchRevisionFiles (cache hit), then load real revision to evict rev-2.
-	if _, err := bounded.fetchRevisionFiles(ctx, "rev-1"); err != nil {
+	if _, err := bounded.fetchRevisionFiles(ctx, rev1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bounded.fetchRevisionFiles(ctx, skills[0].Revision); err != nil {
 		t.Fatal(err)
 	}
-	if _, hasRev2 := bounded.cache["rev-2"]; hasRev2 {
+	if _, hasRev2 := bounded.cache[rev2]; hasRev2 {
 		t.Fatalf("expected rev-2 to be LRU evicted from bounded revision cache")
 	}
-	if _, hasRev1 := bounded.cache["rev-1"]; !hasRev1 || len(bounded.cache) != 2 {
+	if _, hasRev1 := bounded.cache[rev1]; !hasRev1 || len(bounded.cache) != 2 {
 		t.Fatalf("expected rev-1 + new rev in cache (len=2), got %v", bounded.cacheOrder)
 	}
 
@@ -324,10 +327,41 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 		t.Fatalf("MCPServerSpec = (%+v, %v)", mcpSpec, err)
 	}
 
+	// Skill ID path/project injection rejection tests.
+	for _, badID := range []string{
+		"projects/other-proj/locations/global/skills/foo",
+		"projects/demo-proj/locations/us-central1/skills/foo",
+		"../../etc/passwd",
+		"open-meteo?alt=media",
+		"open-meteo#frag",
+		"foo/bar",
+	} {
+		if _, err := p.GetSkill(ctx, badID); err == nil {
+			t.Fatalf("expected GetSkill(%q) to be rejected", badID)
+		}
+	}
+
 	// Zip Slip rejection test.
 	evilZip := buildTestZip(t, map[string]string{"../../etc/passwd": "pwned"})
 	if _, err := extractZipSafely(evilZip); err == nil || !strings.Contains(err.Error(), "unsafe path") {
 		t.Fatalf("expected Zip Slip rejection, got %v", err)
+	}
+
+	// Zip bomb total uncompressed size & entry count rejection tests.
+	manyFiles := make(map[string]string, maxExtractedFiles+5)
+	for i := range maxExtractedFiles + 2 {
+		manyFiles[fmt.Sprintf("f_%03d.txt", i)] = "ok"
+	}
+	if _, err := extractZipSafely(buildTestZip(t, manyFiles)); err == nil || !strings.Contains(err.Error(), "maximum file count") {
+		t.Fatalf("expected max file count rejection, got %v", err)
+	}
+	chunk := strings.Repeat("A", 3<<20) // 3 MiB per file (< 4 MiB per-file cap), 6 files = 18 MiB (> 16 MiB total cap)
+	bombFiles := map[string]string{
+		"a.txt": chunk, "b.txt": chunk, "c.txt": chunk,
+		"d.txt": chunk, "e.txt": chunk, "f.txt": chunk,
+	}
+	if _, err := extractZipSafely(buildTestZip(t, bombFiles)); err == nil || !strings.Contains(err.Error(), "total uncompressed size") {
+		t.Fatalf("expected zip bomb total size rejection, got %v", err)
 	}
 
 	// Missing project ID error.

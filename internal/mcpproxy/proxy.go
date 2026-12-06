@@ -17,7 +17,9 @@ package mcpproxy
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -29,6 +31,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +40,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 	"go.opentelemetry.io/otel"
@@ -59,13 +63,15 @@ var serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // Options configures the loopback MCP Auth Proxy (ADR-0014).
 type Options struct {
-	PlatformTokens gcpauth.TokenProvider
-	OBOProvider    auth.OBOTokenProvider
-	QuotaProject   string
-	Transport      http.RoundTripper
-	GenAI          *telemetry.GenAI
-	Logger         *slog.Logger
-	Now            func() time.Time
+	PlatformTokens    gcpauth.TokenProvider
+	OBOProvider       auth.OBOTokenProvider
+	Guardrail         guardrails.Guardrail
+	GuardrailFailOpen bool
+	QuotaProject      string
+	Transport         http.RoundTripper
+	GenAI             *telemetry.GenAI
+	Logger            *slog.Logger
+	Now               func() time.Time
 }
 
 // TurnBinding associates the active turn's verified CallerIdentity and optional
@@ -96,8 +102,13 @@ type activeTurn struct {
 }
 
 type tokenCacheKey struct {
-	subject    string
-	serverName string
+	subject        string
+	serverName     string
+	authMode       string
+	authProviderID string
+	audience       string
+	scopesKey      string
+	assertionHash  string
 }
 
 type cachedToken struct {
@@ -111,20 +122,22 @@ type cachedToken struct {
 // responses unbuffered, and surfaces 3LO consent challenges to the control
 // plane without leaking tokens or consent URLs into logs or traces.
 type Proxy struct {
-	platformTokens gcpauth.TokenProvider
-	oboProvider    auth.OBOTokenProvider
-	quotaProject   string
-	transport      http.RoundTripper
-	genAI          *telemetry.GenAI
-	logger         *slog.Logger
-	nowFn          func() time.Time
+	platformTokens    gcpauth.TokenProvider
+	oboProvider       auth.OBOTokenProvider
+	guardrail         guardrails.Guardrail
+	guardrailFailOpen bool
+	quotaProject      string
+	transport         http.RoundTripper
+	genAI             *telemetry.GenAI
+	logger            *slog.Logger
+	nowFn             func() time.Time
 
-	token    string
+	tokenKey []byte
 	listener net.Listener
 	server   *http.Server
 
 	upstreamMu sync.RWMutex
-	upstreams  map[string]upstreamTarget
+	upstreams  map[string]map[string]upstreamTarget // session_id -> server_name -> target
 
 	turnMu      sync.RWMutex
 	activeTurns map[string]activeTurn
@@ -137,9 +150,9 @@ type Proxy struct {
 
 // StartProxy starts the loopback MCP Auth Proxy on 127.0.0.1:0.
 func StartProxy(opts Options) (*Proxy, error) {
-	tok, err := randomHexToken(32)
+	key, err := randomKey(32)
 	if err != nil {
-		return nil, fmt.Errorf("generate mcp proxy loopback token: %w", err)
+		return nil, fmt.Errorf("generate mcp proxy loopback key: %w", err)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -153,6 +166,10 @@ func StartProxy(opts Options) (*Proxy, error) {
 	oboProvider := opts.OBOProvider
 	if oboProvider == nil {
 		oboProvider = auth.DisabledProvider{}
+	}
+	guardrail := opts.Guardrail
+	if guardrail == nil {
+		guardrail = guardrails.Noop{}
 	}
 	transport := opts.Transport
 	if transport == nil {
@@ -168,18 +185,20 @@ func StartProxy(opts Options) (*Proxy, error) {
 	}
 
 	p := &Proxy{
-		platformTokens: platformTokens,
-		oboProvider:    oboProvider,
-		quotaProject:   strings.TrimSpace(opts.QuotaProject),
-		transport:      transport,
-		genAI:          opts.GenAI,
-		logger:         logger,
-		nowFn:          nowFn,
-		token:          tok,
-		listener:       ln,
-		upstreams:      make(map[string]upstreamTarget),
-		activeTurns:    make(map[string]activeTurn),
-		cache:          make(map[tokenCacheKey]cachedToken),
+		platformTokens:    platformTokens,
+		oboProvider:       oboProvider,
+		guardrail:         guardrail,
+		guardrailFailOpen: opts.GuardrailFailOpen,
+		quotaProject:      strings.TrimSpace(opts.QuotaProject),
+		transport:         transport,
+		genAI:             opts.GenAI,
+		logger:            logger,
+		nowFn:             nowFn,
+		tokenKey:          key,
+		listener:          ln,
+		upstreams:         make(map[string]map[string]upstreamTarget),
+		activeTurns:       make(map[string]activeTurn),
+		cache:             make(map[tokenCacheKey]cachedToken),
 	}
 
 	mux := http.NewServeMux()
@@ -223,9 +242,9 @@ func (p *Proxy) EndpointForSession(sessionID string, spec brain.MCPServerSpec) (
 	if !serverNamePattern.MatchString(name) {
 		return brain.MCPServerSpec{}, fmt.Errorf("mcp proxy: invalid server name %q", spec.Name)
 	}
-	parsedURL, err := url.Parse(strings.TrimSpace(spec.URL))
-	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
-		return brain.MCPServerSpec{}, fmt.Errorf("mcp proxy: invalid target url for %q", name)
+	parsedURL, err := validateUpstreamURL(strings.TrimSpace(spec.URL))
+	if err != nil {
+		return brain.MCPServerSpec{}, fmt.Errorf("mcp proxy: invalid target url for %q: %w", name, err)
 	}
 	mode, err := auth.NormalizeMode(spec.AuthMode)
 	if err != nil {
@@ -259,16 +278,31 @@ func (p *Proxy) EndpointForSession(sessionID string, spec brain.MCPServerSpec) (
 	}
 
 	p.upstreamMu.Lock()
-	p.upstreams[name] = target
+	sessMap, ok := p.upstreams[sessionID]
+	if !ok {
+		sessMap = make(map[string]upstreamTarget)
+		p.upstreams[sessionID] = sessMap
+	}
+	sessMap[name] = target
 	p.upstreamMu.Unlock()
 
 	return brain.MCPServerSpec{
 		Name: name,
 		URL:  fmt.Sprintf("http://%s/mcp/%s/%s", p.listener.Addr().String(), sessionID, name),
 		Headers: map[string]string{
-			ProxyTokenHeader: p.token,
+			ProxyTokenHeader: p.sessionToken(sessionID),
 		},
 	}, nil
+}
+
+// RemoveSession clears all registered MCP upstream targets for sessionID.
+func (p *Proxy) RemoveSession(sessionID string) {
+	if p == nil || sessionID == "" {
+		return
+	}
+	p.upstreamMu.Lock()
+	delete(p.upstreams, sessionID)
+	p.upstreamMu.Unlock()
 }
 
 // BindSessionTurn attaches the active turn's CallerIdentity, OpenTelemetry
@@ -298,16 +332,24 @@ func (p *Proxy) BindSessionTurn(sessionID string, ctx context.Context, binding T
 	}
 }
 
-func (p *Proxy) authorize(header string) bool {
-	if header == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(header), []byte(p.token)) == 1
+func (p *Proxy) sessionToken(sessionID string) string {
+	mac := hmac.New(sha256.New, p.tokenKey)
+	_, _ = mac.Write([]byte(sessionID))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func (p *Proxy) lookupUpstream(name string) (upstreamTarget, bool) {
+func (p *Proxy) authorize(sessionID, header string) bool {
+	if sessionID == "" || header == "" {
+		return false
+	}
+	expected := p.sessionToken(sessionID)
+	return subtle.ConstantTimeCompare([]byte(header), []byte(expected)) == 1
+}
+
+func (p *Proxy) lookupUpstream(sessionID, name string) (upstreamTarget, bool) {
 	p.upstreamMu.RLock()
-	t, ok := p.upstreams[name]
+	sessMap := p.upstreams[sessionID]
+	t, ok := sessMap[name]
 	p.upstreamMu.RUnlock()
 	return t, ok
 }
@@ -325,7 +367,8 @@ type jsonRPCHeader struct {
 }
 
 func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
-	if !p.authorize(r.Header.Get(ProxyTokenHeader)) {
+	tokHeader := r.Header.Get(ProxyTokenHeader)
+	if tokHeader == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -334,8 +377,12 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid session_id", http.StatusBadRequest)
 		return
 	}
+	if !p.authorize(sessionID, tokHeader) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	serverName := r.PathValue("server_name")
-	target, ok := p.lookupUpstream(serverName)
+	target, ok := p.lookupUpstream(sessionID, serverName)
 	if !ok {
 		http.Error(w, "unknown mcp server", http.StatusNotFound)
 		return
@@ -414,7 +461,9 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
 		(target.AuthMode == auth.ModeOBO || target.AuthMode == auth.ModeAuthManager) && fromCache && buffered {
 		_ = resp.Body.Close()
-		p.evictCachedToken(effectiveCacheSubject(target.AuthMode, turn.caller.Subject), target.Name)
+		if cacheKey, ok := buildTokenCacheKey(target, turn.caller); ok {
+			p.evictCachedToken(cacheKey)
+		}
 
 		refreshed, _, refreshErr := p.resolveAuth(spanCtx, sessionID, target, turn.caller, authRes.AccessToken)
 		if refreshErr != nil {
@@ -431,9 +480,11 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = resp.Body.Close() }()
 
 	copySafeHeaders(w.Header(), resp.Header)
-	if isJSONRPC && rpcReq.Method == "tools/list" && resp.StatusCode == http.StatusOK &&
+	isJSONResp := resp.StatusCode == http.StatusOK &&
 		strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") &&
-		resp.Header.Get("Content-Encoding") == "" {
+		resp.Header.Get("Content-Encoding") == ""
+
+	if isJSONRPC && rpcReq.Method == "tools/list" && isJSONResp {
 		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
 		if readErr == nil && len(rawResp) <= maxProxyBodyBytes {
 			if rewritten, modified := inlineToolsListSchemaRefs(rawResp); modified {
@@ -444,6 +495,24 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(resp.StatusCode)
 				_, _ = w.Write(rawResp)
 			}
+		} else {
+			w.WriteHeader(resp.StatusCode)
+			if len(rawResp) > 0 {
+				_, _ = w.Write(rawResp)
+			}
+			streamResponseBody(w, resp.Body)
+		}
+	} else if isJSONRPC && rpcReq.Method == "tools/call" && isJSONResp && p.guardrail != nil && p.guardrail.Enabled() {
+		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
+		if readErr == nil && len(rawResp) <= maxProxyBodyBytes {
+			if ok, blockMsg := p.screenToolResponse(spanCtx, sessionID, target.Name, string(rawResp)); !ok {
+				w.Header().Del("Content-Length")
+				writeProxyError(w, true, rpcReq, http.StatusForbidden, blockMsg)
+				endSpan(http.StatusForbidden, false, nil)
+				return
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(rawResp)
 		} else {
 			w.WriteHeader(resp.StatusCode)
 			if len(rawResp) > 0 {
@@ -503,9 +572,9 @@ func (p *Proxy) resolveAuth(
 			ExtraHeaders: extra,
 		}, false, nil
 	case auth.ModeOBO, auth.ModeAuthManager:
-		cacheSubj := effectiveCacheSubject(target.AuthMode, caller.Subject)
-		if forceRefreshToken == "" && cacheSubj != "" {
-			if cached, ok := p.getCachedToken(cacheSubj, target.Name); ok {
+		cacheKey, canCache := buildTokenCacheKey(target, caller)
+		if forceRefreshToken == "" && canCache {
+			if cached, ok := p.getCachedToken(cacheKey); ok {
 				return cached, true, nil
 			}
 		}
@@ -533,8 +602,8 @@ func (p *Proxy) resolveAuth(
 				res.ExtraHeaders["x-goog-user-project"] = target.QuotaProject
 			}
 		}
-		if cacheSubj != "" && p.isCacheable(res) {
-			p.putCachedToken(cacheSubj, target.Name, res)
+		if canCache && p.isCacheable(res) {
+			p.putCachedToken(cacheKey, res)
 		}
 		return res, false, nil
 	default:
@@ -589,7 +658,8 @@ func (p *Proxy) handleAuthError(
 	} else if errors.Is(err, auth.ErrConsentRejected) {
 		status = http.StatusForbidden
 	}
-	endSpan(status, false, err)
+	sanitized := sanitizeErrorMessage(err)
+	endSpan(status, false, errors.New(sanitized))
 	p.logger.WarnContext(ctx, "mcp_proxy_call",
 		"session_id", sessionID,
 		"server_name", target.Name,
@@ -599,7 +669,7 @@ func (p *Proxy) handleAuthError(
 		"status_code", status,
 		"consent_required", false,
 		"duration_ms", time.Since(start).Milliseconds(),
-		"error", sanitizeErrorMessage(err),
+		"error", sanitized,
 	)
 	writeProxyError(w, isJSONRPC, rpcReq, status, fmt.Sprintf("authentication failed for MCP server %q", target.Name))
 }
@@ -662,8 +732,30 @@ func (p *Proxy) isCacheable(res auth.TokenResult) bool {
 	return p.nowFn().Add(tokenExpirySkew).Before(res.ExpiresAt)
 }
 
-func (p *Proxy) getCachedToken(subject, serverName string) (auth.TokenResult, bool) {
-	key := tokenCacheKey{subject: subject, serverName: serverName}
+func buildTokenCacheKey(target upstreamTarget, caller auth.CallerIdentity) (tokenCacheKey, bool) {
+	subj := effectiveCacheSubject(target.AuthMode, caller.Subject)
+	if subj == "" {
+		return tokenCacheKey{}, false
+	}
+	scopes := slices.Clone(target.Scopes)
+	slices.Sort(scopes)
+	var assertionHash string
+	if raw := strings.TrimSpace(caller.Assertion); raw != "" {
+		sum := sha256.Sum256([]byte(raw))
+		assertionHash = hex.EncodeToString(sum[:])
+	}
+	return tokenCacheKey{
+		subject:        subj,
+		serverName:     target.Name,
+		authMode:       target.AuthMode,
+		authProviderID: target.AuthProviderID,
+		audience:       target.Audience,
+		scopesKey:      strings.Join(scopes, " "),
+		assertionHash:  assertionHash,
+	}, true
+}
+
+func (p *Proxy) getCachedToken(key tokenCacheKey) (auth.TokenResult, bool) {
 	now := p.nowFn()
 	p.cacheMu.Lock()
 	defer p.cacheMu.Unlock()
@@ -673,31 +765,113 @@ func (p *Proxy) getCachedToken(subject, serverName string) (auth.TokenResult, bo
 	}
 	if !now.Add(tokenExpirySkew).Before(entry.result.ExpiresAt) {
 		delete(p.cache, key)
+		p.removeCacheOrderLocked(key)
 		return auth.TokenResult{}, false
 	}
 	return entry.result, true
 }
 
-func (p *Proxy) putCachedToken(subject, serverName string, res auth.TokenResult) {
-	key := tokenCacheKey{subject: subject, serverName: serverName}
+func (p *Proxy) putCachedToken(key tokenCacheKey, res auth.TokenResult) {
 	p.cacheMu.Lock()
 	defer p.cacheMu.Unlock()
-	if _, exists := p.cache[key]; !exists {
-		if len(p.cacheOrder) >= maxCachedTokens {
-			evict := p.cacheOrder[0]
-			p.cacheOrder = p.cacheOrder[1:]
-			delete(p.cache, evict)
-		}
-		p.cacheOrder = append(p.cacheOrder, key)
+	if _, exists := p.cache[key]; exists {
+		p.removeCacheOrderLocked(key)
+	} else if len(p.cacheOrder) >= maxCachedTokens {
+		evict := p.cacheOrder[0]
+		p.cacheOrder = p.cacheOrder[1:]
+		delete(p.cache, evict)
 	}
+	p.cacheOrder = append(p.cacheOrder, key)
 	p.cache[key] = cachedToken{result: res}
 }
 
-func (p *Proxy) evictCachedToken(subject, serverName string) {
-	key := tokenCacheKey{subject: subject, serverName: serverName}
+func (p *Proxy) evictCachedToken(key tokenCacheKey) {
 	p.cacheMu.Lock()
 	delete(p.cache, key)
+	p.removeCacheOrderLocked(key)
 	p.cacheMu.Unlock()
+}
+
+func (p *Proxy) removeCacheOrderLocked(key tokenCacheKey) {
+	for i, k := range p.cacheOrder {
+		if k == key {
+			p.cacheOrder = append(p.cacheOrder[:i], p.cacheOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (p *Proxy) screenToolResponse(ctx context.Context, sessionID, serverName, output string) (bool, string) {
+	if p.guardrail == nil || !p.guardrail.Enabled() || strings.TrimSpace(output) == "" {
+		return true, ""
+	}
+	checkCtx, endCheck := p.genAI.StartGuardrailCheck(ctx, telemetry.GuardrailCheckParams{
+		SessionID: sessionID,
+		Stage:     string(guardrails.StageToolOutput),
+	})
+	decision, err := p.guardrail.ScreenToolOutput(checkCtx, "mcp:"+serverName, output)
+	if err != nil {
+		if p.guardrailFailOpen {
+			endCheck("fail_open", nil, err)
+			p.logger.WarnContext(ctx, "mcp tool response guardrail failed; allowing (fail-open)",
+				"session_id", sessionID, "server_name", serverName, "error", err)
+			return true, ""
+		}
+		endCheck("error", nil, err)
+		p.logger.ErrorContext(ctx, "mcp tool response guardrail failed; blocking (fail-closed)",
+			"session_id", sessionID, "server_name", serverName, "error", err)
+		return false, fmt.Sprintf("Response from MCP server %q blocked because Model Armor screening failed (fail-closed).", serverName)
+	}
+	if !decision.Allowed {
+		matched := decision.MatchedFilters
+		if matched == nil {
+			matched = []string{}
+		}
+		endCheck("blocked", matched, nil)
+		p.logger.WarnContext(ctx, "guardrail blocked mcp tool response",
+			"session_id", sessionID,
+			"server_name", serverName,
+			"stage", string(guardrails.StageToolOutput),
+			"template", decision.Template,
+			"matched_filters", matched,
+			"reason", decision.Reason,
+		)
+		return false, fmt.Sprintf("Response from MCP server %q was blocked by Model Armor guardrail (%s).", serverName, decision.Reason)
+	}
+	endCheck("allowed", nil, nil)
+	return true, ""
+}
+
+func validateUpstreamURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return nil, errors.New("malformed url")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return nil, errors.New("missing host")
+	}
+	if host == "metadata.google.internal" || host == "metadata.goog" || host == "metadata" {
+		return nil, errors.New("metadata host denied")
+	}
+	ip := net.ParseIP(host)
+	isLoopback := host == "localhost" || (ip != nil && ip.IsLoopback())
+	if ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return nil, errors.New("disallowed target IP")
+		}
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return u, nil
+	case "http":
+		if !isLoopback {
+			return nil, errors.New("remote MCP upstream must use https")
+		}
+		return u, nil
+	default:
+		return nil, fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
 }
 
 func buildUpstreamURL(base *url.URL, rest, rawQuery string) string {
@@ -795,12 +969,12 @@ func sanitizeErrorMessage(err error) string {
 	return msg
 }
 
-func randomHexToken(numBytes int) (string, error) {
+func randomKey(numBytes int) ([]byte, error) {
 	buf := make([]byte, numBytes)
 	if _, err := rand.Read(buf); err != nil {
-		return "", err
+		return nil, err
 	}
-	return hex.EncodeToString(buf), nil
+	return buf, nil
 }
 
 func isToolsListRequest(body []byte) bool {

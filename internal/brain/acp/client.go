@@ -27,12 +27,18 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/version"
 )
 
-const maxScannerBytes = 4 << 20 // 4 MiB max single JSON-RPC line
+const (
+	maxScannerBytes      = 4 << 20 // 4 MiB max single JSON-RPC line
+	maxStderrLogLineSize = 4096
+	closeWaitTimeout     = 5 * time.Second
+)
 
 // ClientConfig defines how to launch and talk to an ACP stdio subprocess.
 type ClientConfig struct {
@@ -75,6 +81,7 @@ func Start(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	}
 
 	cmd := exec.Command(cfg.Binary, cfg.Args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if len(cfg.Env) > 0 {
 		cmd.Env = cfg.Env
 	}
@@ -252,14 +259,29 @@ func (c *Client) Alive() bool {
 	}
 }
 
-// Close terminates the ACP subprocess cleanly.
+// Close terminates the ACP subprocess and its entire process group cleanly.
 func (c *Client) Close() error {
 	_ = c.stdin.Close()
-	if c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
+	c.killProcessGroup()
+	select {
+	case <-c.done:
+	case <-time.After(closeWaitTimeout):
+		c.logger.Warn("acp subprocess did not exit within close timeout")
 	}
-	<-c.done
 	return nil
+}
+
+func (c *Client) killProcessGroup() {
+	if c.cmd == nil || c.cmd.Process == nil {
+		return
+	}
+	pid := c.cmd.Process.Pid
+	if pid > 0 {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err == nil {
+			return
+		}
+	}
+	_ = c.cmd.Process.Kill()
 }
 
 func (c *Client) call(ctx context.Context, method string, params any, out any) error {
@@ -356,9 +378,15 @@ func (c *Client) readLoop(stdout io.Reader) {
 		c.handleIncoming(msg)
 	}
 
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		// Kill the process group before Wait so an oversized stdout frame
+		// cannot deadlock waiting for a child blocked writing to stdout.
+		c.killProcessGroup()
+	}
 	waitErr := c.cmd.Wait()
-	if scanErr := scanner.Err(); scanErr != nil && waitErr == nil {
-		waitErr = scanErr
+	if scanErr != nil {
+		waitErr = fmt.Errorf("acp stdout read: %w", scanErr)
 	}
 	if waitErr == nil {
 		waitErr = errors.New("acp subprocess exited")
@@ -478,9 +506,28 @@ func (c *Client) handleNotification(msg RPCMessage) {
 }
 
 func (c *Client) drainStderr(stderr io.Reader) {
-	scanner := bufio.NewScanner(stderr)
-	for scanner.Scan() {
-		c.logger.Debug("acp_stderr", "line", scanner.Text())
+	reader := bufio.NewReaderSize(stderr, 64*1024)
+	var lineBuf strings.Builder
+	for {
+		chunk, isPrefix, err := reader.ReadLine()
+		if len(chunk) > 0 && lineBuf.Len() < maxStderrLogLineSize {
+			rem := maxStderrLogLineSize - lineBuf.Len()
+			if len(chunk) > rem {
+				lineBuf.Write(chunk[:rem])
+			} else {
+				lineBuf.Write(chunk)
+			}
+		}
+		if !isPrefix && lineBuf.Len() > 0 {
+			c.logger.Debug("acp_stderr", "line", lineBuf.String())
+			lineBuf.Reset()
+		}
+		if err != nil {
+			if lineBuf.Len() > 0 {
+				c.logger.Debug("acp_stderr", "line", lineBuf.String())
+			}
+			return
+		}
 	}
 }
 

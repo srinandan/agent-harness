@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -54,35 +55,37 @@ type TokenVerifier interface {
 
 // Dependencies bundles the seams required by the HTTP/SSE control plane.
 type Dependencies struct {
-	Logger                *slog.Logger
-	Sessions              state.SessionStore
-	Memories              state.MemoryStore
-	Hands                 hands.Executor
-	HandsMCP              *hands.MCPServer
-	MCPProxy              *mcpproxy.Proxy
-	Harness               brain.Harness
-	StaticSkills          providers.SkillProvider
-	DynamicSkills         providers.SkillProvider
-	StaticTools           providers.ToolProvider
-	BoundTools            providers.ToolProvider
-	DynamicTools          providers.ToolProvider
-	RegistryMCP           RegistryMCPProvider
-	Guardrail             guardrails.Guardrail
-	GuardrailFailOpen     bool
-	Evaluator             eval.Evaluator
-	Reviewer              eval.Reviewer
-	AsyncMemoryGeneration bool
-	A2ATokenVerifier      TokenVerifier
-	UserAssertionHeader   string
-	Telemetry             *telemetry.Provider
-	ContextHints          []string
-	AgentName             string
-	AgentDescription      string
-	PublicBaseURL         string
-	DefaultModel          string
-	HandsMode             string
-	StateMode             string
-	OTelMode              string
+	Logger                  *slog.Logger
+	Sessions                state.SessionStore
+	Memories                state.MemoryStore
+	Hands                   hands.Executor
+	HandsMCP                *hands.MCPServer
+	MCPProxy                *mcpproxy.Proxy
+	Harness                 brain.Harness
+	StaticSkills            providers.SkillProvider
+	DynamicSkills           providers.SkillProvider
+	StaticTools             providers.ToolProvider
+	BoundTools              providers.ToolProvider
+	DynamicTools            providers.ToolProvider
+	RegistryMCP             RegistryMCPProvider
+	Guardrail               guardrails.Guardrail
+	GuardrailFailOpen       bool
+	Evaluator               eval.Evaluator
+	Reviewer                eval.Reviewer
+	AsyncMemoryGeneration   bool
+	A2ATokenVerifier        TokenVerifier
+	UserAssertionVerifier   TokenVerifier
+	TrustedAssertionCallers []string
+	UserAssertionHeader     string
+	Telemetry               *telemetry.Provider
+	ContextHints            []string
+	AgentName               string
+	AgentDescription        string
+	PublicBaseURL           string
+	DefaultModel            string
+	HandsMode               string
+	StateMode               string
+	OTelMode                string
 }
 
 const (
@@ -254,7 +257,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	var req createSessionRequest
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
 			return
 		}
@@ -383,6 +386,14 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
 		return
 	}
+
+	releaseTurn, err := s.acquireSessionTurn(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusRequestTimeout, "request_canceled", "canceled while waiting for active turn on session")
+		return
+	}
+	defer releaseTurn()
+
 	sess, err := s.deps.Sessions.GetSession(r.Context(), sessionID)
 	if err != nil {
 		if errors.Is(err, state.ErrNotFound) {
@@ -409,6 +420,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 	s.deleteSessionSkills(sessionID)
 	s.deletePendingPlan(sessionID)
+	s.deps.MCPProxy.RemoveSession(sessionID)
 
 	if closer, ok := s.deps.Harness.(brain.SessionCloser); ok {
 		if err := closer.CloseSession(r.Context(), sessionID); err != nil {
@@ -450,8 +462,11 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "message is required")
 		return
 	}
+	var execMode string
 	if strings.TrimSpace(req.ExecutionMode) != "" {
-		if _, err := normalizeExecutionMode(req.ExecutionMode); err != nil {
+		var err error
+		execMode, err = normalizeExecutionMode(req.ExecutionMode)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
@@ -490,7 +505,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	memories, memErr := s.deps.Memories.RetrieveMemories(r.Context(), sess.Scope, req.Message, 5)
+	memories, memErr := s.deps.Memories.RetrieveMemories(r.Context(), memoryScopeForSession(sess), req.Message, 5)
 	if memErr != nil {
 		s.deps.Logger.Warn("memory retrieval failed", "session_id", sessionID, "error", memErr)
 		memories = nil
@@ -499,7 +514,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	s.streamTurn(r.Context(), w, flusher, sess, workDir, req.Message, turnOptions{
 		OverrideModel:       req.Model,
 		RefreshProviders:    req.RefreshProviders,
-		ExecutionMode:       req.ExecutionMode,
+		ExecutionMode:       execMode,
 		MaxIterations:       req.MaxIterations,
 		RequirePlanApproval: req.RequirePlanApproval,
 		Caller:              caller,
@@ -647,10 +662,11 @@ func (s *Server) executeTurn(
 	memories []state.Memory,
 	cb turnCallbacks,
 ) (outcome turnOutcome) {
-	mode := strings.TrimSpace(opts.ExecutionMode)
-	if mode == "" {
-		mode = strings.TrimSpace(sess.ExecutionMode)
+	rawMode := strings.TrimSpace(opts.ExecutionMode)
+	if rawMode == "" {
+		rawMode = strings.TrimSpace(sess.ExecutionMode)
 	}
+	mode, _ := normalizeExecutionMode(rawMode)
 	if mode == ExecutionModePlanExecuteReview || s.hasPendingPlan(sess.SessionID) {
 		return s.executePlanExecuteReviewTurn(ctx, sess, workDir, message, opts, memories, cb)
 	}
@@ -876,7 +892,7 @@ func (s *Server) executeTurn(
 		s.deps.Logger.WarnContext(ctx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
 	}
 
-	memUpdated := s.scheduleMemoryGeneration(ctx, sess.SessionID, sess.Scope, []state.TurnEvent{userEvent, assistantEvent})
+	memUpdated := s.scheduleMemoryGeneration(ctx, sess.SessionID, memoryScopeForSession(sess), []state.TurnEvent{userEvent, assistantEvent})
 
 	return turnOutcome{
 		SessionID:       sess.SessionID,
@@ -1220,9 +1236,6 @@ func (s *Server) resolveAndStageProviders(
 		)
 	}
 	s.setSessionSkills(sessionID, provenances)
-	if len(stagedNames) == 0 && len(requestedSkills) > 0 {
-		stagedNames = append([]string{}, requestedSkills...)
-	}
 
 	mcpSpecs := s.buildSessionMCPSpecs(ctx, sessionID, useRegistry)
 	mcpNames := make([]string, 0, len(mcpSpecs))
@@ -1301,14 +1314,9 @@ func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth
 }
 
 func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool, error) {
-	assertionHeader := strings.TrimSpace(s.deps.UserAssertionHeader)
-	if assertionHeader == "" {
-		assertionHeader = "X-User-Assertion"
-	}
-	delegatedAssertion := stripBearerScheme(r.Header.Get(assertionHeader))
-
 	if s.deps.A2ATokenVerifier == nil {
-		return auth.CallerIdentity{Assertion: delegatedAssertion}, false, nil
+		// Never trust unverified caller assertion headers when JWT verification is disabled.
+		return auth.CallerIdentity{}, false, nil
 	}
 
 	raw := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -1325,12 +1333,57 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 		s.deps.Logger.WarnContext(r.Context(), "caller jwt verification failed", "error", err)
 		return auth.CallerIdentity{}, false, err
 	}
+
+	assertionHeader := strings.TrimSpace(s.deps.UserAssertionHeader)
+	if assertionHeader == "" {
+		assertionHeader = "X-User-Assertion"
+	}
+	delegatedAssertion := stripBearerScheme(r.Header.Get(assertionHeader))
 	if delegatedAssertion != "" {
-		caller.Assertion = delegatedAssertion
-	} else if caller.Assertion == "" {
+		if s.deps.UserAssertionVerifier != nil {
+			delegatedCaller, verifyErr := s.deps.UserAssertionVerifier.Verify(r.Context(), delegatedAssertion)
+			if verifyErr != nil {
+				s.deps.Logger.WarnContext(r.Context(), "delegated user assertion verification failed", "error", verifyErr)
+				return auth.CallerIdentity{}, false, verifyErr
+			}
+			caller.Subject = delegatedCaller.Subject
+			caller.Email = delegatedCaller.Email
+			caller.Assertion = delegatedAssertion
+		} else if len(s.deps.TrustedAssertionCallers) == 0 || isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
+			caller.Assertion = delegatedAssertion
+		}
+	}
+	if caller.Assertion == "" {
 		caller.Assertion = token
 	}
 	return caller, true, nil
+}
+
+func isTrustedAssertionCaller(caller auth.CallerIdentity, allowlist []string) bool {
+	for _, entry := range allowlist {
+		e := strings.TrimSpace(entry)
+		if e == "" {
+			continue
+		}
+		if e == caller.Subject || (caller.Email != "" && strings.EqualFold(e, caller.Email)) {
+			return true
+		}
+	}
+	return false
+}
+
+// memoryScopeForSession namespaces Memory Bank scopes by the verified caller's
+// non-reversible subject hash so distinct tenants sharing a logical scope
+// (such as "default") can never read or poison each other's long-term memories.
+func memoryScopeForSession(sess state.Session) string {
+	scope := strings.TrimSpace(sess.Scope)
+	if scope == "" {
+		scope = "default"
+	}
+	if owner := strings.TrimSpace(sess.OwnerSubject); owner != "" {
+		return fmt.Sprintf("owner:%s:%s", auth.SubjectHash(owner), scope)
+	}
+	return scope
 }
 
 func stripBearerScheme(raw string) string {

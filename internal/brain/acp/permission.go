@@ -14,7 +14,20 @@
 
 package acp
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
+
+var (
+	singleTokenMCPToolPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
+	allowedHandsTools         = map[string]struct{}{
+		"sandbox_exec":       {},
+		"sandbox_read_file":  {},
+		"sandbox_write_file": {},
+		"stage_skill":        {},
+	}
+)
 
 // PermissionDecision captures the security verdict and ACP reply payload.
 type PermissionDecision struct {
@@ -66,8 +79,14 @@ func (p *PermissionPolicy) isAllowed(tc PermissionToolCall) (bool, string) {
 	kind := strings.ToLower(strings.TrimSpace(tc.Kind))
 	title := strings.ToLower(strings.TrimSpace(tc.Title))
 
+	// Unconditionally deny host filesystem mutations before checking MCP tool
+	// names so crafted edit/delete display titles can never bypass Brain denial.
+	if kind == "edit" || kind == "delete" {
+		return false, "host filesystem mutation denied on Brain container"
+	}
+
 	// Approved Hands or configured MCP tools take precedence before generic
-	// kind checks so Hands sandbox_exec (which runs inside Cloud Run Sandbox)
+	// execute checks so Hands sandbox_exec (which runs inside Cloud Run Sandbox)
 	// is allowed even if an agent classifies it as "execute".
 	if p.matchesAllowedMCP(title) {
 		return true, "approved MCP tool"
@@ -78,14 +97,20 @@ func (p *PermissionPolicy) isAllowed(tc PermissionToolCall) (bool, string) {
 		return false, "host shell execution denied on Brain container"
 	}
 
-	// Strictly deny direct host file edits/deletes outside Hands sandbox.
-	if kind == "edit" || kind == "delete" || isHostWriteTool(title) {
+	// Strictly deny direct host file writes outside Hands sandbox.
+	if isHostWriteTool(title) {
 		return false, "host filesystem mutation denied on Brain container"
 	}
 
-	// Allow read-only inspection (e.g., reading SKILL.md) and search/fetch.
-	if kind == "read" || kind == "search" || kind == "fetch" || kind == "think" {
-		return true, "read-only tool allowed"
+	// Deny direct host read/search/fetch on the Brain container so a prompt-
+	// injected model cannot read sibling /workspaces or SSRF GCE metadata.
+	if kind == "read" || kind == "search" || kind == "fetch" {
+		return false, "host read/search/fetch denied on Brain container"
+	}
+
+	// Allow pure non-I/O reasoning steps.
+	if kind == "think" {
+		return true, "reasoning tool allowed"
 	}
 
 	// Fail closed for unrecognized or ambiguous tools.
@@ -96,34 +121,56 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 	if title == "" {
 		return false
 	}
-	// Strip display verbs added by ACP harnesses (e.g., "Run mcp_agentregistry_search_skills").
+	// Strip at most one leading display verb added by ACP harnesses
+	// (e.g., "Run mcp_agentregistry_search_skills").
 	normalized := strings.TrimSpace(strings.TrimPrefix(title, "run "))
-
-	// Match Hands tool names directly (exact or prefixed, including hashed server prefixes).
-	for _, handsTool := range []string{"sandbox_exec", "sandbox_read_file", "sandbox_write_file", "stage_skill"} {
-		if normalized == handsTool || strings.HasSuffix(normalized, ":"+handsTool) || strings.HasSuffix(normalized, "/"+handsTool) || strings.HasSuffix(normalized, "_"+handsTool) {
-			return true
-		}
+	if normalized == "" || strings.ContainsAny(normalized, " \t\r\n") {
+		return false
 	}
+
+	// Match exact bare Hands tool identifiers.
+	if _, ok := allowedHandsTools[normalized]; ok {
+		return true
+	}
+
 	for server := range p.allowedMCPServers {
 		candidates := []string{server}
 		if alt := strings.ReplaceAll(server, "-", "_"); alt != server {
 			candidates = append(candidates, alt)
 		}
 		for _, srv := range candidates {
-			prefixes := []string{
-				"mcp_" + srv + "_",
-				"mcp__" + srv + "__",
-				"mcp(" + srv + "/",
-				srv + ":",
-				srv + "/",
+			prefixes := []struct {
+				prefix string
+				suffix string
+			}{
+				{prefix: "mcp_" + srv + "_"},
+				{prefix: "mcp__" + srv + "__"},
+				{prefix: "mcp(" + srv + "/", suffix: ")"},
+				{prefix: srv + ":"},
+				{prefix: srv + "/"},
 			}
-			for _, pref := range prefixes {
-				if strings.HasPrefix(normalized, pref) {
-					if server == "agentregistry" {
-						toolName := stripSessionHashPrefix(strings.TrimPrefix(normalized, pref))
-						return isReadOnlyRegistryTool(toolName)
+			for _, pf := range prefixes {
+				if !strings.HasPrefix(normalized, pf.prefix) {
+					continue
+				}
+				rest := strings.TrimPrefix(normalized, pf.prefix)
+				if pf.suffix != "" {
+					if !strings.HasSuffix(rest, pf.suffix) {
+						continue
 					}
+					rest = strings.TrimSuffix(rest, pf.suffix)
+				}
+				if !singleTokenMCPToolPattern.MatchString(rest) {
+					continue
+				}
+				toolName := stripSessionHashPrefix(rest)
+				switch server {
+				case "hands":
+					_, ok := allowedHandsTools[toolName]
+					return ok
+				case "agentregistry":
+					return isReadOnlyRegistryTool(toolName)
+				default:
 					return true
 				}
 			}

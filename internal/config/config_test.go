@@ -47,7 +47,7 @@ func TestLoadFromEnv(t *testing.T) {
 				if cfg.HarnessAuthMethod != "" {
 					t.Fatalf("HarnessAuthMethod = %q, want empty", cfg.HarnessAuthMethod)
 				}
-				if !cfg.ModelArmorEnabled || !cfg.ModelArmorFailClosed || !cfg.ModelArmorScreenToolOutput || cfg.ModelArmorTemplate != "" || cfg.ModelArmorLocation != "us-central1" {
+				if cfg.ModelArmorEnabled || !cfg.ModelArmorFailClosed || !cfg.ModelArmorScreenToolOutput || cfg.ModelArmorTemplate != "" || cfg.ModelArmorLocation != "us-central1" {
 					t.Fatalf("unexpected model armor defaults: enabled=%v failClosed=%v screenTool=%v tmpl=%q loc=%q", cfg.ModelArmorEnabled, cfg.ModelArmorFailClosed, cfg.ModelArmorScreenToolOutput, cfg.ModelArmorTemplate, cfg.ModelArmorLocation)
 				}
 				if cfg.HarnessMaxActiveSessions != 2 {
@@ -190,6 +190,11 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 		},
 		{
+			name:    "model armor explicit enabled without template fails closed",
+			env:     map[string]string{"MODEL_ARMOR_ENABLED": "true"},
+			wantErr: "MODEL_ARMOR_TEMPLATE or MODEL_ARMOR_TEMPLATE_ID is required",
+		},
+		{
 			name:    "model armor template id requires project when enabled",
 			env:     map[string]string{"MODEL_ARMOR_TEMPLATE_ID": "agent-harness"},
 			wantErr: "GOOGLE_CLOUD_PROJECT is required when MODEL_ARMOR_TEMPLATE_ID is set",
@@ -291,18 +296,42 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 		},
 		{
-			name: "obo sts valid",
+			name: "obo sts valid with verified caller audience",
 			env: map[string]string{
-				"OBO_PROVIDER":               "sts",
-				"OBO_STS_TOKEN_ENDPOINT":     "https://sts.googleapis.com/v1/token",
-				"OBO_STS_AUDIENCE":           "https://mcp.example.com",
-				"MCP_API_KEY_HEADERS_CONFIG": "/app/deploy/mcp-api-key-headers.json",
+				"CALLER_VERIFY_JWT_AUDIENCE":     "https://caller.run.app",
+				"OBO_PROVIDER":                   "sts",
+				"OBO_STS_TOKEN_ENDPOINT":         "https://sts.googleapis.com/v1/token",
+				"OBO_STS_AUDIENCE":               "https://mcp.example.com",
+				"MCP_API_KEY_HEADERS_CONFIG":     "/app/deploy/mcp-api-key-headers.json",
+				"OBO_TRUSTED_ASSERTION_SUBJECTS": "bff@demo.iam.gserviceaccount.com, sub-gw",
 			},
 			check: func(t *testing.T, cfg Config) {
 				if cfg.OBOProvider != "sts" || cfg.OBOSTSTokenEndpoint != "https://sts.googleapis.com/v1/token" || cfg.MCPAPIKeyHeadersConfig != "/app/deploy/mcp-api-key-headers.json" {
 					t.Fatalf("unexpected STS config: %+v", cfg)
 				}
+				if len(cfg.OBOTrustedAssertionSubjects) != 2 || cfg.OBOTrustedAssertionSubjects[0] != "bff@demo.iam.gserviceaccount.com" || cfg.OBOTrustedAssertionSubjects[1] != "sub-gw" {
+					t.Fatalf("OBOTrustedAssertionSubjects = %v", cfg.OBOTrustedAssertionSubjects)
+				}
 			},
+		},
+		{
+			name: "obo auth_manager defaults location to regional GEAP_LOCATION instead of global",
+			env: map[string]string{
+				"OBO_PROVIDER":                "auth_manager",
+				"OBO_ALLOW_UNVERIFIED_CALLER": "true",
+				"GOOGLE_CLOUD_LOCATION":       "global",
+				"GEAP_LOCATION":               "europe-west4",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.OBOAuthManagerLocation != "europe-west4" || !cfg.OBOAllowUnverifiedCaller {
+					t.Fatalf("got location=%q allowUnverified=%v", cfg.OBOAuthManagerLocation, cfg.OBOAllowUnverifiedCaller)
+				}
+			},
+		},
+		{
+			name:    "obo requires caller jwt audience unless dev override set",
+			env:     map[string]string{"OBO_PROVIDER": "auth_manager"},
+			wantErr: "CALLER_VERIFY_JWT_AUDIENCE is required",
 		},
 		{
 			name:    "obo sts missing endpoint",

@@ -16,7 +16,9 @@ package hands
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -111,7 +113,7 @@ type MCPServer struct {
 	guardrailFailOpen bool
 	sandboxTemplate   string
 	logger            *slog.Logger
-	token             string
+	tokenKey          []byte
 	listener          net.Listener
 	server            *http.Server
 
@@ -122,9 +124,9 @@ type MCPServer struct {
 
 // StartMCPServer binds an ephemeral loopback HTTP MCP server for Hands tools.
 func StartMCPServer(executor Executor, opts ...MCPServerOption) (*MCPServer, error) {
-	token, err := randomHexToken(32)
+	tokenKey, err := randomKeyBytes(32)
 	if err != nil {
-		return nil, fmt.Errorf("generate hands MCP bearer token: %w", err)
+		return nil, fmt.Errorf("generate hands MCP loopback key: %w", err)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -136,7 +138,7 @@ func StartMCPServer(executor Executor, opts ...MCPServerOption) (*MCPServer, err
 		guardrail:       guardrails.Noop{},
 		sandboxTemplate: "local",
 		logger:          slog.Default(),
-		token:           token,
+		tokenKey:        tokenKey,
 		listener:        ln,
 		activeTurns:     make(map[string]activeTurnBinding),
 	}
@@ -158,12 +160,18 @@ func StartMCPServer(executor Executor, opts ...MCPServerOption) (*MCPServer, err
 	return s, nil
 }
 
-// EndpointForSession returns the session-bound MCP URL and auth headers so the
-// Brain harness cannot forge or switch session IDs via tool arguments.
+// EndpointForSession returns the session-bound MCP URL and per-session HMAC
+// bearer auth headers so the Brain harness cannot forge or switch session IDs.
 func (s *MCPServer) EndpointForSession(sessionID string) (string, map[string]string) {
 	url := fmt.Sprintf("http://%s/mcp/%s", s.listener.Addr().String(), sessionID)
-	headers := map[string]string{"Authorization": "Bearer " + s.token}
+	headers := map[string]string{"Authorization": "Bearer " + s.sessionToken(sessionID)}
 	return url, headers
+}
+
+func (s *MCPServer) sessionToken(sessionID string) string {
+	mac := hmac.New(sha256.New, s.tokenKey)
+	_, _ = mac.Write([]byte(sessionID))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // BindSessionTurn associates the active turn's OpenTelemetry SpanContext and an
@@ -240,13 +248,18 @@ type rpcError struct {
 }
 
 func (s *MCPServer) handleRPC(w http.ResponseWriter, r *http.Request) {
-	if !s.authorize(r.Header.Get("Authorization")) {
+	authHeader := r.Header.Get("Authorization")
+	if authHeader == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	sessionID := r.PathValue("session_id")
 	if err := ValidateSessionID(sessionID); err != nil {
 		http.Error(w, "invalid session_id", http.StatusBadRequest)
+		return
+	}
+	if !s.authorize(sessionID, authHeader) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
@@ -267,13 +280,14 @@ func (s *MCPServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 	writeRPC(w, resp)
 }
 
-func (s *MCPServer) authorize(header string) bool {
+func (s *MCPServer) authorize(sessionID, header string) bool {
 	const prefix = "Bearer "
-	if !strings.HasPrefix(header, prefix) {
+	if sessionID == "" || !strings.HasPrefix(header, prefix) {
 		return false
 	}
 	provided := header[len(prefix):]
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.token)) == 1
+	expected := s.sessionToken(sessionID)
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
 }
 
 func (s *MCPServer) dispatch(ctx context.Context, sessionID string, req rpcRequest) rpcResponse {
@@ -502,12 +516,12 @@ func writeRPC(w http.ResponseWriter, resp rpcResponse) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func randomHexToken(numBytes int) (string, error) {
+func randomKeyBytes(numBytes int) ([]byte, error) {
 	buf := make([]byte, numBytes)
 	if _, err := rand.Read(buf); err != nil {
-		return "", err
+		return nil, err
 	}
-	return hex.EncodeToString(buf), nil
+	return buf, nil
 }
 
 func handsToolSchemas(includeStageSkill bool) []map[string]any {

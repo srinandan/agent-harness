@@ -156,7 +156,7 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 	promptRes, err := client.Prompt(ctx, entry.acpID, promptText, wrappedEmit)
 	if err != nil {
 		if !client.Alive() {
-			a.invalidateClient()
+			a.invalidateClient(client)
 		}
 		return brain.TurnResult{}, fmt.Errorf("agy run turn: %w", err)
 	}
@@ -512,9 +512,12 @@ func stageAgentProfile(homeDir string, profile *brain.AgentProfile) (string, err
 	return dst, nil
 }
 
-func (a *Adapter) invalidateClient() {
+func (a *Adapter) invalidateClient(failed *acp.Client) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.client != failed {
+		return
+	}
 	a.client = nil
 	clear(a.sessions)
 	a.sessionOrder = nil
