@@ -30,35 +30,38 @@ import (
 )
 
 const (
-	defaultJudgeModel    = "gemini-2.5-flash"
-	defaultJudgeLocation = "us-central1"
+	defaultJudgeModel    = "gemini-4-hydrogen"
+	defaultJudgeLocation = "global"
+	defaultThinkingLevel = "LOW"
 	maxPromptPayloadLen  = 16_000
 	maxResponseBodyBytes = 1 << 20
 )
 
 // Config configures the Vertex AI Gemini REST trajectory judge.
 type Config struct {
-	ProjectID  string
-	Location   string
-	Model      string
-	BaseURL    string // optional override for tests or private endpoints
-	HTTPClient *http.Client
-	Tokens     gcpauth.TokenProvider
+	ProjectID     string
+	Location      string
+	Model         string
+	ThinkingLevel string // "LOW" (default), "MINIMAL", "MEDIUM", "HIGH", or "NONE" to omit thinkingConfig
+	BaseURL       string // optional override for tests or private endpoints
+	HTTPClient    *http.Client
+	Tokens        gcpauth.TokenProvider
 }
 
-// Judge implements eval.Evaluator over the Vertex AI Gemini generateContent REST
-// API using Application Default Credentials (zero extra SDK dependencies and
-// zero ACP worker slots consumed).
+// Judge implements eval.Evaluator and eval.Reviewer over the Vertex AI Gemini
+// generateContent REST API using Application Default Credentials (zero extra
+// SDK dependencies and zero ACP worker slots consumed).
 type Judge struct {
-	projectID  string
-	location   string
-	model      string
-	endpoint   string
-	httpClient *http.Client
-	tokens     gcpauth.TokenProvider
+	projectID     string
+	location      string
+	model         string
+	thinkingLevel string
+	endpoint      string
+	httpClient    *http.Client
+	tokens        gcpauth.TokenProvider
 }
 
-// NewJudge creates a Vertex AI LLM-as-judge evaluator.
+// NewJudge creates a Vertex AI LLM-as-judge evaluator and independent reviewer.
 func NewJudge(cfg Config) (*Judge, error) {
 	projectID := strings.TrimSpace(cfg.ProjectID)
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
@@ -73,6 +76,7 @@ func NewJudge(cfg Config) (*Judge, error) {
 	if model == "" {
 		model = defaultJudgeModel
 	}
+	thinkingLevel := normalizeThinkingLevel(cfg.ThinkingLevel)
 	endpoint := buildGenerateContentURL(baseURL, projectID, location, model)
 
 	client := cfg.HTTPClient
@@ -84,13 +88,25 @@ func NewJudge(cfg Config) (*Judge, error) {
 		tokens = gcpauth.NewADCTokenProvider()
 	}
 	return &Judge{
-		projectID:  projectID,
-		location:   location,
-		model:      model,
-		endpoint:   endpoint,
-		httpClient: client,
-		tokens:     tokens,
+		projectID:     projectID,
+		location:      location,
+		model:         model,
+		thinkingLevel: thinkingLevel,
+		endpoint:      endpoint,
+		httpClient:    client,
+		tokens:        tokens,
 	}, nil
+}
+
+func normalizeThinkingLevel(raw string) string {
+	lvl := strings.ToUpper(strings.TrimSpace(raw))
+	if lvl == "" {
+		return defaultThinkingLevel
+	}
+	if lvl == "NONE" {
+		return ""
+	}
+	return lvl
 }
 
 // Name returns the judge evaluator identifier.
@@ -108,6 +124,32 @@ func (j *Judge) Enabled() bool { return j != nil && j.endpoint != "" }
 // instruction_following, and memory_adherence when memories were injected).
 func (j *Judge) Evaluate(ctx context.Context, traj brain.Trajectory) (eval.Report, error) {
 	prompt := buildJudgePrompt(traj)
+	genCfg := map[string]any{
+		"temperature":      0.0,
+		"responseMimeType": "application/json",
+		"responseSchema": map[string]any{
+			"type":     "OBJECT",
+			"required": []string{"results"},
+			"properties": map[string]any{
+				"results": map[string]any{
+					"type": "ARRAY",
+					"items": map[string]any{
+						"type":     "OBJECT",
+						"required": []string{"metric", "score", "label", "explanation"},
+						"properties": map[string]any{
+							"metric":      map[string]any{"type": "STRING"},
+							"score":       map[string]any{"type": "NUMBER"},
+							"label":       map[string]any{"type": "STRING", "enum": []string{"pass", "fail", "warn"}},
+							"explanation": map[string]any{"type": "STRING"},
+						},
+					},
+				},
+			},
+		},
+	}
+	if j.thinkingLevel != "" {
+		genCfg["thinkingConfig"] = map[string]any{"thinkingLevel": j.thinkingLevel}
+	}
 	reqBody := map[string]any{
 		"contents": []map[string]any{
 			{
@@ -115,29 +157,7 @@ func (j *Judge) Evaluate(ctx context.Context, traj brain.Trajectory) (eval.Repor
 				"parts": []map[string]any{{"text": prompt}},
 			},
 		},
-		"generationConfig": map[string]any{
-			"temperature":      0.0,
-			"responseMimeType": "application/json",
-			"responseSchema": map[string]any{
-				"type":     "OBJECT",
-				"required": []string{"results"},
-				"properties": map[string]any{
-					"results": map[string]any{
-						"type": "ARRAY",
-						"items": map[string]any{
-							"type":     "OBJECT",
-							"required": []string{"metric", "score", "label", "explanation"},
-							"properties": map[string]any{
-								"metric":      map[string]any{"type": "STRING"},
-								"score":       map[string]any{"type": "NUMBER"},
-								"label":       map[string]any{"type": "STRING", "enum": []string{"pass", "fail", "warn"}},
-								"explanation": map[string]any{"type": "STRING"},
-							},
-						},
-					},
-				},
-			},
-		},
+		"generationConfig": genCfg,
 	}
 
 	rawReq, err := json.Marshal(reqBody)
@@ -201,6 +221,26 @@ func (j *Judge) Evaluate(ctx context.Context, traj brain.Trajectory) (eval.Repor
 // (ADR-0013).
 func (j *Judge) Review(ctx context.Context, req eval.ReviewRequest) (eval.ReviewVerdict, error) {
 	prompt := buildReviewPrompt(req)
+	genCfg := map[string]any{
+		"temperature":      0.0,
+		"responseMimeType": "application/json",
+		"responseSchema": map[string]any{
+			"type":     "OBJECT",
+			"required": []string{"verdict", "score", "critique"},
+			"properties": map[string]any{
+				"verdict":  map[string]any{"type": "STRING", "enum": []string{"pass", "revise"}},
+				"score":    map[string]any{"type": "NUMBER"},
+				"critique": map[string]any{"type": "STRING"},
+				"missing_items": map[string]any{
+					"type":  "ARRAY",
+					"items": map[string]any{"type": "STRING"},
+				},
+			},
+		},
+	}
+	if j.thinkingLevel != "" {
+		genCfg["thinkingConfig"] = map[string]any{"thinkingLevel": j.thinkingLevel}
+	}
 	reqBody := map[string]any{
 		"contents": []map[string]any{
 			{
@@ -208,23 +248,7 @@ func (j *Judge) Review(ctx context.Context, req eval.ReviewRequest) (eval.Review
 				"parts": []map[string]any{{"text": prompt}},
 			},
 		},
-		"generationConfig": map[string]any{
-			"temperature":      0.0,
-			"responseMimeType": "application/json",
-			"responseSchema": map[string]any{
-				"type":     "OBJECT",
-				"required": []string{"verdict", "score", "critique"},
-				"properties": map[string]any{
-					"verdict":  map[string]any{"type": "STRING", "enum": []string{"pass", "revise"}},
-					"score":    map[string]any{"type": "NUMBER"},
-					"critique": map[string]any{"type": "STRING"},
-					"missing_items": map[string]any{
-						"type":  "ARRAY",
-						"items": map[string]any{"type": "STRING"},
-					},
-				},
-			},
-		},
+		"generationConfig": genCfg,
 	}
 
 	rawReq, err := json.Marshal(reqBody)
@@ -305,7 +329,19 @@ func extractCandidateText(body []byte) (string, error) {
 	if len(apiResp.Candidates) == 0 || len(apiResp.Candidates[0].Content.Parts) == 0 {
 		return "", fmt.Errorf("vertex judge returned empty candidates")
 	}
-	rawText := strings.TrimSpace(apiResp.Candidates[0].Content.Parts[0].Text)
+	var rawText string
+	for _, p := range apiResp.Candidates[0].Content.Parts {
+		if p.Thought {
+			continue
+		}
+		if t := strings.TrimSpace(p.Text); t != "" {
+			rawText = t
+			break
+		}
+	}
+	if rawText == "" {
+		rawText = strings.TrimSpace(apiResp.Candidates[0].Content.Parts[0].Text)
+	}
 	rawText = strings.TrimPrefix(rawText, "```json")
 	rawText = strings.TrimPrefix(rawText, "```")
 	rawText = strings.TrimSuffix(rawText, "```")
@@ -316,7 +352,8 @@ type generateContentResp struct {
 	Candidates []struct {
 		Content struct {
 			Parts []struct {
-				Text string `json:"text"`
+				Text    string `json:"text"`
+				Thought bool   `json:"thought,omitempty"`
 			} `json:"parts"`
 		} `json:"content"`
 	} `json:"candidates"`

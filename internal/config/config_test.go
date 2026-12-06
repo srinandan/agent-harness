@@ -270,20 +270,24 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 		},
 		{
-			name: "online evaluation config valid with sampled vertex judge",
+			name: "online evaluation config valid with default gemini-4-hydrogen low thinking",
 			env: map[string]string{
 				"GOOGLE_CLOUD_PROJECT":   "demo-proj",
 				"GEAP_LOCATION":          "us-central1",
 				"EVAL_ENABLED":           "true",
 				"EVAL_SAMPLE_RATE":       "0.1",
 				"EVAL_SAMPLE_ON_ANOMALY": "false",
-				"EVAL_JUDGE_MODEL":       "gemini-2.5-flash",
 			},
 			check: func(t *testing.T, cfg Config) {
-				if !cfg.EvalEnabled || cfg.EvalSampleRate != 0.1 || cfg.EvalSampleOnAnomaly || cfg.EvalJudgeModel != "gemini-2.5-flash" || cfg.EvalJudgeLocation != "us-central1" {
+				if !cfg.EvalEnabled || cfg.EvalSampleRate != 0.1 || cfg.EvalSampleOnAnomaly || cfg.EvalJudgeModel != "gemini-4-hydrogen" || cfg.EvalJudgeLocation != "global" || cfg.EvalJudgeThinkingLevel != "LOW" {
 					t.Fatalf("unexpected eval config: %+v", cfg)
 				}
 			},
+		},
+		{
+			name:    "invalid eval thinking level",
+			env:     map[string]string{"EVAL_JUDGE_THINKING_LEVEL": "EXTREME"},
+			wantErr: "invalid EVAL_JUDGE_THINKING_LEVEL",
 		},
 		{
 			name:    "invalid eval sample rate out of range",

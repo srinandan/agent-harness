@@ -96,6 +96,10 @@ spec:
               value: "${EVAL_SAMPLE_RATE}"
             - name: EVAL_JUDGE_MODEL
               value: "${EVAL_JUDGE_MODEL}"
+            - name: EVAL_JUDGE_LOCATION
+              value: "${EVAL_JUDGE_LOCATION}"
+            - name: EVAL_JUDGE_THINKING_LEVEL
+              value: "${EVAL_JUDGE_THINKING_LEVEL}"
           volumeMounts:
             - name: workspaces
               mountPath: /workspaces

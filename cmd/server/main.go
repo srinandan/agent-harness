@@ -229,10 +229,11 @@ func run() error {
 	var vertexJudge *evalvertex.Judge
 	if cfg.GoogleCloudProject != "" || cfg.EvalJudgeBaseURL != "" {
 		j, err := evalvertex.NewJudge(evalvertex.Config{
-			ProjectID: cfg.GoogleCloudProject,
-			Location:  cfg.EvalJudgeLocation,
-			Model:     cfg.EvalJudgeModel,
-			BaseURL:   cfg.EvalJudgeBaseURL,
+			ProjectID:     cfg.GoogleCloudProject,
+			Location:      cfg.EvalJudgeLocation,
+			Model:         cfg.EvalJudgeModel,
+			ThinkingLevel: cfg.EvalJudgeThinkingLevel,
+			BaseURL:       cfg.EvalJudgeBaseURL,
 		})
 		if err != nil {
 			return fmt.Errorf("init vertex eval judge: %w", err)

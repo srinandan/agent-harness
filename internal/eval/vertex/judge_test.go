@@ -33,21 +33,22 @@ func TestNewJudgeValidationAndEndpoints(t *testing.T) {
 		t.Fatal("expected error when project_id and base_url are both empty")
 	}
 
-	regional, err := NewJudge(Config{ProjectID: "p1", Location: "us-central1", Model: "gemini-2.5-flash"})
+	defaultJudge, err := NewJudge(Config{ProjectID: "p1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRegional := "https://us-central1-aiplatform.googleapis.com/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
-	if regional.endpoint != wantRegional || !regional.Enabled() || regional.Name() != "vertex:gemini-2.5-flash" {
-		t.Fatalf("unexpected regional judge: endpoint=%q name=%q", regional.endpoint, regional.Name())
+	wantGlobal := "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent"
+	if defaultJudge.endpoint != wantGlobal || !defaultJudge.Enabled() || defaultJudge.Name() != "vertex:gemini-4-hydrogen" || defaultJudge.thinkingLevel != "LOW" {
+		t.Fatalf("unexpected default judge: endpoint=%q name=%q thinking=%q", defaultJudge.endpoint, defaultJudge.Name(), defaultJudge.thinkingLevel)
 	}
 
-	global, err := NewJudge(Config{ProjectID: "p1", Location: "global"})
+	regional, err := NewJudge(Config{ProjectID: "p1", Location: "us-central1", Model: "gemini-4-hydrogen", ThinkingLevel: "NONE"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(global.endpoint, "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/") {
-		t.Fatalf("unexpected global endpoint: %q", global.endpoint)
+	wantRegional := "https://us-central1-aiplatform.googleapis.com/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-4-hydrogen:generateContent"
+	if regional.endpoint != wantRegional || regional.thinkingLevel != "" {
+		t.Fatalf("unexpected regional judge: endpoint=%q thinking=%q", regional.endpoint, regional.thinkingLevel)
 	}
 }
 
@@ -77,7 +78,10 @@ func TestJudgeEvaluateSuccessAndEdgeCases(t *testing.T) {
 			}` + "\n```"
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"candidates": []map[string]any{
-					{"content": map[string]any{"parts": []map[string]any{{"text": payload}}}},
+					{"content": map[string]any{"parts": []map[string]any{
+						{"text": "internal thought process", "thought": true},
+						{"text": payload},
+					}}},
 				},
 			})
 		}
@@ -86,8 +90,6 @@ func TestJudgeEvaluateSuccessAndEdgeCases(t *testing.T) {
 
 	judge, err := NewJudge(Config{
 		ProjectID:  "demo-proj",
-		Location:   "us-central1",
-		Model:      "gemini-2.5-flash",
 		BaseURL:    srv.URL,
 		HTTPClient: srv.Client(),
 		Tokens:     gcpauth.StaticTokenProvider("judge-tok"),
@@ -109,8 +111,11 @@ func TestJudgeEvaluateSuccessAndEdgeCases(t *testing.T) {
 	if gotAuth != "Bearer judge-tok" || gotQuota != "demo-proj" {
 		t.Fatalf("unexpected auth headers: auth=%q quota=%q", gotAuth, gotQuota)
 	}
-	if !strings.HasSuffix(gotPath, "/models/gemini-2.5-flash:generateContent") {
+	if !strings.HasSuffix(gotPath, "/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent") {
 		t.Fatalf("unexpected path: %q", gotPath)
+	}
+	if !strings.Contains(gotPrompt, `"thinkingLevel":"LOW"`) {
+		t.Fatalf("expected thinkingConfig.thinkingLevel=LOW in request: %s", gotPrompt)
 	}
 	if !strings.Contains(gotPrompt, "memory_adherence") {
 		t.Fatal("expected memory_adherence rubric included when MemoriesInjected > 0")

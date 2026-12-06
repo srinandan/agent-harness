@@ -69,6 +69,7 @@ type Config struct {
 	EvalSampleOnAnomaly        bool
 	EvalJudgeModel             string
 	EvalJudgeLocation          string
+	EvalJudgeThinkingLevel     string
 	EvalJudgeBaseURL           string
 	PublicBaseURL              string
 	A2AVerifyJWTAudience       string
@@ -157,6 +158,10 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	evalJudgeThinkingLevel, err := parseThinkingLevel(envOrDefault(getenv, "EVAL_JUDGE_THINKING_LEVEL", "LOW"))
+	if err != nil {
+		return Config{}, err
+	}
 	evalJudgeBaseURL := strings.TrimSpace(getenv("EVAL_JUDGE_BASE_URL"))
 	if evalEnabled && evalSampleRate > 0 && gcpProject == "" && evalJudgeBaseURL == "" {
 		return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT is required when EVAL_ENABLED=true and EVAL_SAMPLE_RATE > 0")
@@ -226,8 +231,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		EvalEnabled:                evalEnabled,
 		EvalSampleRate:             evalSampleRate,
 		EvalSampleOnAnomaly:        evalSampleOnAnomaly,
-		EvalJudgeModel:             envOrDefault(getenv, "EVAL_JUDGE_MODEL", "gemini-2.5-flash"),
+		EvalJudgeModel:             envOrDefault(getenv, "EVAL_JUDGE_MODEL", "gemini-4-hydrogen"),
 		EvalJudgeLocation:          resolveEvalLocation(getenv),
+		EvalJudgeThinkingLevel:     evalJudgeThinkingLevel,
 		EvalJudgeBaseURL:           evalJudgeBaseURL,
 		PublicBaseURL:              strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
 		A2AVerifyJWTAudience:       strings.TrimSpace(getenv("A2A_VERIFY_JWT_AUDIENCE")),
@@ -286,13 +292,17 @@ func resolveEvalLocation(getenv func(string) string) string {
 	if loc := strings.TrimSpace(getenv("EVAL_JUDGE_LOCATION")); loc != "" {
 		return loc
 	}
-	if loc := strings.TrimSpace(getenv("GEAP_LOCATION")); loc != "" {
-		return loc
+	return "global"
+}
+
+func parseThinkingLevel(raw string) (string, error) {
+	lvl := strings.ToUpper(strings.TrimSpace(raw))
+	switch lvl {
+	case "MINIMAL", "LOW", "MEDIUM", "HIGH", "NONE":
+		return lvl, nil
+	default:
+		return "", fmt.Errorf("invalid EVAL_JUDGE_THINKING_LEVEL %q: must be MINIMAL, LOW, MEDIUM, HIGH, or NONE", raw)
 	}
-	if loc := strings.TrimSpace(getenv("GOOGLE_CLOUD_LOCATION")); loc != "" {
-		return loc
-	}
-	return "us-central1"
 }
 
 func parseSampleRate(raw string) (float64, error) {
