@@ -173,14 +173,14 @@ Request:
 }
 ```
 
-- When `session_id` is supplied, `auth_provider_id` and `consent_nonce` may be omitted and are resolved from the session's persisted pending consent metadata (after verifying session ownership).
-- When JWT caller verification is enabled, `userId` is taken strictly from the verified caller's JWT `sub` claim.
+- When `session_id` or `uid` is supplied, `auth_provider_id` is validated against (or resolved from) the session's persisted pending consent metadata after verifying session ownership. `POST /v1/auth/finalize` requires `consent_nonce` and verifies it matches the stored pending consent nonce.
+- Caller `userId` is taken strictly from the verified caller identity (`IAP` or `OIDC` JWT `sub` claim); unauthenticated `user_id` body/query overrides are never honored.
 - Returns `200 OK` with `{"status": "finalized", "auth_provider_id": "..."}` once credentials are vaulted and any cached per-user OBO token entry is evicted so the next turn retry succeeds immediately.
-- Returns `400 Bad Request` on missing fields, `401 Unauthorized` when unauthenticated, `403 Forbidden` if `session_id` belongs to another caller, `501 Not Implemented` if the active `OBO_PROVIDER` does not support finalization, or `502 Bad Gateway` if Auth Manager rejects finalization.
+- Returns `400 Bad Request` on missing/mismatched fields, `401 Unauthorized` when unauthenticated, `403 Forbidden` if `session_id` belongs to another caller, `501 Not Implemented` if the active `OBO_PROVIDER` does not support finalization, or `502 Bad Gateway` if Auth Manager rejects finalization.
 
 ### `GET /v1/auth/callback`
 
-Optional browser redirect target for public or IAP/auth-proxy-fronted deployments where `continue_uri` points directly to the harness. Accepts `userIdValidationState` (or `user_id_validation_state`), optional `session_id`, and optional `auth_provider_id` / `consent_nonce` query parameters, enforces the same caller authentication and ownership checks as `POST /v1/auth/finalize`, calls `credentials:finalize`, and returns a static HTML confirmation page (or JSON when `Accept: application/json` is sent).
+Optional browser redirect target for IAP-fronted deployments (`IAP_ENABLED=true`) where `continue_uri` points directly to the harness. Accepts Auth Manager's redirect query parameters (`user_id_validation_state`, `auth_provider_name`, `uuid`, plus camelCase aliases and optional `session_id` / `consent_nonce`), authenticates the signed-in caller via IAP/JWT, resolves the pending consent by `session_id` or owner-scoped `uuid`, calls `credentials:finalize`, and returns a static HTML confirmation page (or JSON when `Accept: application/json` is sent).
 
 ### `GET /.well-known/agent-card.json`
 
@@ -193,7 +193,7 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 {
   "name": "agent-harness-default",
   "description": "Headless Cloud Run agent harness...",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "supportedInterfaces": [
     {
       "url": "https://<service-url>/a2a",

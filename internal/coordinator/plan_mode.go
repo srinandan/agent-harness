@@ -262,8 +262,19 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 	}
 
 	if hasPending && rejected {
-		if err := c.ClearPendingPlan(ctx, sess.SessionID); err != nil {
-			c.deps.Logger.WarnContext(ctx, "clear pending plan failed", "session_id", sess.SessionID, "error", err)
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		clearErr := c.ClearPendingPlan(persistCtx, sess.SessionID)
+		cancelPersist()
+		if clearErr != nil {
+			c.deps.Logger.ErrorContext(ctx, "clear pending plan failed", "session_id", sess.SessionID, "error", clearErr)
+			turnSpan.End(requestedModel, "", clearErr)
+			return TurnOutcome{
+				SessionID:  sess.SessionID,
+				Model:      requestedModel,
+				Trajectory: recorder.finish("error", requestedModel, "", brain.TokenUsage{}, clearErr),
+				ErrCode:    "state_error",
+				Err:        errors.New("failed to clear pending plan"),
+			}
 		}
 		cancelMsg := "Plan canceled. Send a new request whenever you are ready."
 		turnSpan.End(requestedModel, cancelMsg, nil)
@@ -314,18 +325,23 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 
 		planCtx, endPlanSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "plan", 0, maxIter)
-		unbindRO := c.deps.HandsMCP.BindSessionTurnReadOnly(sess.SessionID, planCtx, func(res hands.StagedSkillResult) {
-			prov := brainSkillFromStaged(res, "lazy_stage_skill")
-			recorder.recordSkill(prov)
-			turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
+		unbindRO := c.deps.HandsMCP.BindSessionTurnWithOptions(sess.SessionID, planCtx, hands.TurnBindingOptions{
+			ReadOnly: true,
+			OnSkill: func(res hands.StagedSkillResult) {
+				prov := brainSkillFromStaged(res, "lazy_stage_skill")
+				recorder.recordSkill(prov)
+				turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
+			},
+			BeforeToolCall: budget.allowToolExecution,
 		})
 		var (
 			planConsentMu sync.Mutex
 			planConsent   *auth.ConsentRequiredError
 		)
 		unbindPlanProxy := c.deps.MCPProxy.BindSessionTurn(sess.SessionID, planCtx, mcpproxy.TurnBinding{
-			Caller:   opts.Caller,
-			ReadOnly: true,
+			Caller:         opts.Caller,
+			ReadOnly:       true,
+			BeforeToolCall: budget.allowToolExecution,
 			OnConsentRequired: func(ce auth.ConsentRequiredError) {
 				planConsentMu.Lock()
 				if planConsent == nil {
@@ -342,7 +358,9 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		consent := planConsent
 		planConsentMu.Unlock()
 		if consent != nil {
-			c.savePendingConsent(ctx, sess.SessionID, *consent)
+			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			c.savePendingConsent(persistCtx, sess.SessionID, *consent)
+			cancelPersist()
 			endPlanSpan("auth_required", nil)
 			turnSpan.End(resolvedModel, "", nil)
 			return TurnOutcome{
@@ -351,6 +369,17 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				Usage:        addTokenUsage(totalUsage, planRes.Usage),
 				AuthRequired: consent,
 				Trajectory:   recorder.finish("auth_required", resolvedModel, "", addTokenUsage(totalUsage, planRes.Usage), nil),
+			}
+		}
+		if errors.Is(err, brain.ErrHarnessBusy) {
+			endPlanSpan("busy", err)
+			turnSpan.End(requestedModel, "", err)
+			return TurnOutcome{
+				SessionID:  sess.SessionID,
+				Model:      requestedModel,
+				Trajectory: recorder.finish("busy", requestedModel, "", totalUsage, err),
+				ErrCode:    "harness_busy",
+				Err:        err,
 			}
 		}
 		if reason, exceeded := budget.exceededReason(parentCtx, err); exceeded {
@@ -423,20 +452,23 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 
 		if requireApproval {
-			if err := c.savePendingPlan(ctx, sess.SessionID, PendingPlan{
+			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			saveErr := c.savePendingPlan(persistCtx, sess.SessionID, PendingPlan{
 				OriginalGoal:        goal,
 				Plan:                plan,
 				MaxIterations:       maxIter,
 				Model:               resolvedModel,
 				RequirePlanApproval: true,
-			}); err != nil {
-				c.deps.Logger.ErrorContext(ctx, "persist pending plan failed", "session_id", sess.SessionID, "error", err)
-				turnSpan.End(resolvedModel, "", err)
+			})
+			cancelPersist()
+			if saveErr != nil {
+				c.deps.Logger.ErrorContext(ctx, "persist pending plan failed", "session_id", sess.SessionID, "error", saveErr)
+				turnSpan.End(resolvedModel, "", saveErr)
 				return TurnOutcome{
 					SessionID:  sess.SessionID,
 					Model:      resolvedModel,
 					Usage:      totalUsage,
-					Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, err),
+					Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, saveErr),
 					ErrCode:    "state_error",
 					Err:        errors.New("failed to persist pending plan"),
 				}
@@ -462,10 +494,11 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 	}
 
 	var (
-		finalText          string
-		bufferedTextDeltas []brain.Event
-		lastVerdict        eval.ReviewVerdict
-		iterationsRun      int
+		finalText             string
+		bufferedTextDeltas    []brain.Event
+		lastVerdict           eval.ReviewVerdict
+		iterationsRun         int
+		hasCompletedCandidate bool
 	)
 
 	for iter := 1; iter <= maxIter; iter++ {
@@ -474,21 +507,24 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				"session_id", sess.SessionID, "completed_iterations", iterationsRun)
 			break
 		}
-		iterationsRun = iter
 		iterStartStep := recorder.stepCount()
 
 		execCtx, endExecSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "execute", iter, maxIter)
-		unbindExec := c.deps.HandsMCP.BindSessionTurn(sess.SessionID, execCtx, func(res hands.StagedSkillResult) {
-			prov := brainSkillFromStaged(res, "lazy_stage_skill")
-			recorder.recordSkill(prov)
-			turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
+		unbindExec := c.deps.HandsMCP.BindSessionTurnWithOptions(sess.SessionID, execCtx, hands.TurnBindingOptions{
+			OnSkill: func(res hands.StagedSkillResult) {
+				prov := brainSkillFromStaged(res, "lazy_stage_skill")
+				recorder.recordSkill(prov)
+				turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
+			},
+			BeforeToolCall: budget.allowToolExecution,
 		})
 		var (
 			execConsentMu sync.Mutex
 			execConsent   *auth.ConsentRequiredError
 		)
 		unbindExecProxy := c.deps.MCPProxy.BindSessionTurn(sess.SessionID, execCtx, mcpproxy.TurnBinding{
-			Caller: opts.Caller,
+			Caller:         opts.Caller,
+			BeforeToolCall: budget.allowToolExecution,
 			OnConsentRequired: func(ce auth.ConsentRequiredError) {
 				execConsentMu.Lock()
 				if execConsent == nil {
@@ -507,7 +543,9 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		consent := execConsent
 		execConsentMu.Unlock()
 		if consent != nil {
-			c.savePendingConsent(ctx, sess.SessionID, *consent)
+			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			c.savePendingConsent(persistCtx, sess.SessionID, *consent)
+			cancelPersist()
 			endExecSpan("auth_required", nil)
 			turnSpan.End(resolvedModel, "", nil)
 			return TurnOutcome{
@@ -518,9 +556,31 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				Trajectory:   recorder.finish("auth_required", resolvedModel, "", addTokenUsage(totalUsage, execRes.Usage), nil),
 			}
 		}
+		if errors.Is(err, brain.ErrHarnessBusy) {
+			endExecSpan("busy", err)
+			if hasCompletedCandidate {
+				break
+			}
+			turnSpan.End(resolvedModel, "", err)
+			return TurnOutcome{
+				SessionID:  sess.SessionID,
+				Model:      resolvedModel,
+				Usage:      totalUsage,
+				Trajectory: recorder.finish("busy", resolvedModel, "", totalUsage, err),
+				ErrCode:    "harness_busy",
+				Err:        err,
+			}
+		}
 		if reason, exceeded := budget.exceededReason(parentCtx, err); exceeded {
 			budgetErr := errors.New(reason)
 			endExecSpan("budget_exceeded", budgetErr)
+			// Preserve the last completed candidate if a later revision
+			// iteration runs out of budget (B-2).
+			if hasCompletedCandidate {
+				c.deps.Logger.WarnContext(parentCtx, "returning last completed plan_execute_review candidate after later iteration hit budget",
+					"session_id", sess.SessionID, "completed_iterations", iterationsRun, "reason", reason)
+				break
+			}
 			turnSpan.End(resolvedModel, "", budgetErr)
 			return TurnOutcome{
 				SessionID:  sess.SessionID,
@@ -533,6 +593,11 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 		if err != nil {
 			endExecSpan("", err)
+			if hasCompletedCandidate {
+				c.deps.Logger.WarnContext(parentCtx, "returning last completed plan_execute_review candidate after later iteration failed",
+					"session_id", sess.SessionID, "completed_iterations", iterationsRun, "error", err)
+				break
+			}
 			turnSpan.End(resolvedModel, "", err)
 			c.deps.Logger.ErrorContext(ctx, "execute phase failed", "session_id", sess.SessionID, "iteration", iter, "error", err)
 			return TurnOutcome{
@@ -550,6 +615,9 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 		totalUsage = addTokenUsage(totalUsage, execRes.Usage)
 		if reason, exceeded := budget.checkTokens(totalUsage); exceeded {
+			if hasCompletedCandidate {
+				break
+			}
 			budgetErr := errors.New(reason)
 			turnSpan.End(resolvedModel, "", budgetErr)
 			return TurnOutcome{
@@ -561,11 +629,13 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				Err:        budgetErr,
 			}
 		}
+		iterationsRun = iter
 		finalText = execRes.FinalText
 		if finalText == "" && len(iterDeltas) > 0 {
 			finalText = joinTextDeltas(iterDeltas)
 		}
 		bufferedTextDeltas = iterDeltas
+		hasCompletedCandidate = true
 
 		reviewCtx, endReviewSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "review", iter, maxIter)
 		snapshot := recorder.snapshotFrom(iterStartStep, "ok", resolvedModel, finalText, totalUsage)
@@ -622,13 +692,25 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		})
 	}
 
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelPersist()
+
 	if approvedResume || hasPending {
-		if err := c.ClearPendingPlan(ctx, sess.SessionID); err != nil {
-			c.deps.Logger.WarnContext(ctx, "clear pending plan failed", "session_id", sess.SessionID, "error", err)
+		if clearErr := c.ClearPendingPlan(persistCtx, sess.SessionID); clearErr != nil {
+			c.deps.Logger.ErrorContext(persistCtx, "clear pending plan failed", "session_id", sess.SessionID, "error", clearErr)
+			turnSpan.End(resolvedModel, "", clearErr)
+			return TurnOutcome{
+				SessionID:  sess.SessionID,
+				Model:      resolvedModel,
+				Usage:      totalUsage,
+				Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, clearErr),
+				ErrCode:    "state_error",
+				Err:        errors.New("failed to clear pending plan"),
+			}
 		}
 	}
 
-	if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, finalText); blocked {
+	if block, blocked := c.screenTurnContent(persistCtx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, finalText); blocked {
 		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 		turnSpan.End(resolvedModel, "", nil)
 		block.SessionID = sess.SessionID
@@ -638,7 +720,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		return block
 	}
 
-	if err := c.deps.Sessions.AppendEvent(ctx, sess.SessionID, userEvent); err != nil {
+	if err := c.deps.Sessions.AppendEvent(persistCtx, sess.SessionID, userEvent); err != nil {
 		turnSpan.End(resolvedModel, "", err)
 		return TurnOutcome{
 			SessionID:  sess.SessionID,
@@ -650,6 +732,20 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 	}
 
+	assistantEvent := state.TurnEvent{Role: "assistant", Text: finalText, Timestamp: time.Now().UTC()}
+	if err := c.deps.Sessions.AppendEvent(persistCtx, sess.SessionID, assistantEvent); err != nil {
+		c.deps.Logger.ErrorContext(persistCtx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
+		turnSpan.End(resolvedModel, "", err)
+		return TurnOutcome{
+			SessionID:  sess.SessionID,
+			Model:      resolvedModel,
+			Usage:      totalUsage,
+			Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, err),
+			ErrCode:    "state_error",
+			Err:        errors.New("failed to record assistant event"),
+		}
+	}
+
 	if cb.OnEvent != nil {
 		for _, ev := range bufferedTextDeltas {
 			cb.OnEvent(ev)
@@ -658,11 +754,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 
 	turnSpan.End(resolvedModel, finalText, nil)
 
-	assistantEvent := state.TurnEvent{Role: "assistant", Text: finalText, Timestamp: time.Now().UTC()}
-	if err := c.deps.Sessions.AppendEvent(ctx, sess.SessionID, assistantEvent); err != nil {
-		c.deps.Logger.WarnContext(ctx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
-	}
-	memUpdated := c.scheduleMemoryGeneration(ctx, sess.SessionID, MemoryScopeForSession(sess), []state.TurnEvent{userEvent, assistantEvent})
+	memUpdated := c.scheduleMemoryGeneration(persistCtx, sess.SessionID, MemoryScopeForSession(sess), []state.TurnEvent{userEvent, assistantEvent})
 
 	return TurnOutcome{
 		SessionID:       sess.SessionID,
@@ -713,17 +805,22 @@ func (c *Coordinator) runHarnessPhase(
 		}
 		cbMu.Unlock()
 	}
+	if _, slotManaged := c.deps.Harness.(brain.SlotManagedHarness); !slotManaged {
+		budget.armTimeout()
+	}
 	res, err := c.deps.Harness.RunTurn(ctx, brain.TurnRequest{
-		SessionID:      sess.SessionID,
-		WorkDir:        workDir,
-		Message:        prompt,
-		Model:          requestedModel,
-		History:        sess.Events,
-		Memories:       memories,
-		Skills:         loadedSkills,
-		ContextHints:   c.deps.ContextHints,
-		MCPServers:     mcpSpecs,
-		RefreshSession: refreshSession,
+		SessionID:         sess.SessionID,
+		WorkDir:           workDir,
+		Message:           prompt,
+		Model:             requestedModel,
+		History:           sess.Events,
+		Memories:          memories,
+		Skills:            loadedSkills,
+		ContextHints:      c.deps.ContextHints,
+		MCPServers:        mcpSpecs,
+		RefreshSession:    refreshSession,
+		OnSessionAcquired: budget.armTimeout,
+		OnUsageUpdate:     budget.recordUsageUpdate,
 	}, func(ev brain.Event) {
 		cbMu.Lock()
 		defer cbMu.Unlock()

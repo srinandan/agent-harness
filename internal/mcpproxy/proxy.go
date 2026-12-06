@@ -96,6 +96,7 @@ type UpstreamSpec struct {
 type TurnBinding struct {
 	Caller            auth.CallerIdentity
 	ReadOnly          bool
+	BeforeToolCall    func() error
 	OnConsentRequired func(auth.ConsentRequiredError)
 }
 
@@ -113,11 +114,13 @@ type upstreamTarget struct {
 }
 
 type activeTurn struct {
-	token     uint64
-	spanCtx   trace.SpanContext
-	caller    auth.CallerIdentity
-	readOnly  bool
-	onConsent func(auth.ConsentRequiredError)
+	token          uint64
+	ctx            context.Context
+	spanCtx        trace.SpanContext
+	caller         auth.CallerIdentity
+	readOnly       bool
+	beforeToolCall func() error
+	onConsent      func(auth.ConsentRequiredError)
 }
 
 type tokenCacheKey struct {
@@ -366,13 +369,18 @@ func (p *Proxy) BindSessionTurn(sessionID string, ctx context.Context, binding T
 	if p == nil || sessionID == "" {
 		return func() {}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tok := p.nextBindTok.Add(1)
 	entry := activeTurn{
-		token:     tok,
-		spanCtx:   trace.SpanContextFromContext(ctx),
-		caller:    binding.Caller,
-		readOnly:  binding.ReadOnly,
-		onConsent: binding.OnConsentRequired,
+		token:          tok,
+		ctx:            ctx,
+		spanCtx:        trace.SpanContextFromContext(ctx),
+		caller:         binding.Caller,
+		readOnly:       binding.ReadOnly,
+		beforeToolCall: binding.BeforeToolCall,
+		onConsent:      binding.OnConsentRequired,
 	}
 	p.turnMu.Lock()
 	p.activeTurns[sessionID] = entry
@@ -450,10 +458,19 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	turn, _ := p.lookupTurn(sessionID)
+	turn, hasTurn := p.lookupTurn(sessionID)
 	reqCtx := r.Context()
 	if !trace.SpanContextFromContext(reqCtx).IsValid() && turn.spanCtx.IsValid() {
 		reqCtx = trace.ContextWithSpanContext(reqCtx, turn.spanCtx)
+	}
+	if hasTurn && turn.ctx != nil {
+		var cancelReq context.CancelFunc
+		reqCtx, cancelReq = context.WithCancel(reqCtx)
+		stopAfter := context.AfterFunc(turn.ctx, cancelReq)
+		defer func() {
+			stopAfter()
+			cancelReq()
+		}()
 	}
 
 	var (
@@ -477,6 +494,26 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if len(raw) > 0 && json.Unmarshal(raw, &rpcReq) == nil && rpcReq.Method != "" {
 			isJSONRPC = true
 		}
+	}
+
+	// Refuse tool execution or credential attachment when no active turn is
+	// bound or the active turn has been canceled (B-1).
+	turnCanceled := hasTurn && turn.ctx != nil && turn.ctx.Err() != nil
+	if isJSONRPC && rpcReq.Method == "tools/call" {
+		if !hasTurn || turnCanceled {
+			writeProxyError(w, true, rpcReq, http.StatusForbidden, "MCP tool call denied: no active turn bound for session")
+			return
+		}
+		if turn.beforeToolCall != nil {
+			if err := turn.beforeToolCall(); err != nil {
+				writeProxyError(w, true, rpcReq, http.StatusForbidden, err.Error())
+				return
+			}
+		}
+	}
+	if target.AuthMode != auth.ModeNone && target.AuthMode != "" && (!hasTurn || turnCanceled) {
+		writeProxyError(w, isJSONRPC, rpcReq, http.StatusForbidden, "authenticated MCP request denied: no active turn bound for session")
+		return
 	}
 
 	// Enforce read-only planning phase for remote MCP tools before minting or

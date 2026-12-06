@@ -199,12 +199,13 @@ fi
 cat <<EOF
 
 Google Maps MCP + Auth Manager + Agent Registry Binding setup complete!
-Deploy Agent Harness with automatic Agent Registry Binding discovery + loopback API-key injection:
+Deploy Agent Harness with native Cloud Run IAP + automatic Agent Registry Binding discovery:
+  make setup-iap
   make build
-  make deploy OBO_PROVIDER=auth_manager
+  make deploy IAP_ENABLED=true OBO_PROVIDER=auth_manager
 
 (Or use the static config fallback without Agent Registry bindings:
-  make deploy OBO_PROVIDER=auth_manager STATIC_MCP_CONFIG=/app/deploy/mcp-maps.json)
+  make deploy IAP_ENABLED=true OBO_PROVIDER=auth_manager STATIC_MCP_CONFIG=/app/deploy/mcp-maps.json)
 
 Zero API keys are injected into the Brain container env, agy acp, or Hands sandboxes.
 EOF

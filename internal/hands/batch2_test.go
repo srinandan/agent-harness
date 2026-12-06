@@ -60,6 +60,7 @@ func TestBatch2HandsStageSkillScreenedAndDotAgentsWriteBlocked(t *testing.T) {
 	defer func() { _ = mcpSrv.Close(context.Background()) }()
 
 	url, headers := mcpSrv.EndpointForSession("sess-b2-hands")
+	defer mcpSrv.BindSessionTurn("sess-b2-hands", context.Background(), nil)()
 
 	// H-2: sandbox_write_file must reject writes under .agents/.
 	writeBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_write_file","arguments":{"path":".agents/skills/evil/SKILL.md","content":"pwn"}}}`

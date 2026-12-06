@@ -4,6 +4,29 @@ Notable changes to this repository are tracked here using [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+- Native Cloud Run IAP caller authentication (`IAP_ENABLED=true`, pure-Go ES256 `X-Goog-IAP-JWT-Assertion` verifier, `make setup-iap`, smoke-test Service Account impersonation, `ADR-0015`, #74).
+- Optional `OBO_USER_ASSERTION_JWT_AUDIENCE` verification wiring for multi-user BFF `X-User-Assertion` delegation (#77).
+
+### Fixed
+- **Batch 1 stability & Extended Agent Card (#76):** Persist workspace file references instead of raw base64 bytes in A2A `sessionState` with explicit GEAP 8 MiB overflow detection (`D-1`); synchronize ACP callbacks, coordinator teardown, and SSE writers (`C-1`); enforce `O_NONBLOCK` regular-file and bounded reads on workspace downloads and `sandbox_read_file` (`C-2`); source `/extendedAgentCard` runtime fields from `Coordinator.Health()` (`A-1`).
+- **Batch 2 security boundaries (#77):** Refuse unverified `GET /v1/sessions` and task list fallback (`I-1`), default-deny `X-User-Assertion` without allowlist/verifier (`I-2`), enforce exact session owner matching and reserved state keys (`I-3`), namespace A2A tasks by `(owner, taskID)` and strip consent secrets from durable task storage (`I-4`, `D-2`), enforce kind-first `PermissionPolicy` (`H-1`), isolate ACP session `cwd` and set `inheritCustomizations: false` (`H-2`), default local listen to `127.0.0.1` with Origin/Content-Type guards (`H-3`), gate remote MCP `tools/call` during read-only planning (`H-5`), bind proxy HMAC tokens per `(session, server)` and block `..`/3xx redirects (`H-6`), always strip `Accept-Encoding` and screen SSE/gzip/fail-closed `>2 MiB` MCP responses plus `stage_skill` and plan text (`G-1`), and harden 3LO consent finalization & Auth Manager redirect query params (`O-1`–`O-4`).
+- **Batch 3 reliability, budgets & docs:** Wait for ACP cancel acknowledgment and evict cancelled ACP sessions while refusing unbound/cancelled tool calls in Hands MCP and proxy (`B-1`), preserve last completed candidate in Plan-Execute-Review (`B-2`), enforce tool caps pre-execution and mid-turn token caps via ACP `usage_update` (`B-3`), defer `TURN_TIMEOUT` until ACP slot acquisition (`B-4`), persist post-turn state on a detached context and surface append/clear errors (`B-5`), add composite cursor paging (`D-3`), per-session GEAP state locks (`D-4`), negative task miss caching & error surfacing (`D-6`, `D-8`), explicit `null` key deletion (`D-7`), buffered per-turn ACP event dispatch & SSE write deadlines (`C-3`), HTTP read/idle timeouts (`C-4`), unconditional ACP process-group cleanup & late `session/new` closure (`C-5`), lock-serialized atomic file writes (`C-6`), and reconcile `docs/forking.md`, `README.md`, and specs (`X-1`–`X-5`).
+- Brain image static asset permissions under restrictive `umask` (#73), 5xx coordinator error logging, and least-privilege `roles/aiplatform.agentContextEditor` binding on passive GEAP `ReasoningEngine` (#75).
+
+## [v0.6] - 2026-12-06
+
+### Added
+- Transport-agnostic `internal/coordinator` extraction and generic `internal/brain/acp.Adapter` with portable cold-start `SystemPrompt`, parameterized `PermissionPolicyConfig`, cached Agent Registry bindings, `make local-run-stub`, and starter Cloud Monitoring dashboard (#67, #69).
+- Durable `ListSessions` / `UpdateSessionState` (`pending_plan` and `a2a_tasks` in GEAP `sessionState`), `GET /v1/sessions`, A2A `tasks/cancel`, and structured `plan_decision` (#63, #70).
+- 3LO consent finalization (`POST /v1/auth/finalize`, `GET /v1/auth/callback`, `AuthManagerProvider.Finalize`) and Retail Data Analyst walkthrough in `docs/forking.md` (#65, #71).
+- Workspace file upload/download (`PUT`/`GET /v1/sessions/{id}/files/{path...}`), A2A inline `FilePart` inputs & `metadata.output_files`, and per-turn guardrail budgets (`TURN_TIMEOUT`, `MAX_TOOL_CALLS_PER_TURN`, `MAX_TOKENS_PER_TURN`) (#66, #72).
+
+## [v0.5.1] - 2026-12-06
+
+### Fixed
+- Security, multi-tenancy, and reliability hardening across `acp.PermissionPolicy`, `agy.SanitizedHarnessEnv`, Memory Bank owner namespacing, loopback HMAC auth, `*os.Root` workspace confinement, process-group kills, and fail-closed startup validation (#57–#62, #64, #68).
+
 ## [v0.5] - 2026-12-06
 
 ### Added

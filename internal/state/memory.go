@@ -88,7 +88,7 @@ func (s *InMemoryStore) ListSessions(_ context.Context, opts ListSessionsOptions
 	if tok := strings.TrimSpace(opts.PageToken); tok != "" {
 		parsed, err := strconv.Atoi(tok)
 		if err != nil || parsed < 0 {
-			return ListSessionsResult{}, fmt.Errorf("list sessions: invalid page_token %q", tok)
+			return ListSessionsResult{}, fmt.Errorf("list sessions: %w %q", ErrInvalidPageToken, tok)
 		}
 		offset = parsed
 	}

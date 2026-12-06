@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
@@ -62,6 +64,9 @@ type Client struct {
 	httpClient    *http.Client
 	tokens        gcpauth.TokenProvider
 	pollInterval  time.Duration
+
+	stateLockMu sync.Mutex
+	stateLocks  map[string]*sync.Mutex
 }
 
 // NewClient constructs a validated GEAP Sessions & Memory Bank REST client.
@@ -96,7 +101,50 @@ func NewClient(cfg Config) (*Client, error) {
 		httpClient:    httpClient,
 		tokens:        tokens,
 		pollInterval:  lroPollInterval,
+		stateLocks:    make(map[string]*sync.Mutex),
 	}, nil
+}
+
+func (c *Client) lockSessionState(sessionID string) func() {
+	c.stateLockMu.Lock()
+	if c.stateLocks == nil {
+		c.stateLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := c.stateLocks[sessionID]
+	if !ok {
+		mu = &sync.Mutex{}
+		c.stateLocks[sessionID] = mu
+	}
+	c.stateLockMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+const listCursorPrefix = "v1:"
+
+type geapListCursor struct {
+	Token string `json:"t,omitempty"`
+	Skip  int    `json:"s,omitempty"`
+}
+
+func encodeListCursor(upstreamToken string, skip int) string {
+	raw, _ := json.Marshal(geapListCursor{Token: upstreamToken, Skip: skip})
+	return listCursorPrefix + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodeListCursor(rawToken string) (string, int, error) {
+	if !strings.HasPrefix(rawToken, listCursorPrefix) {
+		return rawToken, 0, nil
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(rawToken, listCursorPrefix))
+	if err != nil {
+		return "", 0, fmt.Errorf("%w: malformed cursor", state.ErrInvalidPageToken)
+	}
+	var cur geapListCursor
+	if err := json.Unmarshal(decoded, &cur); err != nil || cur.Skip < 0 {
+		return "", 0, fmt.Errorf("%w: invalid cursor payload", state.ErrInvalidPageToken)
+	}
+	return cur.Token, cur.Skip, nil
 }
 
 func (c *Client) engineParent() string {
@@ -236,27 +284,38 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 	if limit > 100 {
 		limit = 100
 	}
+	pageToken, skip, err := decodeListCursor(strings.TrimSpace(opts.PageToken))
+	if err != nil {
+		return state.ListSessionsResult{}, fmt.Errorf("geap list sessions: %w", err)
+	}
 	base := fmt.Sprintf("%s/%s/sessions", c.baseURL, c.engineParent())
-	pageToken := strings.TrimSpace(opts.PageToken)
 	out := make([]state.Session, 0, limit)
 	const maxPages = 10
 
 	for range maxPages {
+		curPageToken := pageToken
 		q := url.Values{}
 		q.Set("pageSize", strconv.Itoa(limit))
-		if pageToken != "" {
-			q.Set("pageToken", pageToken)
+		if curPageToken != "" {
+			q.Set("pageToken", curPageToken)
 		}
 		endpoint := base + "?" + q.Encode()
 		raw, err := c.doJSON(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
+			var ae *apiError
+			if errors.As(err, &ae) && ae.status == http.StatusBadRequest && curPageToken != "" {
+				return state.ListSessionsResult{}, fmt.Errorf("geap list sessions: %w", state.ErrInvalidPageToken)
+			}
 			return state.ListSessionsResult{}, fmt.Errorf("geap list sessions: %w", err)
 		}
 		var page geapListSessionsResponse
 		if err := json.Unmarshal(raw, &page); err != nil {
 			return state.ListSessionsResult{}, fmt.Errorf("decode geap sessions list: %w", err)
 		}
-		for _, dto := range page.Sessions {
+		for i, dto := range page.Sessions {
+			if i < skip {
+				continue
+			}
 			sid := path.Base(strings.TrimRight(dto.Name, "/"))
 			if sid == "" || sid == "." || sid == "/" {
 				continue
@@ -270,12 +329,22 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 			}
 			out = append(out, sess)
 			if len(out) >= limit {
+				// If more items remain on this GEAP page, encode a composite
+				// cursor pointing back to this page + offset so zero rows are
+				// skipped across owner/scope filtered pages (D-3).
+				if i+1 < len(page.Sessions) {
+					return state.ListSessionsResult{
+						Sessions:      out,
+						NextPageToken: encodeListCursor(curPageToken, i+1),
+					}, nil
+				}
 				return state.ListSessionsResult{
 					Sessions:      out,
 					NextPageToken: page.NextPageToken,
 				}, nil
 			}
 		}
+		skip = 0
 		pageToken = page.NextPageToken
 		if pageToken == "" {
 			break
@@ -288,13 +357,19 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 }
 
 // UpdateSessionState merges patch keys into GEAP's sessionState map via PATCH
-// with updateMask=sessionState (a nil value removes that key).
+// with updateMask=sessionState (a nil value removes that key). Writes to the
+// same session are serialized per-session to prevent lost read-modify-write
+// updates (D-4), and deleted keys emit explicit JSON null so removal works
+// whether GEAP replaces or merges sessionState (D-7).
 func (c *Client) UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error {
 	for k := range patch {
 		if state.IsReservedStateKey(k) {
 			return fmt.Errorf("geap update session state %q: %w %q", sessionID, state.ErrReservedStateKey, k)
 		}
 	}
+	unlock := c.lockSessionState(sessionID)
+	defer unlock()
+
 	sessURL := fmt.Sprintf("%s/%s/sessions/%s", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
 	raw, err := c.doJSON(ctx, http.MethodGet, sessURL, nil)
 	if err != nil {
@@ -309,11 +384,15 @@ func (c *Client) UpdateSessionState(ctx context.Context, sessionID string, patch
 	}
 	merged := make(map[string]any, len(dto.SessionState)+len(patch))
 	for k, v := range dto.SessionState {
+		if v == nil {
+			continue
+		}
 		merged[k] = v
 	}
 	for k, v := range patch {
 		if v == nil {
-			delete(merged, k)
+			// Emit explicit null so GEAP clears the key under both replace and merge semantics (D-7).
+			merged[k] = nil
 		} else {
 			merged[k] = v
 		}
@@ -353,6 +432,9 @@ func sessionFromDTO(sessionID string, dto geapSessionDTO) state.Session {
 
 	extraState := make(map[string]any)
 	for k, v := range dto.SessionState {
+		if v == nil {
+			continue
+		}
 		switch k {
 		case "scope", "owner_subject", "model", "use_registry", "execution_mode", "loaded_skills", "loaded_mcp_servers":
 			continue

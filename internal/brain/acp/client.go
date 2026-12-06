@@ -38,6 +38,8 @@ const (
 	maxScannerBytes      = 4 << 20 // 4 MiB max single JSON-RPC line
 	maxStderrLogLineSize = 4096
 	closeWaitTimeout     = 5 * time.Second
+	cancelAckTimeout     = 1 * time.Second
+	turnSinkBufSize      = 256
 )
 
 // ClientConfig defines how to launch and talk to an ACP stdio subprocess.
@@ -52,17 +54,42 @@ type ClientConfig struct {
 type turnSink struct {
 	mu      sync.Mutex
 	closed  bool
+	ch      chan brain.Event
+	done    chan struct{}
 	onEvent func(brain.Event)
 	onUsage func(used, size int64)
+}
+
+func newTurnSink(onEvent func(brain.Event), onUsage func(used, size int64)) *turnSink {
+	ts := &turnSink{
+		onEvent: onEvent,
+		onUsage: onUsage,
+	}
+	if onEvent != nil {
+		ts.ch = make(chan brain.Event, turnSinkBufSize)
+		ts.done = make(chan struct{})
+		go func() {
+			defer close(ts.done)
+			for ev := range ts.ch {
+				onEvent(ev)
+			}
+		}()
+	}
+	return ts
 }
 
 func (ts *turnSink) emitEvent(ev brain.Event) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if ts.closed || ts.onEvent == nil {
+	if ts.closed || ts.ch == nil {
 		return
 	}
-	ts.onEvent(ev)
+	// Non-blocking enqueue so a stalled SSE client never blocks the shared
+	// ACP stdout reader goroutine for other sessions (C-3).
+	select {
+	case ts.ch <- ev:
+	default:
+	}
 }
 
 func (ts *turnSink) emitUsage(used, size int64) {
@@ -76,8 +103,20 @@ func (ts *turnSink) emitUsage(used, size int64) {
 
 func (ts *turnSink) close() {
 	ts.mu.Lock()
+	if ts.closed {
+		ts.mu.Unlock()
+		return
+	}
 	ts.closed = true
+	ch := ts.ch
+	done := ts.done
+	if ch != nil {
+		close(ch)
+	}
 	ts.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // Client manages a single bidirectional JSON-RPC 2.0 ACP subprocess over stdio.
@@ -88,9 +127,10 @@ type Client struct {
 	stdin   io.WriteCloser
 	writeMu sync.Mutex
 
-	nextID  atomic.Int64
-	pendMu  sync.Mutex
-	pending map[string]chan RPCMessage
+	nextID       atomic.Int64
+	pendMu       sync.Mutex
+	pending      map[string]chan RPCMessage
+	lateHandlers map[string]func(RPCMessage)
 
 	turnMu   sync.RWMutex
 	turns    map[string]*turnSink
@@ -134,14 +174,15 @@ func Start(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	}
 
 	c := &Client{
-		cfg:      cfg,
-		logger:   logger,
-		cmd:      cmd,
-		stdin:    stdin,
-		pending:  make(map[string]chan RPCMessage),
-		turns:    make(map[string]*turnSink),
-		policies: make(map[string]*PermissionPolicy),
-		done:     make(chan struct{}),
+		cfg:          cfg,
+		logger:       logger,
+		cmd:          cmd,
+		stdin:        stdin,
+		pending:      make(map[string]chan RPCMessage),
+		lateHandlers: make(map[string]func(RPCMessage)),
+		turns:        make(map[string]*turnSink),
+		policies:     make(map[string]*PermissionPolicy),
+		done:         make(chan struct{}),
 	}
 
 	go c.drainStderr(stderr)
@@ -192,8 +233,25 @@ func (c *Client) NewSessionWithInfo(ctx context.Context, cwd string, mcpServers 
 	if mcpServers == nil {
 		mcpServers = []MCPServer{}
 	}
+	idKey, ch, err := c.startCall("session/new", SessionNewParams{CWD: cwd, MCPServers: mcpServers})
+	if err != nil {
+		return SessionNewResult{}, fmt.Errorf("acp session/new: %w", err)
+	}
 	var res SessionNewResult
-	if err := c.call(ctx, "session/new", SessionNewParams{CWD: cwd, MCPServers: mcpServers}, &res); err != nil {
+	err = c.awaitCall(ctx, idKey, ch, "session/new", &res, func(late RPCMessage) {
+		// If session/new completed after ctx was cancelled, close the leaked
+		// ACP session asynchronously so worker processes do not accumulate (C-5).
+		if late.Error != nil || len(late.Result) == 0 {
+			return
+		}
+		var lateRes SessionNewResult
+		if json.Unmarshal(late.Result, &lateRes) == nil && lateRes.SessionID != "" {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = c.CloseSession(closeCtx, lateRes.SessionID)
+		}
+	})
+	if err != nil {
 		return SessionNewResult{}, fmt.Errorf("acp session/new: %w", err)
 	}
 	if res.SessionID == "" {
@@ -240,20 +298,31 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 
 // Prompt sends a user prompt to sessionID, streaming mapped updates to emit.
 func (c *Client) Prompt(ctx context.Context, sessionID, text string, emit func(brain.Event)) (PromptResult, error) {
+	return c.PromptWithUsage(ctx, sessionID, text, emit, nil)
+}
+
+// PromptWithUsage sends a user prompt to sessionID, streaming mapped updates to
+// emit and mid-turn context occupancy updates to onUsage.
+func (c *Client) PromptWithUsage(
+	ctx context.Context,
+	sessionID, text string,
+	emit func(brain.Event),
+	onUsage func(used, size int64),
+) (PromptResult, error) {
 	var (
 		usageMu     sync.Mutex
 		contextUsed int64
 		contextSize int64
 	)
-	sink := &turnSink{
-		onEvent: emit,
-		onUsage: func(used, size int64) {
-			usageMu.Lock()
-			contextUsed = used
-			contextSize = size
-			usageMu.Unlock()
-		},
-	}
+	sink := newTurnSink(emit, func(used, size int64) {
+		usageMu.Lock()
+		contextUsed = used
+		contextSize = size
+		usageMu.Unlock()
+		if onUsage != nil {
+			onUsage(used, size)
+		}
+	})
 	c.turnMu.Lock()
 	c.turns[sessionID] = sink
 	c.turnMu.Unlock()
@@ -271,19 +340,46 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string, emit func(b
 		SessionID: sessionID,
 		Prompt:    []ContentBlock{{Type: "text", Text: text}},
 	}
-	var res PromptResult
-	err := c.call(ctx, "session/prompt", params, &res)
+	idKey, ch, err := c.startCall("session/prompt", params)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			_ = c.notify("session/cancel", SessionCancelParams{SessionID: sessionID})
-		}
 		return PromptResult{}, fmt.Errorf("acp session/prompt: %w", err)
 	}
-	usageMu.Lock()
-	res.ContextUsed = contextUsed
-	res.ContextSize = contextSize
-	usageMu.Unlock()
-	return res, nil
+	defer c.clearPending(idKey, nil)
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return PromptResult{}, fmt.Errorf("acp session/prompt: %w", c.subprocessErr())
+		}
+		if resp.Error != nil {
+			return PromptResult{}, fmt.Errorf("acp session/prompt: %w", resp.Error)
+		}
+		var res PromptResult
+		if len(resp.Result) > 0 {
+			if err := json.Unmarshal(resp.Result, &res); err != nil {
+				return PromptResult{}, fmt.Errorf("acp session/prompt: decode result: %w", err)
+			}
+		}
+		usageMu.Lock()
+		res.ContextUsed = contextUsed
+		res.ContextSize = contextSize
+		usageMu.Unlock()
+		return res, nil
+	case <-c.done:
+		return PromptResult{}, fmt.Errorf("acp session/prompt: %w", c.subprocessErr())
+	case <-ctx.Done():
+		// Notify the agent to cancel and wait a bounded grace period for it
+		// to acknowledge cancellation before unwinding the turn (B-1).
+		_ = c.notify("session/cancel", SessionCancelParams{SessionID: sessionID})
+		ackTimer := time.NewTimer(cancelAckTimeout)
+		defer ackTimer.Stop()
+		select {
+		case <-ch:
+		case <-c.done:
+		case <-ackTimer.C:
+		}
+		return PromptResult{}, fmt.Errorf("acp session/prompt: %w", ctx.Err())
+	}
 }
 
 // Alive reports whether the underlying ACP subprocess is still running.
@@ -321,7 +417,7 @@ func (c *Client) killProcessGroup() {
 	_ = c.cmd.Process.Kill()
 }
 
-func (c *Client) call(ctx context.Context, method string, params any, out any) error {
+func (c *Client) startCall(method string, params any) (string, chan RPCMessage, error) {
 	id := c.nextID.Add(1)
 	idKey := strconv.FormatInt(id, 10)
 	ch := make(chan RPCMessage, 1)
@@ -329,20 +425,15 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 	c.pendMu.Lock()
 	if !c.Alive() {
 		c.pendMu.Unlock()
-		return c.subprocessErr()
+		return "", nil, c.subprocessErr()
 	}
 	c.pending[idKey] = ch
 	c.pendMu.Unlock()
 
-	defer func() {
-		c.pendMu.Lock()
-		delete(c.pending, idKey)
-		c.pendMu.Unlock()
-	}()
-
 	rawParams, err := json.Marshal(params)
 	if err != nil {
-		return fmt.Errorf("marshal %s params: %w", method, err)
+		c.clearPending(idKey, nil)
+		return "", nil, fmt.Errorf("marshal %s params: %w", method, err)
 	}
 	msg := RPCMessage{
 		JSONRPC: "2.0",
@@ -351,11 +442,25 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		Params:  rawParams,
 	}
 	if err := c.writeMessage(msg); err != nil {
-		return err
+		c.clearPending(idKey, nil)
+		return "", nil, err
 	}
+	return idKey, ch, nil
+}
 
+func (c *Client) clearPending(idKey string, lateHandler func(RPCMessage)) {
+	c.pendMu.Lock()
+	delete(c.pending, idKey)
+	if lateHandler != nil {
+		c.lateHandlers[idKey] = lateHandler
+	}
+	c.pendMu.Unlock()
+}
+
+func (c *Client) awaitCall(ctx context.Context, idKey string, ch chan RPCMessage, method string, out any, onLate func(RPCMessage)) error {
 	select {
 	case resp, ok := <-ch:
+		c.clearPending(idKey, nil)
 		if !ok {
 			return c.subprocessErr()
 		}
@@ -369,10 +474,20 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		}
 		return nil
 	case <-c.done:
+		c.clearPending(idKey, nil)
 		return c.subprocessErr()
 	case <-ctx.Done():
+		c.clearPending(idKey, onLate)
 		return ctx.Err()
 	}
+}
+
+func (c *Client) call(ctx context.Context, method string, params any, out any) error {
+	idKey, ch, err := c.startCall(method, params)
+	if err != nil {
+		return err
+	}
+	return c.awaitCall(ctx, idKey, ch, method, out, nil)
 }
 
 func (c *Client) notify(method string, params any) error {
@@ -416,11 +531,9 @@ func (c *Client) readLoop(stdout io.Reader) {
 	}
 
 	scanErr := scanner.Err()
-	if scanErr != nil {
-		// Kill the process group before Wait so an oversized stdout frame
-		// cannot deadlock waiting for a child blocked writing to stdout.
-		c.killProcessGroup()
-	}
+	// Always kill the entire process group whenever the reader loop ends so a
+	// crashed ACP parent never orphans child worker processes (C-5).
+	c.killProcessGroup()
 	waitErr := c.cmd.Wait()
 	if scanErr != nil {
 		waitErr = fmt.Errorf("acp stdout read: %w", scanErr)
@@ -439,6 +552,7 @@ func (c *Client) readLoop(stdout io.Reader) {
 		close(ch)
 		delete(c.pending, k)
 	}
+	clear(c.lateHandlers)
 	c.pendMu.Unlock()
 }
 
@@ -458,9 +572,16 @@ func (c *Client) handleIncoming(msg RPCMessage) {
 		key := string(msg.ID)
 		c.pendMu.Lock()
 		ch, ok := c.pending[key]
+		var lateFn func(RPCMessage)
+		if !ok {
+			lateFn = c.lateHandlers[key]
+			delete(c.lateHandlers, key)
+		}
 		c.pendMu.Unlock()
 		if ok {
 			ch <- msg
+		} else if lateFn != nil {
+			go lateFn(msg)
 		}
 	}
 }

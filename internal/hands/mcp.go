@@ -95,11 +95,20 @@ func WithSandboxTemplate(template string) MCPServerOption {
 	}
 }
 
+// TurnBindingOptions configures per-turn execution constraints on Hands MCP.
+type TurnBindingOptions struct {
+	OnSkill        func(StagedSkillResult)
+	ReadOnly       bool
+	BeforeToolCall func() error // optional pre-execution budget/guard gate (B-3)
+}
+
 type activeTurnBinding struct {
-	token    uint64
-	spanCtx  trace.SpanContext
-	onSkill  func(StagedSkillResult)
-	readOnly bool
+	token          uint64
+	ctx            context.Context
+	spanCtx        trace.SpanContext
+	onSkill        func(StagedSkillResult)
+	readOnly       bool
+	beforeToolCall func() error
 }
 
 // MCPServer exposes sandbox_exec, sandbox_read_file, sandbox_write_file, and
@@ -179,26 +188,33 @@ func (s *MCPServer) sessionToken(sessionID string) string {
 // calls nest under the parent `invoke_agent` span and report staged skill
 // provenance back to the turn coordinator (ADR-0011).
 func (s *MCPServer) BindSessionTurn(sessionID string, ctx context.Context, onSkill func(StagedSkillResult)) func() {
-	return s.bindSessionTurn(sessionID, ctx, onSkill, false)
+	return s.BindSessionTurnWithOptions(sessionID, ctx, TurnBindingOptions{OnSkill: onSkill})
 }
 
 // BindSessionTurnReadOnly binds the active turn like BindSessionTurn while
 // denying mutating Hands tools (sandbox_write_file and sandbox_exec) during
 // Plan-Execute-Review's read-only planning phase (ADR-0013).
 func (s *MCPServer) BindSessionTurnReadOnly(sessionID string, ctx context.Context, onSkill func(StagedSkillResult)) func() {
-	return s.bindSessionTurn(sessionID, ctx, onSkill, true)
+	return s.BindSessionTurnWithOptions(sessionID, ctx, TurnBindingOptions{OnSkill: onSkill, ReadOnly: true})
 }
 
-func (s *MCPServer) bindSessionTurn(sessionID string, ctx context.Context, onSkill func(StagedSkillResult), readOnly bool) func() {
+// BindSessionTurnWithOptions binds the active turn context, read-only mode,
+// skill provenance callback, and pre-execution tool gate to sessionID.
+func (s *MCPServer) BindSessionTurnWithOptions(sessionID string, ctx context.Context, opts TurnBindingOptions) func() {
 	if s == nil || sessionID == "" {
 		return func() {}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tok := s.nextBindTok.Add(1)
 	binding := activeTurnBinding{
-		token:    tok,
-		spanCtx:  trace.SpanContextFromContext(ctx),
-		onSkill:  onSkill,
-		readOnly: readOnly,
+		token:          tok,
+		ctx:            ctx,
+		spanCtx:        trace.SpanContextFromContext(ctx),
+		onSkill:        opts.OnSkill,
+		readOnly:       opts.ReadOnly,
+		beforeToolCall: opts.BeforeToolCall,
 	}
 	s.turnMu.Lock()
 	s.activeTurns[sessionID] = binding
@@ -320,6 +336,28 @@ func (s *MCPServer) dispatch(ctx context.Context, sessionID string, req rpcReque
 }
 
 func (s *MCPServer) handleToolCall(ctx context.Context, sessionID string, id any, rawParams json.RawMessage) rpcResponse {
+	binding, ok := s.lookupTurnBinding(sessionID)
+	if !ok {
+		return toolErrorResponse(id, "tool call denied: no active turn bound for session")
+	}
+	if binding.ctx != nil && binding.ctx.Err() != nil {
+		return toolErrorResponse(id, "tool call denied: active turn was canceled")
+	}
+	if binding.beforeToolCall != nil {
+		if err := binding.beforeToolCall(); err != nil {
+			return toolErrorResponse(id, err.Error())
+		}
+	}
+	if binding.ctx != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(binding.ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+	}
+
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
