@@ -42,6 +42,12 @@ type RegistryMCPProvider interface {
 	MCPServerSpec(ctx context.Context) (brain.MCPServerSpec, error)
 }
 
+// TokenVerifier validates a raw HTTP Bearer token (for example a Google OIDC
+// ID token when A2A_VERIFY_JWT_AUDIENCE is configured).
+type TokenVerifier interface {
+	Verify(ctx context.Context, rawToken string) error
+}
+
 // Dependencies bundles the seams required by the HTTP/SSE control plane.
 type Dependencies struct {
 	Logger                *slog.Logger
@@ -58,6 +64,7 @@ type Dependencies struct {
 	Guardrail             guardrails.Guardrail
 	GuardrailFailOpen     bool
 	AsyncMemoryGeneration bool
+	A2ATokenVerifier      TokenVerifier
 	Telemetry             *telemetry.Provider
 	ContextHints          []string
 	AgentName             string

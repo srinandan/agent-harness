@@ -257,6 +257,18 @@ func TestLoadFromEnv(t *testing.T) {
 			env:     map[string]string{"HARNESS_SESSION_MAX_AGE": "-5m"},
 			wantErr: "invalid HARNESS_SESSION_MAX_AGE",
 		},
+		{
+			name: "a2a jwt audience and custom jwks url",
+			env: map[string]string{
+				"A2A_VERIFY_JWT_AUDIENCE": "https://agent-harness.run.app",
+				"A2A_JWKS_URL":            "https://jwks.example/certs",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.A2AVerifyJWTAudience != "https://agent-harness.run.app" || cfg.A2AJWKSURL != "https://jwks.example/certs" {
+					t.Fatalf("got aud=%q jwks=%q", cfg.A2AVerifyJWTAudience, cfg.A2AJWKSURL)
+				}
+			},
+		},
 	}
 
 	for _, tc := range tests {

@@ -28,6 +28,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/brain/agy"
 	"github.com/srinandan/agent-harness/internal/config"
+	"github.com/srinandan/agent-harness/internal/gcpauth"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/guardrails/modelarmor"
 	"github.com/srinandan/agent-harness/internal/hands"
@@ -205,6 +206,18 @@ func run() error {
 		)
 	}
 
+	var a2aTokenVerifier api.TokenVerifier
+	if cfg.A2AVerifyJWTAudience != "" {
+		verifier, err := gcpauth.NewGoogleOIDCVerifier(gcpauth.OIDCVerifierConfig{
+			Audience: cfg.A2AVerifyJWTAudience,
+			JWKSURL:  cfg.A2AJWKSURL,
+		})
+		if err != nil {
+			return fmt.Errorf("init a2a oidc verifier: %w", err)
+		}
+		a2aTokenVerifier = verifier
+	}
+
 	apiServer := api.NewServer(api.Dependencies{
 		Logger:                logger,
 		Sessions:              sessionStore,
@@ -220,6 +233,7 @@ func run() error {
 		Guardrail:             guardrail,
 		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
 		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
+		A2ATokenVerifier:      a2aTokenVerifier,
 		Telemetry:             tel,
 		ContextHints:          contextHints,
 		AgentName:             agentName,

@@ -160,7 +160,9 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 
 ### `GET /extendedAgentCard`
 
-Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an `Authorization` header (returns `401 Unauthorized` with `WWW-Authenticate: Bearer` when absent) and returns the authenticated Agent Card enriched with dynamically discovered skills from `DynamicSkills` alongside `StaticSkills`.
+Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an `Authorization` header (returns `401 Unauthorized` with `WWW-Authenticate: Bearer` when absent or invalid) and returns the authenticated Agent Card enriched with dynamically discovered skills from `DynamicSkills` alongside `StaticSkills`.
+
+When `A2A_VERIFY_JWT_AUDIENCE` is set, the server cryptographically verifies incoming `Authorization: Bearer <jwt>` tokens as Google OIDC RS256 ID tokens against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`, validating signature, `iss`, `aud`, `exp`, and `nbf`) across `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, and `POST /a2a`. When `A2A_VERIFY_JWT_AUDIENCE` is unset, authentication is delegated to Cloud Run IAM (`--no-allow-unauthenticated`).
 
 ### `POST /a2a`
 
