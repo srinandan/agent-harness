@@ -137,6 +137,8 @@ type arListSkillsResponse struct {
 
 type arSkill struct {
 	Name            string `json:"name"`
+	UID             string `json:"uid"`
+	SkillID         string `json:"skillId"`
 	DisplayName     string `json:"displayName"`
 	Description     string `json:"description"`
 	TargetState     string `json:"targetState"`
@@ -165,9 +167,12 @@ func (p *AgentRegistryProvider) ListSkills(ctx context.Context) ([]Skill, error)
 			}
 			out = append(out, Skill{
 				Name:        normalizeSkillName(shortResourceID(item.Name)),
+				UID:         item.UID,
+				SkillID:     item.SkillID,
 				DisplayName: item.DisplayName,
 				Description: item.Description,
 				Revision:    item.DefaultRevision,
+				RevisionID:  ShortRevisionID(item.DefaultRevision),
 				Source:      "agent-registry",
 				Files:       files,
 			})
@@ -214,8 +219,12 @@ func (p *AgentRegistryProvider) GetSkill(ctx context.Context, skillID string) (S
 	}
 	return Skill{
 		Name:        normalizeSkillName(shortResourceID(item.Name)),
+		UID:         item.UID,
+		SkillID:     item.SkillID,
 		DisplayName: item.DisplayName,
+		Description: item.Description,
 		Revision:    item.DefaultRevision,
+		RevisionID:  ShortRevisionID(item.DefaultRevision),
 		Source:      "agent-registry",
 		Files:       files,
 	}, nil

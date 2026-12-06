@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -37,11 +38,32 @@ var skillNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 // scripts or references).
 type Skill struct {
 	Name        string            `json:"name"`
+	UID         string            `json:"uid,omitempty"`
+	SkillID     string            `json:"skill_id,omitempty"`
 	DisplayName string            `json:"display_name,omitempty"`
 	Description string            `json:"description,omitempty"`
 	Revision    string            `json:"revision,omitempty"`
+	RevisionID  string            `json:"revision_id,omitempty"`
 	Source      string            `json:"source,omitempty"`
 	Files       map[string][]byte `json:"-"`
+}
+
+// ShortRevisionID extracts a compact revision identifier from an Agent Registry
+// revision resource name (e.g. ".../revisions/rev-abc" -> "rev-abc") or a
+// "sha256:<hex>" static content digest (truncated to 12 hex characters).
+func ShortRevisionID(revision string) string {
+	rev := strings.TrimSpace(revision)
+	if rev == "" {
+		return ""
+	}
+	if strings.Contains(rev, "/revisions/") {
+		return path.Base(strings.TrimRight(rev, "/"))
+	}
+	const shaPrefix = "sha256:"
+	if strings.HasPrefix(rev, shaPrefix) && len(rev) > len(shaPrefix)+12 {
+		return rev[:len(shaPrefix)+12]
+	}
+	return rev
 }
 
 // SkillProvider lists and resolves available skills from a backing source
@@ -195,24 +217,45 @@ func StageSkill(ctx context.Context, exec hands.Executor, sessionID string, sk S
 			skillMD = string(sk.Files[rel])
 		}
 	}
+	revID := sk.RevisionID
+	if revID == "" {
+		revID = ShortRevisionID(sk.Revision)
+	}
 	return hands.StagedSkillResult{
-		Name:     sk.Name,
-		Revision: sk.Revision,
-		Source:   sk.Source,
-		Files:    stagedFiles,
-		SkillMD:  skillMD,
+		Name:       sk.Name,
+		UID:        sk.UID,
+		SkillID:    sk.SkillID,
+		Revision:   sk.Revision,
+		RevisionID: revID,
+		Source:     sk.Source,
+		Files:      stagedFiles,
+		SkillMD:    skillMD,
 	}, nil
 }
 
-// StageSkills writes multiple skill bundles into `.agents/skills/<skill_name>/`
-// inside the session's confined workspace via hands.Executor.
-func StageSkills(ctx context.Context, exec hands.Executor, sessionID string, skills []Skill) ([]string, error) {
-	staged := make([]string, 0, len(skills))
+// StageSkillsDetailed writes multiple skill bundles into
+// `.agents/skills/<skill_name>/` and returns full staged provenance metadata.
+func StageSkillsDetailed(ctx context.Context, exec hands.Executor, sessionID string, skills []Skill) ([]hands.StagedSkillResult, error) {
+	staged := make([]hands.StagedSkillResult, 0, len(skills))
 	for _, sk := range skills {
 		res, err := StageSkill(ctx, exec, sessionID, sk)
 		if err != nil {
 			return nil, err
 		}
+		staged = append(staged, res)
+	}
+	return staged, nil
+}
+
+// StageSkills writes multiple skill bundles into `.agents/skills/<skill_name>/`
+// inside the session's confined workspace via hands.Executor.
+func StageSkills(ctx context.Context, exec hands.Executor, sessionID string, skills []Skill) ([]string, error) {
+	detailed, err := StageSkillsDetailed(ctx, exec, sessionID, skills)
+	if err != nil {
+		return nil, err
+	}
+	staged := make([]string, 0, len(detailed))
+	for _, res := range detailed {
 		staged = append(staged, res.Name)
 	}
 	return staged, nil

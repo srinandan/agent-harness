@@ -25,21 +25,27 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 	"github.com/srinandan/agent-harness/internal/version"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // StagedSkillResult describes a skill materialized into a session workspace
 // by the control plane so credential-less Hands can execute its scripts.
 type StagedSkillResult struct {
-	Name     string   `json:"name"`
-	Revision string   `json:"revision,omitempty"`
-	Source   string   `json:"source,omitempty"`
-	Files    []string `json:"files"`
-	SkillMD  string   `json:"skill_md"`
+	Name       string   `json:"name"`
+	UID        string   `json:"uid,omitempty"`
+	SkillID    string   `json:"skill_id,omitempty"`
+	Revision   string   `json:"revision,omitempty"`
+	RevisionID string   `json:"revision_id,omitempty"`
+	Source     string   `json:"source,omitempty"`
+	Files      []string `json:"files"`
+	SkillMD    string   `json:"skill_md"`
 }
 
 // SkillStager resolves and writes a skill bundle into a session workspace.
@@ -87,6 +93,12 @@ func WithSandboxTemplate(template string) MCPServerOption {
 	}
 }
 
+type activeTurnBinding struct {
+	token   uint64
+	spanCtx trace.SpanContext
+	onSkill func(StagedSkillResult)
+}
+
 // MCPServer exposes sandbox_exec, sandbox_read_file, sandbox_write_file, and
 // (when configured) stage_skill over loopback Streamable HTTP on 127.0.0.1
 // with an ephemeral bearer token.
@@ -101,6 +113,10 @@ type MCPServer struct {
 	token             string
 	listener          net.Listener
 	server            *http.Server
+
+	turnMu      sync.RWMutex
+	activeTurns map[string]activeTurnBinding
+	nextBindTok atomic.Uint64
 }
 
 // StartMCPServer binds an ephemeral loopback HTTP MCP server for Hands tools.
@@ -121,6 +137,7 @@ func StartMCPServer(executor Executor, opts ...MCPServerOption) (*MCPServer, err
 		logger:          slog.Default(),
 		token:           token,
 		listener:        ln,
+		activeTurns:     make(map[string]activeTurnBinding),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -146,6 +163,43 @@ func (s *MCPServer) EndpointForSession(sessionID string) (string, map[string]str
 	url := fmt.Sprintf("http://%s/mcp/%s", s.listener.Addr().String(), sessionID)
 	headers := map[string]string{"Authorization": "Bearer " + s.token}
 	return url, headers
+}
+
+// BindSessionTurn associates the active turn's OpenTelemetry SpanContext and an
+// optional lazy skill-staging callback with sessionID so loopback Hands MCP
+// calls nest under the parent `invoke_agent` span and report staged skill
+// provenance back to the turn coordinator (ADR-0011).
+func (s *MCPServer) BindSessionTurn(sessionID string, ctx context.Context, onSkill func(StagedSkillResult)) func() {
+	if s == nil || sessionID == "" {
+		return func() {}
+	}
+	tok := s.nextBindTok.Add(1)
+	binding := activeTurnBinding{
+		token:   tok,
+		spanCtx: trace.SpanContextFromContext(ctx),
+		onSkill: onSkill,
+	}
+	s.turnMu.Lock()
+	s.activeTurns[sessionID] = binding
+	s.turnMu.Unlock()
+
+	return func() {
+		s.turnMu.Lock()
+		if cur, ok := s.activeTurns[sessionID]; ok && cur.token == tok {
+			delete(s.activeTurns, sessionID)
+		}
+		s.turnMu.Unlock()
+	}
+}
+
+func (s *MCPServer) lookupTurnBinding(sessionID string) (activeTurnBinding, bool) {
+	if s == nil {
+		return activeTurnBinding{}, false
+	}
+	s.turnMu.RLock()
+	b, ok := s.activeTurns[sessionID]
+	s.turnMu.RUnlock()
+	return b, ok
 }
 
 // Close gracefully shuts down the loopback MCP HTTP server.
@@ -189,7 +243,14 @@ func (s *MCPServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := s.dispatch(r.Context(), sessionID, req)
+	reqCtx := r.Context()
+	if !trace.SpanContextFromContext(reqCtx).IsValid() {
+		if binding, ok := s.lookupTurnBinding(sessionID); ok && binding.spanCtx.IsValid() {
+			reqCtx = trace.ContextWithSpanContext(reqCtx, binding.spanCtx)
+		}
+	}
+
+	resp := s.dispatch(reqCtx, sessionID, req)
 	writeRPC(w, resp)
 }
 
@@ -367,10 +428,37 @@ func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any
 	if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.SkillID) == "" {
 		return toolErrorResponse(id, "invalid stage_skill arguments: skill_id is required")
 	}
-	res, err := s.stager(ctx, sessionID, strings.TrimSpace(args.SkillID))
+	requestedID := strings.TrimSpace(args.SkillID)
+	stageCtx, endStage := s.genAI.StartSkillStage(ctx, sessionID, requestedID, "lazy_stage_skill")
+
+	res, err := s.stager(stageCtx, sessionID, requestedID)
+	endStage(telemetry.SkillProvenance{
+		Name:         res.Name,
+		UID:          res.UID,
+		SkillID:      res.SkillID,
+		Revision:     res.Revision,
+		RevisionID:   res.RevisionID,
+		Source:       res.Source,
+		StageTrigger: "lazy_stage_skill",
+	}, err)
 	if err != nil {
 		return toolErrorResponse(id, err.Error())
 	}
+
+	s.logger.InfoContext(stageCtx, "skill_staged",
+		"session_id", sessionID,
+		"skill", res.Name,
+		"skill_uid", res.UID,
+		"skill_id", res.SkillID,
+		"skill_revision", res.Revision,
+		"skill_revision_id", res.RevisionID,
+		"skill_source", res.Source,
+		"stage_trigger", "lazy_stage_skill",
+	)
+	if binding, ok := s.lookupTurnBinding(sessionID); ok && binding.onSkill != nil {
+		binding.onSkill(res)
+	}
+
 	payload, _ := json.Marshal(res)
 	return toolTextResponse(id, string(payload), false)
 }

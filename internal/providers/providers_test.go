@@ -190,7 +190,15 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 		case r.URL.Path == "/v1alpha/projects/demo-proj/locations/global/skills" && r.URL.Query().Get("pageToken") == "":
 			_ = json.NewEncoder(w).Encode(arListSkillsResponse{
 				Skills: []arSkill{
-					{Name: "projects/demo-proj/locations/global/skills/private-open-meteo-forecast", DisplayName: "Open Meteo", TargetState: "TARGET_STATE_ACTIVE", DefaultRevision: "projects/demo-proj/locations/global/skills/private-open-meteo-forecast/revisions/rev1"},
+					{
+						Name:            "projects/demo-proj/locations/global/skills/private-open-meteo-forecast",
+						UID:             "dca4cb95-94b7-4dd5-902b-ffd8cc2da87a",
+						SkillID:         "urn:skill:private:open-meteo-forecast",
+						DisplayName:     "Open Meteo",
+						Description:     "10-day weather forecast",
+						TargetState:     "TARGET_STATE_ACTIVE",
+						DefaultRevision: "projects/demo-proj/locations/global/skills/private-open-meteo-forecast/revisions/rev1",
+					},
 					{Name: "projects/demo-proj/locations/global/skills/disabled-skill", TargetState: "TARGET_STATE_DISABLED", DefaultRevision: "projects/demo-proj/locations/global/skills/disabled-skill/revisions/rev1"},
 				},
 				NextPageToken: "p2",
@@ -200,7 +208,10 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 		case r.URL.Path == "/v1alpha/projects/demo-proj/locations/global/skills/private-open-meteo-forecast" && r.URL.Query().Get("alt") == "":
 			_ = json.NewEncoder(w).Encode(arSkill{
 				Name:            "projects/demo-proj/locations/global/skills/private-open-meteo-forecast",
+				UID:             "dca4cb95-94b7-4dd5-902b-ffd8cc2da87a",
+				SkillID:         "urn:skill:private:open-meteo-forecast",
 				DisplayName:     "Open Meteo",
+				Description:     "10-day weather forecast",
 				TargetState:     "TARGET_STATE_ACTIVE",
 				DefaultRevision: "projects/demo-proj/locations/global/skills/private-open-meteo-forecast/revisions/rev1",
 			})
@@ -244,6 +255,9 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 	}
 	if len(skills) != 1 || skills[0].Name != "open-meteo-forecast" {
 		t.Fatalf("unexpected skills: %+v", skills)
+	}
+	if skills[0].UID != "dca4cb95-94b7-4dd5-902b-ffd8cc2da87a" || skills[0].SkillID != "urn:skill:private:open-meteo-forecast" || skills[0].RevisionID != "rev1" {
+		t.Fatalf("missing Agent Registry skill provenance: %+v", skills[0])
 	}
 	if string(skills[0].Files["SKILL.md"]) != "# Open Meteo" || string(skills[0].Files["scripts/fetch_forecast.py"]) != "print('sunny')" {
 		t.Fatalf("unexpected extracted files: %+v", skills[0].Files)
@@ -294,7 +308,7 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 
 	// GetSkill resolves plain ID via private-<id> fallback and reuses cached revision ZIP.
 	oneSkill, err := p.GetSkill(ctx, "open-meteo-forecast")
-	if err != nil || oneSkill.Name != "open-meteo-forecast" {
+	if err != nil || oneSkill.Name != "open-meteo-forecast" || oneSkill.UID != "dca4cb95-94b7-4dd5-902b-ffd8cc2da87a" || oneSkill.RevisionID != "rev1" {
 		t.Fatalf("GetSkill(open-meteo-forecast) = (%+v, %v)", oneSkill, err)
 	}
 	if _, err := p.GetSkill(ctx, "does-not-exist"); err == nil {
@@ -356,4 +370,73 @@ type fakeToolProvider struct{ servers []brain.MCPServerSpec }
 
 func (f fakeToolProvider) ListMCPServers(_ context.Context) ([]brain.MCPServerSpec, error) {
 	return f.servers, nil
+}
+
+func TestShortRevisionIDAndStaticDigestProvenance(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty", "", ""},
+		{"agent registry resource", "projects/p/locations/global/skills/s/revisions/rev-abc123", "rev-abc123"},
+		{"sha256 digest", "sha256:0123456789abcdef0123456789abcdef", "sha256:0123456789ab"},
+		{"plain revision", "v1.2.3", "v1.2.3"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ShortRevisionID(tc.in); got != tc.want {
+				t.Fatalf("ShortRevisionID(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	root := t.TempDir()
+	skillDir := filepath.Join(root, "weather-briefing")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Weather v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := NewStaticSkillProvider(root)
+	sk1, err := sp.GetSkill(context.Background(), "weather-briefing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(sk1.Revision, "sha256:") || len(sk1.RevisionID) != len("sha256:")+12 {
+		t.Fatalf("unexpected static digest provenance: rev=%q revID=%q", sk1.Revision, sk1.RevisionID)
+	}
+
+	// Deterministic across calls and changes when file content changes.
+	sk1Again, err := sp.GetSkill(context.Background(), "weather-briefing")
+	if err != nil || sk1Again.Revision != sk1.Revision {
+		t.Fatalf("expected deterministic static digest, got %q vs %q (err=%v)", sk1Again.Revision, sk1.Revision, err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Weather v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sk2, err := sp.GetSkill(context.Background(), "weather-briefing")
+	if err != nil || sk2.Revision == sk1.Revision {
+		t.Fatalf("expected digest to change after content edit, got %q vs %q (err=%v)", sk2.Revision, sk1.Revision, err)
+	}
+
+	// StageSkillsDetailed preserves UID, SkillID, Revision, and RevisionID.
+	exec := hands.NewLocalExecutor(t.TempDir())
+	staged, err := StageSkillsDetailed(context.Background(), exec, "sess_prov_01", []Skill{{
+		Name:       "open-meteo",
+		UID:        "uid-123",
+		SkillID:    "urn:skill:open-meteo",
+		Revision:   "projects/p/locations/global/skills/open-meteo/revisions/rev-99",
+		RevisionID: "rev-99",
+		Source:     "agent-registry",
+		Files:      map[string][]byte{"SKILL.md": []byte("# Open Meteo")},
+	}})
+	if err != nil || len(staged) != 1 {
+		t.Fatalf("StageSkillsDetailed = (%+v, %v)", staged, err)
+	}
+	if staged[0].UID != "uid-123" || staged[0].SkillID != "urn:skill:open-meteo" || staged[0].RevisionID != "rev-99" {
+		t.Fatalf("staged provenance lost: %+v", staged[0])
+	}
 }

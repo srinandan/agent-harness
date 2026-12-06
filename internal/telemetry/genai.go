@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -40,12 +41,21 @@ const (
 	AttrGenAIToolName                 = "gen_ai.tool.name"
 	AttrGenAIToolCallID               = "gen_ai.tool.call.id"
 	AttrGenAIToolType                 = "gen_ai.tool.type"
+	AttrGenAIToolCallArguments        = "gen_ai.tool.call.arguments"
 	AttrGenAITokenType                = "gen_ai.token.type"
 	AttrGenAIUsageInputTokens         = "gen_ai.usage.input_tokens"
 	AttrGenAIUsageOutputTokens        = "gen_ai.usage.output_tokens"
 	AttrGenAIUsageCacheReadTokens     = "gen_ai.usage.cache_read.input_tokens"
 	AttrGenAIUsageCacheCreationTokens = "gen_ai.usage.cache_creation.input_tokens"
 	AttrErrorType                     = "error.type"
+
+	AttrHarnessSkillName         = "harness.skill.name"
+	AttrHarnessSkillUID          = "harness.skill.uid"
+	AttrHarnessSkillID           = "harness.skill.skill_id"
+	AttrHarnessSkillRevision     = "harness.skill.revision"
+	AttrHarnessSkillRevisionID   = "harness.skill.revision_id"
+	AttrHarnessSkillSource       = "harness.skill.source"
+	AttrHarnessSkillStageTrigger = "harness.skill.stage_trigger"
 
 	DefaultGenAIProvider = "gcp.vertex_ai"
 )
@@ -219,6 +229,18 @@ type AgentTurnParams struct {
 	UserMessage      string
 }
 
+// SkillProvenance captures immutable skill identity and revision metadata for
+// OpenTelemetry spans and structured logs (ADR-0011).
+type SkillProvenance struct {
+	Name         string
+	UID          string
+	SkillID      string
+	Revision     string
+	RevisionID   string
+	Source       string
+	StageTrigger string // "session_init" or "lazy_stage_skill"
+}
+
 // AgentTurnSpan tracks an active `invoke_agent` span and records metrics/logs
 // when End is called.
 type AgentTurnSpan struct {
@@ -229,6 +251,24 @@ type AgentTurnSpan struct {
 	sessionID    string
 	requestModel string
 	usage        TokenUsage
+
+	skillMu sync.Mutex
+	skills  []SkillProvenance
+}
+
+// RecordSkill records a staged skill's immutable provenance onto the active
+// `invoke_agent` span as both a span event and summary attributes on End.
+func (s *AgentTurnSpan) RecordSkill(p SkillProvenance) {
+	if s == nil || strings.TrimSpace(p.Name) == "" {
+		return
+	}
+	s.skillMu.Lock()
+	s.skills = append(s.skills, p)
+	s.skillMu.Unlock()
+
+	if s.span != nil {
+		s.span.AddEvent("harness.skill.staged", trace.WithAttributes(skillProvenanceAttrs(p)...))
+	}
 }
 
 // RecordUsage attaches per-turn token accounting to the active agent turn span.
@@ -308,6 +348,10 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 
 	s.span.SetAttributes(attribute.String(AttrGenAIResponseModel, respModel))
 	s.recordTokenUsage(respModel)
+	skillSummaryAttrs := s.skillSummaryAttributes()
+	if len(skillSummaryAttrs) > 0 {
+		s.span.SetAttributes(skillSummaryAttrs...)
+	}
 	if err != nil {
 		status = "error"
 		errType := fmt.Sprintf("%T", err)
@@ -351,6 +395,9 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 	}
 	if s.usage.ContextUsed > 0 {
 		eventAttrs = append(eventAttrs, attribute.Int64("harness.context.used_tokens", s.usage.ContextUsed))
+	}
+	if len(skillSummaryAttrs) > 0 {
+		eventAttrs = append(eventAttrs, skillSummaryAttrs...)
 	}
 	if err != nil {
 		eventAttrs = append(eventAttrs, attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
@@ -445,17 +492,31 @@ func (g *GenAI) StartToolCall(ctx context.Context, p ToolCallParams) (context.Co
 	}
 
 	start := time.Now()
+	spanAttrs := []attribute.KeyValue{
+		attribute.String(AttrGenAIOperationName, "execute_tool"),
+		attribute.String(AttrGenAIProviderName, DefaultGenAIProvider),
+		attribute.String(AttrGenAIConversationID, p.SessionID),
+		attribute.String(AttrGenAIToolName, toolName),
+		attribute.String(AttrGenAIToolCallID, p.CallID),
+		attribute.String(AttrGenAIToolType, toolType),
+	}
+	var compactArgs string
+	if g.captureContent && p.Args != nil {
+		compactArgs = stringifyCompact(p.Args)
+		spanAttrs = append(spanAttrs, attribute.String(AttrGenAIToolCallArguments, compactArgs))
+	}
 	ctx, span := g.tracer.Start(ctx, "execute_tool "+toolName,
 		trace.WithSpanKind(trace.SpanKindInternal),
-		trace.WithAttributes(
-			attribute.String(AttrGenAIOperationName, "execute_tool"),
-			attribute.String(AttrGenAIProviderName, DefaultGenAIProvider),
-			attribute.String(AttrGenAIConversationID, p.SessionID),
+		trace.WithAttributes(spanAttrs...),
+	)
+	if compactArgs != "" {
+		g.emitEvent(ctx, AttrGenAIToolCallArguments,
 			attribute.String(AttrGenAIToolName, toolName),
 			attribute.String(AttrGenAIToolCallID, p.CallID),
-			attribute.String(AttrGenAIToolType, toolType),
-		),
-	)
+			attribute.String(AttrGenAIConversationID, p.SessionID),
+			attribute.String("content", compactArgs),
+		)
+	}
 
 	return ctx, func(status string, output any, err error) {
 		dur := time.Since(start).Seconds()
@@ -621,6 +682,133 @@ func (g *GenAI) StartGuardrailCheck(ctx context.Context, p GuardrailCheckParams)
 		g.guardrailDuration.Record(ctx, dur, mAttrs)
 		span.End()
 	}
+}
+
+// StartSkillStage opens a child `skill.stage` span for materializing a skill
+// bundle into a session workspace and returns an end callback that records
+// immutable skill provenance (UID, revision, source) on the span and OTel log
+// event (ADR-0011).
+func (g *GenAI) StartSkillStage(ctx context.Context, sessionID, requestedSkillID, trigger string) (context.Context, func(p SkillProvenance, err error)) {
+	if g == nil {
+		return ctx, func(SkillProvenance, error) {}
+	}
+	stageTrigger := strings.TrimSpace(trigger)
+	if stageTrigger == "" {
+		stageTrigger = "lazy_stage_skill"
+	}
+	attrs := []attribute.KeyValue{
+		attribute.String(AttrGenAIConversationID, sessionID),
+		attribute.String(AttrHarnessSkillStageTrigger, stageTrigger),
+	}
+	if reqID := strings.TrimSpace(requestedSkillID); reqID != "" {
+		attrs = append(attrs, attribute.String("harness.skill.requested_id", reqID))
+	}
+
+	ctx, span := g.tracer.Start(ctx, "skill.stage",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(attrs...),
+	)
+
+	return ctx, func(p SkillProvenance, err error) {
+		if p.StageTrigger == "" {
+			p.StageTrigger = stageTrigger
+		}
+		provAttrs := skillProvenanceAttrs(p)
+		if len(provAttrs) > 0 {
+			span.SetAttributes(provAttrs...)
+		}
+		if err != nil {
+			span.SetAttributes(attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		} else {
+			span.SetStatus(codes.Ok, "")
+			eventAttrs := append([]attribute.KeyValue{
+				attribute.String(AttrGenAIConversationID, sessionID),
+			}, provAttrs...)
+			g.emitEvent(ctx, "harness.skill.staged", eventAttrs...)
+		}
+		span.End()
+	}
+}
+
+func (s *AgentTurnSpan) skillSummaryAttributes() []attribute.KeyValue {
+	s.skillMu.Lock()
+	skills := append([]SkillProvenance(nil), s.skills...)
+	s.skillMu.Unlock()
+	if len(skills) == 0 {
+		return nil
+	}
+
+	var used, uids, revisions []string
+	seenUsed := make(map[string]struct{}, len(skills))
+	seenUID := make(map[string]struct{}, len(skills))
+	seenRev := make(map[string]struct{}, len(skills))
+
+	for _, sk := range skills {
+		label := sk.Name
+		if sk.RevisionID != "" {
+			label = sk.Name + "@" + sk.RevisionID
+		} else if sk.Revision != "" {
+			label = sk.Name + "@" + sk.Revision
+		}
+		if label != "" {
+			if _, ok := seenUsed[label]; !ok {
+				seenUsed[label] = struct{}{}
+				used = append(used, label)
+			}
+		}
+		if sk.UID != "" {
+			if _, ok := seenUID[sk.UID]; !ok {
+				seenUID[sk.UID] = struct{}{}
+				uids = append(uids, sk.UID)
+			}
+		}
+		if sk.Revision != "" {
+			if _, ok := seenRev[sk.Revision]; !ok {
+				seenRev[sk.Revision] = struct{}{}
+				revisions = append(revisions, sk.Revision)
+			}
+		}
+	}
+
+	var attrs []attribute.KeyValue
+	if len(used) > 0 {
+		attrs = append(attrs, attribute.StringSlice("harness.skills.used", used))
+	}
+	if len(uids) > 0 {
+		attrs = append(attrs, attribute.StringSlice("harness.skills.uids", uids))
+	}
+	if len(revisions) > 0 {
+		attrs = append(attrs, attribute.StringSlice("harness.skills.revisions", revisions))
+	}
+	return attrs
+}
+
+func skillProvenanceAttrs(p SkillProvenance) []attribute.KeyValue {
+	var attrs []attribute.KeyValue
+	if p.Name != "" {
+		attrs = append(attrs, attribute.String(AttrHarnessSkillName, p.Name))
+	}
+	if p.UID != "" {
+		attrs = append(attrs, attribute.String(AttrHarnessSkillUID, p.UID))
+	}
+	if p.SkillID != "" {
+		attrs = append(attrs, attribute.String(AttrHarnessSkillID, p.SkillID))
+	}
+	if p.Revision != "" {
+		attrs = append(attrs, attribute.String(AttrHarnessSkillRevision, p.Revision))
+	}
+	if p.RevisionID != "" {
+		attrs = append(attrs, attribute.String(AttrHarnessSkillRevisionID, p.RevisionID))
+	}
+	if p.Source != "" {
+		attrs = append(attrs, attribute.String(AttrHarnessSkillSource, p.Source))
+	}
+	if p.StageTrigger != "" {
+		attrs = append(attrs, attribute.String(AttrHarnessSkillStageTrigger, p.StageTrigger))
+	}
+	return attrs
 }
 
 func (g *GenAI) emitEvent(ctx context.Context, eventName string, attrs ...attribute.KeyValue) {

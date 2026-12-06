@@ -16,6 +16,8 @@ package providers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -65,10 +67,13 @@ func (p *StaticSkillProvider) ListSkills(_ context.Context) ([]Skill, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load static skill %q: %w", entry.Name(), err)
 		}
+		digest := computeBundleDigest(files)
 		skills = append(skills, Skill{
-			Name:   entry.Name(),
-			Source: "static",
-			Files:  files,
+			Name:       entry.Name(),
+			Revision:   digest,
+			RevisionID: ShortRevisionID(digest),
+			Source:     "static",
+			Files:      files,
 		})
 	}
 	sort.Slice(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
@@ -92,7 +97,30 @@ func (p *StaticSkillProvider) GetSkill(_ context.Context, skillID string) (Skill
 	if err != nil {
 		return Skill{}, fmt.Errorf("load static skill %q: %w", id, err)
 	}
-	return Skill{Name: id, Source: "static", Files: files}, nil
+	digest := computeBundleDigest(files)
+	return Skill{
+		Name:       id,
+		Revision:   digest,
+		RevisionID: ShortRevisionID(digest),
+		Source:     "static",
+		Files:      files,
+	}, nil
+}
+
+func computeBundleDigest(files map[string][]byte) string {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	h := sha256.New()
+	for _, p := range paths {
+		_, _ = h.Write([]byte(p))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(files[p])
+		_, _ = h.Write([]byte{0})
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 func loadSkillDirFiles(dir string) (map[string][]byte, error) {

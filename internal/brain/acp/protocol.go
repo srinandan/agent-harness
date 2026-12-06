@@ -159,6 +159,7 @@ type SessionUpdateParams struct {
 type SessionUpdate struct {
 	SessionUpdate string          `json:"sessionUpdate"`
 	Content       json.RawMessage `json:"content,omitempty"`
+	Entries       json.RawMessage `json:"entries,omitempty"`
 	ToolCallID    string          `json:"toolCallId,omitempty"`
 	Title         string          `json:"title,omitempty"`
 	Kind          string          `json:"kind,omitempty"`

@@ -507,6 +507,20 @@ func MapUpdate(params SessionUpdateParams) (brain.Event, bool) {
 			Type: brain.EventThought,
 			Data: map[string]any{"delta": text},
 		}, true
+	case "plan":
+		entries := decodeRawOrString(u.Entries)
+		if entries == nil {
+			if text := extractContentText(u.Content); text != "" {
+				entries = []map[string]any{{"content": text}}
+			}
+		}
+		if entries == nil {
+			return brain.Event{}, false
+		}
+		return brain.Event{
+			Type: brain.EventPlan,
+			Data: map[string]any{"entries": entries},
+		}, true
 	case "agent_message_chunk":
 		text := extractContentText(u.Content)
 		if text == "" {
