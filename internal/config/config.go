@@ -83,6 +83,7 @@ type Config struct {
 	OBOAuthManagerLocation        string
 	OBOAuthManagerDefaultProvider string
 	OBOAuthManagerContinueURI     string
+	MCPAPIKeyHeadersConfig        string
 	OBOSTSTokenEndpoint           string
 	OBOSTSAudience                string
 	OBOSTSClientID                string
@@ -276,6 +277,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OBOAuthManagerLocation:        envOrDefault(getenv, "OBO_AUTH_MANAGER_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "global")),
 		OBOAuthManagerDefaultProvider: strings.TrimSpace(getenv("OBO_AUTH_MANAGER_DEFAULT_PROVIDER")),
 		OBOAuthManagerContinueURI:     strings.TrimSpace(getenv("OBO_AUTH_MANAGER_CONTINUE_URI")),
+		MCPAPIKeyHeadersConfig:        strings.TrimSpace(getenv("MCP_API_KEY_HEADERS_CONFIG")),
 		OBOSTSTokenEndpoint:           oboSTSTokenEndpoint,
 		OBOSTSAudience:                strings.TrimSpace(getenv("OBO_STS_AUDIENCE")),
 		OBOSTSClientID:                strings.TrimSpace(getenv("OBO_STS_CLIENT_ID")),

@@ -293,12 +293,13 @@ func TestLoadFromEnv(t *testing.T) {
 		{
 			name: "obo sts valid",
 			env: map[string]string{
-				"OBO_PROVIDER":           "sts",
-				"OBO_STS_TOKEN_ENDPOINT": "https://sts.googleapis.com/v1/token",
-				"OBO_STS_AUDIENCE":       "https://mcp.example.com",
+				"OBO_PROVIDER":               "sts",
+				"OBO_STS_TOKEN_ENDPOINT":     "https://sts.googleapis.com/v1/token",
+				"OBO_STS_AUDIENCE":           "https://mcp.example.com",
+				"MCP_API_KEY_HEADERS_CONFIG": "/app/deploy/mcp-api-key-headers.json",
 			},
 			check: func(t *testing.T, cfg Config) {
-				if cfg.OBOProvider != "sts" || cfg.OBOSTSTokenEndpoint != "https://sts.googleapis.com/v1/token" {
+				if cfg.OBOProvider != "sts" || cfg.OBOSTSTokenEndpoint != "https://sts.googleapis.com/v1/token" || cfg.MCPAPIKeyHeadersConfig != "/app/deploy/mcp-api-key-headers.json" {
 					t.Fatalf("unexpected STS config: %+v", cfg)
 				}
 			},

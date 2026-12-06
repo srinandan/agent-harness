@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -53,6 +52,7 @@ type AuthManagerConfig struct {
 	HTTPClient            *http.Client
 	Tokens                gcpauth.TokenProvider
 	PendingBackoffs       []time.Duration
+	APIKeyHeaders         APIKeyHeaderMap
 }
 
 // AuthManagerProvider calls Google Cloud Agent Identity Auth Manager
@@ -67,6 +67,7 @@ type AuthManagerProvider struct {
 	httpClient            *http.Client
 	tokens                gcpauth.TokenProvider
 	pendingBackoffs       []time.Duration
+	apiKeyHeaders         APIKeyHeaderMap
 }
 
 // NewAuthManagerProvider constructs a validated Agent Identity Auth Manager
@@ -93,6 +94,10 @@ func NewAuthManagerProvider(cfg AuthManagerConfig) (*AuthManagerProvider, error)
 	if len(backoffs) == 0 {
 		backoffs = defaultPendingBackoffs
 	}
+	normalizedHeaders, err := normalizeAPIKeyHeaderMap(cfg.APIKeyHeaders)
+	if err != nil {
+		return nil, err
+	}
 	return &AuthManagerProvider{
 		projectID:             projectID,
 		location:              location,
@@ -102,6 +107,7 @@ func NewAuthManagerProvider(cfg AuthManagerConfig) (*AuthManagerProvider, error)
 		httpClient:            client,
 		tokens:                tokens,
 		pendingBackoffs:       backoffs,
+		apiKeyHeaders:         normalizedHeaders,
 	}, nil
 }
 
@@ -182,7 +188,7 @@ func (p *AuthManagerProvider) Resolve(ctx context.Context, req OBOContext) (Toke
 					expiresAt = parsed
 				}
 			}
-			header := resolveCredentialHeader(req.HeaderName, resp.Success.Header, req.TargetURL)
+			header := p.resolveCredentialHeader(req.HeaderName, resp.Success.Header, req.ServerName, req.TargetURL)
 			return TokenResult{
 				AccessToken: resp.Success.Token,
 				TokenType:   "Bearer",
@@ -277,7 +283,7 @@ func (p *AuthManagerProvider) retrieveOnce(ctx context.Context, endpoint string,
 	return out, nil
 }
 
-func resolveCredentialHeader(explicitHeader, providerHeader, targetURL string) string {
+func (p *AuthManagerProvider) resolveCredentialHeader(explicitHeader, providerHeader, serverName, targetURL string) string {
 	if h := strings.TrimSpace(explicitHeader); h != "" {
 		return h
 	}
@@ -285,20 +291,14 @@ func resolveCredentialHeader(explicitHeader, providerHeader, targetURL string) s
 	if h == "" {
 		return "Authorization"
 	}
-	// Agent Identity Auth Manager's API key connector emits the generic
-	// "X-API-Key" header, whereas Google API endpoints (*.googleapis.com,
-	// e.g. mapstools.googleapis.com/mcp) require "X-Goog-Api-Key".
-	if strings.EqualFold(h, "X-API-Key") && isGoogleAPIsHost(targetURL) {
-		return "X-Goog-Api-Key"
+	// OAuth (2LO/3LO) credentials always use the Authorization header returned
+	// by Auth Manager. Only API-key credentials (which Auth Manager's API-key
+	// connector emits as generic "X-API-Key") consult the declarative
+	// APIKeyHeaders mapping.
+	if strings.EqualFold(h, "X-API-Key") {
+		if mapped := p.apiKeyHeaders.Resolve(serverName, targetURL); mapped != "" {
+			return mapped
+		}
 	}
 	return h
-}
-
-func isGoogleAPIsHost(rawURL string) bool {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	return host == "googleapis.com" || strings.HasSuffix(host, ".googleapis.com")
 }

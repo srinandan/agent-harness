@@ -31,6 +31,7 @@ COPY --from=builder-deps --chown=65532:65532 /out/workspaces /workspaces
 # and materialized on demand with `stage_skill`.
 COPY --chown=65532:65532 agents/ /app/agents/
 COPY --chown=65532:65532 deploy/mcp-maps.json /app/deploy/mcp-maps.json
+COPY --chown=65532:65532 deploy/mcp-api-key-headers.json /app/deploy/mcp-api-key-headers.json
 COPY --chown=65532:65532 skills/weather-briefing/ /app/skills/weather-briefing/
 COPY --from=builder /out/server /app/server
 

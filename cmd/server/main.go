@@ -223,12 +223,21 @@ func run() error {
 	var oboProvider auth.OBOTokenProvider = auth.DisabledProvider{}
 	switch cfg.OBOProvider {
 	case "auth_manager":
+		var apiKeyHeaders auth.APIKeyHeaderMap
+		if cfg.MCPAPIKeyHeadersConfig != "" {
+			loaded, err := auth.LoadAPIKeyHeaderMap(cfg.MCPAPIKeyHeadersConfig)
+			if err != nil {
+				return fmt.Errorf("init auth manager api-key headers: %w", err)
+			}
+			apiKeyHeaders = loaded
+		}
 		am, err := auth.NewAuthManagerProvider(auth.AuthManagerConfig{
 			ProjectID:             cfg.GoogleCloudProject,
 			Location:              cfg.OBOAuthManagerLocation,
 			BaseURL:               cfg.OBOAuthManagerBaseURL,
 			DefaultAuthProviderID: cfg.OBOAuthManagerDefaultProvider,
 			ContinueURI:           cfg.OBOAuthManagerContinueURI,
+			APIKeyHeaders:         apiKeyHeaders,
 		})
 		if err != nil {
 			return fmt.Errorf("init auth manager obo provider: %w", err)

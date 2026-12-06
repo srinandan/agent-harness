@@ -235,74 +235,137 @@ func TestAuthManagerProvider(t *testing.T) {
 		}
 	})
 
-	t.Run("agent-scoped auth_manager API key provider uses fallback userId and header resolution", func(t *testing.T) {
+	t.Run("agent-scoped auth_manager API key provider uses declarative header config and leaves OAuth Authorization untouched", func(t *testing.T) {
+		shippedHeaders, err := LoadAPIKeyHeaderMap("../../deploy/mcp-api-key-headers.json")
+		if err != nil {
+			t.Fatalf("LoadAPIKeyHeaderMap(deploy/mcp-api-key-headers.json): %v", err)
+		}
+		// Add extra rules to verify precedence: explicit > server > exact host > longest wildcard.
+		shippedHeaders.Hosts["special.googleapis.com"] = "X-Special-Key"
+		shippedHeaders.Hosts["*.maps.example.com"] = "X-Maps-Example-Key"
+		shippedHeaders.Hosts["*.example.com"] = "X-Example-Key"
+		shippedHeaders.Servers["datadog"] = "DD-API-KEY"
+
 		var gotReq retrieveCredentialsRequest
+		var respHeader string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewDecoder(r.Body).Decode(&gotReq)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"success":{"token":"AIzaFakeMapsKey","header":"X-API-Key"}}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": map[string]any{
+					"token":  "cred-secret-val",
+					"header": respHeader,
+				},
+			})
 		}))
 		defer srv.Close()
 
-		p, _ := NewAuthManagerProvider(AuthManagerConfig{
-			ProjectID:  "demo-proj",
-			Location:   "us-central1",
-			BaseURL:    srv.URL,
-			HTTPClient: srv.Client(),
-			Tokens:     gcpauth.StaticTokenProvider("adc-tok"),
+		p, err := NewAuthManagerProvider(AuthManagerConfig{
+			ProjectID:     "demo-proj",
+			Location:      "us-central1",
+			BaseURL:       srv.URL,
+			HTTPClient:    srv.Client(),
+			Tokens:        gcpauth.StaticTokenProvider("adc-tok"),
+			APIKeyHeaders: shippedHeaders,
 		})
+		if err != nil {
+			t.Fatalf("NewAuthManagerProvider: %v", err)
+		}
 
 		cases := []struct {
-			name       string
-			targetURL  string
-			headerName string
-			wantHeader string
+			name           string
+			serverName     string
+			targetURL      string
+			headerName     string
+			providerHeader string
+			wantHeader     string
 		}{
 			{
-				name:       "explicit header_name overrides provider default",
-				targetURL:  "https://custom.example.com/mcp",
-				headerName: "X-Custom-Key",
-				wantHeader: "X-Custom-Key",
+				name:           "explicit header_name beats everything",
+				serverName:     "datadog",
+				targetURL:      "https://mapstools.googleapis.com/mcp",
+				headerName:     "X-Explicit-Key",
+				providerHeader: "X-API-Key",
+				wantHeader:     "X-Explicit-Key",
 			},
 			{
-				name:       "googleapis target normalizes X-API-Key to X-Goog-Api-Key",
-				targetURL:  "https://mapstools.googleapis.com/mcp",
-				headerName: "",
-				wantHeader: "X-Goog-Api-Key",
+				name:           "server override beats host rule",
+				serverName:     "datadog",
+				targetURL:      "https://api.example.com/mcp",
+				providerHeader: "X-API-Key",
+				wantHeader:     "DD-API-KEY",
 			},
 			{
-				name:       "non-google target preserves X-API-Key",
-				targetURL:  "https://mcp.example.com/mcp",
-				headerName: "",
-				wantHeader: "X-API-Key",
+				name:           "shipped googleapis wildcard maps X-API-Key to X-Goog-Api-Key",
+				serverName:     "google_maps",
+				targetURL:      "https://mapstools.googleapis.com/mcp",
+				providerHeader: "X-API-Key",
+				wantHeader:     "X-Goog-Api-Key",
 			},
 			{
-				name:       "lookalike host does not normalize",
-				targetURL:  "https://evilgoogleapis.com/mcp",
-				headerName: "",
-				wantHeader: "X-API-Key",
+				name:           "exact host beats wildcard",
+				serverName:     "special_svc",
+				targetURL:      "https://special.googleapis.com/mcp",
+				providerHeader: "X-API-Key",
+				wantHeader:     "X-Special-Key",
+			},
+			{
+				name:           "longest wildcard suffix wins",
+				serverName:     "sub_svc",
+				targetURL:      "https://v1.maps.example.com/mcp",
+				providerHeader: "X-API-Key",
+				wantHeader:     "X-Maps-Example-Key",
+			},
+			{
+				name:           "unmatched host preserves Auth Manager X-API-Key",
+				serverName:     "vendor_mcp",
+				targetURL:      "https://api.othervendor.io/mcp",
+				providerHeader: "X-API-Key",
+				wantHeader:     "X-API-Key",
+			},
+			{
+				name:           "lookalike host does not match wildcard",
+				serverName:     "spoof",
+				targetURL:      "https://evilgoogleapis.com/mcp",
+				providerHeader: "X-API-Key",
+				wantHeader:     "X-API-Key",
+			},
+			{
+				name:           "OAuth Authorization header on googleapis is NEVER rewritten",
+				serverName:     "bigquery",
+				targetURL:      "https://bigquery.googleapis.com/mcp",
+				providerHeader: "Authorization",
+				wantHeader:     "Authorization",
 			},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				respHeader = tc.providerHeader
 				res, err := p.Resolve(ctx, OBOContext{
-					ServerName:             "google_maps",
+					ServerName:             tc.serverName,
 					TargetURL:              tc.targetURL,
-					AuthProviderID:         "google-maps",
+					AuthProviderID:         "provider-1",
 					HeaderName:             tc.headerName,
 					AllowAgentUserFallback: true,
 				})
 				if err != nil {
-					t.Fatalf("API key Resolve failed: %v", err)
+					t.Fatalf("Resolve failed: %v", err)
 				}
 				if gotReq.UserID != "agent" {
 					t.Fatalf("expected fallback userId=\"agent\", got %q", gotReq.UserID)
 				}
-				if res.AccessToken != "AIzaFakeMapsKey" || res.HeaderName != tc.wantHeader {
+				if res.AccessToken != "cred-secret-val" || res.HeaderName != tc.wantHeader {
 					t.Fatalf("TokenResult = %+v, want header %q", res, tc.wantHeader)
 				}
 			})
+		}
+
+		if _, err := LoadAPIKeyHeaderMap("/nonexistent/headers.json"); err == nil {
+			t.Fatal("expected error loading missing api-key header config")
+		}
+		if _, err := normalizeAPIKeyHeaderMap(APIKeyHeaderMap{Hosts: map[string]string{"*.example.com": ""}}); err == nil {
+			t.Fatal("expected error for empty header value")
 		}
 	})
 }
