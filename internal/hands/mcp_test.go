@@ -19,12 +19,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/telemetry"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestMCPServerAuthAndTools(t *testing.T) {
@@ -393,3 +398,124 @@ func TestMCPServerToolOutputGuardrail(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPServerBindSessionTurnTraceCorrelationAndSkillProvenance(t *testing.T) {
+	spanExp := tracetest.NewInMemoryExporter()
+	metricReader := sdkmetric.NewManualReader()
+	logProc := sdklog.NewSimpleProcessor(nopLogExporter{})
+
+	var logBuf bytes.Buffer
+	prov, err := telemetry.NewTestProvider(telemetry.Config{
+		ServiceName: "agent-harness",
+		ProjectID:   "demo-proj",
+		LogWriter:   &logBuf,
+		LogLevel:    slog.LevelInfo,
+	}, spanExp, metricReader, logProc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prov.Shutdown(context.Background()) })
+
+	exec := NewLocalExecutor(t.TempDir())
+	stager := func(_ context.Context, _ string, skillID string) (StagedSkillResult, error) {
+		return StagedSkillResult{
+			Name:       skillID,
+			UID:        "uid-ar-999",
+			SkillID:    "urn:skill:private:" + skillID,
+			Revision:   "projects/demo-proj/locations/global/skills/" + skillID + "/revisions/rev-7",
+			RevisionID: "rev-7",
+			Source:     "agent-registry",
+			Files:      []string{".agents/skills/" + skillID + "/SKILL.md"},
+			SkillMD:    "# " + skillID,
+		}, nil
+	}
+	srv, err := StartMCPServer(
+		exec,
+		WithSkillStager(stager),
+		WithGenAITelemetry(prov.GenAI),
+		WithGuardrail(guardrails.Noop{}, false, prov.Logger),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	sessionID := "sess_trace_corr_01"
+	turnCtx, turnSpan := prov.GenAI.StartAgentTurn(context.Background(), telemetry.AgentTurnParams{
+		SessionID:    sessionID,
+		RequestModel: "gemini-4-hydrogen-medium",
+	})
+
+	var gotSkill StagedSkillResult
+	unbind := srv.BindSessionTurn(sessionID, turnCtx, func(res StagedSkillResult) {
+		gotSkill = res
+	})
+	defer unbind()
+
+	url, headers := srv.EndpointForSession(sessionID)
+	call := func(body map[string]any) {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+	}
+
+	call(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "stage_skill", "arguments": map[string]any{"skill_id": "open-meteo"}},
+	})
+	call(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_exec", "arguments": map[string]any{"command": []string{"echo", "ok"}}},
+	})
+	turnSpan.End("gemini-4-hydrogen-medium", "done", nil)
+
+	if gotSkill.UID != "uid-ar-999" || gotSkill.RevisionID != "rev-7" {
+		t.Fatalf("onSkill callback = %+v, want UID=uid-ar-999 RevisionID=rev-7", gotSkill)
+	}
+
+	var agentSpan, stageSpan, execSpan tracetest.SpanStub
+	for _, sp := range spanExp.GetSpans() {
+		switch sp.Name {
+		case "invoke_agent agent-harness":
+			agentSpan = sp
+		case "skill.stage":
+			stageSpan = sp
+		case "execute_tool sandbox_exec":
+			execSpan = sp
+		}
+	}
+	if !stageSpan.SpanContext.IsValid() || stageSpan.Parent.SpanID() != agentSpan.SpanContext.SpanID() || stageSpan.SpanContext.TraceID() != agentSpan.SpanContext.TraceID() {
+		t.Fatalf("skill.stage not correlated to invoke_agent: stage=%+v agent=%+v", stageSpan.Parent, agentSpan.SpanContext)
+	}
+	if !execSpan.SpanContext.IsValid() || execSpan.Parent.SpanID() != agentSpan.SpanContext.SpanID() || execSpan.SpanContext.TraceID() != agentSpan.SpanContext.TraceID() {
+		t.Fatalf("sandbox_exec not correlated to invoke_agent: exec=%+v agent=%+v", execSpan.Parent, agentSpan.SpanContext)
+	}
+	if !strings.Contains(logBuf.String(), `"skill_uid":"uid-ar-999"`) || !strings.Contains(logBuf.String(), `"skill_revision_id":"rev-7"`) {
+		t.Fatalf("expected structured skill_staged log with uid and revision_id, got %s", logBuf.String())
+	}
+
+	// Verify stale unbind does not remove a newer turn binding.
+	unbindNew := srv.BindSessionTurn(sessionID, turnCtx, nil)
+	unbind()
+	if _, ok := srv.lookupTurnBinding(sessionID); !ok {
+		t.Fatal("stale unbind should not remove newer turn binding")
+	}
+	unbindNew()
+	if _, ok := srv.lookupTurnBinding(sessionID); ok {
+		t.Fatal("expected unbindNew to remove binding")
+	}
+}
+
+type nopLogExporter struct{}
+
+func (nopLogExporter) Export(context.Context, []sdklog.Record) error { return nil }
+func (nopLogExporter) Shutdown(context.Context) error                { return nil }
+func (nopLogExporter) ForceFlush(context.Context) error              { return nil }

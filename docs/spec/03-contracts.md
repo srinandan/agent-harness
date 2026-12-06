@@ -95,6 +95,7 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 |---|---|---|
 | `session_ready` | `session_id`, `loaded_skills`, `memories_injected` | Pre-turn context hydrated |
 | `thought` | `delta` | Streaming reasoning chunk from ACP harness |
+| `plan` | `entries` | Structured plan steps emitted by ACP harness (`sessionUpdate: "plan"`) |
 | `tool_call` | `call_id`, `name`, `args` | Brain invoked a tool (MCP or built-in) |
 | `sandbox_exec` | `template`, `command`, `exit_code`, `duration_ms` | Hands executed a command in Cloud Run Sandbox |
 | `tool_result` | `call_id`, `name`, `status`, `output` | Tool execution result returned to Brain |
@@ -239,7 +240,7 @@ The Go control plane exposes a loopback Streamable HTTP MCP server (`mcpServers`
 | `sandbox_exec` | `{"command": ["python3", "scripts/summarize.py"], "timeout_seconds": 30}` | Runs the command inside the session's Cloud Run Sandbox (`/workspace`) with zero control-plane secrets, screens combined `stdout`/`stderr` through `Guardrail.ScreenToolOutput` when enabled (blocking with `isError: true` on policy hit or fail-closed error), and returns `exit_code`, `stdout`, `stderr`, and `timed_out`. |
 | `sandbox_read_file` | `{"path": "output/forecast.json"}` | Reads a file relative to `/workspace`, rejecting `..` path escapes, and screens file contents through `Guardrail.ScreenToolOutput` when enabled before returning to the Brain. |
 | `sandbox_write_file` | `{"path": "input/data.json", "content": "..."}` | Writes a file relative to `/workspace`, rejecting `..` path escapes. |
-| `stage_skill` | `{"skill_id": "open-meteo-forecast"}` | Fetches the skill in the Go control plane via `SkillProvider`, validates and unzips its bundle into `/workspace/.agents/skills/<skill_id>/`, and returns `SKILL.md` plus the staged paths so Hands can run scripts without GCP credentials. |
+| `stage_skill` | `{"skill_id": "open-meteo-forecast"}` | Fetches the skill in the Go control plane via `SkillProvider`, validates and unzips its bundle into `/workspace/.agents/skills/<skill_id>/`, emits a `skill.stage` span and `skill_staged` structured log with immutable provenance (`uid`, `skill_id`, `revision`, `revision_id`, `source`), and returns `SKILL.md`, provenance metadata, and the staged paths so Hands can run scripts without GCP credentials. |
 
 ## 4. Declarative agent profile (`agents/*.md`)
 

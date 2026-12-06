@@ -101,6 +101,7 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 		CallID:    "call_1",
 		ToolName:  "mcp_agentregistry_search_skills",
 		ToolType:  "extension",
+		Args:      map[string]any{"query": "weather"},
 	})
 	endTool("completed", map[string]any{"count": 1}, nil)
 
@@ -159,6 +160,7 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 	}
 	assertAttr(t, toolSpan.Attributes, AttrGenAIToolName, "mcp_agentregistry_search_skills")
 	assertAttr(t, toolSpan.Attributes, AttrGenAIToolCallID, "call_1")
+	assertAttr(t, toolSpan.Attributes, AttrGenAIToolCallArguments, `{"query":"weather"}`)
 	if toolSpan.Parent.SpanID() != agentSpan.SpanContext.SpanID() {
 		t.Fatalf("tool span parent = %s, want agent span %s", toolSpan.Parent.SpanID(), agentSpan.SpanContext.SpanID())
 	}
@@ -229,6 +231,7 @@ func TestGenAISpansMetricsAndLogs(t *testing.T) {
 	}
 	for _, wantEv := range []string{
 		"gen_ai.user.message",
+		"gen_ai.tool.call.arguments",
 		"gen_ai.tool.message",
 		"gen_ai.client.inference.operation.details",
 		"gen_ai.assistant.message",
@@ -253,17 +256,142 @@ func TestGenAIPrivacyDefaultOmitsContentEvents(t *testing.T) {
 	}
 	defer func() { _ = prov.Shutdown(context.Background()) }()
 
-	_, turn := prov.GenAI.StartAgentTurn(context.Background(), AgentTurnParams{
+	ctx, turn := prov.GenAI.StartAgentTurn(context.Background(), AgentTurnParams{
 		SessionID:   "sess-priv1234",
 		UserMessage: "secret prompt",
 	})
+	_, endTool := prov.GenAI.StartToolCall(ctx, ToolCallParams{
+		SessionID: "sess-priv1234",
+		CallID:    "call_priv",
+		ToolName:  "sandbox_exec",
+		Args:      map[string]any{"secret": "do-not-capture"},
+	})
+	endTool("completed", "secret output", nil)
 	turn.End("gemini-4-hydrogen-medium", "secret answer", errors.New("boom"))
 
+	for _, sp := range spanExp.GetSpans() {
+		for _, a := range sp.Attributes {
+			if string(a.Key) == AttrGenAIToolCallArguments {
+				t.Fatalf("unexpected tool arguments attribute when CaptureContent=false: %v", a.Value.AsString())
+			}
+		}
+	}
 	for _, rec := range logProc.Records() {
-		if rec.EventName() == "gen_ai.user.message" || rec.EventName() == "gen_ai.assistant.message" {
+		if rec.EventName() == "gen_ai.user.message" || rec.EventName() == "gen_ai.assistant.message" || rec.EventName() == AttrGenAIToolCallArguments || rec.EventName() == "gen_ai.tool.message" {
 			t.Fatalf("unexpected content event %q when CaptureContent=false", rec.EventName())
 		}
 	}
+}
+
+func TestSkillProvenanceSpansAndTurnSummary(t *testing.T) {
+	spanExp := tracetest.NewInMemoryExporter()
+	metricReader := sdkmetric.NewManualReader()
+	logProc := &captureLogProcessor{}
+
+	prov, err := NewTestProvider(Config{
+		ServiceName: "agent-harness",
+		ProjectID:   "demo-proj",
+	}, spanExp, metricReader, logProc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prov.Shutdown(context.Background()) }()
+
+	ctx, turn := prov.GenAI.StartAgentTurn(context.Background(), AgentTurnParams{
+		SessionID:    "sess-skill123",
+		RequestModel: "gemini-4-hydrogen-medium",
+	})
+	arSkill := SkillProvenance{
+		Name:         "open-meteo-forecast",
+		UID:          "dca4cb95-94b7-4dd5-902b-ffd8cc2da87a",
+		SkillID:      "urn:skill:private:open-meteo-forecast",
+		Revision:     "projects/demo-proj/locations/global/skills/open-meteo-forecast/revisions/rev-42",
+		RevisionID:   "rev-42",
+		Source:       "agent-registry",
+		StageTrigger: "lazy_stage_skill",
+	}
+	_, endStage := prov.GenAI.StartSkillStage(ctx, "sess-skill123", "open-meteo-forecast", "lazy_stage_skill")
+	endStage(arSkill, nil)
+	turn.RecordSkill(arSkill)
+	// Duplicate skill record should deduplicate in summary attributes.
+	turn.RecordSkill(arSkill)
+
+	_, endErrStage := prov.GenAI.StartSkillStage(ctx, "sess-skill123", "missing-skill", "lazy_stage_skill")
+	endErrStage(SkillProvenance{}, errors.New("not found"))
+
+	turn.End("gemini-4-hydrogen-medium", "done", nil)
+
+	var agentSpan, stageSpan, errStageSpan tracetest.SpanStub
+	for _, sp := range spanExp.GetSpans() {
+		switch {
+		case sp.Name == "invoke_agent agent-harness":
+			agentSpan = sp
+		case sp.Name == "skill.stage" && sp.Status.Code == 0:
+			stageSpan = sp
+		case sp.Name == "skill.stage" && sp.Status.Code != 0:
+			errStageSpan = sp
+		}
+	}
+	if stageSpan.Name == "" {
+		// OTel codes.Ok is 2; locate by error status instead.
+		for _, sp := range spanExp.GetSpans() {
+			if sp.Name == "skill.stage" {
+				if sp.Status.Description == "" {
+					stageSpan = sp
+				} else {
+					errStageSpan = sp
+				}
+			}
+		}
+	}
+	if stageSpan.Parent.SpanID() != agentSpan.SpanContext.SpanID() {
+		t.Fatalf("skill.stage parent = %s, want invoke_agent %s", stageSpan.Parent.SpanID(), agentSpan.SpanContext.SpanID())
+	}
+	assertAttr(t, stageSpan.Attributes, AttrHarnessSkillName, "open-meteo-forecast")
+	assertAttr(t, stageSpan.Attributes, AttrHarnessSkillUID, "dca4cb95-94b7-4dd5-902b-ffd8cc2da87a")
+	assertAttr(t, stageSpan.Attributes, AttrHarnessSkillID, "urn:skill:private:open-meteo-forecast")
+	assertAttr(t, stageSpan.Attributes, AttrHarnessSkillRevisionID, "rev-42")
+	assertAttr(t, stageSpan.Attributes, AttrHarnessSkillSource, "agent-registry")
+	assertAttr(t, stageSpan.Attributes, AttrHarnessSkillStageTrigger, "lazy_stage_skill")
+
+	if errStageSpan.Name == "" || errStageSpan.Status.Description == "" {
+		t.Fatalf("expected error status on failed skill.stage span: %+v", errStageSpan)
+	}
+	if len(agentSpan.Events) == 0 || agentSpan.Events[0].Name != "harness.skill.staged" {
+		t.Fatalf("expected harness.skill.staged event on invoke_agent span, got %+v", agentSpan.Events)
+	}
+	assertStringSliceAttr(t, agentSpan.Attributes, "harness.skills.used", []string{"open-meteo-forecast@rev-42"})
+	assertStringSliceAttr(t, agentSpan.Attributes, "harness.skills.uids", []string{"dca4cb95-94b7-4dd5-902b-ffd8cc2da87a"})
+	assertStringSliceAttr(t, agentSpan.Attributes, "harness.skills.revisions", []string{arSkill.Revision})
+
+	foundStagedLog := false
+	for _, rec := range logProc.Records() {
+		if rec.EventName() == "harness.skill.staged" {
+			foundStagedLog = true
+		}
+	}
+	if !foundStagedLog {
+		t.Fatal("missing harness.skill.staged OTel log event")
+	}
+}
+
+func assertStringSliceAttr(t *testing.T, attrs []attribute.KeyValue, key string, want []string) {
+	t.Helper()
+	for _, a := range attrs {
+		if string(a.Key) == key {
+			got := a.Value.AsStringSlice()
+			if len(got) != len(want) {
+				t.Fatalf("attr %q = %v, want %v", key, got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("attr %q[%d] = %q, want %q", key, i, got[i], want[i])
+				}
+			}
+			return
+		}
+	}
+	t.Fatalf("missing string slice attribute %q in %+v", key, attrs)
 }
 
 func TestHTTPMiddlewareRouteNamingAndFlusher(t *testing.T) {

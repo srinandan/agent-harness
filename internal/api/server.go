@@ -96,6 +96,9 @@ type Server struct {
 	taskMu    sync.RWMutex
 	tasks     map[string]a2aTask
 	taskOrder []string
+
+	sessionSkillsMu sync.RWMutex
+	sessionSkills   map[string][]brain.SkillProvenance
 }
 
 // NewServer constructs an HTTP/SSE API server over the injected seams.
@@ -107,12 +110,13 @@ func NewServer(deps Dependencies) *Server {
 		deps.Guardrail = guardrails.Noop{}
 	}
 	s := &Server{
-		deps:        deps,
-		mux:         http.NewServeMux(),
-		memSem:      make(chan struct{}, maxConcurrentMemoryJobs),
-		turnLockCh:  make(chan struct{}),
-		activeTurns: make(map[string]struct{}),
-		tasks:       make(map[string]a2aTask),
+		deps:          deps,
+		mux:           http.NewServeMux(),
+		memSem:        make(chan struct{}, maxConcurrentMemoryJobs),
+		turnLockCh:    make(chan struct{}),
+		activeTurns:   make(map[string]struct{}),
+		tasks:         make(map[string]a2aTask),
+		sessionSkills: make(map[string][]brain.SkillProvenance),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
@@ -322,6 +326,8 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.deleteSessionSkills(sessionID)
+
 	if closer, ok := s.deps.Harness.(brain.SessionCloser); ok {
 		if err := closer.CloseSession(r.Context(), sessionID); err != nil {
 			s.deps.Logger.WarnContext(r.Context(), "close harness session failed", "session_id", sessionID, "error", err)
@@ -402,6 +408,7 @@ type turnOutcome struct {
 	FinalText       string
 	Usage           brain.TokenUsage
 	MemoriesUpdated bool
+	Trajectory      brain.Trajectory
 
 	GuardrailBlocked bool
 	BlockStage       guardrails.Stage
@@ -520,11 +527,14 @@ func (s *Server) executeTurn(
 		MemoriesInjected: len(memories),
 		UserMessage:      message,
 	})
+	recorder := newTrajectoryRecorder(ctx, sess.SessionID, sess.Scope, requestedModel, message, len(memories))
 
 	if block, blocked := s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, message, ""); blocked {
+		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 		turnSpan.End(requestedModel, "", nil)
 		block.SessionID = sess.SessionID
 		block.Model = requestedModel
+		block.Trajectory = recorder.finish("guardrail_blocked", requestedModel, "", brain.TokenUsage{}, nil)
 		return block
 	}
 
@@ -540,6 +550,18 @@ func (s *Server) executeTurn(
 			loadedSkills = refreshedSkills
 		}
 	}
+
+	for _, sk := range s.getSessionSkills(sess.SessionID) {
+		recorder.recordSkill(sk)
+		turnSpan.RecordSkill(telemetrySkillFromBrain(sk))
+	}
+
+	unbindHandsTurn := s.deps.HandsMCP.BindSessionTurn(sess.SessionID, ctx, func(res hands.StagedSkillResult) {
+		prov := brainSkillFromStaged(res, "lazy_stage_skill")
+		recorder.recordSkill(prov)
+		turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
+	})
+	defer unbindHandsTurn()
 
 	if cb.onSessionReady != nil {
 		cb.onSessionReady(requestedModel, loadedSkills, len(memories))
@@ -568,6 +590,7 @@ func (s *Server) executeTurn(
 		MCPServers:     mcpSpecs,
 		RefreshSession: refreshProviders,
 	}, func(ev brain.Event) {
+		recorder.recordEvent(ev)
 		if genAI != nil {
 			switch ev.Type {
 			case brain.EventToolCall:
@@ -606,10 +629,11 @@ func (s *Server) executeTurn(
 		turnSpan.End(requestedModel, "", err)
 		s.deps.Logger.ErrorContext(ctx, "harness turn failed", "session_id", sess.SessionID, "error", err)
 		return turnOutcome{
-			SessionID: sess.SessionID,
-			Model:     requestedModel,
-			ErrCode:   "harness_error",
-			Err:       err,
+			SessionID:  sess.SessionID,
+			Model:      requestedModel,
+			Trajectory: recorder.finish("error", requestedModel, "", brain.TokenUsage{}, err),
+			ErrCode:    "harness_error",
+			Err:        err,
 		}
 	}
 
@@ -636,20 +660,23 @@ func (s *Server) executeTurn(
 	}
 
 	if block, blocked := s.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, message, finalText); blocked {
+		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 		turnSpan.End(resolvedModel, "", nil)
 		block.SessionID = sess.SessionID
 		block.Model = resolvedModel
 		block.Usage = result.Usage
+		block.Trajectory = recorder.finish("guardrail_blocked", resolvedModel, "", result.Usage, nil)
 		return block
 	}
 
 	if err := s.deps.Sessions.AppendEvent(ctx, sess.SessionID, userEvent); err != nil {
 		turnSpan.End(resolvedModel, "", err)
 		return turnOutcome{
-			SessionID: sess.SessionID,
-			Model:     resolvedModel,
-			ErrCode:   "state_error",
-			Err:       errors.New("failed to record user event"),
+			SessionID:  sess.SessionID,
+			Model:      resolvedModel,
+			Trajectory: recorder.finish("error", resolvedModel, "", result.Usage, err),
+			ErrCode:    "state_error",
+			Err:        errors.New("failed to record user event"),
 		}
 	}
 
@@ -674,6 +701,7 @@ func (s *Server) executeTurn(
 		FinalText:       finalText,
 		Usage:           result.Usage,
 		MemoriesUpdated: memUpdated,
+		Trajectory:      recorder.finish("ok", resolvedModel, finalText, result.Usage, nil),
 	}
 }
 
@@ -875,10 +903,35 @@ func (s *Server) resolveAndStageProviders(
 		}
 	}
 
-	stagedNames, err := providers.StageSkills(ctx, s.deps.Hands, sessionID, selected)
+	stagedDetailed, err := providers.StageSkillsDetailed(ctx, s.deps.Hands, sessionID, selected)
 	if err != nil {
 		return nil, nil, err
 	}
+	var genAI *telemetry.GenAI
+	if s.deps.Telemetry != nil {
+		genAI = s.deps.Telemetry.GenAI
+	}
+	stagedNames := make([]string, 0, len(stagedDetailed))
+	provenances := make([]brain.SkillProvenance, 0, len(stagedDetailed))
+	for _, res := range stagedDetailed {
+		stagedNames = append(stagedNames, res.Name)
+		prov := brainSkillFromStaged(res, "session_init")
+		provenances = append(provenances, prov)
+
+		stageCtx, endStage := genAI.StartSkillStage(ctx, sessionID, res.Name, "session_init")
+		endStage(telemetrySkillFromBrain(prov), nil)
+		s.deps.Logger.InfoContext(stageCtx, "skill_staged",
+			"session_id", sessionID,
+			"skill", res.Name,
+			"skill_uid", res.UID,
+			"skill_id", res.SkillID,
+			"skill_revision", res.Revision,
+			"skill_revision_id", res.RevisionID,
+			"skill_source", res.Source,
+			"stage_trigger", "session_init",
+		)
+	}
+	s.setSessionSkills(sessionID, provenances)
 	if len(stagedNames) == 0 && len(requestedSkills) > 0 {
 		stagedNames = append([]string{}, requestedSkills...)
 	}
@@ -916,6 +969,25 @@ func (s *Server) buildSessionMCPSpecs(ctx context.Context, sessionID string, use
 		return specs
 	}
 	return append(specs, discovered...)
+}
+
+func (s *Server) setSessionSkills(sessionID string, skills []brain.SkillProvenance) {
+	s.sessionSkillsMu.Lock()
+	s.sessionSkills[sessionID] = append([]brain.SkillProvenance(nil), skills...)
+	s.sessionSkillsMu.Unlock()
+}
+
+func (s *Server) getSessionSkills(sessionID string) []brain.SkillProvenance {
+	s.sessionSkillsMu.RLock()
+	out := append([]brain.SkillProvenance(nil), s.sessionSkills[sessionID]...)
+	s.sessionSkillsMu.RUnlock()
+	return out
+}
+
+func (s *Server) deleteSessionSkills(sessionID string) {
+	s.sessionSkillsMu.Lock()
+	delete(s.sessionSkills, sessionID)
+	s.sessionSkillsMu.Unlock()
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

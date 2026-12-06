@@ -303,4 +303,23 @@ func TestMapUpdateEdgeCases(t *testing.T) {
 	if !ok || ev.Type != brain.EventToolResult || ev.Data["output"] != `{"exit_code":0}` {
 		t.Fatalf("unexpected array tool_call_update event: ok=%v ev=%+v", ok, ev)
 	}
+
+	// ACP plan updates map to brain.EventPlan (entries array, content fallback, and empty ignored).
+	if _, ok := MapUpdate(SessionUpdateParams{Update: SessionUpdate{SessionUpdate: "plan"}}); ok {
+		t.Fatal("expected empty plan update ignored")
+	}
+	planEv, ok := MapUpdate(SessionUpdateParams{Update: SessionUpdate{
+		SessionUpdate: "plan",
+		Entries:       json.RawMessage(`[{"content":"Fetch forecast","status":"in_progress"}]`),
+	}})
+	if !ok || planEv.Type != brain.EventPlan || planEv.Data["entries"] == nil {
+		t.Fatalf("unexpected plan entries event: ok=%v ev=%+v", ok, planEv)
+	}
+	planTextEv, ok := MapUpdate(SessionUpdateParams{Update: SessionUpdate{
+		SessionUpdate: "plan",
+		Content:       json.RawMessage(`{"type":"text","text":"Step 1: gather data"}`),
+	}})
+	if !ok || planTextEv.Type != brain.EventPlan || planTextEv.Data["entries"] == nil {
+		t.Fatalf("unexpected plan content fallback event: ok=%v ev=%+v", ok, planTextEv)
+	}
 }
