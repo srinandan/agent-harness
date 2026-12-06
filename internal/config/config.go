@@ -64,6 +64,12 @@ type Config struct {
 	ModelArmorBaseURL          string
 	ModelArmorFailClosed       bool
 	AsyncMemoryGeneration      bool
+	EvalEnabled                bool
+	EvalSampleRate             float64
+	EvalSampleOnAnomaly        bool
+	EvalJudgeModel             string
+	EvalJudgeLocation          string
+	EvalJudgeBaseURL           string
 	PublicBaseURL              string
 	A2AVerifyJWTAudience       string
 	A2AJWKSURL                 string
@@ -139,6 +145,22 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	evalEnabled, err := parseBoolEnv(getenv, "EVAL_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	evalSampleRate, err := parseSampleRate(envOrDefault(getenv, "EVAL_SAMPLE_RATE", "0"))
+	if err != nil {
+		return Config{}, err
+	}
+	evalSampleOnAnomaly, err := parseBoolEnv(getenv, "EVAL_SAMPLE_ON_ANOMALY", true)
+	if err != nil {
+		return Config{}, err
+	}
+	evalJudgeBaseURL := strings.TrimSpace(getenv("EVAL_JUDGE_BASE_URL"))
+	if evalEnabled && evalSampleRate > 0 && gcpProject == "" && evalJudgeBaseURL == "" {
+		return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT is required when EVAL_ENABLED=true and EVAL_SAMPLE_RATE > 0")
+	}
 	maxActiveSessions, err := parsePositiveInt(envOrDefault(getenv, "HARNESS_MAX_ACTIVE_SESSIONS", "2"), "HARNESS_MAX_ACTIVE_SESSIONS")
 	if err != nil {
 		return Config{}, err
@@ -201,6 +223,12 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		ModelArmorBaseURL:          strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL")),
 		ModelArmorFailClosed:       maFailClosed,
 		AsyncMemoryGeneration:      asyncMemory,
+		EvalEnabled:                evalEnabled,
+		EvalSampleRate:             evalSampleRate,
+		EvalSampleOnAnomaly:        evalSampleOnAnomaly,
+		EvalJudgeModel:             envOrDefault(getenv, "EVAL_JUDGE_MODEL", "gemini-2.5-flash"),
+		EvalJudgeLocation:          resolveEvalLocation(getenv),
+		EvalJudgeBaseURL:           evalJudgeBaseURL,
 		PublicBaseURL:              strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
 		A2AVerifyJWTAudience:       strings.TrimSpace(getenv("A2A_VERIFY_JWT_AUDIENCE")),
 		A2AJWKSURL:                 strings.TrimSpace(getenv("A2A_JWKS_URL")),
@@ -252,6 +280,27 @@ func resolveModelArmorLocation(getenv func(string) string) string {
 		return loc
 	}
 	return "us-central1"
+}
+
+func resolveEvalLocation(getenv func(string) string) string {
+	if loc := strings.TrimSpace(getenv("EVAL_JUDGE_LOCATION")); loc != "" {
+		return loc
+	}
+	if loc := strings.TrimSpace(getenv("GEAP_LOCATION")); loc != "" {
+		return loc
+	}
+	if loc := strings.TrimSpace(getenv("GOOGLE_CLOUD_LOCATION")); loc != "" {
+		return loc
+	}
+	return "us-central1"
+}
+
+func parseSampleRate(raw string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || v < 0 || v > 1 {
+		return 0, fmt.Errorf("invalid EVAL_SAMPLE_RATE %q: must be a float between 0.0 and 1.0", raw)
+	}
+	return v, nil
 }
 
 func parsePort(raw string) (int, error) {
