@@ -110,8 +110,8 @@ To disable Model Armor:
 
 If your skill scripts require extra Python libraries or CLI tools inside the isolated Cloud Run Sandbox:
 
-- Add packages to [`deploy/Dockerfile.hands`](../deploy/Dockerfile.hands).
-- Keep the container running as UID/GID `65532` (matching the distroless Brain container so `/workspace` file permissions align) and never bake model API keys or GCP credentials into the Hands image.
+- Add Python packages to [`deploy/Dockerfile.hands`](../deploy/Dockerfile.hands) using a multi-stage build: install dependencies in a `python:3.13-slim` builder stage (for example, `pip install --target=/opt/pydeps ...`), copy `/opt/pydeps` into the `gcr.io/distroless/python3-debian13:nonroot` runtime stage, and set `ENV PYTHONPATH=/opt/pydeps`.
+- Keep the container running as UID/GID `65532` (matching the distroless Brain container so `/workspace` file permissions align), keep `ENTRYPOINT []` so Cloud Run Sandbox commands invoke `python3` directly, and never bake model API keys or GCP credentials into the Hands image.
 - If your domain scripts do not need outbound internet access, set `SANDBOX_ALLOW_EGRESS=false` in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) to block all egress from Cloud Run Sandboxes.
 
 ## 7. Tune model and observability

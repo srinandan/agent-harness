@@ -1,14 +1,16 @@
 # Minimal credential-free Hands execution sandbox template (Cloud Run Sandbox).
-# Contains zero model API keys, zero GCP SDKs, and zero Brain binaries.
-FROM python:3.12-slim
+# Ships Python 3.13 on Debian 13 distroless with CA certificates, UID/GID 65532
+# (nonroot), zero shell (/bin/sh), zero apt/pip, zero model API keys, zero GCP
+# SDKs, and zero Brain binaries.
+FROM gcr.io/distroless/python3-debian13:nonroot@sha256:a776eb5b6be753e3b29c1c45ddb7c4f1c1f813c35089f9598686d2b3b2e984ec
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# Create /workspace owned by 65532:65532 (matching Brain's nonroot user) using
+# exec-form Python since distroless has no shell.
+USER 0:0
+RUN ["/usr/bin/python3", "-c", "import os; os.makedirs('/workspace', mode=0o755, exist_ok=True); os.chown('/workspace', 65532, 65532)"]
 
-RUN groupadd --gid 65532 sandboxuser \
-    && useradd --uid 65532 --gid 65532 --create-home --shell /bin/sh sandboxuser
-RUN mkdir -p /workspace && chown 65532:65532 /workspace
-
-USER sandboxuser
+# Clear the default ["/usr/bin/python3.13"] entrypoint so Cloud Run Sandbox can
+# invoke `sandbox do --template hands-python -- python3 ...` directly.
+ENTRYPOINT []
+USER nonroot:nonroot
 WORKDIR /workspace

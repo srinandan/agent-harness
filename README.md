@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/tag/srinandan/agent-harness?label=version)](https://github.com/srinandan/agent-harness/tags)
 [![License](https://img.shields.io/github/license/srinandan/agent-harness)](./LICENSE)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/srinandan/agent-harness?filename=go.mod)](./go.mod)
-[![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](./deploy/Dockerfile.hands)
+[![Python Version](https://img.shields.io/badge/python-3.13+-blue.svg)](./deploy/Dockerfile.hands)
 
 Agent Harness is a small, headless Go REST and SSE agent server built for Cloud Run. It gives demos and prototypes a reusable foundation: a swappable Agent Client Protocol (ACP) Brain (`agy acp` by default), isolated Cloud Run Sandbox Hands, pluggable Agent Registry discovery, and GEAP Sessions and Memory Bank persistence.
 
@@ -70,7 +70,7 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 Agent Harness enforces defense-in-depth across the Brain, Hands, and model I/O boundaries:
 
 - [`agents/default.md`](agents/default.md) sets `tools: []`, removing built-in shell and file-editing tools (`run_command`, `read_file`, `write_file`, `edit_file`) from the model's function-calling schema so prompt injection cannot invoke them. Each active session runs in an isolated `agy` worker (`--process-per-session`) bounded by LRU `session/close` eviction.
-- The Go ACP client denies host shell and filesystem execution requests as a second backstop, and the Brain container runs on `gcr.io/distroless/base-debian12:nonroot` with no shell binary.
+- The Go ACP client denies host shell and filesystem execution requests as a second backstop, and both the Brain (`gcr.io/distroless/base-debian13:nonroot`) and Hands (`gcr.io/distroless/python3-debian13:nonroot`) containers run on digest-pinned Debian 13 distroless images with no shell binary.
 - Untrusted scripts and commands run inside ephemeral Cloud Run Sandboxes mounted only to an isolated per-session `subPath` workspace (rejecting `..` traversal), with zero model API keys, user OBO tokens, or GCP credentials in the sandbox environment.
 - `agy acp` never holds raw OAuth, API-key, or user OBO credentials. All remote MCP traffic routes through the loopback MCP Auth Proxy, which injects fresh per-request credentials (strictly scoped to out-of-band Agent Registry `Bindings` or static config), strips credentials from logs and OTel spans, and enforces `owner_subject` matching on sessions and A2A tasks when JWT verification (`CALLER_VERIFY_JWT_AUDIENCE` / `A2A_VERIFY_JWT_AUDIENCE`) is enabled.
 - Project-wide Model Armor Floor Settings (`AI_PLATFORM`, `GOOGLE_MCP_SERVER`) pair with a regional Model Armor template backed by Cloud DLP inspect templates to screen prompts, untrusted Hands tool outputs (`sandbox_exec` and `sandbox_read_file` for indirect prompt injection), and responses (buffering `text_delta` for zero-leak output blocking and failing closed by default; opt out with `MODEL_ARMOR_ENABLED=false`).
