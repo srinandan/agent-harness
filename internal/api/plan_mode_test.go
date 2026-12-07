@@ -190,13 +190,15 @@ func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 		}},
 	})
 
-	// 1. A2A SendMessage with require_plan_approval=true pauses in "input-required".
+	// 1. A2A SendMessage with require_plan_approval=true pauses in TASK_STATE_INPUT_REQUIRED.
 	send1 := map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "SendMessage",
 		"params": map[string]any{
 			"message": map[string]any{
+				"messageId": "msg-plan-1",
+				"role":      "ROLE_USER",
 				"contextId": "sess-a2a-plan-1",
-				"parts":     []map[string]any{{"kind": "text", "text": "Prepare Q4 report"}},
+				"parts":     []map[string]any{{"text": "Prepare Q4 report"}},
 			},
 			"metadata": map[string]any{
 				"execution_mode":        "plan_execute_review",
@@ -207,8 +209,8 @@ func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 	b1, _ := json.Marshal(send1)
 	rec1 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(b1)))
-	if !strings.Contains(rec1.Body.String(), `"state":"input-required"`) {
-		t.Fatalf("expected A2A input-required state on pending plan, got %s", rec1.Body.String())
+	if !strings.Contains(rec1.Body.String(), `"state":"TASK_STATE_INPUT_REQUIRED"`) {
+		t.Fatalf("expected A2A TASK_STATE_INPUT_REQUIRED state on pending plan, got %s", rec1.Body.String())
 	}
 
 	// 2. Follow-up "approve" executes the approved plan and completes.
@@ -216,16 +218,18 @@ func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 		"jsonrpc": "2.0", "id": 2, "method": "SendMessage",
 		"params": map[string]any{
 			"message": map[string]any{
+				"messageId": "msg-plan-2",
+				"role":      "ROLE_USER",
 				"contextId": "sess-a2a-plan-1",
-				"parts":     []map[string]any{{"kind": "text", "text": "approve"}},
+				"parts":     []map[string]any{{"text": "approve"}},
 			},
 		},
 	}
 	b2, _ := json.Marshal(send2)
 	rec2 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(b2)))
-	if !strings.Contains(rec2.Body.String(), `"state":"completed"`) || !strings.Contains(rec2.Body.String(), "Executed approved plan.") {
-		t.Fatalf("expected completed A2A task after approval, got %s", rec2.Body.String())
+	if !strings.Contains(rec2.Body.String(), `"state":"TASK_STATE_COMPLETED"`) || !strings.Contains(rec2.Body.String(), "Executed approved plan.") {
+		t.Fatalf("expected TASK_STATE_COMPLETED A2A task after approval, got %s", rec2.Body.String())
 	}
 
 	// 3. Verify REST SSE pause + cancel path.
@@ -309,7 +313,7 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 		}
 
 		badA2A := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(badA2A, httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":[{"kind":"text","text":"hi"}]},"metadata":{"execution_mode":"bogus"}}}`)))
+		srv.Handler().ServeHTTP(badA2A, httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]},"metadata":{"execution_mode":"bogus"}}}`)))
 		if !strings.Contains(badA2A.Body.String(), `-32602`) {
 			t.Fatalf("expected -32602 for invalid A2A execution_mode, got %s", badA2A.Body.String())
 		}

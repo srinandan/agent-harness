@@ -34,17 +34,25 @@ import (
 )
 
 const (
-	a2aProtocolVersion          = "1.0.0"
+	a2aProtocolVersion          = "1.0"
 	stateKeyA2ATasks            = "a2a_tasks"
 	maxPersistedTasksPerSession = 20
 	maxPersistedA2ATaskBytes    = 64 * 1024 // 64 KiB cap per persisted task (20 tasks <= 1.28 MiB)
-	maxA2AFilePartBytes         = 5 << 20   // 5 MiB decoded per inline FilePart
+	maxA2AFilePartBytes         = 5 << 20   // 5 MiB decoded per inline binary Part
 	maxA2AFileParts             = 5
-	maxA2ARequestBodyBytes      = 12 << 20 // accommodates base64 FileParts up to 5 MiB
+	maxA2ARequestBodyBytes      = 12 << 20 // accommodates base64 binary Parts up to 5 MiB
 	artifactMetaWorkspacePath   = "workspace_path"
 	artifactMetaSizeBytes       = "size_bytes"
 	artifactMetaSHA256          = "sha256"
 	a2aTaskMissCacheTTL         = 15 * time.Second
+
+	// A2A v1.0 JSON-RPC error codes (Section 5.4) plus server-defined auth codes
+	// outside the spec-reserved -32001..-32009 range.
+	a2aErrTaskNotFound        = -32001
+	a2aErrTaskNotCancelable   = -32002
+	a2aErrVersionNotSupported = -32009
+	a2aErrUnauthenticated     = -32010
+	a2aErrForbidden           = -32011
 )
 
 // A2A JSON-RPC 2.0 wire types.
@@ -107,23 +115,43 @@ func a2aErrorCodeForCoordErr(err error) int {
 	case coordinator.KindInvalidRequest, coordinator.KindConflict, coordinator.KindTooLarge:
 		return -32602
 	case coordinator.KindUnauthorized:
-		return -32002
+		return a2aErrUnauthenticated
 	case coordinator.KindForbidden:
-		return -32003
+		return a2aErrForbidden
 	case coordinator.KindNotFound:
-		return -32001
+		return a2aErrTaskNotFound
 	default:
 		return -32603
 	}
 }
 
+func validateA2AVersion(r *http.Request) bool {
+	raw := strings.TrimSpace(r.Header.Get("A2A-Version"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("A2A-Version"))
+	}
+	if raw == "" {
+		return true
+	}
+	parts := strings.Split(raw, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	return parts[0]+"."+parts[1] == a2aProtocolVersion
+}
+
 func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 	if rawCT := strings.TrimSpace(r.Header.Get("Content-Type")); rawCT != "" {
 		mediaType, _, err := mime.ParseMediaType(rawCT)
-		if err != nil || (!strings.EqualFold(mediaType, "application/json") && !strings.EqualFold(mediaType, "application/json-rpc")) {
-			writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		if err != nil || (!strings.EqualFold(mediaType, "application/json") && !strings.EqualFold(mediaType, "application/a2a+json") && !strings.EqualFold(mediaType, "application/json-rpc")) {
+			writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json or application/a2a+json")
 			return
 		}
+	}
+
+	if !validateA2AVersion(r) {
+		writeA2AError(w, nil, a2aErrVersionNotSupported, "unsupported A2A-Version: only 1.0 is supported")
+		return
 	}
 
 	var (
@@ -136,7 +164,7 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		var ok bool
 		authSchemeKey, authHTTPScheme, caller, ok, _ = s.authenticateA2A(r)
 		if !ok {
-			writeA2AError(w, nil, -32002, "valid Bearer JWT authentication required")
+			writeA2AError(w, nil, a2aErrUnauthenticated, "valid Bearer JWT authentication required")
 			return
 		}
 		authenticated = true
@@ -151,15 +179,15 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch req.Method {
-	case "message/send", "SendMessage":
+	case "SendMessage":
 		s.handleA2ASend(w, r, req, caller, false)
-	case "message/stream", "SendStreamingMessage":
+	case "SendStreamingMessage":
 		s.handleA2ASend(w, r, req, caller, true)
-	case "tasks/get", "GetTask":
+	case "GetTask":
 		s.handleA2AGetTask(w, r, req, caller)
-	case "tasks/cancel", "CancelTask":
+	case "CancelTask":
 		s.handleA2ACancelTask(w, r, req, caller)
-	case "GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard":
+	case "GetExtendedAgentCard":
 		s.handleA2AGetExtendedAgentCard(w, r, req, authSchemeKey, authHTTPScheme, authenticated)
 	default:
 		writeA2AError(w, req.ID, -32601, "method not found: "+req.Method)
@@ -171,7 +199,7 @@ func (s *Server) handleA2AGetExtendedAgentCard(w http.ResponseWriter, r *http.Re
 		schemeKey, httpScheme, _, authenticated, _ = s.authenticateA2A(r)
 	}
 	if !authenticated {
-		writeA2AError(w, req.ID, -32002, "authentication required for extended agent card")
+		writeA2AError(w, req.ID, a2aErrUnauthenticated, "authentication required for extended agent card")
 		return
 	}
 	writeA2AResult(w, req.ID, s.buildAgentCardWithAuth(r, true, schemeKey, httpScheme, authenticated))
@@ -281,15 +309,15 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("Connection", "keep-alive")
 			w.WriteHeader(http.StatusOK)
-			emitFrame(a2aTaskStatusUpdateEvent{
-				Kind:      "status-update",
-				TaskID:    taskID,
-				ContextID: sess.SessionID,
-				Status: a2aTaskStatus{
-					State:     "working",
-					Timestamp: time.Now().UTC().Format(time.RFC3339),
+			emitFrame(a2aStreamResponse{
+				StatusUpdate: &a2aTaskStatusUpdateEvent{
+					TaskID:    taskID,
+					ContextID: sess.SessionID,
+					Status: a2aTaskStatus{
+						State:     a2aStateWorking,
+						Timestamp: time.Now().UTC().Format(time.RFC3339),
+					},
 				},
-				Final: false,
 			})
 			return nil
 		}
@@ -297,23 +325,22 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			OnEvent: func(ev brain.Event) {
 				if ev.Type == brain.EventToolCall {
 					name, _ := ev.Data["name"].(string)
-					emitFrame(a2aTaskStatusUpdateEvent{
-						Kind:      "status-update",
-						TaskID:    taskID,
-						ContextID: sessionID,
-						Status: a2aTaskStatus{
-							State:     "working",
-							Timestamp: time.Now().UTC().Format(time.RFC3339),
-							Message: &a2aMessage{
-								Kind:      "message",
-								MessageID: coordinator.NewPrefixedID("msg-"),
-								Role:      "agent",
-								ContextID: sessionID,
-								TaskID:    taskID,
-								Parts:     []a2aPart{{Kind: "text", Text: "Executing tool: " + name}},
+					emitFrame(a2aStreamResponse{
+						StatusUpdate: &a2aTaskStatusUpdateEvent{
+							TaskID:    taskID,
+							ContextID: sessionID,
+							Status: a2aTaskStatus{
+								State:     a2aStateWorking,
+								Timestamp: time.Now().UTC().Format(time.RFC3339),
+								Message: &a2aMessage{
+									MessageID: coordinator.NewPrefixedID("msg-"),
+									Role:      a2aRoleAgent,
+									ContextID: sessionID,
+									TaskID:    taskID,
+									Parts:     []a2aPart{{Text: "Executing tool: " + name}},
+								},
 							},
 						},
-						Final: false,
 					})
 				}
 			},
@@ -370,7 +397,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		BeforeStream: beforeStream,
 		AfterExecute: func(sess state.Session, outcome coordinator.TurnOutcome) {
 			finalTask = buildA2ATask(taskID, outcome, activeTask.canceled.Load())
-			if finalTask.Status.State == "completed" && len(outputFiles) > 0 {
+			if finalTask.Status.State == a2aStateCompleted && len(outputFiles) > 0 {
 				finalTask.Artifacts = append(finalTask.Artifacts, s.loadA2AOutputArtifacts(r.Context(), sess.SessionID, outputFiles, caller)...)
 			}
 			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
@@ -384,26 +411,27 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	}
 
 	if !streaming {
-		writeA2AResult(w, req.ID, finalTask)
+		writeA2AResult(w, req.ID, a2aSendMessageResponse{Task: &finalTask})
 		return
 	}
 
 	for i, art := range finalTask.Artifacts {
-		emitFrame(a2aTaskArtifactUpdateEvent{
-			Kind:      "artifact-update",
-			TaskID:    finalTask.ID,
-			ContextID: finalTask.ContextID,
-			Artifact:  art,
-			LastChunk: i == len(finalTask.Artifacts)-1,
+		emitFrame(a2aStreamResponse{
+			ArtifactUpdate: &a2aTaskArtifactUpdateEvent{
+				TaskID:    finalTask.ID,
+				ContextID: finalTask.ContextID,
+				Artifact:  art,
+				LastChunk: i == len(finalTask.Artifacts)-1,
+			},
 		})
 	}
-	emitFrame(a2aTaskStatusUpdateEvent{
-		Kind:      "status-update",
-		TaskID:    finalTask.ID,
-		ContextID: finalTask.ContextID,
-		Status:    finalTask.Status,
-		Final:     true,
-		Metadata:  finalTask.Metadata,
+	emitFrame(a2aStreamResponse{
+		StatusUpdate: &a2aTaskStatusUpdateEvent{
+			TaskID:    finalTask.ID,
+			ContextID: finalTask.ContextID,
+			Status:    finalTask.Status,
+			Metadata:  finalTask.Metadata,
+		},
 	})
 }
 
@@ -423,11 +451,11 @@ func (s *Server) handleA2AGetTask(w http.ResponseWriter, r *http.Request, req a2
 		return
 	}
 	if forbidden {
-		writeA2AError(w, req.ID, -32003, "forbidden: task belongs to a different caller")
+		writeA2AError(w, req.ID, a2aErrForbidden, "forbidden: task belongs to a different caller")
 		return
 	}
 	if !found {
-		writeA2AError(w, req.ID, -32001, "task not found")
+		writeA2AError(w, req.ID, a2aErrTaskNotFound, "task not found")
 		return
 	}
 	task = s.hydrateA2ATaskArtifacts(r.Context(), task, caller)
@@ -474,15 +502,15 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 		return
 	}
 	if forbidden {
-		writeA2AError(w, req.ID, -32003, "forbidden: task belongs to a different caller")
+		writeA2AError(w, req.ID, a2aErrForbidden, "forbidden: task belongs to a different caller")
 		return
 	}
 	if !found {
-		writeA2AError(w, req.ID, -32001, "task not found")
+		writeA2AError(w, req.ID, a2aErrTaskNotFound, "task not found")
 		return
 	}
 	if isTerminalA2AState(task.Status.State) {
-		writeA2AError(w, req.ID, -32004, "task cannot be canceled in terminal state "+task.Status.State)
+		writeA2AError(w, req.ID, a2aErrTaskNotCancelable, "task cannot be canceled in terminal state "+task.Status.State)
 		return
 	}
 
@@ -497,15 +525,14 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 		if sess, err := s.coord.GetSession(r.Context(), sessionID, caller); err == nil {
 			_ = s.coord.ClearPendingPlan(r.Context(), sessionID)
 			task.Status = a2aTaskStatus{
-				State:     "canceled",
+				State:     a2aStateCanceled,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 				Message: &a2aMessage{
-					Kind:      "message",
 					MessageID: coordinator.NewPrefixedID("msg-"),
-					Role:      "agent",
+					Role:      a2aRoleAgent,
 					ContextID: sessionID,
 					TaskID:    task.ID,
-					Parts:     []a2aPart{{Kind: "text", Text: "Task canceled by caller."}},
+					Parts:     []a2aPart{{Text: "Task canceled by caller."}},
 				},
 			}
 			s.recordA2ATask(r.Context(), sess, task)
@@ -515,7 +542,7 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 	}
 
 	task.Status = a2aTaskStatus{
-		State:     "canceled",
+		State:     a2aStateCanceled,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	}
 	s.cacheA2ATask(task, caller.Subject)

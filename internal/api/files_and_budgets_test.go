@@ -186,14 +186,15 @@ func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 		"method":  "SendMessage",
 		"params": map[string]any{
 			"message": map[string]any{
-				"role": "user",
+				"messageId": "msg-file-1",
+				"role":      "ROLE_USER",
 				"parts": []map[string]any{
-					{"kind": "text", "text": "Summarize sales"},
-					{"kind": "file", "file": map[string]any{
-						"name":     "../../sales.csv", // path traversal sanitized to sales.csv
-						"mimeType": "text/csv",
-						"bytes":    base64.StdEncoding.EncodeToString(rawInput),
-					}},
+					{"text": "Summarize sales"},
+					{
+						"raw":       base64.StdEncoding.EncodeToString(rawInput),
+						"filename":  "../../sales.csv", // path traversal sanitized to sales.csv
+						"mediaType": "text/csv",
+					},
 				},
 			},
 			"metadata": map[string]any{
@@ -212,37 +213,55 @@ func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 	}
 
 	var resp struct {
-		Result a2aTask `json:"result"`
+		Result a2aSendMessageResponse `json:"result"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Result.Status.State != "completed" || len(resp.Result.Artifacts) != 2 {
+	if resp.Result.Task == nil || resp.Result.Task.Status.State != a2aStateCompleted || len(resp.Result.Task.Artifacts) != 2 {
 		t.Fatalf("expected completed task with 2 artifacts (text + file), got %+v", resp.Result)
 	}
-	fileArt := resp.Result.Artifacts[1]
-	if fileArt.Name != "summary.csv" || len(fileArt.Parts) != 1 || fileArt.Parts[0].File == nil {
+	fileArt := resp.Result.Task.Artifacts[1]
+	if fileArt.Name != "summary.csv" || len(fileArt.Parts) != 1 || fileArt.Parts[0].Raw == "" || fileArt.Parts[0].Filename != "summary.csv" {
 		t.Fatalf("unexpected output file artifact: %+v", fileArt)
 	}
-	decodedOut, err := base64.StdEncoding.DecodeString(fileArt.Parts[0].File.Bytes)
+	decodedOut, err := base64.StdEncoding.DecodeString(fileArt.Parts[0].Raw)
 	if err != nil || string(decodedOut) != "processed:store,rev\nSF,100\n" {
 		t.Fatalf("decoded output artifact = (%q, %v)", string(decodedOut), err)
 	}
 
-	// Oversized (>5 MiB) FilePart rejected cleanly with -32602.
+	// Remote URL file parts are rejected with -32602 (zero SSRF).
+	remoteURLPayload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "SendMessage",
+		"params": map[string]any{
+			"message": map[string]any{
+				"role": "ROLE_USER",
+				"parts": []map[string]any{{
+					"url":      "https://evil.example/data.csv",
+					"filename": "data.csv",
+				}},
+			},
+		},
+	})
+	urlRec := httptest.NewRecorder()
+	handler.ServeHTTP(urlRec, httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(remoteURLPayload)))
+	if !strings.Contains(urlRec.Body.String(), `-32602`) || !strings.Contains(urlRec.Body.String(), "remote URLs") {
+		t.Fatalf("expected -32602 for remote URL Part, got %s", urlRec.Body.String())
+	}
+
+	// Oversized (>5 MiB) binary Part rejected cleanly with -32602.
 	oversized, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "SendMessage",
 		"params": map[string]any{
 			"message": map[string]any{
-				"role": "user",
+				"role": "ROLE_USER",
 				"parts": []map[string]any{{
-					"kind": "file",
-					"file": map[string]any{
-						"name":  "huge.bin",
-						"bytes": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("X"), maxA2AFilePartBytes+1)),
-					},
+					"filename": "huge.bin",
+					"raw":      base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("X"), maxA2AFilePartBytes+1)),
 				}},
 			},
 		},
@@ -250,7 +269,7 @@ func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 	overRec := httptest.NewRecorder()
 	handler.ServeHTTP(overRec, httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(oversized)))
 	if !strings.Contains(overRec.Body.String(), `-32602`) || !strings.Contains(overRec.Body.String(), "maximum size") {
-		t.Fatalf("expected -32602 for oversized FilePart, got %s", overRec.Body.String())
+		t.Fatalf("expected -32602 for oversized binary Part, got %s", overRec.Body.String())
 	}
 }
 
@@ -336,8 +355,8 @@ func TestPerTurnGuardrailBudgets(t *testing.T) {
 		})
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/a2a",
-			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","parts":[{"text":"expensive"}]}}}`)))
-		if !strings.Contains(rec.Body.String(), `"state":"failed"`) || !strings.Contains(rec.Body.String(), `"error_code":"budget_exceeded"`) {
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"expensive"}]}}}`)))
+		if !strings.Contains(rec.Body.String(), `"state":"TASK_STATE_FAILED"`) || !strings.Contains(rec.Body.String(), `"error_code":"budget_exceeded"`) {
 			t.Fatalf("expected A2A failed with budget_exceeded, got: %s", rec.Body.String())
 		}
 	})

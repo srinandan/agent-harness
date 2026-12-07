@@ -6,7 +6,7 @@ Accepted.
 
 ## Context
 
-Autonomous agents running multi-step tool loops and Plan-Execute-Review iterations can stall on slow upstreams, loop on failing tools, or burn unbounded model tokens. A Cloud Run service bounded to `maxScale: 1` also needs deterministic cancellation when an A2A caller invokes `tasks/cancel`, when an HTTP client disconnects, or when a turn exceeds its time or cost budget.
+Autonomous agents running multi-step tool loops and Plan-Execute-Review iterations can stall on slow upstreams, loop on failing tools, or burn unbounded model tokens. A Cloud Run service bounded to `maxScale: 1` also needs deterministic cancellation when an A2A caller invokes `CancelTask`, when an HTTP client disconnects, or when a turn exceeds its time or cost budget.
 
 Without strict synchronization around cancellation, late tool invocations from an abandoned ACP turn can keep executing in Hands or the MCP Auth Proxy, and late text output from a timed-out ACP session can bleed into the caller's next turn.
 
@@ -19,7 +19,7 @@ Enforce bounded per-turn wall-clock, tool-call, and token budgets in `internal/c
    - `MAX_TOOL_CALLS_PER_TURN` (default `0`, unlimited) enforces an atomic pre-execution check inside `HandsBridge` and `MCPProxyBridge` (`BeforeToolCall`) before spawning a sandbox or forwarding an upstream MCP call.
    - `MAX_TOKENS_PER_TURN` (default `0`, unlimited) cancels the turn mid-flight when ACP streams `usage_update` notifications exceeding the threshold and re-checks final turn totals before returning a response.
 2. **Hardened cancellation and session eviction**:
-   - Canceling a turn context (via client disconnect, A2A `tasks/cancel`, or a budget breach) sends ACP `session/cancel`, waits briefly for cancel acknowledgment, and evicts the warm ACP session so the next turn re-hydrates cleanly from durable `SessionStore` history.
+   - Canceling a turn context (via client disconnect, A2A `CancelTask`, or a budget breach) sends ACP `session/cancel`, waits briefly for cancel acknowledgment, and evicts the warm ACP session so the next turn re-hydrates cleanly from durable `SessionStore` history.
    - `HandsMCP` and `MCPProxy` reject tool execution once a turn binding is canceled or unbound, preventing orphaned sandbox commands or outbound MCP calls.
 3. **Graceful degradation in Plan-Execute-Review mode**:
    - When a later revision iteration exhausts a budget or hits a transient error after at least one completed candidate exists, the coordinator returns the last verified candidate (still subject to Model Armor response screening) instead of discarding all work.

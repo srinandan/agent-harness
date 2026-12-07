@@ -127,26 +127,26 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 
 	// Cross-caller custom A2A taskIds are isolated per owner namespace (I-4):
 	// Bob using "shared-task-1" runs in Bob's own namespace and cannot overwrite
-	// or read Alice's task, while Alice's tasks/get still returns Alice's task.
-	aliceA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","taskId":"shared-task-1","parts":[{"text":"alice-hi"}]}}}`
+	// or read Alice's task, while Alice's GetTask still returns Alice's task.
+	aliceA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","taskId":"shared-task-1","parts":[{"text":"alice-hi"}]}}}`
 	reqA := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(aliceA2A))
 	reqA.Header.Set("Authorization", "Bearer alice-tok")
 	recA := httptest.NewRecorder()
 	handler.ServeHTTP(recA, reqA)
-	if !strings.Contains(recA.Body.String(), `"state":"completed"`) {
+	if !strings.Contains(recA.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
 		t.Fatalf("alice task failed: %s", recA.Body.String())
 	}
 
-	bobA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","taskId":"shared-task-1","parts":[{"text":"bob-hi"}]}}}`
+	bobA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","taskId":"shared-task-1","parts":[{"text":"bob-hi"}]}}}`
 	reqB := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(bobA2A))
 	reqB.Header.Set("Authorization", "Bearer bob-tok")
 	recB := httptest.NewRecorder()
 	handler.ServeHTTP(recB, reqB)
-	if !strings.Contains(recB.Body.String(), `"state":"completed"`) {
+	if !strings.Contains(recB.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
 		t.Fatalf("bob task in own namespace failed: %s", recB.Body.String())
 	}
 
-	getA := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"shared-task-1"}}`))
+	getA := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"shared-task-1"}}`))
 	getA.Header.Set("Authorization", "Bearer alice-tok")
 	recGetA := httptest.NewRecorder()
 	handler.ServeHTTP(recGetA, getA)

@@ -59,4 +59,4 @@ Add an **opt-in** control-plane execution mode (`execution_mode: "plan_execute_r
 - Separating planning, sandbox execution, and independent trajectory review catches missed constraints and tool errors before returning answers to callers.
 - `"direct"` remains the default mode with unchanged latency and token cost for standard traffic.
 - The loop reuses the exact `Trajectory` abstraction from ADR-0011 and the `eval.Evaluator` / GEAP verifier seam from ADR-0012, keeping the codebase concise and modular.
-- Multi-iteration loops consume more wall-clock time within Cloud Run's 300-second HTTP timeout; capping `max_iterations` at 3 and checking remaining deadline keeps synchronous SSE turns safe while longer autonomous runs can use A2A task polling (`tasks/get`).
+- Multi-iteration loops consume more wall-clock time within Cloud Run's 300-second HTTP timeout; capping `max_iterations` at 3 and checking remaining deadline keeps synchronous SSE turns safe while longer autonomous runs can use A2A task polling (`GetTask`).

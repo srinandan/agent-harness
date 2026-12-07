@@ -193,12 +193,12 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 {
   "name": "agent-harness-default",
   "description": "Headless Cloud Run agent harness...",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "supportedInterfaces": [
     {
       "url": "https://<service-url>/a2a",
       "protocolBinding": "JSONRPC",
-      "protocolVersion": "1.0.0"
+      "protocolVersion": "1.0"
     }
   ],
   "capabilities": {
@@ -245,20 +245,20 @@ Caller token verification behaves as follows (see [ADR-0015](../adr/0015-cloud-r
 
 - **IAP verification (`IAP_VERIFY_JWT_AUDIENCE`):** The server verifies incoming `X-Goog-IAP-JWT-Assertion` ES256 tokens against Google's IAP JWKS (`https://www.gstatic.com/iap/verify/public_key-jwk`), validating the ECDSA P-256 signature, the Google Cloud IAP issuer (`https://cloud.google.com/iap`), audience, expiry, not-before time, and non-empty subject.
 - **OIDC verification (`CALLER_VERIFY_JWT_AUDIENCE` or `A2A_VERIFY_JWT_AUDIENCE`):** The server verifies incoming `Authorization: Bearer <jwt>` RS256 ID tokens against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`), validating the RSA signature, issuer, audience, expiry, and not-before time.
-- **Route enforcement:** When either verifier is active, it applies across `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, `POST /a2a`, `/v1/sessions*`, and `/v1/auth/*`. The server extracts `CallerIdentity` (`sub`, `email`, and optional delegated `X-User-Assertion`) and enforces `owner_subject` matching on existing sessions (`403 Forbidden` on REST, JSON-RPC `-32003` on A2A).
+- **Route enforcement:** When either verifier is active, it applies across `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, `POST /a2a`, `/v1/sessions*`, and `/v1/auth/*`. The server extracts `CallerIdentity` (`sub`, `email`, and optional delegated `X-User-Assertion`) and enforces `owner_subject` matching on existing sessions (`403 Forbidden` on REST, JSON-RPC `-32011` on A2A).
 - **Default Cloud Run IAM:** When neither verifier is set, Cloud Run IAM (`--no-allow-unauthenticated`) handles transport authentication at the edge.
 
 ### `POST /a2a`
 
-JSON-RPC 2.0 A2A endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry.
+A2A v1.0 JSON-RPC 2.0 endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry. Uses canonical A2A v1.0 ProtoJSON wire shapes (no `kind` discriminators, `ROLE_USER`/`ROLE_AGENT` roles, `TASK_STATE_*` enums, and unified `Part` objects with `text`/`raw`/`url`/`data`, `filename`, and `mediaType`). Deprecated v0.3 method names (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`, `agent/getAuthenticatedExtendedCard`) return `-32601 Method not found`. If an `A2A-Version` HTTP header or query parameter is supplied with a major.minor version other than `1.0`, the server returns JSON-RPC `-32009` (`VersionNotSupportedError`).
 
 Supported methods:
 
-- `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed; staging any inline base64 `FilePart` attachments up to 5 MiB each into `uploads/<name>`) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `input-required` for plan approval or 3LO `auth_required` consent with `metadata.auth_required.consent_url`, `rejected` on guardrail block, `canceled`, or `failed` with `metadata.error_code` on errors such as `budget_exceeded`). Callers may also pass `params.metadata.output_files` (array of relative workspace paths, max 5 MiB each) to attach generated workspace files as `FilePart` artifacts on the completed task.
-- `message/stream` / `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames (`TaskStatusUpdateEvent` + `TaskArtifactUpdateEvent`, buffering final answer text until Model Armor approves the response).
-- `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` across memory cache and durable `SessionStore` state (O(1) direct session lookup for harness-generated `task_<session_id>_<hex>` IDs, with a bounded session-list fallback for custom caller-supplied `taskId`s; returns JSON-RPC `-32001` when unknown or `-32003` if owned by another caller).
-- `tasks/cancel` / `CancelTask`: cancels an active in-flight or non-terminal (`working`, `input-required`) A2A `Task` by `params.id`, cancels any active turn context, clears any pending plan on the session, persists `status.state: "canceled"`, and returns the updated `Task` (returns `-32001` if unknown, `-32003` if owned by another caller, or `-32004` if the task is already terminal).
-- `GetExtendedAgentCard` / `agent/getAuthenticatedExtendedCard`: returns the authenticated Extended Agent Card when an `Authorization` header is present (or JSON-RPC `-32002` when unauthenticated).
+- `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed; staging any inline base64 binary `Part` attachments via `raw` up to 5 MiB each into `uploads/<name>`) and returns a `SendMessageResponse` (`{"task": <Task>}`) where `task.status.state` is `TASK_STATE_COMPLETED`, `TASK_STATE_INPUT_REQUIRED` (plan approval), `TASK_STATE_AUTH_REQUIRED` (3LO OBO consent with `metadata.auth_required.consent_url`), `TASK_STATE_REJECTED` (guardrail block), `TASK_STATE_CANCELED`, or `TASK_STATE_FAILED` (with `metadata.error_code` on errors such as `budget_exceeded`). Callers may also pass `params.metadata.output_files` (array of relative workspace paths, max 5 MiB each) to attach generated workspace files as binary `Part` (`raw`/`filename`/`mediaType`) artifacts on the completed task.
+- `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames wrapping A2A v1.0 `StreamResponse` objects (`{"statusUpdate": <TaskStatusUpdateEvent>}` and `{"artifactUpdate": <TaskArtifactUpdateEvent>}`, buffering final answer text until Model Armor approves the response).
+- `GetTask`: returns a recorded A2A `Task` by `params.id` across memory cache and durable `SessionStore` state (O(1) direct session lookup for harness-generated `task_<session_id>_<hex>` IDs, with a bounded session-list fallback for custom caller-supplied `taskId`s; returns JSON-RPC `-32001` `TaskNotFoundError` when unknown or `-32011` if owned by another caller).
+- `CancelTask`: cancels an active in-flight or non-terminal (`TASK_STATE_WORKING`, `TASK_STATE_INPUT_REQUIRED`, `TASK_STATE_AUTH_REQUIRED`) A2A `Task` by `params.id`, cancels any active turn context, clears any pending plan on the session, persists `status.state: "TASK_STATE_CANCELED"`, and returns the updated `Task` (returns `-32001` `TaskNotFoundError` if unknown, `-32011` if owned by another caller, or `-32002` `TaskNotCancelableError` if the task is already terminal).
+- `GetExtendedAgentCard`: returns the authenticated Extended Agent Card when authenticated (or JSON-RPC `-32010` when unauthenticated).
 
 ## 2. Core Go seam interfaces
 
