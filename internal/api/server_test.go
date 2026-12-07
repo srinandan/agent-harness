@@ -58,7 +58,7 @@ func newTestServer(t *testing.T, h brain.Harness) (*Server, *state.InMemoryStore
 		defer cancel()
 		_ = mcpSrv.Close(ctx)
 	})
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:  store,
 		Memories:  store,
 		Hands:     exec,
@@ -263,7 +263,7 @@ func TestProviderStagingAndRefresh(t *testing.T) {
 	dynSkills := &stubSkillProvider{skills: []providers.Skill{
 		{Name: "open-meteo-forecast", Source: "agent-registry", Files: map[string][]byte{"SKILL.md": []byte("# Open Meteo")}},
 	}}
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -309,7 +309,7 @@ func TestProviderStagingAndRefresh(t *testing.T) {
 	}
 
 	// Verify lazy RegistryMCP mode stages only static skills up front while attaching agentregistry MCP.
-	lazySrv := NewServer(Dependencies{
+	lazySrv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -382,7 +382,7 @@ func newGuardrailTestServer(t *testing.T, h brain.Harness, g guardrails.Guardrai
 		t.Fatalf("StartMCPServer failed: %v", err)
 	}
 	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:          store,
 		Memories:          store,
 		Hands:             exec,
@@ -702,7 +702,7 @@ func TestDeleteSessionCleansStateHarnessAndWorkspace(t *testing.T) {
 			},
 		},
 	}
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:  store,
 		Memories:  store,
 		Hands:     exec,
@@ -779,7 +779,7 @@ func TestAsyncMemoryGenerationDoesNotBlockDoneAndDrainsOnClose(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:              baseStore,
 		Memories:              memStore,
 		Hands:                 exec,
@@ -829,7 +829,7 @@ func TestSessionUseRegistryHonoredOnTurns(t *testing.T) {
 	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
 
 	var lastMCPNames []string
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:    store,
 		Memories:    store,
 		Hands:       exec,
@@ -912,7 +912,7 @@ func TestConcurrentSameSessionTurnsSerialized(t *testing.T) {
 	var seenHistories []int
 	var histMu sync.Mutex
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,

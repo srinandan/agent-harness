@@ -280,17 +280,3 @@ func StageSkillsDetailed(ctx context.Context, exec hands.Executor, sessionID str
 	}
 	return staged, nil
 }
-
-// StageSkills writes multiple skill bundles into `.agents/skills/<skill_name>/`
-// inside the session's confined workspace via hands.Executor.
-func StageSkills(ctx context.Context, exec hands.Executor, sessionID string, skills []Skill) ([]string, error) {
-	detailed, err := StageSkillsDetailed(ctx, exec, sessionID, skills)
-	if err != nil {
-		return nil, err
-	}
-	staged := make([]string, 0, len(detailed))
-	for _, res := range detailed {
-		staged = append(staged, res.Name)
-	}
-	return staged, nil
-}

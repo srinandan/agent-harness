@@ -40,6 +40,7 @@ var (
 	ErrConsentRejected  = errors.New("user consent rejected")
 	ErrUnauthenticated  = errors.New("verified caller identity required for OBO token resolution")
 	ErrProviderDisabled = errors.New("OBO token provider is not configured")
+	ErrInvalidRequest   = errors.New("invalid auth request")
 )
 
 // CallerIdentity identifies the verified end user or calling application for

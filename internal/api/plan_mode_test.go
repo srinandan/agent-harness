@@ -26,6 +26,7 @@ import (
 	"testing"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/coordinator"
 	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
@@ -99,7 +100,7 @@ func TestPlanExecuteReviewReviseThenPassAndSpans(t *testing.T) {
 
 	memStore := state.NewInMemoryStore()
 	handsExec := hands.NewLocalExecutor(t.TempDir())
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:  memStore,
 		Memories:  memStore,
 		Hands:     handsExec,
@@ -119,7 +120,7 @@ func TestPlanExecuteReviewReviseThenPassAndSpans(t *testing.T) {
 	var created map[string]any
 	_ = json.Unmarshal(createRec.Body.Bytes(), &created)
 	sessionID := created["session_id"].(string)
-	if created["execution_mode"] != ExecutionModePlanExecuteReview {
+	if created["execution_mode"] != coordinator.ExecutionModePlanExecuteReview {
 		t.Fatalf("expected execution_mode=plan_execute_review, got %v", created["execution_mode"])
 	}
 
@@ -179,7 +180,7 @@ func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 
 	memStore := state.NewInMemoryStore()
 	handsExec := hands.NewLocalExecutor(t.TempDir())
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: memStore,
 		Memories: memStore,
 		Hands:    handsExec,
@@ -229,7 +230,7 @@ func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 
 	// 3. Verify REST SSE pause + cancel path.
 	calls.Store(0)
-	sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess-rest-cancel", "default", "", nil, "", false, ExecutionModePlanExecuteReview)
+	sess := testCreateSession(t, srv, "sess-rest-cancel", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
 	pauseRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(pauseRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
 		strings.NewReader(`{"message":"Do risky work","require_plan_approval":true}`)))
@@ -260,7 +261,7 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 				return brain.TurnResult{FinalText: "UNSAFE_CANARY_LEAK"}, nil
 			},
 		}
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions: memStore,
 			Memories: memStore,
 			Hands:    handsExec,
@@ -278,12 +279,12 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 				},
 			},
 		})
-		sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess-cap-guard", "default", "", nil, "", false, ExecutionModePlanExecuteReview)
+		sess := testCreateSession(t, srv, "sess-cap-guard", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"test cap","max_iterations":99}`)))
-		if execCalls.Load() != maxPlanIterations {
-			t.Fatalf("exec iterations = %d, want hard cap %d", execCalls.Load(), maxPlanIterations)
+		if execCalls.Load() != coordinator.MaxPlanIterations {
+			t.Fatalf("exec iterations = %d, want hard cap %d", execCalls.Load(), coordinator.MaxPlanIterations)
 		}
 		sse := rec.Body.String()
 		if !strings.Contains(sse, "event: guardrail_block\n") || strings.Contains(sse, "UNSAFE_CANARY_LEAK") {
@@ -292,7 +293,7 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 	})
 
 	t.Run("reviewer error falls back cleanly and invalid execution_mode rejected", func(t *testing.T) {
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions: memStore,
 			Memories: memStore,
 			Hands:    handsExec,
@@ -313,7 +314,7 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 			t.Fatalf("expected -32602 for invalid A2A execution_mode, got %s", badA2A.Body.String())
 		}
 
-		sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess-rev-err", "default", "", nil, "", false, ExecutionModePlanExecuteReview)
+		sess := testCreateSession(t, srv, "sess-rev-err", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
 		okRec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(okRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages", strings.NewReader(`{"message":"hello"}`)))
 		if !strings.Contains(okRec.Body.String(), "event: done\n") {

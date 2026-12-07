@@ -43,7 +43,7 @@ func TestBatch2IdentityAndIsolation(t *testing.T) {
 	defer func() { _ = handsMCP.Close(context.Background()) }()
 
 	// I-1: Unverified mode denies GET /v1/sessions (403) and skips ListSessions fallback.
-	unverified := NewServer(Dependencies{
+	unverified := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -67,7 +67,7 @@ func TestBatch2IdentityAndIsolation(t *testing.T) {
 	}
 
 	// I-2 & I-3: Verified mode denies unowned legacy sessions AND ignores X-User-Assertion without allowlist or verifier.
-	verified := NewServer(Dependencies{
+	verified := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -155,7 +155,7 @@ func TestBatch2InFlightA2ATaskIDIsolation(t *testing.T) {
 		}
 	}}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -264,7 +264,7 @@ func TestBatch2ConsentFinalizeSecurityAndVendorParams(t *testing.T) {
 		return brain.TurnResult{FinalText: "need auth"}, nil
 	}}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -350,7 +350,7 @@ func TestBatch2ConsentFinalizeSecurityAndVendorParams(t *testing.T) {
 	}
 
 	// O-3: Unverified server must NEVER honor user_id body/query fallback on finalize.
-	unverifiedSrv := NewServer(Dependencies{
+	unverifiedSrv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,

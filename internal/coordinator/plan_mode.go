@@ -20,15 +20,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/guardrails"
-	"github.com/srinandan/agent-harness/internal/hands"
-	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
@@ -46,7 +42,6 @@ const (
 	defaultPlanIterations  = 2
 	MaxPlanIterations      = 3
 	minIterationTimeMargin = 15 * time.Second
-	defaultPlanTurnTimeout = 240 * time.Second
 )
 
 // ReviewSummary records Plan-Execute-Review loop telemetry returned in SSE
@@ -147,17 +142,6 @@ func (c *Coordinator) ClearPendingPlan(ctx context.Context, sessionID string) er
 	})
 }
 
-// HasPendingPlan reports whether sessionID currently has a persisted plan
-// awaiting caller approval in SessionStore.
-func (c *Coordinator) HasPendingPlan(ctx context.Context, sessionID string) bool {
-	sess, err := c.deps.Sessions.GetSession(ctx, sessionID)
-	if err != nil {
-		return false
-	}
-	_, ok := PendingPlanFromSession(sess)
-	return ok
-}
-
 func isPlanRejection(msg string) bool {
 	switch strings.ToLower(strings.TrimSpace(msg)) {
 	case "cancel", "reject", "abort", "no", "stop":
@@ -174,6 +158,33 @@ func isPlanApproval(msg string) bool {
 	default:
 		return false
 	}
+}
+
+func resolvePlanDecisionIntent(hasPending bool, message string, decision *PlanDecision) (approved, rejected bool, reviseFeedback string) {
+	reviseFeedback = strings.TrimSpace(message)
+	if !hasPending {
+		return false, false, reviseFeedback
+	}
+	if decision != nil {
+		switch strings.ToLower(strings.TrimSpace(decision.Decision)) {
+		case PlanDecisionReject:
+			return false, true, reviseFeedback
+		case PlanDecisionApprove:
+			return true, false, reviseFeedback
+		case PlanDecisionRevise:
+			if fb := strings.TrimSpace(decision.Feedback); fb != "" {
+				reviseFeedback = fb
+			}
+		}
+		return false, false, reviseFeedback
+	}
+	if isPlanRejection(message) {
+		return false, true, reviseFeedback
+	}
+	if isPlanApproval(message) {
+		return true, false, reviseFeedback
+	}
+	return false, false, reviseFeedback
 }
 
 func (c *Coordinator) executePlanExecuteReviewTurn(
@@ -239,83 +250,24 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 	}
 
-	rejected := false
-	approved := false
-	reviseFeedback := strings.TrimSpace(message)
-	if hasPending {
-		if opts.PlanDecision != nil {
-			switch strings.ToLower(strings.TrimSpace(opts.PlanDecision.Decision)) {
-			case PlanDecisionReject:
-				rejected = true
-			case PlanDecisionApprove:
-				approved = true
-			case PlanDecisionRevise:
-				if fb := strings.TrimSpace(opts.PlanDecision.Feedback); fb != "" {
-					reviseFeedback = fb
-				}
-			}
-		} else if isPlanRejection(message) {
-			rejected = true
-		} else if isPlanApproval(message) {
-			approved = true
-		}
-	}
-
+	approved, rejected, reviseFeedback := resolvePlanDecisionIntent(hasPending, message, opts.PlanDecision)
 	if hasPending && rejected {
-		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		clearErr := c.ClearPendingPlan(persistCtx, sess.SessionID)
-		cancelPersist()
-		if clearErr != nil {
-			c.deps.Logger.ErrorContext(ctx, "clear pending plan failed", "session_id", sess.SessionID, "error", clearErr)
-			turnSpan.End(requestedModel, "", clearErr)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      requestedModel,
-				Trajectory: recorder.finish("error", requestedModel, "", brain.TokenUsage{}, clearErr),
-				ErrCode:    "state_error",
-				Err:        errors.New("failed to clear pending plan"),
-			}
-		}
-		cancelMsg := "Plan canceled. Send a new request whenever you are ready."
-		turnSpan.End(requestedModel, cancelMsg, nil)
-		return TurnOutcome{
-			SessionID:  sess.SessionID,
-			Model:      requestedModel,
-			FinalText:  cancelMsg,
-			Trajectory: recorder.finish("ok", requestedModel, cancelMsg, brain.TokenUsage{}, nil),
-		}
+		return c.cancelPendingPlanTurn(ctx, sess.SessionID, requestedModel, recorder, turnSpan)
 	}
 
-	if opts.RefreshProviders {
-		c.invalidateBindingsCache()
-	}
-	mcpSpecs := c.buildSessionMCPSpecs(ctx, sess.SessionID, sess.UseRegistry)
-	loadedSkills := sess.LoadedSkills
-	if opts.RefreshProviders {
-		refreshedSkills, _, err := c.resolveAndStageProviders(ctx, sess.SessionID, nil, sess.UseRegistry)
-		if err != nil {
-			c.deps.Logger.WarnContext(ctx, "refresh providers failed", "session_id", sess.SessionID, "error", err)
-		} else {
-			loadedSkills = refreshedSkills
-		}
-	}
+	mcpSpecs, loadedSkills := c.prepareSessionProviders(ctx, sess, opts.RefreshProviders)
 	if cb.OnSessionReady != nil {
 		cb.OnSessionReady(requestedModel, loadedSkills, len(memories))
 	}
-	for _, sk := range c.getSessionSkills(sess.SessionID) {
-		recorder.recordSkill(sk)
-		turnSpan.RecordSkill(telemetrySkillFromBrain(sk))
-	}
+	c.recordInitialSessionSkills(sess.SessionID, recorder, turnSpan)
 
 	goal := message
 	requireApproval := opts.RequirePlanApproval
 	var plan eval.Plan
 	var totalUsage brain.TokenUsage
 	resolvedModel := requestedModel
-	approvedResume := false
 
 	if hasPending && approved {
-		approvedResume = true
 		goal = resumed.OriginalGoal
 		plan = resumed.Plan
 	} else {
@@ -325,106 +277,37 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 
 		planCtx, endPlanSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "plan", 0, maxIter)
-		unbindRO := c.deps.HandsMCP.BindSessionTurnWithOptions(sess.SessionID, planCtx, hands.TurnBindingOptions{
-			ReadOnly: true,
-			OnSkill: func(res hands.StagedSkillResult) {
-				prov := brainSkillFromStaged(res, "lazy_stage_skill")
-				recorder.recordSkill(prov)
-				turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
-			},
-			BeforeToolCall: budget.allowToolExecution,
+		phase := c.runBoundHarnessPhase(planCtx, harnessPhaseParams{
+			genAI:            genAI,
+			turnSpan:         turnSpan,
+			recorder:         recorder,
+			sess:             sess,
+			workDir:          workDir,
+			prompt:           buildPlanningPrompt(goal),
+			requestedModel:   requestedModel,
+			loadedSkills:     loadedSkills,
+			mcpSpecs:         mcpSpecs,
+			memories:         memories,
+			readOnly:         true,
+			caller:           opts.Caller,
+			bufferTextDeltas: true,
+			cb:               cb,
+			budget:           budget,
 		})
-		var (
-			planConsentMu sync.Mutex
-			planConsent   *auth.ConsentRequiredError
-		)
-		unbindPlanProxy := c.deps.MCPProxy.BindSessionTurn(sess.SessionID, planCtx, mcpproxy.TurnBinding{
-			Caller:         opts.Caller,
-			ReadOnly:       true,
-			BeforeToolCall: budget.allowToolExecution,
-			OnConsentRequired: func(ce auth.ConsentRequiredError) {
-				planConsentMu.Lock()
-				if planConsent == nil {
-					cp := ce
-					planConsent = &cp
-				}
-				planConsentMu.Unlock()
-			},
-		})
-		planRes, err := c.runHarnessPhase(planCtx, genAI, recorder, sess, workDir, buildPlanningPrompt(goal), requestedModel, loadedSkills, mcpSpecs, memories, false, cb, nil, budget)
-		unbindPlanProxy()
-		unbindRO()
-		planConsentMu.Lock()
-		consent := planConsent
-		planConsentMu.Unlock()
-		if consent != nil {
-			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			c.savePendingConsent(persistCtx, sess.SessionID, *consent)
-			cancelPersist()
-			endPlanSpan("auth_required", nil)
-			turnSpan.End(resolvedModel, "", nil)
-			return TurnOutcome{
-				SessionID:    sess.SessionID,
-				Model:        resolvedModel,
-				Usage:        addTokenUsage(totalUsage, planRes.Usage),
-				AuthRequired: consent,
-				Trajectory:   recorder.finish("auth_required", resolvedModel, "", addTokenUsage(totalUsage, planRes.Usage), nil),
+		if class, failOutcome := c.classifyPhaseResult(ctx, parentCtx, sess.SessionID, requestedModel, totalUsage, phase, budget, recorder, turnSpan, endPlanSpan, "plan phase"); class != phaseOK {
+			if class != phaseConsentRequired {
+				turnSpan.End(requestedModel, "", failOutcome.Err)
+				failOutcome.Trajectory = recorder.finish(trajectoryStatusForPhase(class), requestedModel, "", failOutcome.Usage, failOutcome.Err)
 			}
+			return failOutcome
 		}
-		if errors.Is(err, brain.ErrHarnessBusy) {
-			endPlanSpan("busy", err)
-			turnSpan.End(requestedModel, "", err)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      requestedModel,
-				Trajectory: recorder.finish("busy", requestedModel, "", totalUsage, err),
-				ErrCode:    "harness_busy",
-				Err:        err,
-			}
+
+		if phase.result.Model != "" {
+			resolvedModel = phase.result.Model
 		}
-		if reason, exceeded := budget.exceededReason(parentCtx, err); exceeded {
-			budgetErr := errors.New(reason)
-			endPlanSpan("budget_exceeded", budgetErr)
-			turnSpan.End(requestedModel, "", budgetErr)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      requestedModel,
-				Usage:      addTokenUsage(totalUsage, planRes.Usage),
-				Trajectory: recorder.finish("budget_exceeded", requestedModel, "", addTokenUsage(totalUsage, planRes.Usage), budgetErr),
-				ErrCode:    "budget_exceeded",
-				Err:        budgetErr,
-			}
-		}
-		if err != nil {
-			endPlanSpan("", err)
-			turnSpan.End(requestedModel, "", err)
-			c.deps.Logger.ErrorContext(ctx, "plan phase failed", "session_id", sess.SessionID, "error", err)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      requestedModel,
-				Trajectory: recorder.finish("error", requestedModel, "", totalUsage, err),
-				ErrCode:    "harness_error",
-				Err:        err,
-			}
-		}
-		if planRes.Model != "" {
-			resolvedModel = planRes.Model
-		}
-		totalUsage = addTokenUsage(totalUsage, planRes.Usage)
-		if reason, exceeded := budget.checkTokens(totalUsage); exceeded {
-			budgetErr := errors.New(reason)
-			endPlanSpan("budget_exceeded", budgetErr)
-			turnSpan.End(resolvedModel, "", budgetErr)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      resolvedModel,
-				Usage:      totalUsage,
-				Trajectory: recorder.finish("budget_exceeded", resolvedModel, "", totalUsage, budgetErr),
-				ErrCode:    "budget_exceeded",
-				Err:        budgetErr,
-			}
-		}
-		if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, planRes.FinalText); blocked {
+		totalUsage = addTokenUsage(totalUsage, phase.result.Usage)
+
+		if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, phase.result.FinalText); blocked {
 			recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 			endPlanSpan("guardrail_blocked", nil)
 			turnSpan.End(resolvedModel, "", nil)
@@ -434,7 +317,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 			block.Trajectory = recorder.finish("guardrail_blocked", resolvedModel, "", totalUsage, nil)
 			return block
 		}
-		plan = eval.ParsePlan(planRes.FinalText)
+		plan = eval.ParsePlan(phase.result.FinalText)
 		endPlanSpan("planned", nil)
 
 		planEv := brain.Event{
@@ -452,42 +335,11 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 
 		if requireApproval {
-			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			saveErr := c.savePendingPlan(persistCtx, sess.SessionID, PendingPlan{
-				OriginalGoal:        goal,
-				Plan:                plan,
-				MaxIterations:       maxIter,
-				Model:               resolvedModel,
-				RequirePlanApproval: true,
-			})
-			cancelPersist()
-			if saveErr != nil {
-				c.deps.Logger.ErrorContext(ctx, "persist pending plan failed", "session_id", sess.SessionID, "error", saveErr)
-				turnSpan.End(resolvedModel, "", saveErr)
-				return TurnOutcome{
-					SessionID:  sess.SessionID,
-					Model:      resolvedModel,
-					Usage:      totalUsage,
-					Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, saveErr),
-					ErrCode:    "state_error",
-					Err:        errors.New("failed to persist pending plan"),
-				}
-			}
-			turnSpan.End(resolvedModel, plan.RawText, nil)
-			return TurnOutcome{
-				SessionID:           sess.SessionID,
-				Model:               resolvedModel,
-				FinalText:           plan.RawText,
-				Usage:               totalUsage,
-				PlanPendingApproval: true,
-				PendingPlan:         &plan,
-				Trajectory:          recorder.finish("pending_approval", resolvedModel, plan.RawText, totalUsage, nil),
-			}
+			return c.pauseForPlanApproval(ctx, sess.SessionID, goal, plan, maxIter, resolvedModel, totalUsage, recorder, turnSpan)
 		}
 	}
 
 	userEvent := state.TurnEvent{Role: "user", Text: goal, Timestamp: time.Now().UTC()}
-
 	reviewer := c.deps.Reviewer
 	if reviewer == nil || !reviewer.Enabled() {
 		reviewer = eval.NewHeuristicReviewer(nil)
@@ -510,131 +362,50 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		iterStartStep := recorder.stepCount()
 
 		execCtx, endExecSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "execute", iter, maxIter)
-		unbindExec := c.deps.HandsMCP.BindSessionTurnWithOptions(sess.SessionID, execCtx, hands.TurnBindingOptions{
-			OnSkill: func(res hands.StagedSkillResult) {
-				prov := brainSkillFromStaged(res, "lazy_stage_skill")
-				recorder.recordSkill(prov)
-				turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
-			},
-			BeforeToolCall: budget.allowToolExecution,
+		phase := c.runBoundHarnessPhase(execCtx, harnessPhaseParams{
+			genAI:            genAI,
+			turnSpan:         turnSpan,
+			recorder:         recorder,
+			sess:             sess,
+			workDir:          workDir,
+			prompt:           buildExecutePrompt(goal, plan, iter, lastVerdict),
+			requestedModel:   requestedModel,
+			loadedSkills:     loadedSkills,
+			mcpSpecs:         mcpSpecs,
+			memories:         memories,
+			refreshSession:   opts.RefreshProviders && iter == 1,
+			caller:           opts.Caller,
+			bufferTextDeltas: true,
+			cb:               cb,
+			budget:           budget,
 		})
-		var (
-			execConsentMu sync.Mutex
-			execConsent   *auth.ConsentRequiredError
-		)
-		unbindExecProxy := c.deps.MCPProxy.BindSessionTurn(sess.SessionID, execCtx, mcpproxy.TurnBinding{
-			Caller:         opts.Caller,
-			BeforeToolCall: budget.allowToolExecution,
-			OnConsentRequired: func(ce auth.ConsentRequiredError) {
-				execConsentMu.Lock()
-				if execConsent == nil {
-					cp := ce
-					execConsent = &cp
-				}
-				execConsentMu.Unlock()
-			},
-		})
-		execPrompt := buildExecutePrompt(goal, plan, iter, lastVerdict)
-		var iterDeltas []brain.Event
-		execRes, err := c.runHarnessPhase(execCtx, genAI, recorder, sess, workDir, execPrompt, requestedModel, loadedSkills, mcpSpecs, memories, opts.RefreshProviders && iter == 1, cb, &iterDeltas, budget)
-		unbindExecProxy()
-		unbindExec()
-		execConsentMu.Lock()
-		consent := execConsent
-		execConsentMu.Unlock()
-		if consent != nil {
-			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			c.savePendingConsent(persistCtx, sess.SessionID, *consent)
-			cancelPersist()
-			endExecSpan("auth_required", nil)
-			turnSpan.End(resolvedModel, "", nil)
-			return TurnOutcome{
-				SessionID:    sess.SessionID,
-				Model:        resolvedModel,
-				Usage:        addTokenUsage(totalUsage, execRes.Usage),
-				AuthRequired: consent,
-				Trajectory:   recorder.finish("auth_required", resolvedModel, "", addTokenUsage(totalUsage, execRes.Usage), nil),
+		if class, failOutcome := c.classifyPhaseResult(ctx, parentCtx, sess.SessionID, resolvedModel, totalUsage, phase, budget, recorder, turnSpan, endExecSpan, "execute phase"); class != phaseOK {
+			if class == phaseConsentRequired {
+				return failOutcome
 			}
-		}
-		if errors.Is(err, brain.ErrHarnessBusy) {
-			endExecSpan("busy", err)
-			if hasCompletedCandidate {
-				break
-			}
-			turnSpan.End(resolvedModel, "", err)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      resolvedModel,
-				Usage:      totalUsage,
-				Trajectory: recorder.finish("busy", resolvedModel, "", totalUsage, err),
-				ErrCode:    "harness_busy",
-				Err:        err,
-			}
-		}
-		if reason, exceeded := budget.exceededReason(parentCtx, err); exceeded {
-			budgetErr := errors.New(reason)
-			endExecSpan("budget_exceeded", budgetErr)
 			// Preserve the last completed candidate if a later revision
-			// iteration runs out of budget (B-2).
-			if hasCompletedCandidate {
-				c.deps.Logger.WarnContext(parentCtx, "returning last completed plan_execute_review candidate after later iteration hit budget",
-					"session_id", sess.SessionID, "completed_iterations", iterationsRun, "reason", reason)
-				break
-			}
-			turnSpan.End(resolvedModel, "", budgetErr)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      resolvedModel,
-				Usage:      addTokenUsage(totalUsage, execRes.Usage),
-				Trajectory: recorder.finish("budget_exceeded", resolvedModel, "", addTokenUsage(totalUsage, execRes.Usage), budgetErr),
-				ErrCode:    "budget_exceeded",
-				Err:        budgetErr,
-			}
-		}
-		if err != nil {
-			endExecSpan("", err)
+			// iteration hits busy, budget, or harness error (B-2).
 			if hasCompletedCandidate {
 				c.deps.Logger.WarnContext(parentCtx, "returning last completed plan_execute_review candidate after later iteration failed",
-					"session_id", sess.SessionID, "completed_iterations", iterationsRun, "error", err)
+					"session_id", sess.SessionID, "completed_iterations", iterationsRun, "error", failOutcome.Err)
 				break
 			}
-			turnSpan.End(resolvedModel, "", err)
-			c.deps.Logger.ErrorContext(ctx, "execute phase failed", "session_id", sess.SessionID, "iteration", iter, "error", err)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      resolvedModel,
-				Usage:      totalUsage,
-				Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, err),
-				ErrCode:    "harness_error",
-				Err:        err,
-			}
+			turnSpan.End(resolvedModel, "", failOutcome.Err)
+			failOutcome.Trajectory = recorder.finish(trajectoryStatusForPhase(class), resolvedModel, "", failOutcome.Usage, failOutcome.Err)
+			return failOutcome
 		}
+
 		endExecSpan("executed", nil)
-		if execRes.Model != "" {
-			resolvedModel = execRes.Model
+		if phase.result.Model != "" {
+			resolvedModel = phase.result.Model
 		}
-		totalUsage = addTokenUsage(totalUsage, execRes.Usage)
-		if reason, exceeded := budget.checkTokens(totalUsage); exceeded {
-			if hasCompletedCandidate {
-				break
-			}
-			budgetErr := errors.New(reason)
-			turnSpan.End(resolvedModel, "", budgetErr)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      resolvedModel,
-				Usage:      totalUsage,
-				Trajectory: recorder.finish("budget_exceeded", resolvedModel, "", totalUsage, budgetErr),
-				ErrCode:    "budget_exceeded",
-				Err:        budgetErr,
-			}
-		}
+		totalUsage = addTokenUsage(totalUsage, phase.result.Usage)
 		iterationsRun = iter
-		finalText = execRes.FinalText
-		if finalText == "" && len(iterDeltas) > 0 {
-			finalText = joinTextDeltas(iterDeltas)
+		finalText = phase.result.FinalText
+		if finalText == "" && len(phase.deltas) > 0 {
+			finalText = joinTextDeltas(phase.deltas)
 		}
-		bufferedTextDeltas = iterDeltas
+		bufferedTextDeltas = phase.deltas
 		hasCompletedCandidate = true
 
 		reviewCtx, endReviewSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "review", iter, maxIter)
@@ -679,90 +450,19 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 	}
 
-	if !totalUsage.IsZero() {
-		turnSpan.RecordUsage(telemetry.TokenUsage{
-			InputTokens:       totalUsage.InputTokens,
-			OutputTokens:      totalUsage.OutputTokens,
-			CachedReadTokens:  totalUsage.CachedReadTokens,
-			CachedWriteTokens: totalUsage.CachedWriteTokens,
-			ThoughtTokens:     totalUsage.ThoughtTokens,
-			TotalTokens:       totalUsage.TotalTokens,
-			ContextUsed:       totalUsage.ContextUsed,
-			ContextSize:       totalUsage.ContextSize,
-		})
-	}
-
-	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelPersist()
-
-	if approvedResume || hasPending {
-		if clearErr := c.ClearPendingPlan(persistCtx, sess.SessionID); clearErr != nil {
-			c.deps.Logger.ErrorContext(persistCtx, "clear pending plan failed", "session_id", sess.SessionID, "error", clearErr)
-			turnSpan.End(resolvedModel, "", clearErr)
-			return TurnOutcome{
-				SessionID:  sess.SessionID,
-				Model:      resolvedModel,
-				Usage:      totalUsage,
-				Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, clearErr),
-				ErrCode:    "state_error",
-				Err:        errors.New("failed to clear pending plan"),
-			}
-		}
-	}
-
-	if block, blocked := c.screenTurnContent(persistCtx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, finalText); blocked {
-		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
-		turnSpan.End(resolvedModel, "", nil)
-		block.SessionID = sess.SessionID
-		block.Model = resolvedModel
-		block.Usage = totalUsage
-		block.Trajectory = recorder.finish("guardrail_blocked", resolvedModel, "", totalUsage, nil)
-		return block
-	}
-
-	if err := c.deps.Sessions.AppendEvent(persistCtx, sess.SessionID, userEvent); err != nil {
-		turnSpan.End(resolvedModel, "", err)
-		return TurnOutcome{
-			SessionID:  sess.SessionID,
-			Model:      resolvedModel,
-			Usage:      totalUsage,
-			Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, err),
-			ErrCode:    "state_error",
-			Err:        errors.New("failed to record user event"),
-		}
-	}
-
-	assistantEvent := state.TurnEvent{Role: "assistant", Text: finalText, Timestamp: time.Now().UTC()}
-	if err := c.deps.Sessions.AppendEvent(persistCtx, sess.SessionID, assistantEvent); err != nil {
-		c.deps.Logger.ErrorContext(persistCtx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
-		turnSpan.End(resolvedModel, "", err)
-		return TurnOutcome{
-			SessionID:  sess.SessionID,
-			Model:      resolvedModel,
-			Usage:      totalUsage,
-			Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, err),
-			ErrCode:    "state_error",
-			Err:        errors.New("failed to record assistant event"),
-		}
-	}
-
-	if cb.OnEvent != nil {
-		for _, ev := range bufferedTextDeltas {
-			cb.OnEvent(ev)
-		}
-	}
-
-	turnSpan.End(resolvedModel, finalText, nil)
-
-	memUpdated := c.scheduleMemoryGeneration(persistCtx, sess.SessionID, MemoryScopeForSession(sess), []state.TurnEvent{userEvent, assistantEvent})
-
-	return TurnOutcome{
-		SessionID:       sess.SessionID,
-		Model:           resolvedModel,
-		FinalText:       finalText,
-		Usage:           totalUsage,
-		MemoriesUpdated: memUpdated,
-		ReviewSummary: &ReviewSummary{
+	return c.finishTurn(ctx, finishTurnParams{
+		genAI:              genAI,
+		turnSpan:           turnSpan,
+		recorder:           recorder,
+		sess:               sess,
+		resolvedModel:      resolvedModel,
+		promptForScreening: goal,
+		userEvent:          userEvent,
+		finalText:          finalText,
+		usage:              totalUsage,
+		bufferedTextDeltas: bufferedTextDeltas,
+		clearPendingPlan:   hasPending,
+		reviewSummary: &ReviewSummary{
 			ExecutionMode: ExecutionModePlanExecuteReview,
 			Iterations:    iterationsRun,
 			MaxIterations: maxIter,
@@ -771,104 +471,92 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 			Critique:      lastVerdict.Critique,
 			MissingItems:  lastVerdict.MissingItems,
 		},
-		Trajectory: recorder.finish("ok", resolvedModel, finalText, totalUsage, nil),
+		cb: cb,
+	})
+}
+
+func (c *Coordinator) cancelPendingPlanTurn(
+	ctx context.Context,
+	sessionID, model string,
+	recorder *trajectoryRecorder,
+	turnSpan *telemetry.AgentTurnSpan,
+) TurnOutcome {
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	clearErr := c.ClearPendingPlan(persistCtx, sessionID)
+	cancelPersist()
+	if clearErr != nil {
+		c.deps.Logger.ErrorContext(ctx, "clear pending plan failed", "session_id", sessionID, "error", clearErr)
+		turnSpan.End(model, "", clearErr)
+		return TurnOutcome{
+			SessionID:  sessionID,
+			Model:      model,
+			Trajectory: recorder.finish("error", model, "", brain.TokenUsage{}, clearErr),
+			ErrCode:    "state_error",
+			Err:        errors.New("failed to clear pending plan"),
+		}
+	}
+	cancelMsg := "Plan canceled. Send a new request whenever you are ready."
+	turnSpan.End(model, cancelMsg, nil)
+	return TurnOutcome{
+		SessionID:  sessionID,
+		Model:      model,
+		FinalText:  cancelMsg,
+		Trajectory: recorder.finish("ok", model, cancelMsg, brain.TokenUsage{}, nil),
 	}
 }
 
-func (c *Coordinator) runHarnessPhase(
+func (c *Coordinator) pauseForPlanApproval(
 	ctx context.Context,
-	genAI *telemetry.GenAI,
+	sessionID, goal string,
+	plan eval.Plan,
+	maxIter int,
+	resolvedModel string,
+	totalUsage brain.TokenUsage,
 	recorder *trajectoryRecorder,
-	sess state.Session,
-	workDir string,
-	prompt string,
-	requestedModel string,
-	loadedSkills []string,
-	mcpSpecs []brain.MCPServerSpec,
-	memories []state.Memory,
-	refreshSession bool,
-	cb TurnCallbacks,
-	captureDeltas *[]brain.Event,
-	budget *turnBudget,
-) (brain.TurnResult, error) {
-	var (
-		cbMu         sync.Mutex
-		turnFinished bool
-		openTools    = make(map[string]func(string, any, error))
-	)
-	closeRemaining := func() {
-		cbMu.Lock()
-		turnFinished = true
-		for id, endFn := range openTools {
-			endFn("completed", nil, nil)
-			delete(openTools, id)
-		}
-		cbMu.Unlock()
-	}
-	if _, slotManaged := c.deps.Harness.(brain.SlotManagedHarness); !slotManaged {
-		budget.armTimeout()
-	}
-	res, err := c.deps.Harness.RunTurn(ctx, brain.TurnRequest{
-		SessionID:         sess.SessionID,
-		WorkDir:           workDir,
-		Message:           prompt,
-		Model:             requestedModel,
-		History:           sess.Events,
-		Memories:          memories,
-		Skills:            loadedSkills,
-		ContextHints:      c.deps.ContextHints,
-		MCPServers:        mcpSpecs,
-		RefreshSession:    refreshSession,
-		OnSessionAcquired: budget.armTimeout,
-		OnUsageUpdate:     budget.recordUsageUpdate,
-	}, func(ev brain.Event) {
-		cbMu.Lock()
-		defer cbMu.Unlock()
-		if turnFinished {
-			return
-		}
-		if ev.Type == brain.EventToolCall {
-			if budget.recordToolCall() {
-				return
-			}
-		}
-		recorder.recordEvent(ev)
-		if genAI != nil {
-			switch ev.Type {
-			case brain.EventToolCall:
-				callID, _ := ev.Data["call_id"].(string)
-				toolName, _ := ev.Data["name"].(string)
-				if callID != "" {
-					_, endTool := genAI.StartToolCall(ctx, telemetry.ToolCallParams{
-						SessionID: sess.SessionID,
-						CallID:    callID,
-						ToolName:  toolName,
-						ToolType:  "extension",
-						Args:      ev.Data["args"],
-					})
-					openTools[callID] = endTool
-				}
-			case brain.EventToolResult:
-				callID, _ := ev.Data["call_id"].(string)
-				status, _ := ev.Data["status"].(string)
-				if endTool, ok := openTools[callID]; ok {
-					endTool(status, ev.Data["output"], nil)
-					delete(openTools, callID)
-				}
-			}
-		}
-		if ev.Type == brain.EventTextDelta {
-			if captureDeltas != nil {
-				*captureDeltas = append(*captureDeltas, ev)
-			}
-			return
-		}
-		if cb.OnEvent != nil {
-			cb.OnEvent(ev)
-		}
+	turnSpan *telemetry.AgentTurnSpan,
+) TurnOutcome {
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	saveErr := c.savePendingPlan(persistCtx, sessionID, PendingPlan{
+		OriginalGoal:        goal,
+		Plan:                plan,
+		MaxIterations:       maxIter,
+		Model:               resolvedModel,
+		RequirePlanApproval: true,
 	})
-	closeRemaining()
-	return res, err
+	cancelPersist()
+	if saveErr != nil {
+		c.deps.Logger.ErrorContext(ctx, "persist pending plan failed", "session_id", sessionID, "error", saveErr)
+		turnSpan.End(resolvedModel, "", saveErr)
+		return TurnOutcome{
+			SessionID:  sessionID,
+			Model:      resolvedModel,
+			Usage:      totalUsage,
+			Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, saveErr),
+			ErrCode:    "state_error",
+			Err:        errors.New("failed to persist pending plan"),
+		}
+	}
+	turnSpan.End(resolvedModel, plan.RawText, nil)
+	return TurnOutcome{
+		SessionID:           sessionID,
+		Model:               resolvedModel,
+		FinalText:           plan.RawText,
+		Usage:               totalUsage,
+		PlanPendingApproval: true,
+		PendingPlan:         &plan,
+		Trajectory:          recorder.finish("pending_approval", resolvedModel, plan.RawText, totalUsage, nil),
+	}
+}
+
+func trajectoryStatusForPhase(class phaseFailureClass) string {
+	switch class {
+	case phaseBusy:
+		return "busy"
+	case phaseBudgetExceeded:
+		return "budget_exceeded"
+	default:
+		return "error"
+	}
 }
 
 func buildPlanningPrompt(goal string) string {

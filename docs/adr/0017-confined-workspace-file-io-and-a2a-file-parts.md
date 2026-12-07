@@ -1,0 +1,32 @@
+# ADR-0017: Confined workspace file I/O and A2A file parts
+
+## Status
+
+Accepted.
+
+## Context
+
+Data analysis, document processing, and code generation agents need callers to upload input files (such as CSV datasets) into the session workspace before a turn and download generated artifacts (such as charts or reports) after the turn completes. Callers using A2A expect inline `FilePart` attachments on `SendMessage` and file artifacts in task responses.
+
+Exposing workspace file I/O directly on the control plane introduces path traversal, symlink escape, FIFO blocking, memory exhaustion, cross-tenant leakage, and skill tampering risks if callers could overwrite `.agents/skills/`.
+
+## Decision
+
+Expose owner-scoped workspace file endpoints and A2A file part staging through `Coordinator.WriteSessionFile` and `Coordinator.ReadSessionFile`, backed by `*os.Root` confinement in `internal/hands`:
+
+1. **REST workspace file endpoints**:
+   - `PUT /v1/sessions/{session_id}/files/{path...}` writes a file up to 10 MiB (`MaxWorkspaceFileBytes`) under the session's confined workspace directory.
+   - `GET /v1/sessions/{session_id}/files/{path...}` streams a workspace file with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+2. **A2A `FilePart` staging and output artifacts**:
+   - `SendMessage` and `SendStreamingMessage` accept up to 5 inline base64 `FilePart` attachments (5 MiB decoded each), reject remote URIs (zero server-side fetches), sanitize filenames, and stage files under `uploads/<filename>` before the turn begins.
+   - Callers can list workspace paths in `metadata.output_files` to return completed workspace outputs as base64 A2A `FilePart` artifacts alongside `workspace_path`, `size_bytes`, and `sha256` metadata. Persisted A2A tasks omit raw bytes and re-hydrate file bytes on demand during `tasks/get`.
+3. **Security boundaries**:
+   - Every read and write verifies session ownership (`owner_subject`) and acquires the per-session turn lock so file mutations never race in-flight turns or atomic writes.
+   - `sanitizeWorkspaceRelPath` rejects empty paths, absolute paths, `..` traversal segments, and writes under `.agents/` so callers cannot inject malicious skills or alter staged `SKILL.md` files.
+   - `internal/hands` opens files through `*os.Root` with `O_NONBLOCK`, enforces regular-file checks (blocking FIFOs and device nodes), caps reads at `MaxWorkspaceFileBytes`, and writes atomically via temporary file rename.
+
+## Consequences
+
+- REST and A2A callers can exchange binary and text artifacts with sandboxed Hands without mounting external buckets or loosening Brain/Hands isolation.
+- Persisted `sessionState` stays compact because A2A tasks record workspace file references rather than base64 payloads.
+- Files live in the Cloud Run `emptyDir` workspace volume and remain ephemeral across container restarts; durable artifact archival belongs to an explicit external store if a fork needs long-term retention.

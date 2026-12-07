@@ -1,0 +1,148 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"context"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/srinandan/agent-harness/internal/auth"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/coordinator"
+	"github.com/srinandan/agent-harness/internal/eval"
+	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/providers"
+	"github.com/srinandan/agent-harness/internal/state"
+	"github.com/srinandan/agent-harness/internal/telemetry"
+)
+
+// testServerConfig wires a coordinator.Coordinator and api.Server through the
+// exact production NewServer(Dependencies{Coordinator: coord, ...}) path.
+type testServerConfig struct {
+	Logger                  *slog.Logger
+	Telemetry               *telemetry.Provider
+	StaticSkills            providers.SkillProvider
+	A2ATokenVerifier        TokenVerifier
+	IAPTokenVerifier        TokenVerifier
+	UserAssertionVerifier   TokenVerifier
+	TrustedAssertionCallers []string
+	UserAssertionHeader     string
+	AgentName               string
+	AgentDescription        string
+	PublicBaseURL           string
+
+	Sessions              state.SessionStore
+	Memories              state.MemoryStore
+	Hands                 hands.Executor
+	HandsMCP              coordinator.HandsBridge
+	MCPProxy              coordinator.MCPProxyBridge
+	Harness               brain.Harness
+	DynamicSkills         providers.SkillProvider
+	StaticTools           providers.ToolProvider
+	BoundTools            providers.ToolProvider
+	RegistryMCP           coordinator.RegistryMCPProvider
+	Guardrail             guardrails.Guardrail
+	GuardrailFailOpen     bool
+	Evaluator             eval.Evaluator
+	Reviewer              eval.Reviewer
+	AsyncMemoryGeneration bool
+	ContextHints          []string
+	DefaultModel          string
+	HandsMode             string
+	StateMode             string
+	OTelMode              string
+	TurnTimeout           time.Duration
+	MaxToolCallsPerTurn   int
+	MaxTokensPerTurn      int
+}
+
+func newServerForTest(cfg testServerConfig) *Server {
+	coord := coordinator.New(coordinator.Dependencies{
+		Logger:                cfg.Logger,
+		Sessions:              cfg.Sessions,
+		Memories:              cfg.Memories,
+		Hands:                 cfg.Hands,
+		HandsMCP:              cfg.HandsMCP,
+		MCPProxy:              cfg.MCPProxy,
+		Harness:               cfg.Harness,
+		StaticSkills:          cfg.StaticSkills,
+		DynamicSkills:         cfg.DynamicSkills,
+		StaticTools:           cfg.StaticTools,
+		BoundTools:            cfg.BoundTools,
+		RegistryMCP:           cfg.RegistryMCP,
+		Guardrail:             cfg.Guardrail,
+		GuardrailFailOpen:     cfg.GuardrailFailOpen,
+		Evaluator:             cfg.Evaluator,
+		Reviewer:              cfg.Reviewer,
+		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
+		Telemetry:             cfg.Telemetry,
+		ContextHints:          cfg.ContextHints,
+		AgentName:             cfg.AgentName,
+		DefaultModel:          cfg.DefaultModel,
+		HandsMode:             cfg.HandsMode,
+		StateMode:             cfg.StateMode,
+		OTelMode:              cfg.OTelMode,
+		TurnTimeout:           cfg.TurnTimeout,
+		MaxToolCallsPerTurn:   cfg.MaxToolCallsPerTurn,
+		MaxTokensPerTurn:      cfg.MaxTokensPerTurn,
+	})
+	return NewServer(Dependencies{
+		Coordinator:             coord,
+		Logger:                  cfg.Logger,
+		Telemetry:               cfg.Telemetry,
+		StaticSkills:            cfg.StaticSkills,
+		A2ATokenVerifier:        cfg.A2ATokenVerifier,
+		IAPTokenVerifier:        cfg.IAPTokenVerifier,
+		UserAssertionVerifier:   cfg.UserAssertionVerifier,
+		TrustedAssertionCallers: cfg.TrustedAssertionCallers,
+		UserAssertionHeader:     cfg.UserAssertionHeader,
+		AgentName:               cfg.AgentName,
+		AgentDescription:        cfg.AgentDescription,
+		PublicBaseURL:           cfg.PublicBaseURL,
+	})
+}
+
+func testCreateSession(t *testing.T, srv *Server, sessionID, scope, ownerSubject string, skills []string, model string, useRegistry bool, execMode string) state.Session {
+	t.Helper()
+	sess, err := srv.coord.CreateSession(context.Background(), coordinator.CreateSessionRequest{
+		SessionID:       sessionID,
+		Scope:           scope,
+		OwnerSubject:    ownerSubject,
+		RequestedSkills: skills,
+		Model:           model,
+		UseRegistry:     useRegistry,
+		ExecutionMode:   execMode,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(%q) failed: %v", sessionID, err)
+	}
+	return sess
+}
+
+func testHasPendingPlan(srv *Server, sessionID string, ownerSubject ...string) bool {
+	var caller auth.CallerIdentity
+	if len(ownerSubject) > 0 {
+		caller.Subject = ownerSubject[0]
+	}
+	sess, err := srv.coord.GetSession(context.Background(), sessionID, caller)
+	if err != nil {
+		return false
+	}
+	_, ok := coordinator.PendingPlanFromSession(sess)
+	return ok
+}

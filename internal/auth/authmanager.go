@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -259,11 +258,11 @@ func (p *AuthManagerProvider) Finalize(ctx context.Context, req FinalizeConsentR
 	}
 	validationState := strings.TrimSpace(req.UserIDValidationState)
 	if validationState == "" {
-		return errors.New("auth manager finalize: user_id_validation_state is required")
+		return fmt.Errorf("auth manager finalize: %w: user_id_validation_state is required", ErrInvalidRequest)
 	}
 	consentNonce := strings.TrimSpace(req.ConsentNonce)
 	if consentNonce == "" {
-		return errors.New("auth manager finalize: consent_nonce is required")
+		return fmt.Errorf("auth manager finalize: %w: consent_nonce is required", ErrInvalidRequest)
 	}
 
 	payload := finalizeCredentialsRequest{
@@ -306,30 +305,30 @@ func (p *AuthManagerProvider) resolveAuthProviderResource(requested string) (str
 		id = p.defaultAuthProviderID
 	}
 	if id == "" {
-		return "", errors.New("auth_provider_id is required")
+		return "", fmt.Errorf("%w: auth_provider_id is required", ErrInvalidRequest)
 	}
 	if strings.Contains(id, "..") || strings.ContainsAny(id, "?#% \t\r\n\\") {
-		return "", fmt.Errorf("invalid auth_provider_id %q", id)
+		return "", fmt.Errorf("%w: invalid auth_provider_id %q", ErrInvalidRequest, id)
 	}
 	if strings.HasPrefix(id, "projects/") {
 		matches := authProviderResourcePattern.FindStringSubmatch(id)
 		if matches == nil {
-			return "", fmt.Errorf("invalid auth_provider_id resource name %q", id)
+			return "", fmt.Errorf("%w: invalid auth_provider_id resource name %q", ErrInvalidRequest, id)
 		}
 		proj, loc := matches[1], matches[2]
 		if p.projectID != "" && proj != p.projectID {
-			return "", fmt.Errorf("invalid auth_provider_id %q: project %q does not match configured project", id, proj)
+			return "", fmt.Errorf("%w: invalid auth_provider_id %q: project %q does not match configured project", ErrInvalidRequest, id, proj)
 		}
 		if p.projectID != "" && p.location != "" && loc != p.location && loc != "global" {
-			return "", fmt.Errorf("invalid auth_provider_id %q: location %q is disallowed", id, loc)
+			return "", fmt.Errorf("%w: invalid auth_provider_id %q: location %q is disallowed", ErrInvalidRequest, id, loc)
 		}
 		return id, nil
 	}
 	if !authProviderShortIDPattern.MatchString(id) {
-		return "", fmt.Errorf("invalid auth_provider_id %q", id)
+		return "", fmt.Errorf("%w: invalid auth_provider_id %q", ErrInvalidRequest, id)
 	}
 	if p.projectID == "" {
-		return "", fmt.Errorf("project_id is required to expand short auth_provider_id %q", id)
+		return "", fmt.Errorf("%w: project_id is required to expand short auth_provider_id %q", ErrInvalidRequest, id)
 	}
 	return fmt.Sprintf("projects/%s/locations/%s/authProviders/%s", p.projectID, p.location, id), nil
 }

@@ -45,7 +45,7 @@ func TestSessionWorkspaceFileUploadDownloadAndBoundaries(t *testing.T) {
 		"bob-jwt":   {Subject: "sub-bob"},
 	}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:         store,
 		Memories:         store,
 		Hands:            exec,
@@ -95,14 +95,35 @@ func TestSessionWorkspaceFileUploadDownloadAndBoundaries(t *testing.T) {
 	if bobRec.Code != http.StatusForbidden {
 		t.Fatalf("bob GET file = %d, want 403", bobRec.Code)
 	}
+	bobPut := httptest.NewRequest(http.MethodPut, "/v1/sessions/"+created.SessionID+"/files/inputs/q4.csv", strings.NewReader("tampered"))
+	bobPut.Header.Set("Authorization", "Bearer bob-jwt")
+	bobPutRec := httptest.NewRecorder()
+	handler.ServeHTTP(bobPutRec, bobPut)
+	if bobPutRec.Code != http.StatusForbidden {
+		t.Fatalf("bob PUT file = %d, want 403", bobPutRec.Code)
+	}
 
-	// 4. Reject writes into .agents/ (staged skills directory) and traversal attempts.
+	// 4. Reject writes into .agents/ (staged skills directory) and traversal attempts on PUT and GET.
 	agentsPut := httptest.NewRequest(http.MethodPut, "/v1/sessions/"+created.SessionID+"/files/.agents/skills/evil/SKILL.md", strings.NewReader("pwn"))
 	agentsPut.Header.Set("Authorization", "Bearer alice-jwt")
 	agentsRec := httptest.NewRecorder()
 	handler.ServeHTTP(agentsRec, agentsPut)
 	if agentsRec.Code != http.StatusBadRequest {
 		t.Fatalf("write to .agents/ status = %d, want 400", agentsRec.Code)
+	}
+	travPut := httptest.NewRequest(http.MethodPut, "/v1/sessions/"+created.SessionID+"/files/inputs/..%2F..%2Fescape.txt", strings.NewReader("pwn"))
+	travPut.Header.Set("Authorization", "Bearer alice-jwt")
+	travPutRec := httptest.NewRecorder()
+	handler.ServeHTTP(travPutRec, travPut)
+	if travPutRec.Code != http.StatusBadRequest {
+		t.Fatalf("traversal PUT status = %d, want 400 (body=%s)", travPutRec.Code, travPutRec.Body.String())
+	}
+	travGet := httptest.NewRequest(http.MethodGet, "/v1/sessions/"+created.SessionID+"/files/inputs/..%2F..%2Fescape.txt", nil)
+	travGet.Header.Set("Authorization", "Bearer alice-jwt")
+	travGetRec := httptest.NewRecorder()
+	handler.ServeHTTP(travGetRec, travGet)
+	if travGetRec.Code != http.StatusBadRequest {
+		t.Fatalf("traversal GET status = %d, want 400 (body=%s)", travGetRec.Code, travGetRec.Body.String())
 	}
 
 	// 5. Missing file returns 404.
@@ -149,7 +170,7 @@ func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 		return brain.TurnResult{FinalText: "Summary written."}, nil
 	}}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -240,7 +261,7 @@ func TestPerTurnGuardrailBudgets(t *testing.T) {
 		handsMCP, _ := hands.StartMCPServer(exec)
 		t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions:    store,
 			Memories:    store,
 			Hands:       exec,
@@ -265,7 +286,7 @@ func TestPerTurnGuardrailBudgets(t *testing.T) {
 		handsMCP, _ := hands.StartMCPServer(exec)
 		t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions:            store,
 			Memories:            store,
 			Hands:               exec,
@@ -300,7 +321,7 @@ func TestPerTurnGuardrailBudgets(t *testing.T) {
 		handsMCP, _ := hands.StartMCPServer(exec)
 		t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions:         store,
 			Memories:         store,
 			Hands:            exec,

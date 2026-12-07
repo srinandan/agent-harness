@@ -22,6 +22,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -164,7 +165,9 @@ func StartMCPServer(executor Executor, opts ...MCPServerOption) (*MCPServer, err
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
-		_ = s.server.Serve(ln)
+		if err := s.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Error("loopback hands MCP server exited unexpectedly", "error", err)
+		}
 	}()
 	return s, nil
 }

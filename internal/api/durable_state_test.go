@@ -56,7 +56,7 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 	}}
 
 	// Instance A creates session and pauses plan for approval.
-	srvA := NewServer(Dependencies{
+	srvA := newServerForTest(testServerConfig{
 		Sessions: sharedStore,
 		Memories: sharedStore,
 		Hands:    exec,
@@ -74,7 +74,7 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 
 	// Simulate Cloud Run cold start / scale-out: brand-new Server instance B
 	// backed by the same SessionStore (zero shared RAM).
-	srvB := NewServer(Dependencies{
+	srvB := newServerForTest(testServerConfig{
 		Sessions: sharedStore,
 		Memories: sharedStore,
 		Hands:    exec,
@@ -112,22 +112,22 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 	if appRec.Code != http.StatusOK || !strings.Contains(appRec.Body.String(), "Execution complete with chart.") || !strings.Contains(appRec.Body.String(), "event: done") {
 		t.Fatalf("expected approved execution on instance B, got %d:\n%s", appRec.Code, appRec.Body.String())
 	}
-	if execCalls.Load() != 1 || srvB.hasPendingPlan(sessID) {
-		t.Fatalf("expected 1 execution and cleared pending plan, execCalls=%d hasPending=%v", execCalls.Load(), srvB.hasPendingPlan(sessID))
+	if execCalls.Load() != 1 || testHasPendingPlan(srvB, sessID) {
+		t.Fatalf("expected 1 execution and cleared pending plan, execCalls=%d hasPending=%v", execCalls.Load(), testHasPendingPlan(srvB, sessID))
 	}
 
 	// Structured reject clears a paused plan cleanly without executing.
 	pauseRec2 := httptest.NewRecorder()
 	srvB.Handler().ServeHTTP(pauseRec2, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages",
 		strings.NewReader(`{"message":"Second task","execution_mode":"plan_execute_review","require_plan_approval":true}`)))
-	if !srvB.hasPendingPlan(sessID) {
+	if !testHasPendingPlan(srvB, sessID) {
 		t.Fatal("expected second pending plan")
 	}
 	rejRec := httptest.NewRecorder()
 	srvB.Handler().ServeHTTP(rejRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages",
 		strings.NewReader(`{"plan_decision":{"decision":"reject"}}`)))
-	if rejRec.Code != http.StatusOK || !strings.Contains(rejRec.Body.String(), "Plan canceled") || srvB.hasPendingPlan(sessID) {
-		t.Fatalf("expected structured reject to cancel plan, got %d %s (hasPending=%v)", rejRec.Code, rejRec.Body.String(), srvB.hasPendingPlan(sessID))
+	if rejRec.Code != http.StatusOK || !strings.Contains(rejRec.Body.String(), "Plan canceled") || testHasPendingPlan(srvB, sessID) {
+		t.Fatalf("expected structured reject to cancel plan, got %d %s (hasPending=%v)", rejRec.Code, rejRec.Body.String(), testHasPendingPlan(srvB, sessID))
 	}
 }
 
@@ -146,7 +146,7 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 	}
 
 	newInstance := func(h brain.Harness) *Server {
-		return NewServer(Dependencies{
+		return newServerForTest(testServerConfig{
 			Sessions:         sharedStore,
 			Memories:         sharedStore,
 			Hands:            exec,
@@ -235,14 +235,14 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 	// 3. Cancel an input-required task across cold start -> transitions to canceled & clears pending plan.
 	rPaused := sendA2A(srvA.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":8,"method":"SendMessage","params":{"message":{"role":"user","contextId":"`+autoCtxID+`","parts":[{"text":"plan something"}]},"metadata":{"execution_mode":"plan_execute_review","require_plan_approval":true}}}`)
 	pausedTaskID := rPaused["result"].(map[string]any)["id"].(string)
-	if !srvB.hasPendingPlan(autoCtxID) {
+	if !testHasPendingPlan(srvB, autoCtxID, "sub-alice") {
 		t.Fatal("expected pending plan visible on instance B")
 	}
 	canceledPaused := sendA2A(srvB.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":9,"method":"tasks/cancel","params":{"id":"`+pausedTaskID+`"}}`)
 	if canceledPaused["result"] == nil || canceledPaused["result"].(map[string]any)["status"].(map[string]any)["state"] != "canceled" {
 		t.Fatalf("expected canceled task state, got %+v", canceledPaused)
 	}
-	if srvB.hasPendingPlan(autoCtxID) {
+	if testHasPendingPlan(srvB, autoCtxID, "sub-alice") {
 		t.Fatal("expected tasks/cancel to clear persisted pending plan")
 	}
 

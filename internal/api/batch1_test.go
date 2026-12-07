@@ -49,21 +49,20 @@ func TestExtendedAgentCardReadsLiveCoordinatorHealth(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
 	coord := coordinator.New(coordinator.Dependencies{
-		Sessions:         store,
-		Memories:         store,
-		Hands:            exec,
-		Harness:          brain.StubHarness{},
-		Guardrail:        alwaysEnabledGuardrail{},
-		RegistryMCP:      stubRegistryMCP{},
-		AgentName:        "prod-agent",
-		AgentDescription: "Production wired agent.",
-		DefaultModel:     "gemini-4-hydrogen-medium",
-		HandsMode:        "cloudrun",
-		StateMode:        "geap",
-		OTelMode:         "otlp",
+		Sessions:     store,
+		Memories:     store,
+		Hands:        exec,
+		Harness:      brain.StubHarness{},
+		Guardrail:    alwaysEnabledGuardrail{},
+		RegistryMCP:  stubRegistryMCP{},
+		AgentName:    "prod-agent",
+		DefaultModel: "gemini-4-hydrogen-medium",
+		HandsMode:    "cloudrun",
+		StateMode:    "geap",
+		OTelMode:     "otlp",
 	})
 
-	// Construct Server via the exact production path (Coordinator only, no legacy fallback fields).
+	// Construct Server via the exact production path (Coordinator only).
 	srv := NewServer(Dependencies{
 		Coordinator:      coord,
 		AgentName:        "prod-agent",
@@ -115,7 +114,7 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,

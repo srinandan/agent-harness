@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -52,13 +53,33 @@ func main() {
 	}
 }
 
-func run() error {
-	cfg, err := config.Load()
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+type builtServer struct {
+	apiServer         *api.Server
+	logger            *slog.Logger
+	harnessName       string
+	agentName         string
+	modelArmorEnabled bool
+	evalEnabled       bool
+	cleanups          []func(context.Context)
+}
+
+func (b *builtServer) Close(ctx context.Context) {
+	for i := len(b.cleanups) - 1; i >= 0; i-- {
+		b.cleanups[i](ctx)
+	}
+}
+
+func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
+	var cleanups []func(context.Context)
+	rollback := func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i](closeCtx)
+		}
 	}
 
-	tel, err := telemetry.Setup(context.Background(), telemetry.Config{
+	tel, err := telemetry.Setup(ctx, telemetry.Config{
 		Mode:           cfg.OTelMode,
 		ServiceName:    cfg.OTelServiceName,
 		ProjectID:      cfg.GoogleCloudProject,
@@ -68,13 +89,9 @@ func run() error {
 		LogLevel:       cfg.LogLevel,
 	})
 	if err != nil {
-		return fmt.Errorf("init opentelemetry: %w", err)
+		return nil, fmt.Errorf("init opentelemetry: %w", err)
 	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = tel.Shutdown(ctx)
-	}()
+	cleanups = append(cleanups, func(c context.Context) { _ = tel.Shutdown(c) })
 
 	logger := tel.Logger
 
@@ -88,7 +105,8 @@ func run() error {
 			BaseURL:       cfg.GEAPBaseURL,
 		})
 		if err != nil {
-			return fmt.Errorf("init geap state store: %w", err)
+			rollback()
+			return nil, fmt.Errorf("init geap state store: %w", err)
 		}
 		sessionStore = geapStore
 		memoryStore = geapStore
@@ -110,7 +128,7 @@ func run() error {
 	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
 	var dynamicSkills providers.SkillProvider
 	var boundTools providers.ToolProvider
-	var registryMCP api.RegistryMCPProvider
+	var registryMCP coordinator.RegistryMCPProvider
 	if cfg.AgentRegistryEnabled {
 		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
 			ProjectID:         cfg.GoogleCloudProject,
@@ -123,7 +141,8 @@ func run() error {
 			MCPURL:            cfg.AgentRegistryMCPURL,
 		})
 		if err != nil {
-			return fmt.Errorf("init agent registry provider: %w", err)
+			rollback()
+			return nil, fmt.Errorf("init agent registry provider: %w", err)
 		}
 		dynamicSkills = arProvider
 		boundTools = arProvider.BoundToolProvider()
@@ -131,18 +150,19 @@ func run() error {
 	}
 
 	compositeSkills := providers.NewCompositeSkillProvider(logger, staticSkills, dynamicSkills)
-	skillStager := func(ctx context.Context, sessionID, skillID string) (hands.StagedSkillResult, error) {
-		sk, err := compositeSkills.GetSkill(ctx, skillID)
+	skillStager := func(stageCtx context.Context, sessionID, skillID string) (hands.StagedSkillResult, error) {
+		sk, err := compositeSkills.GetSkill(stageCtx, skillID)
 		if err != nil {
 			return hands.StagedSkillResult{}, err
 		}
-		return providers.StageSkill(ctx, handsExec, sessionID, sk)
+		return providers.StageSkill(stageCtx, handsExec, sessionID, sk)
 	}
 
 	var guardrail guardrails.Guardrail = guardrails.Noop{}
 	if cfg.ModelArmorEnabled {
 		if cfg.ModelArmorTemplate == "" {
-			return fmt.Errorf("MODEL_ARMOR_ENABLED=true requires MODEL_ARMOR_TEMPLATE or MODEL_ARMOR_TEMPLATE_ID")
+			rollback()
+			return nil, fmt.Errorf("MODEL_ARMOR_ENABLED=true requires MODEL_ARMOR_TEMPLATE or MODEL_ARMOR_TEMPLATE_ID")
 		}
 		maClient, err := modelarmor.NewClient(modelarmor.Config{
 			PromptTemplate:   cfg.ModelArmorTemplate,
@@ -152,7 +172,8 @@ func run() error {
 			QuotaProject:     cfg.GoogleCloudProject,
 		})
 		if err != nil {
-			return fmt.Errorf("init model armor guardrail: %w", err)
+			rollback()
+			return nil, fmt.Errorf("init model armor guardrail: %w", err)
 		}
 		guardrail = maClient
 	}
@@ -175,13 +196,10 @@ func run() error {
 		hands.WithSandboxTemplate(sandboxTemplateLabel),
 	)
 	if err != nil {
-		return fmt.Errorf("start hands MCP server: %w", err)
+		rollback()
+		return nil, fmt.Errorf("start hands MCP server: %w", err)
 	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = mcpServer.Close(ctx)
-	}()
+	cleanups = append(cleanups, func(c context.Context) { _ = mcpServer.Close(c) })
 
 	var agentProfile *brain.AgentProfile
 	agentName := "default"
@@ -189,7 +207,8 @@ func run() error {
 	if cfg.HarnessAgentFile != "" && cfg.HarnessBin != "stub" {
 		p, err := brain.LoadAgentProfile(cfg.HarnessAgentFile)
 		if err != nil {
-			return fmt.Errorf("load agent profile: %w", err)
+			rollback()
+			return nil, fmt.Errorf("load agent profile: %w", err)
 		}
 		agentProfile = &p
 		agentName = p.Name
@@ -211,7 +230,7 @@ func run() error {
 			AgentProfile:      agentProfile,
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
 			SessionMaxAge:     cfg.HarnessSessionMaxAge,
-			Env:               agy.SanitizedHarnessEnv(os.Environ()),
+			Env:               acp.SanitizedHarnessEnv(os.Environ()),
 			Logger:            logger,
 		})
 	default:
@@ -227,14 +246,15 @@ func run() error {
 			SystemPrompt:      systemPrompt,
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
 			SessionMaxAge:     cfg.HarnessSessionMaxAge,
-			Env:               agy.SanitizedHarnessEnv(os.Environ()),
+			Env:               acp.SanitizedHarnessEnv(os.Environ()),
 			Logger:            logger,
 		})
 	}
-	if err := harness.Start(context.Background()); err != nil {
-		return fmt.Errorf("start harness: %w", err)
+	if err := harness.Start(ctx); err != nil {
+		rollback()
+		return nil, fmt.Errorf("start harness: %w", err)
 	}
-	defer func() { _ = harness.Close() }()
+	cleanups = append(cleanups, func(_ context.Context) { _ = harness.Close() })
 
 	var contextHints []string
 	if registryMCP != nil {
@@ -251,7 +271,8 @@ func run() error {
 		if cfg.MCPAPIKeyHeadersConfig != "" {
 			loaded, err := auth.LoadAPIKeyHeaderMap(cfg.MCPAPIKeyHeadersConfig)
 			if err != nil {
-				return fmt.Errorf("init auth manager api-key headers: %w", err)
+				rollback()
+				return nil, fmt.Errorf("init auth manager api-key headers: %w", err)
 			}
 			apiKeyHeaders = loaded
 		}
@@ -264,7 +285,8 @@ func run() error {
 			APIKeyHeaders:         apiKeyHeaders,
 		})
 		if err != nil {
-			return fmt.Errorf("init auth manager obo provider: %w", err)
+			rollback()
+			return nil, fmt.Errorf("init auth manager obo provider: %w", err)
 		}
 		oboProvider = am
 	case "sts":
@@ -276,7 +298,8 @@ func run() error {
 			SubjectTokenType: cfg.OBOSTSSubjectTokenType,
 		})
 		if err != nil {
-			return fmt.Errorf("init sts obo provider: %w", err)
+			rollback()
+			return nil, fmt.Errorf("init sts obo provider: %w", err)
 		}
 		oboProvider = sts
 	}
@@ -290,13 +313,10 @@ func run() error {
 		Logger:            logger,
 	})
 	if err != nil {
-		return fmt.Errorf("start loopback mcp auth proxy: %w", err)
+		rollback()
+		return nil, fmt.Errorf("start loopback mcp auth proxy: %w", err)
 	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = mcpProxy.Close(ctx)
-	}()
+	cleanups = append(cleanups, func(c context.Context) { _ = mcpProxy.Close(c) })
 
 	var a2aTokenVerifier api.TokenVerifier
 	if cfg.CallerVerifyJWTAudience != "" {
@@ -305,7 +325,8 @@ func run() error {
 			JWKSURL:  cfg.A2AJWKSURL,
 		})
 		if err != nil {
-			return fmt.Errorf("init caller oidc verifier: %w", err)
+			rollback()
+			return nil, fmt.Errorf("init caller oidc verifier: %w", err)
 		}
 		a2aTokenVerifier = auth.NewGoogleOIDCCallerVerifier(verifier)
 	}
@@ -317,7 +338,8 @@ func run() error {
 			JWKSURL:  cfg.IAPJWKSURL,
 		})
 		if err != nil {
-			return fmt.Errorf("init iap caller verifier: %w", err)
+			rollback()
+			return nil, fmt.Errorf("init iap caller verifier: %w", err)
 		}
 		iapTokenVerifier = auth.NewIAPCallerVerifier(verifier)
 	}
@@ -329,7 +351,8 @@ func run() error {
 			JWKSURL:  cfg.OBOUserAssertionJWKSURL,
 		})
 		if err != nil {
-			return fmt.Errorf("init user assertion oidc verifier: %w", err)
+			rollback()
+			return nil, fmt.Errorf("init user assertion oidc verifier: %w", err)
 		}
 		userAssertionVerifier = auth.NewGoogleOIDCCallerVerifier(verifier)
 	}
@@ -344,7 +367,8 @@ func run() error {
 			BaseURL:       cfg.EvalJudgeBaseURL,
 		})
 		if err != nil {
-			return fmt.Errorf("init vertex eval judge: %w", err)
+			rollback()
+			return nil, fmt.Errorf("init vertex eval judge: %w", err)
 		}
 		vertexJudge = j
 	}
@@ -390,7 +414,6 @@ func run() error {
 		Telemetry:             tel,
 		ContextHints:          contextHints,
 		AgentName:             agentName,
-		AgentDescription:      agentDescription,
 		DefaultModel:          cfg.HarnessModel,
 		HandsMode:             cfg.HandsMode,
 		StateMode:             cfg.StateStoreMode,
@@ -415,10 +438,37 @@ func run() error {
 		PublicBaseURL:           cfg.PublicBaseURL,
 	})
 
+	return &builtServer{
+		apiServer:         apiServer,
+		logger:            logger,
+		harnessName:       harness.Name(),
+		agentName:         agentName,
+		modelArmorEnabled: guardrail.Enabled(),
+		evalEnabled:       evaluator.Enabled(),
+		cleanups:          cleanups,
+	}, nil
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	srv, err := buildServer(context.Background(), cfg)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Close(closeCtx)
+	}()
+
 	listenAddress := fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.Port)
 	httpServer := &http.Server{
 		Addr:              listenAddress,
-		Handler:           apiServer.Handler(),
+		Handler:           srv.apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -426,7 +476,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server listening", "addr", listenAddress, "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", harness.Name(), "agent", agentName, "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", guardrail.Enabled(), "eval_enabled", evaluator.Enabled(), "eval_sample_rate", cfg.EvalSampleRate)
+		srv.logger.Info("server listening", "addr", listenAddress, "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", srv.harnessName, "agent", srv.agentName, "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", srv.modelArmorEnabled, "eval_enabled", srv.evalEnabled, "eval_sample_rate", cfg.EvalSampleRate)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -437,14 +487,14 @@ func run() error {
 
 	select {
 	case sig := <-sigCh:
-		logger.Info("shutdown signal received", "signal", sig.String())
+		srv.logger.Info("shutdown signal received", "signal", sig.String())
 		httpCtx, httpCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		httpErr := httpServer.Shutdown(httpCtx)
 		httpCancel()
 
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if closeErr := apiServer.Close(closeCtx); closeErr != nil {
-			logger.Warn("async memory/eval worker drain timed out", "error", closeErr)
+		if closeErr := srv.apiServer.Close(closeCtx); closeErr != nil {
+			srv.logger.Warn("async memory/eval worker drain timed out", "error", closeErr)
 		}
 		closeCancel()
 		return httpErr

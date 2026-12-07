@@ -35,7 +35,6 @@ type Options struct {
 	AuthMethod        string
 	DefaultModel      string
 	AgentProfile      *brain.AgentProfile
-	AgentHomeDir      string        // optional override for tests; defaults to os.UserHomeDir()
 	MaxActiveSessions int           // defaults to 2 when --process-per-session is enabled
 	SessionMaxAge     time.Duration // defaults to 45m; negative disables automatic TTL refresh
 	PermissionConfig  acp.PermissionPolicyConfig
@@ -56,8 +55,7 @@ func NewAdapter(opts Options) *Adapter {
 	if opts.Binary == "" {
 		opts.Binary = "agy"
 	}
-	isAgy := filepath.Base(opts.Binary) == "agy"
-	resolvedArgs := resolveAgyArgs(opts.Binary, opts.Args, opts.AgentProfile)
+	resolvedArgs := resolveAgyArgs(opts.Args, opts.AgentProfile)
 	opts.Args = resolvedArgs
 
 	logger := opts.Logger
@@ -65,27 +63,16 @@ func NewAdapter(opts Options) *Adapter {
 		logger = slog.Default()
 	}
 
-	var (
-		beforeStart  func(context.Context) error
-		systemPrompt string
-	)
+	var beforeStart func(context.Context) error
 	if opts.AgentProfile != nil {
 		profile := opts.AgentProfile
-		homeDir := opts.AgentHomeDir
-		if isAgy || strings.TrimSpace(homeDir) != "" {
-			beforeStart = func(ctx context.Context) error {
-				stagedPath, err := stageAgentProfile(homeDir, profile)
-				if err != nil {
-					return fmt.Errorf("stage agent profile: %w", err)
-				}
-				logger.InfoContext(ctx, "staged agy agent profile", "agent", profile.Name, "path", stagedPath)
-				return nil
+		beforeStart = func(ctx context.Context) error {
+			stagedPath, err := stageAgentProfile(profile)
+			if err != nil {
+				return fmt.Errorf("stage agent profile: %w", err)
 			}
-		}
-		if !isAgy {
-			// Non-agy ACP binaries (e.g., pi-acp) receive the declarative profile
-			// body portably via cold-start prompt hydration.
-			systemPrompt = opts.AgentProfile.Body
+			logger.InfoContext(ctx, "staged agy agent profile", "agent", profile.Name, "path", stagedPath)
+			return nil
 		}
 	}
 
@@ -94,8 +81,8 @@ func NewAdapter(opts Options) *Adapter {
 		Args:              resolvedArgs,
 		AuthMethod:        opts.AuthMethod,
 		DefaultModel:      opts.DefaultModel,
-		SystemPrompt:      systemPrompt,
 		BeforeStart:       beforeStart,
+		ProcessPerSession: slices.Contains(resolvedArgs, "--process-per-session"),
 		MaxActiveSessions: opts.MaxActiveSessions,
 		SessionMaxAge:     opts.SessionMaxAge,
 		PermissionConfig:  opts.PermissionConfig,
@@ -106,13 +93,12 @@ func NewAdapter(opts Options) *Adapter {
 	return &Adapter{Adapter: base, opts: opts}
 }
 
-func resolveAgyArgs(binary string, baseArgs []string, profile *brain.AgentProfile) []string {
+func resolveAgyArgs(baseArgs []string, profile *brain.AgentProfile) []string {
 	args := append([]string(nil), baseArgs...)
-	isAgy := filepath.Base(binary) == "agy"
-	if len(args) == 0 && isAgy {
+	if len(args) == 0 {
 		args = []string{"acp", "--disable-telemetry", "--sandbox"}
 	}
-	if !isAgy || profile == nil {
+	if profile == nil {
 		return args
 	}
 	if !slices.Contains(args, "--process-per-session") {
@@ -133,13 +119,10 @@ func hasAgentFlag(args []string) bool {
 	return false
 }
 
-func stageAgentProfile(homeDir string, profile *brain.AgentProfile) (string, error) {
-	if strings.TrimSpace(homeDir) == "" {
-		var err error
-		homeDir, err = os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("resolve user home dir: %w", err)
-		}
+func stageAgentProfile(profile *brain.AgentProfile) (string, error) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user home dir: %w", err)
 	}
 	agentsDir := filepath.Join(homeDir, ".gemini", "config", "agents")
 	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
@@ -150,9 +133,4 @@ func stageAgentProfile(homeDir string, profile *brain.AgentProfile) (string, err
 		return "", fmt.Errorf("write agent profile %q: %w", dst, err)
 	}
 	return dst, nil
-}
-
-// BuildHydratedPrompt delegates to acp.BuildHydratedPrompt.
-func BuildHydratedPrompt(req brain.TurnRequest, coldStart bool) string {
-	return acp.BuildHydratedPrompt(req, req.SystemPrompt, coldStart)
 }

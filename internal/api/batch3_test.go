@@ -44,7 +44,7 @@ func TestBatch3PlanDecisionWithoutPendingPlanAndTaskLookupErrorPropagation(t *te
 	}
 	defer func() { _ = handsMCP.Close(context.Background()) }()
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: failingListStore{InMemoryStore: baseStore},
 		Memories: baseStore,
 		Hands:    exec,

@@ -103,7 +103,11 @@ func TestBatch2PlanTextScreenedByGuardrail(t *testing.T) {
 	if sawPlanEvent {
 		t.Fatal("blocked plan text was emitted via EventPlan before screening")
 	}
-	if coord.HasPendingPlan(context.Background(), sess.SessionID) {
+	loaded, loadErr := store.GetSession(context.Background(), sess.SessionID)
+	if loadErr != nil {
+		t.Fatalf("GetSession: %v", loadErr)
+	}
+	if _, hasPending := PendingPlanFromSession(loaded); hasPending {
 		t.Fatal("blocked plan was persisted as pending_plan")
 	}
 }
