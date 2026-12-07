@@ -1,12 +1,19 @@
-# Stage 1: Go toolchain, agy ACP CLI, and Go module dependencies (cached across builds)
+# Stage 1: Go toolchain, pinned agy ACP CLI, and Go module dependencies (cached across builds)
 FROM golang:1.27.4 AS builder-deps
 ARG INSTALL_AGY=true
+ARG AGY_VERSION=1.5.25
+ARG AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz
+ARG AGY_SHA512=b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a
 WORKDIR /src
 
 RUN mkdir -p /out/bin /out/workspaces \
     && if [ "${INSTALL_AGY}" = "true" ]; then \
-         curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /out/bin \
-         && chmod 0755 /out/bin/agy; \
+         curl -fsSL -o /tmp/agy.tar.gz "${AGY_URL}" \
+         && echo "${AGY_SHA512}  /tmp/agy.tar.gz" | sha512sum -c - \
+         && tar -xzf /tmp/agy.tar.gz -C /tmp antigravity \
+         && mv /tmp/antigravity /out/bin/agy \
+         && chmod 0755 /out/bin/agy \
+         && rm -f /tmp/agy.tar.gz; \
        else \
          touch /out/bin/.placeholder; \
        fi
@@ -31,7 +38,7 @@ COPY skills/weather-briefing/ /out/assets/skills/weather-briefing/
 RUN chmod -R u=rwX,go=rX /out/assets
 
 # Stage 3: Minimal distroless Brain container (glibc for agy + Go static binary, zero shell)
-FROM gcr.io/distroless/base-debian12:nonroot
+FROM gcr.io/distroless/base-debian13:nonroot@sha256:b829eafe301110cc1d4e506c54a34d3bec972934911e26c10cbd2900f85ab252
 WORKDIR /app
 
 COPY --from=builder-deps /out/bin/ /usr/local/bin/
