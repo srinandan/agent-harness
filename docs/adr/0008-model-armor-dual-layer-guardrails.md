@@ -6,7 +6,7 @@ Accepted.
 
 ## Context
 
-Agent Harness accepts free-form user prompts over HTTP and streams model responses from an ACP Brain (`agy acp`) that calls Vertex AI and hosted MCP servers. Without dedicated prompt and response screening, jailbreak attempts, malicious URIs, unsafe content, and leaked cloud credentials or PII can enter the Brain or leave the API response uninspected.
+Agent Harness accepts free-form user prompts over HTTP and streams model responses from an ACP Brain (`agy acp`) that calls GEAP models and hosted MCP servers. Without dedicated prompt and response screening, jailbreak attempts, malicious URIs, unsafe content, and leaked cloud credentials or PII can enter the Brain or leave the API response uninspected.
 
 Google Cloud Model Armor (`modelarmor.googleapis.com`) exposes two complementary primitives:
 
@@ -22,7 +22,7 @@ Adopt a two-layer Model Armor design with a vendor-neutral Go guardrail seam and
    - Patch `projects/{project}/locations/global/floorSetting` across `AI_PLATFORM` and `GOOGLE_MCP_SERVER` with Cloud Logging enabled, RAI filters (`HATE_SPEECH`, `DANGEROUS`, `SEXUALLY_EXPLICIT`, `HARASSMENT` at `HIGH`), prompt injection and jailbreak detection (`MEDIUM_AND_ABOVE`), malicious URI filtering, basic SDP, and multi-language detection (`SETUP_MODEL_ARMOR=true` default, mode configurable via `MODEL_ARMOR_FLOOR_MODE`).
    - Provision a regional Cloud DLP inspect template (`agent-harness-secrets`) covering developer credentials and PII (`GCP_API_KEY`, `GCP_CREDENTIALS`, `AUTH_TOKEN`, `JSON_WEB_TOKEN`, `AWS_CREDENTIALS`, `US_SOCIAL_SECURITY_NUMBER`, `CREDIT_CARD_NUMBER`) plus a deterministic canary pattern (`AGENT_HARNESS_CANARY_SECRET` matching `HARNESS-SECRET-[A-Z0-9]{8,}`) that Floor Settings does not enforce, then attach it to the regional Model Armor template (`agent-harness`) alongside floor-conforming RAI, PI/jailbreak, and malicious URI filters.
 2. Add a pluggable `internal/guardrails` package with a `Guardrail` interface (`Enabled() bool`, `ScreenUserPrompt`, `ScreenModelResponse`), a `Noop` implementation, and a pure Go REST client (`internal/guardrails/modelarmor`) reusing `internal/gcpauth.TokenProvider` with zero extra SDK dependencies.
-3. Default `MODEL_ARMOR_ENABLED` to `true` so end-to-end protection works out of the box when a template is configured (`MODEL_ARMOR_TEMPLATE`, or `GOOGLE_CLOUD_PROJECT` + `MODEL_ARMOR_LOCATION` + `MODEL_ARMOR_TEMPLATE_ID`). Setting `MODEL_ARMOR_ENABLED=false` (or leaving the template unset in offline `make local-run`) selects the `Noop` guardrail with zero overhead. Screening API failures fail closed by default (`MODEL_ARMOR_FAIL_CLOSED=true`).
+3. Default `MODEL_ARMOR_ENABLED` to `true` so end-to-end protection works by default when a template is configured (`MODEL_ARMOR_TEMPLATE`, or `GOOGLE_CLOUD_PROJECT` + `MODEL_ARMOR_LOCATION` + `MODEL_ARMOR_TEMPLATE_ID`). Setting `MODEL_ARMOR_ENABLED=false` (or leaving the template unset in offline `make local-run`) selects the `Noop` guardrail with zero overhead. Screening API failures fail closed by default (`MODEL_ARMOR_FAIL_CLOSED=true`).
 4. Enforce strict zero-leak screening in `internal/api/server.go`:
    - Screen user prompts before writing to `SessionStore` or invoking `Harness.RunTurn`. On block, emit SSE `guardrail_block` (`stage: "user_prompt"`) and stop immediately.
    - Screen model responses before sending answer text to the caller or persisting to GEAP Sessions and Memory Bank. While `Guardrail.Enabled()` is true, `thought`, `tool_call`, and `tool_result` events still stream live while `text_delta` chunks buffer until `ScreenModelResponse` approves `FinalText`. On block, emit SSE `guardrail_block` (`stage: "model_response"`), skip persistence, and deliver zero unsafe `text_delta` bytes.
@@ -38,6 +38,6 @@ Screening Hands `sandbox_exec` tool outputs for indirect prompt injection is int
 
 ## Consequences
 
-Every deployed turn gets defense-in-depth across project-wide Floor Settings and per-request regional Model Armor templates, with verifiable prompt and response blocking and correlated OpenTelemetry traces and metrics. Callers who do not want Model Armor can disable it cleanly with `MODEL_ARMOR_ENABLED=false` and keep direct `text_delta` streaming.
+Every deployed turn gets defense-in-depth across project-wide Floor Settings and per-request regional Model Armor templates, with verifiable prompt and response blocking and correlated OpenTelemetry traces and metrics. Callers who do not want Model Armor can disable it with `MODEL_ARMOR_ENABLED=false` and keep direct `text_delta` streaming.
 
 Enabling strict response screening adds one regional HTTPS round-trip per prompt and one per completed response before answer text flushes to the client.

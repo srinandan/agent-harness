@@ -6,7 +6,7 @@ Accepted (tracked in #52; complements ADR-0002, ADR-0006, ADR-0010, ADR-0011, AD
 
 ## Context
 
-Today Agent Harness authenticates all outbound calls using the Brain's **Agent Identity** (Cloud Run `--identity-type=agent-identity` via ADC). That single-identity model is appropriate for platform infrastructure: Cloud Logging, Cloud Trace/OTel, Vertex AI / GEAP Sessions and Memory Bank, Model Armor, and Agent Registry catalog discovery.
+Today Agent Harness authenticates all outbound calls using the Brain's **Agent Identity** (Cloud Run `--identity-type=agent-identity` via ADC). That single-identity model is appropriate for platform infrastructure: Cloud Logging, Cloud Trace/OTel, GEAP Sessions and Memory Bank, Model Armor, and Agent Registry catalog discovery.
 
 However, relying solely on Agent Identity breaks down as soon as the agent calls user-facing or data-plane MCP servers (BigQuery, Google Drive/Workspace, GitHub, Jira, Salesforce, or internal customer APIs):
 
@@ -41,7 +41,7 @@ flowchart LR
 
 ### 1. Dual-identity split (Platform vs. OBO)
 
-- Platform dependencies (`platform_adc`), including Vertex AI / GEAP, Model Armor, Cloud Trace/Logging, and the hosted Agent Registry MCP server, continue using the Brain's Agent Identity (ADC).
+- Platform dependencies (`platform_adc`), including GEAP, Model Armor, Cloud Trace/Logging, and the hosted Agent Registry MCP server, continue using the Brain's Agent Identity (ADC).
 - Data-plane MCP servers (`obo`) authenticate per turn on behalf of the invoking caller via `OBOTokenProvider`.
 - Hands remains 100% credential-free: user OBO tokens are never passed into Cloud Run Sandbox containers (`hands-python`) or their environment variables. When a workflow needs authenticated external data processed in a sandbox script, the Brain invokes the MCP tool through the loopback proxy and writes only the non-secret tool result into `/workspaces/<session_id>`.
 
@@ -88,6 +88,7 @@ type OBOTokenProvider interface {
 ```
 
 Adapters behind this seam:
+
 1. **`AuthManagerProvider` (GCP)**: Calls Google Cloud Agent Identity Auth Manager (`https://agentidentitycredentials.googleapis.com/v1/projects/{project}/locations/{location}/authProviders/{id}/credentials:retrieve`) authenticated with the Brain's Agent Identity (ADC) and the caller's user/session context. Supports 3-legged OAuth (3LO), 2LO, Cross-App Access, and vaulted API keys directly from Cloud Run with zero SWP or VPC setup.
 2. **`STSProvider` (Generic OAuth 2.1 / RFC 8693)**: Exchanges the verified caller assertion for an audience-scoped access token via an RFC 8693 Token Exchange endpoint (`sts.googleapis.com` or an enterprise IdP).
 3. **`StaticFakeProvider` (Local dev & tests)**: Deterministic in-memory provider supporting valid tokens, expiry, and simulated `ConsentRequiredError` flows for table-driven unit tests.
@@ -125,7 +126,7 @@ Adapters behind this seam:
 
 1. **Wait for Agent Gateway SWP (#39) to handle OBO**: Defers end-user delegation indefinitely behind Gated Preview allowlisting, VPC/SWP/CA Service provisioning, and future gateway OBO support on Cloud Run. Building the loopback proxy + `OBOTokenProvider` seam first delivers real OBO immediately (backed by Agent Identity Auth Manager) and keeps the future migration to Agent Gateway a single adapter swap.
 2. **Inject OBO tokens into Hands Cloud Run Sandbox containers**: Violates ADR-0002's core security invariant ("Hands hold zero control-plane secrets"). Untrusted code or prompt-injected shell commands inside Hands could immediately read and exfiltrate user tokens.
-3. **Pass OBO tokens directly into ACP `session/new` `MCPServerSpec.Headers`**: Freezes user tokens for the lifetime of the warm ACP worker, exposes raw user credentials to the ACP subprocess, cannot handle per-request token refresh or 3LO consent interruption cleanly, and fails if a token expires mid-session.
+3. **Pass OBO tokens directly into ACP `session/new` `MCPServerSpec.Headers`**: Freezes user tokens for the lifetime of the warm ACP worker, exposes raw user credentials to the ACP subprocess, cannot handle per-request token refresh or 3LO consent interruption, and fails if a token expires mid-session.
 4. **Forward the inbound Cloud Run `Authorization` Bearer token to downstream MCP servers**: Confused-audience vulnerability. Cloud Run IAM requires an ID token scoped to the Cloud Run service URL; forwarding it to third-party MCP servers leaks a valid token for `agent-harness` to external hosts and fails downstream audience/scope checks.
 
 ## Consequences

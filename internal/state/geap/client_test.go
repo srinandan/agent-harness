@@ -263,12 +263,20 @@ func TestClientUpdateSessionStateAndListSessions(t *testing.T) {
 		t.Fatalf("unexpected listed sessions: %+v", listed.Sessions)
 	}
 
-	// Clearing key with nil deletes it while preserving core metadata.
+	// Clearing key with nil emits explicit null (D-7) while preserving core metadata,
+	// and GetSession omits nil-valued state keys.
 	if err := client.UpdateSessionState(ctx, "sess-patch-1", map[string]any{"pending_plan": nil}); err != nil {
 		t.Fatalf("UpdateSessionState clear failed: %v", err)
 	}
-	if _, exists := sessionState["pending_plan"]; exists || sessionState["scope"] != "finance" {
-		t.Fatalf("expected pending_plan removed and scope preserved: %+v", sessionState)
+	if sessionState["pending_plan"] != nil || sessionState["scope"] != "finance" {
+		t.Fatalf("expected pending_plan nil and scope preserved: %+v", sessionState)
+	}
+	listedAfter, err := client.ListSessions(ctx, state.ListSessionsOptions{OwnerSubject: "alice", Limit: 10})
+	if err != nil || len(listedAfter.Sessions) == 0 {
+		t.Fatalf("ListSessions after clear failed: %v", err)
+	}
+	if _, stillSet := listedAfter.Sessions[0].State["pending_plan"]; stillSet {
+		t.Fatalf("expected reloaded session to omit nil pending_plan, got: %+v", listedAfter.Sessions[0].State)
 	}
 
 	// Missing session returns ErrNotFound.

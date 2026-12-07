@@ -16,6 +16,8 @@ package hands
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -156,22 +158,38 @@ func writeWorkspaceFile(root, sessionID, relPath string, data []byte) error {
 	defer func() { _ = rfs.Close() }()
 
 	cleanRel := filepath.Clean(relPath)
-	if parent := filepath.Dir(cleanRel); parent != "." && parent != "" {
+	parent := filepath.Dir(cleanRel)
+	if parent != "." && parent != "" {
 		if err := mkdirAllInRoot(rfs, parent); err != nil {
 			return fmt.Errorf("create parent dir for %q: %w", relPath, err)
 		}
 	}
-	f, err := rfs.OpenFile(cleanRel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	// Write to a unique sibling temporary file inside *os.Root and atomically
+	// rename over cleanRel so concurrent writes never interleave bytes (C-6).
+	var suffix [8]byte
+	_, _ = rand.Read(suffix[:])
+	tmpName := fmt.Sprintf(".%s.tmp.%s", filepath.Base(cleanRel), hex.EncodeToString(suffix[:]))
+	tmpRel := tmpName
+	if parent != "." && parent != "" {
+		tmpRel = filepath.Join(parent, tmpName)
+	}
+	f, err := rfs.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return fmt.Errorf("write workspace file %q: %w", relPath, err)
 	}
 	_, writeErr := f.Write(data)
 	closeErr := f.Close()
 	if writeErr != nil {
+		_ = rfs.Remove(tmpRel)
 		return fmt.Errorf("write workspace file %q: %w", relPath, writeErr)
 	}
 	if closeErr != nil {
+		_ = rfs.Remove(tmpRel)
 		return fmt.Errorf("write workspace file %q: %w", relPath, closeErr)
+	}
+	if err := rfs.Rename(tmpRel, cleanRel); err != nil {
+		_ = rfs.Remove(tmpRel)
+		return fmt.Errorf("commit workspace file %q: %w", relPath, err)
 	}
 	return nil
 }

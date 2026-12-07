@@ -59,9 +59,10 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 | Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Scripts, shell commands, and code run inside ephemeral Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
 | Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy skill discovery via the hosted Agent Registry MCP server (`stage_skill`) and out-of-band authorized MCP servers resolved through Agent Registry `FetchAvailableBindings`. |
 | Dual-identity MCP auth & OBO proxy | Routes remote MCP servers through an in-process loopback MCP Auth Proxy (`internal/mcpproxy`) backed by a pluggable `OBOTokenProvider` seam (Agent Identity Auth Manager, RFC 8693 STS, or local fake): platform MCPs use Agent Identity (ADC), vaulted API-key/2LO MCPs use Auth Manager, and user-data MCPs resolve per-user OBO credentials with 3LO `auth_required` / A2A `input-required` consent handoff. |
-| Managed state with local fallback | Persists turns and long-term memories in GEAP Sessions and Memory Bank on Cloud Run (with non-blocking async memory generation and `DELETE /v1/sessions/{id}` cleanup), and switches to an in-memory store for offline development and unit tests. |
-| Dual-layer Model Armor guardrails | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt, tool-output, and response screening behind a pluggable `Guardrail` seam (`MODEL_ARMOR_ENABLED=false` disables it cleanly). |
-| A2A protocol & Agent Card | Publishes an Agent Registry-compliant A2A v1.0 Agent Card at `GET /.well-known/agent-card.json` and a JSON-RPC 2.0 endpoint at `POST /a2a` (`message/send`, `message/stream`, `tasks/get`) sharing the exact same guardrails, telemetry, and state seams. |
+| Managed state with local fallback | Persists turns, durable control-plane state (`pending_plan`, `pending_consent`, and recent A2A task records), and long-term memories in GEAP Sessions and Memory Bank on Cloud Run (with owner-scoped `GET /v1/sessions`, workspace file upload/download `PUT`/`GET /v1/sessions/{id}/files/{path...}`, non-blocking async memory generation, and `DELETE /v1/sessions/{id}` cleanup), and switches to an in-memory store for offline development and unit tests. |
+| Dual-layer Model Armor guardrails & turn budgets | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt, tool-output (Hands, `stage_skill`, remote MCP), plan-text, and response screening alongside per-turn budgets (`TURN_TIMEOUT`, `MAX_TOOL_CALLS_PER_TURN`, `MAX_TOKENS_PER_TURN`). |
+| A2A protocol & Agent Card | Publishes an Agent Registry-compliant A2A v1.0 Agent Card at `GET /.well-known/agent-card.json` (plus `GET /extendedAgentCard`) and a JSON-RPC 2.0 endpoint at `POST /a2a` (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) sharing the exact same guardrails, telemetry, and state seams. |
+| Native Cloud Run IAP & 3LO consent | Supports native Cloud Run IAP (`make setup-iap`, `IAP_ENABLED=true`) for per-user browser sign-in and programmatic smoke-test Service Account verification, plus `POST /v1/auth/finalize` and `GET /v1/auth/callback` for 3LO OAuth consent completion. |
 | API-first proving sample | Ships a 10-day weather forecast scenario with no web UI, exercising every layer over `curl` and SSE. |
 
 ## Security posture
@@ -93,13 +94,14 @@ Design decisions live in [`docs/adr/`](docs/adr/). To adapt a fork into your own
 
 ### Local development
 
-Run the full HTTP and SSE stack offline using in-memory state and the local Hands runner:
+Run the full HTTP and SSE stack locally on `127.0.0.1:8080` using in-memory state and the local Hands runner (`make local-run` uses `agy`; use `make local-run-stub` for zero-dependency offline runs without `agy` or GCP):
 
 ```bash
-make check         # Run gofmt, go vet, and race-enabled unit tests
-make local-build   # Build ./bin/server
-make local-run     # Start server locally (in-memory state + local hands)
-make smoke-test    # Run two-session 10-day weather SSE smoke test
+make check          # Run gofmt, go vet, and race-enabled unit tests
+make local-build    # Build ./bin/server
+make local-run-stub # Start server offline with StubHarness (zero GCP / zero agy)
+make local-run      # Start server locally with agy (in-memory state + local hands)
+make smoke-test     # Run two-session 10-day weather SSE smoke test
 ```
 
 ### Cloud Run deployment
@@ -119,12 +121,16 @@ make register-skills
 # 4. Deploy Cloud Run service (--functional-type=agent, --identity-type=agent-identity, 0..1 scale, Cloud Run Sandbox)
 make deploy
 
-# 5. (Optional) Provision batteries-included Google Maps MCP via Agent Identity Auth Manager + Agent Registry Binding
+# 5. (Optional) Provision native Cloud Run IAP + Google Maps MCP via Agent Identity Auth Manager
+make setup-iap
 make setup-maps-mcp
-make deploy OBO_PROVIDER=auth_manager
+make deploy IAP_ENABLED=true OBO_PROVIDER=auth_manager
 
-# 6. Run end-to-end smoke test against the deployed Cloud Run service
-BASE_URL="$(gcloud run services describe agent-harness --region=us-central1 --format='value(status.url)')" make smoke-test
+# 6. Run end-to-end smoke test against the deployed Cloud Run service (impersonating the IAP smoke-test SA)
+PROJ="$(gcloud config get-value project)"
+BASE_URL="$(gcloud run services describe agent-harness --region=us-central1 --format='value(status.url)')" \
+SMOKE_IMPERSONATE_SA="agent-harness-smoke@${PROJ}.iam.gserviceaccount.com" \
+make smoke-test
 
 # Teardown Cloud Run service
 make clean

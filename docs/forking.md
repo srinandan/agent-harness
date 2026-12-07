@@ -4,7 +4,7 @@ Agent Harness is designed as a reusable Cloud Run foundation. To turn a fork int
 
 ## 1. Rename deployment and GCP resource identifiers
 
-Pick a distinct service name, Artifact Registry repository, and GEAP Agent Runtime display name so your fork deploys cleanly alongside other agents in the same GCP project:
+Pick a distinct service name, Artifact Registry repository, and GEAP Agent Runtime display name so your fork deploys alongside other agents in the same GCP project:
 
 - Set `SERVICE_NAME`, `AR_REPO`, and `GEAP_ENGINE_DISPLAY_NAME` via environment variables or defaults in [`Makefile`](../Makefile), [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), [`scripts/build.sh`](../scripts/build.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh).
 - Update the Go module path in [`go.mod`](../go.mod) and import paths if you plan to import packages from this repo externally (optional for standalone deployments).
@@ -50,12 +50,12 @@ When `OBO_PROVIDER` is enabled (`auth_manager` or `sts`), the control plane requ
 | **Native Cloud Run IAP (`IAP_ENABLED=true`)** *(Recommended for multi-user, UI, and OBO)* | Enables IAP directly on Cloud Run (`run.googleapis.com/iap-enabled: "true"`). IAP authenticates callers at the edge and injects a freshly signed ES256 JWT in `X-Goog-IAP-JWT-Assertion`. The server verifies it via `IAP_VERIFY_JWT_AUDIENCE=/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE_NAME>`. | Edge protection plus full cryptographic verification inside the container; real human `sub`/`email` for browser UIs and `GET /v1/auth/callback` 3LO redirects; zero signature-stripping issues. | CLI/CI and `make smoke-test` cannot use human `gcloud auth print-identity-token` credentials and must authenticate via a Service Account (`roles/iap.httpsResourceAccessor`); cross-origin pure browser SPAs (without a BFF or shared LB) hit cookie and login-redirect friction; external A2A callers need IAP access. |
 | **Cloud Run IAM only (`IAP_ENABLED=false`, `OBO_PROVIDER=none`)** *(Default quickstart)* | Cloud Run IAM (`--no-allow-unauthenticated`) gates traffic at the edge using `roles/run.invoker`. No in-container JWT verifier is configured. | Fastest 5-minute setup; works directly with `gcloud auth print-identity-token` and `make smoke-test`. | No per-user `owner_subject` isolation or multi-user 3LO OBO; cannot run `OBO_PROVIDER=auth_manager` or `sts` without setting `OBO_ALLOW_UNVERIFIED_CALLER=true` (local dev only). |
 | **Container-only OIDC (`--allow-unauthenticated` + `CALLER_VERIFY_JWT_AUDIENCE`)** | Disables Cloud Run IAM at the edge so GFE forwards `Authorization: Bearer <jwt>` intact; the Go server verifies RS256 tokens directly against Google JWKS. | Standard `Authorization: Bearer` works for A2A clients, SPAs, and CLIs with full RS256 verification. | Removes edge IAM protection (often blocked by GCP org policies forbidding `allUsers`); unauthenticated traffic reaches the container. |
-| **BFF / Gateway + `X-User-Assertion`** | A trusted Backend-for-Frontend (BFF) authenticates to the agent (via IAP or container OIDC) using its Service Account, and forwards the end user's signed JWT in `X-User-Assertion` (allowlisted via `OBO_TRUSTED_ASSERTION_SUBJECTS`). | Cleanly decouples frontend UX and third-party IdPs from the agent backend; preserves per-user isolation and 3LO OBO across hops. | Requires running a BFF service in front of the agent. |
+| **BFF / Gateway + `X-User-Assertion`** | A trusted Backend-for-Frontend (BFF) authenticates to the agent (via IAP or container OIDC) using its Service Account, and forwards the end user's signed JWT in `X-User-Assertion` (allowlisted via `OBO_TRUSTED_ASSERTION_SUBJECTS`). | Decouples frontend UX and third-party IdPs from the agent backend; preserves per-user isolation and 3LO OBO across hops. | Requires running a BFF service in front of the agent. |
 
 #### Choosing a UI topology with IAP
 
-- **UI and agent behind the same Load Balancer or origin:** Works seamlessly. Users sign in once with Google, and every REST, SSE, and `/v1/auth/callback` request carries a verified `X-Goog-IAP-JWT-Assertion`.
-- **Separate UI with a BFF:** Works cleanly. Grant the BFF's Service Account `roles/iap.httpsResourceAccessor` on the agent, add the BFF Service Account to `OBO_TRUSTED_ASSERTION_SUBJECTS`, and forward the end user's JWT in `X-User-Assertion`.
+- **UI and agent behind the same Load Balancer or origin:** Works directly. Users sign in once with Google, and every REST, SSE, and `/v1/auth/callback` request carries a verified `X-Goog-IAP-JWT-Assertion`.
+- **Separate UI with a BFF:** Works without browser cookie conflicts. Grant the BFF's Service Account `roles/iap.httpsResourceAccessor` on the agent, add the BFF Service Account to `OBO_TRUSTED_ASSERTION_SUBJECTS`, and forward the end user's JWT in `X-User-Assertion`.
 - **Standalone cross-origin SPA (no BFF, no shared proxy):** Avoid pairing directly with IAP. Cross-origin `fetch()` and `EventSource` calls fail against IAP's third-party cookie rules and `302` Google Sign-In redirects; place a BFF or shared Load Balancer in front instead.
 
 #### Setting up native Cloud Run IAP and a smoke-test Service Account
@@ -99,7 +99,7 @@ To customize Model Armor for your domain (recommended):
 - Set a fork-specific `MODEL_ARMOR_TEMPLATE_ID` and `DLP_INSPECT_TEMPLATE_ID` in [`Makefile`](../Makefile), [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh).
 - Edit the Cloud DLP `infoTypes` and `customInfoTypes` in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh) to match the secrets, customer identifiers, or compliance patterns relevant to your domain.
 - Set `MODEL_ARMOR_FLOOR_MODE=inspect_only` if you want project-wide Layer 1 Floor Settings to audit without blocking, or keep the default `inspect_and_block`.
-- Optionally set `MODEL_ARMOR_RESPONSE_TEMPLATE` if response screening should use a stricter template than prompt screening.
+- Optionally add `MODEL_ARMOR_RESPONSE_TEMPLATE` in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) if response screening should use a stricter template than prompt screening.
 
 To disable Model Armor:
 
@@ -118,7 +118,7 @@ If your skill scripts require extra Python libraries or CLI tools inside the iso
 
 - Set `HARNESS_MODEL` in [`Makefile`](../Makefile) or [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) (`gemini-4-hydrogen-medium` by default on Cloud Run for fast everyday turns, or set `auto` / another model ID; callers can still override per session or per turn).
 - Adjust `HARNESS_MAX_ACTIVE_SESSIONS` (default `2`) to control how many `--process-per-session` ACP worker processes stay warm inside the 2 GiB Brain container before older idle sessions are closed via `session/close` and re-hydrated on demand from GEAP Sessions.
-- Leave `OTEL_MODE=otlp` to export GenAI traces, metrics, and logs to Cloud Telemetry (`https://telemetry.googleapis.com`). Set `OTEL_GENAI_CAPTURE_CONTENT=true` only if you want prompt/response bodies logged to Cloud Logging (disabled by default for privacy), or set `OTEL_MODE=noop` to turn off OTLP export.
+- Leave `OTEL_MODE=otlp` to export GenAI traces, metrics, and logs to Cloud Telemetry (`https://telemetry.googleapis.com`). Add `OTEL_GENAI_CAPTURE_CONTENT=true` in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) only if you want prompt/response bodies logged to Cloud Logging (disabled by default for privacy), or set `OTEL_MODE=noop` to turn off OTLP export.
 
 ## 8. Replace the smoke test and deploy
 
@@ -145,8 +145,6 @@ If your skill scripts require extra Python libraries or CLI tools inside the iso
      make smoke-test
    ```
 
----
-
 ## Worked Example: Retail Data Analyst Agent (BigQuery 3LO OAuth 2.0 + Google Maps MCP)
 
 This end-to-end walkthrough forks Agent Harness into a **Retail Data Analyst** service (`retail-analyst`) that lets authenticated business analysts ask natural-language questions across two remote MCP servers with two distinct authentication modes:
@@ -169,7 +167,7 @@ name: retail-data-analyst
 description: "Headless retail data analyst combining per-user BigQuery 3LO SQL queries with Google Maps location intelligence."
 tools: []
 inheritMcp: true
-inheritCustomizations: true
+inheritCustomizations: false
 ---
 
 # Role & Identity
@@ -223,9 +221,10 @@ gcloud services enable \
 #### 3b. Configure the BigQuery 3LO OAuth 2.0 AuthProvider
 
 1. In Google Cloud Console (**APIs & Services → Credentials**), create an **OAuth 2.0 Web Application Client** and add the Agent Identity Auth Manager callback redirect URI documented in Google Cloud's 3LO Auth Manager guide. Note the `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET`.
-2. Create the `bigquery-mcp-3lo` AuthProvider in Agent Identity Auth Manager (never commit `OAUTH_CLIENT_SECRET` to git):
+2. Create the `bigquery-mcp-3lo` AuthProvider in Agent Identity Auth Manager (read `OAUTH_CLIENT_SECRET` from Secret Manager or an untracked env var; never commit it to git):
 
 ```bash
+# Export OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET from your secret store before running
 gcloud agent-identity auth-providers create bigquery-mcp-3lo \
   --project="${PROJECT_ID}" \
   --location="${REGION}" \
@@ -236,13 +235,19 @@ gcloud agent-identity auth-providers create bigquery-mcp-3lo \
   --three-legged-oauth-default-continue-uri="https://your-bff.example.com/auth/callback"
 ```
 
-> Set `--three-legged-oauth-default-continue-uri` to your frontend/BFF callback URL (which calls `POST /v1/auth/finalize` with the analyst's Bearer JWT), or to `https://<cloud-run-url>/v1/auth/callback` if your Cloud Run service is fronted by IAP or an auth proxy that injects the analyst's verified Bearer JWT on browser redirects.
+> Set `--three-legged-oauth-default-continue-uri` to your frontend/BFF callback URL (which calls `POST /v1/auth/finalize` with the analyst's Bearer JWT and `consent_nonce`), or to `https://<cloud-run-url>/v1/auth/callback` when Cloud Run IAP (`IAP_ENABLED=true`) authenticates browser redirects (the callback accepts Auth Manager's `user_id_validation_state`, `auth_provider_name`, and `uuid` parameters and matches them against the signed-in caller's pending consent).
 
-3. Grant `roles/agentidentity.user` on `bigquery-mcp-3lo` to your forked Cloud Run service's SPIFFE Agent Identity:
+3. Grant `roles/agentidentity.user` on `bigquery-mcp-3lo` to your forked Cloud Run service's SPIFFE Agent Identity, and ensure analysts hold `roles/mcp.toolUser`, `roles/bigquery.jobUser`, and `roles/bigquery.dataViewer` on the BigQuery project:
 
 ```bash
 PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
-ORG_ID="$(gcloud projects get-ancestors "${PROJECT_ID}" --format='value(id)' --filter='type=organization')"
+ORG_ID="$(gcloud projects get-ancestors "${PROJECT_ID}" --format='json' | python3 -c "
+import json, sys
+for item in json.load(sys.stdin):
+    if item.get('type') == 'organization':
+        print(item.get('id', ''))
+        break
+")"
 AGENT_PRINCIPAL="principal://agents.global.org-${ORG_ID}.system.id.goog/resources/run/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
 
 gcloud agent-identity auth-providers add-iam-policy-binding bigquery-mcp-3lo \
@@ -254,7 +259,7 @@ gcloud agent-identity auth-providers add-iam-policy-binding bigquery-mcp-3lo \
 
 #### 3c. Register BigQuery MCP and bind both MCP servers in Agent Registry
 
-1. Deploy the forked service first (Step 5 below) so Cloud Run auto-registers `retail-analyst` in Agent Registry, then register `bigquery-mcp` and bind it to `retail-analyst` with the 3LO AuthProvider and read-only BigQuery scope:
+1. Deploy the forked service first (Step 5 below) so Cloud Run auto-registers `retail-analyst` in Agent Registry, then register `bigquery-mcp` and bind it to `retail-analyst` with the 3LO AuthProvider and BigQuery scope (`--auth-provider-binding-scopes` is required so the harness classifies the binding as per-user `obo`):
 
 ```bash
 gcloud agent-registry services create bigquery-mcp \
@@ -266,7 +271,7 @@ gcloud agent-registry services create bigquery-mcp \
   --interfaces="protocolBinding=jsonrpc,url=https://bigquery.googleapis.com/mcp"
 
 SOURCE_AGENT_URN="$(gcloud agent-registry agents list --project="${PROJECT_ID}" --location="${REGION}" --filter="displayName=${SERVICE_NAME}" --format="value(agentId)" --limit=1)"
-BQ_MCP_URN="$(gcloud agent-registry mcp-servers list --project="${PROJECT_ID}" --location="${REGION}" --filter="name~bigquery-mcp$" --format="value(mcpServerId)" --limit=1)"
+BQ_MCP_URN="$(gcloud agent-registry mcp-servers list --project="${PROJECT_ID}" --location="${REGION}" --filter="displayName=\"BigQuery MCP\"" --format="value(mcpServerId)" --limit=1)"
 
 gcloud agent-registry bindings create "${SERVICE_NAME}-bigquery" \
   --project="${PROJECT_ID}" \
@@ -274,13 +279,14 @@ gcloud agent-registry bindings create "${SERVICE_NAME}-bigquery" \
   --display-name="Retail Analyst to BigQuery MCP (3LO)" \
   --source-identifier="${SOURCE_AGENT_URN}" \
   --target-identifier="${BQ_MCP_URN}" \
-  --auth-provider-binding="projects/${PROJECT_ID}/locations/${REGION}/authProviders/bigquery-mcp-3lo"
+  --auth-provider-binding="projects/${PROJECT_ID}/locations/${REGION}/authProviders/bigquery-mcp-3lo" \
+  --auth-provider-binding-scopes="https://www.googleapis.com/auth/bigquery"
 ```
 
 2. Provision and bind the second MCP server (**Google Maps Grounding Lite MCP**, vaulted API key) using the shipped helper script:
 
 ```bash
-make setup-maps-mcp PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" SERVICE_NAME="${SERVICE_NAME}"
+make setup-maps-mcp GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}"
 ```
 
 #### Alternative: static MCP catalog (`deploy/mcp-analyst.json`)
@@ -294,7 +300,7 @@ If you prefer explicit static MCP configuration over Agent Registry Bindings (or
     "url": "https://bigquery.googleapis.com/mcp",
     "auth_mode": "obo",
     "auth_provider_id": "bigquery-mcp-3lo",
-    "scopes": ["https://www.googleapis.com/auth/bigquery.readonly"],
+    "scopes": ["https://www.googleapis.com/auth/bigquery"],
     "continue_uri": "https://your-bff.example.com/auth/callback",
     "quota_project": "your-gcp-project"
   },
@@ -313,73 +319,81 @@ Notice how both MCP servers share the same loopback proxy with zero secrets in t
 ### Step 4: Configure Model Armor DLP and runtime env vars
 
 1. Customize the Cloud DLP `infoTypes` in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh) (for example, adding `EMAIL_ADDRESS`, `PHONE_NUMBER`, and `CREDIT_CARD_NUMBER`) so sensitive customer PII returned by accidental queries is blocked before streaming to the analyst.
-2. Set your Cloud Run deployment parameters (either in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) or as `make deploy` overrides):
+2. Set your Cloud Run deployment parameters as `make deploy` overrides (or in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl)):
    - `HARNESS_AGENT_FILE=/app/agents/analyst.md`
-   - `OBO_PROVIDER=auth_manager`
-   - `OBO_AUTH_MANAGER_LOCATION=us-central1`
-   - `IAP_ENABLED=true` (recommended on Cloud Run so IAP handles Google Sign-In and injects a signed `X-Goog-IAP-JWT-Assertion`, which `scripts/deploy.sh` wires to `IAP_VERIFY_JWT_AUDIENCE=/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE_NAME>`; alternatively set `CALLER_VERIFY_JWT_AUDIENCE=https://<your-cloud-run-service-url>` if running container-only OIDC auth)
+   - `OBO_PROVIDER=auth_manager` (region defaults to `GOOGLE_CLOUD_LOCATION` via `OBO_AUTH_MANAGER_LOCATION` in `service.yaml.tmpl`)
+   - `IAP_ENABLED=true` (recommended on Cloud Run so IAP handles Google Sign-In and injects a signed `X-Goog-IAP-JWT-Assertion`; if running behind a BFF that forwards end-user OIDC tokens in `X-User-Assertion`, also set `OBO_USER_ASSERTION_JWT_AUDIENCE` and `OBO_TRUSTED_ASSERTION_SUBJECTS`)
    - `SANDBOX_ALLOW_EGRESS=false`
-   - `AGENT_REGISTRY_ENABLED=true` and `AGENT_REGISTRY_BINDINGS_LOCATION=us-central1`
+   - `AGENT_REGISTRY_ENABLED=true` (bindings location defaults to `GOOGLE_CLOUD_LOCATION`)
 
-### Step 5: Build, deploy, and run a 3LO analyst turn
+### Step 5: Build and run a 3LO analyst turn
 
 ```bash
 # 1. Provision GCP infrastructure (Artifact Registry, GEAP, Model Armor, Agent Identity IAM)
-make setup-infra PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
+make setup-infra GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
   AR_REPO="${AR_REPO}" GEAP_ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME}"
 
 # 2. Build Brain and Hands images
-make build PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" AR_REPO="${AR_REPO}"
+make build GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" AR_REPO="${AR_REPO}"
 
 # 3. Deploy the Cloud Run service (initial deploy registers the service in Agent Registry)
-make deploy PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
+make deploy GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
   AR_REPO="${AR_REPO}" HARNESS_AGENT_FILE=/app/agents/analyst.md \
   SANDBOX_ALLOW_EGRESS=false
 
 # 4. Run Step 3c above to bind bigquery-mcp + google-maps, provision IAP + smoke SA,
 #    then enable native Cloud Run IAP + Auth Manager OBO
-make setup-iap PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" SERVICE_NAME="${SERVICE_NAME}"
-make deploy PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
+make setup-iap GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}"
+make deploy GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
   AR_REPO="${AR_REPO}" HARNESS_AGENT_FILE=/app/agents/analyst.md \
   IAP_ENABLED=true OBO_PROVIDER=auth_manager SANDBOX_ALLOW_EGRESS=false
 ```
 
-#### End-to-end 3LO runtime flow (`curl`)
+#### End-to-end 3LO runtime flow
+
+- **Interactive browser users (recommended for multi-user 3LO):** Open your IAP-fronted UI or BFF in the browser. IAP authenticates each analyst with their own Google identity (`X-Goog-IAP-JWT-Assertion`). When `auth_required` arrives, open `consent_url`; Auth Manager redirects back to `/v1/auth/callback?user_id_validation_state=...&auth_provider_name=...&uuid=...` (or your BFF, which posts to `POST /v1/auth/finalize`).
+- **Programmatic BFF / smoke-test `curl` flow:** Human `gcloud` accounts cannot mint custom-audience identity tokens for IAP. Programmatic callers authenticate with an IAP-authorized Service Account (such as the `agent-harness-smoke` SA created by `make setup-iap`) and, for a multi-user BFF, pass each verified end-user OIDC JWT in `X-User-Assertion` (validated via `OBO_USER_ASSERTION_JWT_AUDIENCE`):
 
 ```bash
-ANALYST_JWT="$(gcloud auth print-identity-token --audiences="${SERVICE_URL}")"
+SMOKE_SA="agent-harness-smoke@${PROJECT_ID}.iam.gserviceaccount.com"
+SA_CLIENT_ID="$(gcloud iam service-accounts describe "${SMOKE_SA}" --project="${PROJECT_ID}" --format='value(oauth2ClientId)')"
+CALLER_JWT="$(gcloud auth print-identity-token \
+  --impersonate-service-account="${SMOKE_SA}" \
+  --audiences="${SA_CLIENT_ID}" \
+  --include-email)"
 
 # 1. Create an owner-bound analyst session
 SID="$(curl -fsS -X POST "${SERVICE_URL}/v1/sessions" \
-  -H "Authorization: Bearer ${ANALYST_JWT}" \
+  -H "Authorization: Bearer ${CALLER_JWT}" \
   -H "Content-Type: application/json" \
   -d '{"scope":"retail-q4","use_registry":true}' | jq -r '.session_id')"
 
 # 2. Send the first BigQuery + Maps question -> pauses with SSE `auth_required`
 curl -N -X POST "${SERVICE_URL}/v1/sessions/${SID}/messages" \
-  -H "Authorization: Bearer ${ANALYST_JWT}" \
+  -H "Authorization: Bearer ${CALLER_JWT}" \
   -H "Content-Type: application/json" \
   -d '{"message":"Which West Coast stores dropped >10% YoY in Q4 in retail_ops.store_revenue, and what transit is near the bottom 3?"}'
 # Emits:
 #   event: auth_required
 #   data: {"session_id":"...","server_name":"bigquery","auth_provider_id":"projects/.../authProviders/bigquery-mcp-3lo","consent_url":"https://accounts.google.com/o/oauth2/v2/auth?...","consent_nonce":"...","uid":"..."}
 
-# 3. Analyst opens consent_url in browser, approves BigQuery read-only access, and the
-#    BFF receives ?userIdValidationState=... on continue_uri and finalizes credentials:
+# 3. After the analyst completes consent in their browser, the BFF receives
+#    user_id_validation_state on continue_uri and calls POST /v1/auth/finalize
+#    with the original consent_nonce:
 curl -fsS -X POST "${SERVICE_URL}/v1/auth/finalize" \
-  -H "Authorization: Bearer ${ANALYST_JWT}" \
+  -H "Authorization: Bearer ${CALLER_JWT}" \
   -H "Content-Type: application/json" \
-  -d "{\"session_id\":\"${SID}\",\"user_id_validation_state\":\"${USER_ID_VALIDATION_STATE}\"}"
+  -d "{\"session_id\":\"${SID}\",\"consent_nonce\":\"${CONSENT_NONCE}\",\"user_id_validation_state\":\"${USER_ID_VALIDATION_STATE}\"}"
 # Returns: {"status":"finalized","auth_provider_id":"projects/.../authProviders/bigquery-mcp-3lo"}
 
 # 4. Retry the prompt -> BigQuery runs as the analyst (3LO), Maps runs via vaulted API key,
 #    and the response streams cleanly
 curl -N -X POST "${SERVICE_URL}/v1/sessions/${SID}/messages" \
-  -H "Authorization: Bearer ${ANALYST_JWT}" \
+  -H "Authorization: Bearer ${CALLER_JWT}" \
   -H "Content-Type: application/json" \
   -d '{"message":"Which West Coast stores dropped >10% YoY in Q4 in retail_ops.store_revenue, and what transit is near the bottom 3? Also save a CSV summary to outputs/q4_variance.csv."}'
 
 # 5. (Optional) Download the generated CSV artifact from the isolated session workspace
-curl -fsS -H "Authorization: Bearer ${ANALYST_JWT}" \
+curl -fsS -H "Authorization: Bearer ${CALLER_JWT}" \
   "${SERVICE_URL}/v1/sessions/${SID}/files/outputs/q4_variance.csv" -o q4_variance.csv
 ```

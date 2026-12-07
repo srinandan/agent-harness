@@ -160,15 +160,13 @@ func TestTurnSinkWaitsForInFlightAndDropsLateEvents(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	delivered := 0
-	sink := &turnSink{
-		onEvent: func(ev brain.Event) {
-			if ev.Type == brain.EventToolCall {
-				close(started)
-				<-release
-			}
-			delivered++
-		},
-	}
+	sink := newTurnSink(func(ev brain.Event) {
+		if ev.Type == brain.EventToolCall {
+			close(started)
+			<-release
+		}
+		delivered++
+	}, nil)
 
 	// Start an in-flight callback.
 	go sink.emitEvent(brain.Event{Type: brain.EventToolCall})

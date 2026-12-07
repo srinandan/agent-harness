@@ -745,6 +745,17 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		return
 	}
 
+	if planDecision != nil {
+		if _, hasPending := coordinator.PendingPlanFromSession(sess); !hasPending {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32602, Message: "no pending plan awaiting decision on this session"},
+			})
+			return
+		}
+	}
+
 	if len(fileParts) > 0 {
 		stagedPaths, stageErr := s.stageA2AInputFiles(r.Context(), sess.SessionID, fileParts, caller)
 		if stageErr != nil {
@@ -820,6 +831,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
+	rc := http.NewResponseController(w)
 	var frameMu sync.Mutex
 	emitFrame := func(result any) {
 		b, err := json.Marshal(a2aRPCResponse{
@@ -831,6 +843,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			return
 		}
 		frameMu.Lock()
+		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 		frameMu.Unlock()
@@ -913,7 +926,16 @@ func (s *Server) handleA2AGetTask(w http.ResponseWriter, r *http.Request, req a2
 		return
 	}
 
-	task, found, forbidden := s.resolveA2ATask(r.Context(), strings.TrimSpace(params.ID), caller)
+	task, found, forbidden, lookupErr := s.resolveA2ATask(r.Context(), strings.TrimSpace(params.ID), caller)
+	if lookupErr != nil {
+		s.deps.Logger.ErrorContext(r.Context(), "a2a task lookup failed", "task_id", strings.TrimSpace(params.ID), "error", lookupErr)
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32603, Message: "failed to load task"},
+		})
+		return
+	}
 	if forbidden {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
@@ -965,7 +987,7 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 		case <-time.After(2 * time.Second):
 		case <-r.Context().Done():
 		}
-		if resolved, ok, _ := s.resolveA2ATask(r.Context(), taskID, caller); ok {
+		if resolved, ok, _, _ := s.resolveA2ATask(r.Context(), taskID, caller); ok {
 			writeJSON(w, http.StatusOK, a2aRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
@@ -983,7 +1005,16 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 		return
 	}
 
-	task, found, forbidden := s.resolveA2ATask(r.Context(), taskID, caller)
+	task, found, forbidden, lookupErr := s.resolveA2ATask(r.Context(), taskID, caller)
+	if lookupErr != nil {
+		s.deps.Logger.ErrorContext(r.Context(), "a2a task lookup before cancel failed", "task_id", taskID, "error", lookupErr)
+		writeJSON(w, http.StatusOK, a2aRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &a2aRPCError{Code: -32603, Message: "failed to load task"},
+		})
+		return
+	}
 	if forbidden {
 		writeJSON(w, http.StatusOK, a2aRPCResponse{
 			JSONRPC: "2.0",
@@ -1012,9 +1043,15 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 	sessionID := strings.TrimSpace(task.ContextID)
 	if sessionID != "" {
 		releaseTurn, err := s.coord.AcquireSessionTurn(r.Context(), sessionID)
-		if err == nil {
-			defer releaseTurn()
+		if err != nil {
+			writeJSON(w, http.StatusOK, a2aRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &a2aRPCError{Code: -32603, Message: "canceled while waiting for active turn on session"},
+			})
+			return
 		}
+		defer releaseTurn()
 		if sess, err := s.coord.GetSession(r.Context(), sessionID, caller); err == nil {
 			_ = s.coord.ClearPendingPlan(r.Context(), sessionID)
 			task.Status = a2aTaskStatus{
@@ -1078,16 +1115,22 @@ func (s *Server) unregisterActiveA2ATask(taskID string, entry *activeA2ATask) {
 	close(entry.done)
 }
 
-func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.CallerIdentity) (a2aTask, bool, bool) {
+const a2aTaskMissCacheTTL = 15 * time.Second
+
+func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.CallerIdentity) (a2aTask, bool, bool, error) {
 	owner := strings.TrimSpace(caller.Subject)
 	key := taskCacheKey{ownerSubject: owner, taskID: taskID}
 
-	// 1. Check owner-namespaced in-memory fast cache first.
+	// 1. Check owner-namespaced in-memory fast cache and brief negative miss cache.
 	s.taskMu.RLock()
 	tracked, ok := s.tasks[key]
+	missExp, hasMiss := s.taskMisses[key]
 	s.taskMu.RUnlock()
 	if ok {
-		return tracked.task, true, false
+		return tracked.task, true, false, nil
+	}
+	if hasMiss && time.Now().Before(missExp) {
+		return a2aTask{}, false, false, nil
 	}
 
 	// 2. O(1) direct durable session lookup for harness-generated task IDs.
@@ -1095,37 +1138,44 @@ func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.
 		sess, err := s.coord.GetSession(ctx, sessionID, caller)
 		if err != nil {
 			var ce *coordinator.Error
-			if errors.As(err, &ce) && ce.Code == "forbidden" {
-				return a2aTask{}, false, true
+			if errors.As(err, &ce) {
+				if ce.Code == "forbidden" {
+					return a2aTask{}, false, true, nil
+				}
+				if ce.Code == "not_found" || ce.Code == "invalid_session_id" {
+					s.recordTaskMiss(key)
+					return a2aTask{}, false, false, nil
+				}
 			}
-			return a2aTask{}, false, false
+			return a2aTask{}, false, false, err
 		}
 		for _, t := range tasksFromSession(sess) {
 			if t.ID == taskID {
 				s.cacheA2ATask(t, sess.OwnerSubject)
-				return t, true, false
+				return t, true, false, nil
 			}
 		}
-		return a2aTask{}, false, false
+		s.recordTaskMiss(key)
+		return a2aTask{}, false, false, nil
 	}
 
 	// 3. Bounded ListSessions fallback for custom caller-supplied task IDs.
 	// Disabled when caller verification is off so unverified deployments never
 	// enumerate sessions across callers.
 	if !s.hasCallerVerifier() {
-		return a2aTask{}, false, false
+		return a2aTask{}, false, false, nil
 	}
 	pageToken := ""
 	for range 5 {
 		res, err := s.coord.ListSessions(ctx, caller, "", 100, pageToken)
 		if err != nil {
-			return a2aTask{}, false, false
+			return a2aTask{}, false, false, err
 		}
 		for _, sess := range res.Sessions {
 			for _, t := range tasksFromSession(sess) {
 				if t.ID == taskID {
 					s.cacheA2ATask(t, sess.OwnerSubject)
-					return t, true, false
+					return t, true, false, nil
 				}
 			}
 		}
@@ -1134,11 +1184,21 @@ func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.
 		}
 		pageToken = res.NextPageToken
 	}
-	return a2aTask{}, false, false
+	s.recordTaskMiss(key)
+	return a2aTask{}, false, false, nil
+}
+
+func (s *Server) recordTaskMiss(key taskCacheKey) {
+	s.taskMu.Lock()
+	if len(s.taskMisses) >= maxTrackedA2ATasks {
+		clear(s.taskMisses)
+	}
+	s.taskMisses[key] = time.Now().Add(a2aTaskMissCacheTTL)
+	s.taskMu.Unlock()
 }
 
 func (s *Server) isTaskOwnedByOther(ctx context.Context, taskID string, caller auth.CallerIdentity) bool {
-	_, _, forbidden := s.resolveA2ATask(ctx, taskID, caller)
+	_, _, forbidden, _ := s.resolveA2ATask(ctx, taskID, caller)
 	return forbidden
 }
 
@@ -1147,6 +1207,7 @@ func (s *Server) cacheA2ATask(task a2aTask, ownerSubject string) {
 	key := taskCacheKey{ownerSubject: owner, taskID: task.ID}
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
+	delete(s.taskMisses, key)
 	if _, exists := s.tasks[key]; !exists {
 		if len(s.taskOrder) >= maxTrackedA2ATasks {
 			evict := s.taskOrder[0]
@@ -1175,7 +1236,13 @@ func (s *Server) evictSessionTasks(sessionID string) {
 func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2aTask) {
 	stored := sanitizeA2ATaskForStorage(task)
 	s.cacheA2ATask(stored, sess.OwnerSubject)
-	existing := tasksFromSession(sess)
+	// Re-read the session fresh so merging this task does not overwrite
+	// tasks persisted concurrently since the turn began (D-4).
+	freshSess := sess
+	if loaded, err := s.coord.GetSession(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
+		freshSess = loaded
+	}
+	existing := tasksFromSession(freshSess)
 	updated := make([]a2aTask, 0, len(existing)+1)
 	replaced := false
 	for _, t := range existing {
@@ -1626,7 +1693,7 @@ func sanitizeA2AFilename(raw string, idx int) string {
 func (s *Server) stageA2AInputFiles(ctx context.Context, sessionID string, files []decodedA2AFile, caller auth.CallerIdentity) ([]string, error) {
 	staged := make([]string, 0, len(files))
 	for _, f := range files {
-		relPath, err := s.coord.WriteSessionFile(ctx, sessionID, "uploads/"+f.name, f.data, caller)
+		relPath, err := s.coord.WriteSessionFileLocked(ctx, sessionID, "uploads/"+f.name, f.data, caller)
 		if err != nil {
 			return nil, err
 		}

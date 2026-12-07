@@ -156,7 +156,7 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `review` | `iteration`, `verdict`, `score`, `critique`, `missing_items` | Independent reviewer verdict (`pass` or `revise`) emitted during `plan_execute_review` mode |
 | `text_delta` | `delta` | Streaming assistant response text (buffered until response screening and any active review loop complete) |
 | `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (or fails closed on screening error) |
-| `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional), `review` (optional) | Turn finished cleanly (`usage` reports token accounting; `review` reports `execution_mode`, `iterations`, `verdict`, `critique` when run in `plan_execute_review` mode) |
+| `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional), `review` (optional) | Turn completed (`usage` reports token accounting; `review` reports `execution_mode`, `iterations`, `verdict`, `critique` when run in `plan_execute_review` mode) |
 | `error` | `code`, `message` | Terminal or recoverable turn error (e.g., `harness_error`, `state_error`, `budget_exceeded` when `TURN_TIMEOUT`, `MAX_TOOL_CALLS_PER_TURN`, or `MAX_TOKENS_PER_TURN` is exceeded) |
 
 ### `POST /v1/auth/finalize`
@@ -173,14 +173,14 @@ Request:
 }
 ```
 
-- When `session_id` is supplied, `auth_provider_id` and `consent_nonce` may be omitted and are resolved from the session's persisted pending consent metadata (after verifying session ownership).
-- When JWT caller verification is enabled, `userId` is taken strictly from the verified caller's JWT `sub` claim.
+- When `session_id` or `uid` is supplied, `auth_provider_id` is validated against (or resolved from) the session's persisted pending consent metadata after verifying session ownership. `POST /v1/auth/finalize` requires `consent_nonce` and verifies it matches the stored pending consent nonce.
+- Caller `userId` is taken strictly from the verified caller identity (`IAP` or `OIDC` JWT `sub` claim); unauthenticated `user_id` body/query overrides are never honored.
 - Returns `200 OK` with `{"status": "finalized", "auth_provider_id": "..."}` once credentials are vaulted and any cached per-user OBO token entry is evicted so the next turn retry succeeds immediately.
-- Returns `400 Bad Request` on missing fields, `401 Unauthorized` when unauthenticated, `403 Forbidden` if `session_id` belongs to another caller, `501 Not Implemented` if the active `OBO_PROVIDER` does not support finalization, or `502 Bad Gateway` if Auth Manager rejects finalization.
+- Returns `400 Bad Request` on missing/mismatched fields, `401 Unauthorized` when unauthenticated, `403 Forbidden` if `session_id` belongs to another caller, `501 Not Implemented` if the active `OBO_PROVIDER` does not support finalization, or `502 Bad Gateway` if Auth Manager rejects finalization.
 
 ### `GET /v1/auth/callback`
 
-Optional browser redirect target for public or IAP/auth-proxy-fronted deployments where `continue_uri` points directly to the harness. Accepts `userIdValidationState` (or `user_id_validation_state`), optional `session_id`, and optional `auth_provider_id` / `consent_nonce` query parameters, enforces the same caller authentication and ownership checks as `POST /v1/auth/finalize`, calls `credentials:finalize`, and returns a static HTML confirmation page (or JSON when `Accept: application/json` is sent).
+Optional browser redirect target for IAP-fronted deployments (`IAP_ENABLED=true`) where `continue_uri` points directly to the harness. Accepts Auth Manager's redirect query parameters (`user_id_validation_state`, `auth_provider_name`, `uuid`, plus camelCase aliases and optional `session_id` / `consent_nonce`), authenticates the signed-in caller via IAP/JWT, resolves the pending consent by `session_id` or owner-scoped `uuid`, calls `credentials:finalize`, and returns a static HTML confirmation page (or JSON when `Accept: application/json` is sent).
 
 ### `GET /.well-known/agent-card.json`
 
@@ -193,7 +193,7 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 {
   "name": "agent-harness-default",
   "description": "Headless Cloud Run agent harness...",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "supportedInterfaces": [
     {
       "url": "https://<service-url>/a2a",
@@ -241,13 +241,19 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 
 Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an `Authorization` header (returns `401 Unauthorized` with `WWW-Authenticate: Bearer` when absent or invalid) and returns richer detail about this agent itself: its own static skills enriched with `inputModes`/`outputModes` and runtime capability tags, plus an `agent-runtime-capabilities` self-description (never enumerating unrelated external catalog skills from Agent Registry).
 
-When `IAP_VERIFY_JWT_AUDIENCE` is set, the server cryptographically verifies incoming `X-Goog-IAP-JWT-Assertion` tokens as Google Cloud IAP ES256 JWTs against IAP's JWKS (`https://www.gstatic.com/iap/verify/public_key-jwk`, validating ECDSA P-256 signature, `iss == "https://cloud.google.com/iap"`, `aud`, `exp`, `nbf`, and non-empty `sub`). When `CALLER_VERIFY_JWT_AUDIENCE` or `A2A_VERIFY_JWT_AUDIENCE` is set, the server cryptographically verifies incoming `Authorization: Bearer <jwt>` tokens as Google OIDC RS256 ID tokens against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`, validating RSA signature, `iss`, `aud`, `exp`, and `nbf`). When either verifier is active, it applies across `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, `POST /a2a`, `/v1/sessions*`, and `/v1/auth/*`, extracts `CallerIdentity` (`sub`, `email`, and optional delegated `X-User-Assertion`), and enforces `owner_subject` matching on existing sessions (`403 Forbidden` on REST, JSON-RPC `-32003` on A2A). When neither verifier is set, authentication is delegated to Cloud Run IAM (`--no-allow-unauthenticated`). See [ADR-0015](../adr/0015-cloud-run-iap-caller-verification.md).
+Caller token verification behaves as follows (see [ADR-0015](../adr/0015-cloud-run-iap-caller-verification.md)):
+
+- **IAP verification (`IAP_VERIFY_JWT_AUDIENCE`):** The server verifies incoming `X-Goog-IAP-JWT-Assertion` ES256 tokens against Google's IAP JWKS (`https://www.gstatic.com/iap/verify/public_key-jwk`), validating the ECDSA P-256 signature, the Google Cloud IAP issuer (`https://cloud.google.com/iap`), audience, expiry, not-before time, and non-empty subject.
+- **OIDC verification (`CALLER_VERIFY_JWT_AUDIENCE` or `A2A_VERIFY_JWT_AUDIENCE`):** The server verifies incoming `Authorization: Bearer <jwt>` RS256 ID tokens against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`), validating the RSA signature, issuer, audience, expiry, and not-before time.
+- **Route enforcement:** When either verifier is active, it applies across `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, `POST /a2a`, `/v1/sessions*`, and `/v1/auth/*`. The server extracts `CallerIdentity` (`sub`, `email`, and optional delegated `X-User-Assertion`) and enforces `owner_subject` matching on existing sessions (`403 Forbidden` on REST, JSON-RPC `-32003` on A2A).
+- **Default Cloud Run IAM:** When neither verifier is set, Cloud Run IAM (`--no-allow-unauthenticated`) handles transport authentication at the edge.
 
 ### `POST /a2a`
 
 JSON-RPC 2.0 A2A endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry.
 
 Supported methods:
+
 - `message/send` / `SendMessage`: executes one turn (mapping `params.message.contextId` to `session_id`, auto-creating a valid session if needed; staging any inline base64 `FilePart` attachments up to 5 MiB each into `uploads/<name>`) and returns a JSON-RPC `Task` result (`status.state`: `completed`, `input-required` for plan approval or 3LO `auth_required` consent with `metadata.auth_required.consent_url`, `rejected` on guardrail block, `canceled`, or `failed` with `metadata.error_code` on errors such as `budget_exceeded`). Callers may also pass `params.metadata.output_files` (array of relative workspace paths, max 5 MiB each) to attach generated workspace files as `FilePart` artifacts on the completed task.
 - `message/stream` / `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames (`TaskStatusUpdateEvent` + `TaskArtifactUpdateEvent`, buffering final answer text until Model Armor approves the response).
 - `tasks/get` / `GetTask`: returns a recorded A2A `Task` by `params.id` across memory cache and durable `SessionStore` state (O(1) direct session lookup for harness-generated `task_<session_id>_<hex>` IDs, with a bounded session-list fallback for custom caller-supplied `taskId`s; returns JSON-RPC `-32001` when unknown or `-32003` if owned by another caller).
@@ -359,7 +365,7 @@ name: agent-harness-default
 description: "Short agent description"
 tools: []
 inheritMcp: true
-inheritCustomizations: true
+inheritCustomizations: false
 ---
 
 # Role & Identity

@@ -206,6 +206,7 @@ func TestBatch2ProxyGuardrailSSECompressedAndOversizedFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EndpointForSession: %v", err)
 	}
+	defer proxy.BindSessionTurn("sess-g1-1", context.Background(), TurnBinding{})()
 
 	callMode := func(mode string) string {
 		req, _ := http.NewRequest(http.MethodPost, spec.URL+"?mode="+mode, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_doc"}}`))

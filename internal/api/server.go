@@ -117,9 +117,10 @@ type Server struct {
 	coord *coordinator.Coordinator
 	mux   *http.ServeMux
 
-	taskMu    sync.RWMutex
-	tasks     map[taskCacheKey]trackedA2ATask
-	taskOrder []taskCacheKey
+	taskMu     sync.RWMutex
+	tasks      map[taskCacheKey]trackedA2ATask
+	taskOrder  []taskCacheKey
+	taskMisses map[taskCacheKey]time.Time
 
 	activeTasksMu sync.Mutex
 	activeTasks   map[taskCacheKey]*activeA2ATask
@@ -168,6 +169,7 @@ func NewServer(deps Dependencies) *Server {
 		coord:       coord,
 		mux:         http.NewServeMux(),
 		tasks:       make(map[taskCacheKey]trackedA2ATask),
+		taskMisses:  make(map[taskCacheKey]time.Time),
 		activeTasks: make(map[taskCacheKey]*activeA2ATask),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -563,6 +565,12 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		s.writeCoordError(r, w, err)
 		return
 	}
+	if planDecision != nil {
+		if _, hasPending := coordinator.PendingPlanFromSession(sess); !hasPending {
+			writeError(w, http.StatusConflict, "no_pending_plan", "no pending plan awaiting decision on this session")
+			return
+		}
+	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -602,6 +610,7 @@ func (s *Server) streamTurn(
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
+	rc := http.NewResponseController(w)
 	var sseMu sync.Mutex
 	emitSSE := func(eventType string, payload any) {
 		data, err := json.Marshal(payload)
@@ -609,6 +618,7 @@ func (s *Server) streamTurn(
 			return
 		}
 		sseMu.Lock()
+		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, data)
 		flusher.Flush()
 		sseMu.Unlock()

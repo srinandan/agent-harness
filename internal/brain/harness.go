@@ -16,10 +16,15 @@ package brain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/srinandan/agent-harness/internal/state"
 )
+
+// ErrHarnessBusy indicates all ACP worker slots are occupied and no slot
+// became available within the slot acquisition timeout.
+var ErrHarnessBusy = errors.New("harness busy: no session slot available")
 
 // EventType enumerates SSE-aligned progress events emitted during a turn.
 type EventType string
@@ -50,17 +55,19 @@ type MCPServerSpec struct {
 
 // TurnRequest holds all inputs needed by a Harness to execute one turn.
 type TurnRequest struct {
-	SessionID      string
-	WorkDir        string
-	Message        string
-	Model          string
-	SystemPrompt   string
-	History        []state.TurnEvent
-	Memories       []state.Memory
-	Skills         []string
-	ContextHints   []string
-	MCPServers     []MCPServerSpec
-	RefreshSession bool
+	SessionID         string
+	WorkDir           string
+	Message           string
+	Model             string
+	SystemPrompt      string
+	History           []state.TurnEvent
+	Memories          []state.Memory
+	Skills            []string
+	ContextHints      []string
+	MCPServers        []MCPServerSpec
+	RefreshSession    bool
+	OnSessionAcquired func()                 // optional hook invoked once a harness worker slot is acquired
+	OnUsageUpdate     func(used, size int64) // optional hook invoked on mid-turn token usage updates
 }
 
 // TokenUsage captures per-turn token accounting and context window occupancy
@@ -109,6 +116,13 @@ type Harness interface {
 // deleting a session releases its worker immediately.
 type SessionCloser interface {
 	CloseSession(ctx context.Context, sessionID string) error
+}
+
+// SlotManagedHarness is optionally implemented by harnesses (like acp.Adapter)
+// that queue for worker slots and invoke TurnRequest.OnSessionAcquired once a
+// slot is acquired, so per-turn execution timeouts do not count queue wait time.
+type SlotManagedHarness interface {
+	ManagesSessionSlots() bool
 }
 
 // StubHarness is a minimal deterministic Harness used for offline scaffolding

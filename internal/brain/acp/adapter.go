@@ -32,25 +32,27 @@ import (
 const (
 	defaultProcessPerSessionLimit = 2
 	// defaultSessionMaxAge forces warm ACP sessions to refresh periodically.
-	defaultSessionMaxAge = 45 * time.Minute
+	defaultSessionMaxAge      = 45 * time.Minute
+	defaultSlotAcquireTimeout = 15 * time.Second
 )
 
 // AdapterOptions configures the generic ACP Brain adapter for any ACP-compliant
 // stdio harness binary (e.g., agy, pi-acp).
 type AdapterOptions struct {
-	Binary            string
-	Args              []string
-	AuthMethod        string
-	DefaultModel      string
-	SystemPrompt      string // portable system prompt injected on cold-start hydration
-	BeforeStart       func(ctx context.Context) error
-	MaxActiveSessions int           // defaults to 2 when --process-per-session is enabled
-	SessionMaxAge     time.Duration // defaults to 45m; negative disables automatic TTL refresh
-	SessionCWD        string        // optional read-only empty directory for ACP session cwd (never the session workspace)
-	PermissionConfig  PermissionPolicyConfig
-	Now               func() time.Time
-	Env               []string
-	Logger            *slog.Logger
+	Binary             string
+	Args               []string
+	AuthMethod         string
+	DefaultModel       string
+	SystemPrompt       string // portable system prompt injected on cold-start hydration
+	BeforeStart        func(ctx context.Context) error
+	MaxActiveSessions  int           // defaults to 2 when --process-per-session is enabled
+	SessionMaxAge      time.Duration // defaults to 45m; negative disables automatic TTL refresh
+	SlotAcquireTimeout time.Duration // defaults to 15s; bounded wait when all slots are busy
+	SessionCWD         string        // optional read-only empty directory for ACP session cwd (never the session workspace)
+	PermissionConfig   PermissionPolicyConfig
+	Now                func() time.Time
+	Env                []string
+	Logger             *slog.Logger
 }
 
 type activeSession struct {
@@ -107,6 +109,10 @@ func (a *Adapter) Start(ctx context.Context) error {
 	return err
 }
 
+// ManagesSessionSlots reports that Adapter manages worker slots and invokes
+// TurnRequest.OnSessionAcquired once a slot is acquired (B-4).
+func (a *Adapter) ManagesSessionSlots() bool { return true }
+
 // RunTurn executes a single user turn over ACP, lazily creating or re-hydrating
 // the ACP session and streaming progress events to emit.
 func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
@@ -114,7 +120,23 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 	if err != nil {
 		return brain.TurnResult{}, err
 	}
-	defer a.releaseSession(req.SessionID, entry)
+	if req.OnSessionAcquired != nil {
+		req.OnSessionAcquired()
+	}
+
+	dropSession := false
+	defer func() {
+		if dropSession {
+			a.dropReservation(req.SessionID, entry)
+			if entry != nil && entry.acpID != "" && client != nil && client.Alive() {
+				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				a.closeSessionBestEffort(closeCtx, client, entry.acpID, req.SessionID)
+				cancel()
+			}
+			return
+		}
+		a.releaseSession(req.SessionID, entry)
+	}()
 
 	systemPrompt := strings.TrimSpace(req.SystemPrompt)
 	if systemPrompt == "" {
@@ -122,11 +144,16 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 	}
 	promptText := BuildHydratedPrompt(req, systemPrompt, coldStart)
 
-	var textBuf strings.Builder
+	var (
+		textMu  sync.Mutex
+		textBuf strings.Builder
+	)
 	wrappedEmit := func(ev brain.Event) {
 		if ev.Type == brain.EventTextDelta {
 			if delta, ok := ev.Data["delta"].(string); ok {
+				textMu.Lock()
 				textBuf.WriteString(delta)
+				textMu.Unlock()
 			}
 		}
 		if emit != nil {
@@ -134,10 +161,15 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 		}
 	}
 
-	promptRes, err := client.Prompt(ctx, entry.acpID, promptText, wrappedEmit)
+	promptRes, err := client.PromptWithUsage(ctx, entry.acpID, promptText, wrappedEmit, req.OnUsageUpdate)
 	if err != nil {
 		if !client.Alive() {
 			a.invalidateClient(client)
+		} else {
+			// Close and evict the warm ACP session after any prompt cancellation,
+			// timeout, or error so late agent output never bleeds into the next
+			// turn and warm ACP state stays aligned with durable history (B-1).
+			dropSession = true
 		}
 		return brain.TurnResult{}, fmt.Errorf("%s run turn: %w", a.Name(), err)
 	}
@@ -152,8 +184,11 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 	}
 	usage.ContextUsed = promptRes.ContextUsed
 	usage.ContextSize = promptRes.ContextSize
+	textMu.Lock()
+	finalText := strings.TrimSpace(textBuf.String())
+	textMu.Unlock()
 	return brain.TurnResult{
-		FinalText: strings.TrimSpace(textBuf.String()),
+		FinalText: finalText,
 		Model:     activeModel,
 		Usage:     usage,
 	}, nil
@@ -275,7 +310,17 @@ func (a *Adapter) dropReservation(sessionID string, entry *activeSession) {
 	a.mu.Unlock()
 }
 
+func (a *Adapter) effectiveSlotAcquireTimeout() time.Duration {
+	if a.opts.SlotAcquireTimeout > 0 {
+		return a.opts.SlotAcquireTimeout
+	}
+	return defaultSlotAcquireTimeout
+}
+
 func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*Client, *activeSession, string, bool, error) {
+	slotTimer := time.NewTimer(a.effectiveSlotAcquireTimeout())
+	defer slotTimer.Stop()
+
 	for {
 		a.mu.Lock()
 		client, err := a.ensureClientLocked(ctx)
@@ -291,6 +336,8 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 				select {
 				case <-waitCh:
 					continue
+				case <-slotTimer.C:
+					return nil, nil, "", false, brain.ErrHarnessBusy
 				case <-ctx.Done():
 					return nil, nil, "", false, ctx.Err()
 				}
@@ -340,6 +387,8 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 				select {
 				case <-waitCh:
 					continue
+				case <-slotTimer.C:
+					return nil, nil, "", false, brain.ErrHarnessBusy
 				case <-ctx.Done():
 					return nil, nil, "", false, ctx.Err()
 				}

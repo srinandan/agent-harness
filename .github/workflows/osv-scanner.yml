@@ -28,12 +28,16 @@ name: OSV-Scanner
 on:
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - '**.md'
   merge_group:
     types: [checks_requested]
   schedule:
     - cron: "12 12 * * 1"
   push:
     branches: ["main"]
+    paths-ignore:
+      - '**.md'
 
 permissions:
   # Required to upload SARIF file to CodeQL. See: https://github.com/github/codeql-action/issues/2117

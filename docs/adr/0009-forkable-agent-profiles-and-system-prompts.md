@@ -22,7 +22,7 @@ Empirical testing against `agy v1.5.25` confirmed how `agy acp` handles custom p
 
 ## Decision
 
-Introduce a declarative, forkable agent profile mechanism wired cleanly behind the existing `brain.Harness` seam:
+Introduce a declarative, forkable agent profile mechanism wired behind the existing `brain.Harness` seam:
 
 1. **Repo-level agent profile (`agents/default.md`)**:
    - Ship a default non-coding Markdown profile at `agents/default.md` tailored to the weather-briefing proving scenario (`name: agent-harness-default`, `tools: []`, `inheritMcp: true`, `inheritCustomizations: true` so workspace-staged `.agents/skills/*/SKILL.md` bundles remain discoverable while `$HOME` stays clean in distroless).

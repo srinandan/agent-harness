@@ -45,6 +45,7 @@ func TestMCPServerAuthAndTools(t *testing.T) {
 	})
 
 	url, headers := srv.EndpointForSession("sess_mcp_test_01")
+	defer srv.BindSessionTurn("sess_mcp_test_01", context.Background(), nil)()
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	// 1. Missing bearer token must return 401.
@@ -205,6 +206,7 @@ func TestMCPServerStageSkillTool(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close(context.Background()) })
 
 	url, headers := srv.EndpointForSession("sess_stage_mcp_01")
+	defer srv.BindSessionTurn("sess_stage_mcp_01", context.Background(), nil)()
 	client := &http.Client{Timeout: 5 * time.Second}
 	call := func(body map[string]any) rpcResponse {
 		b, _ := json.Marshal(body)
@@ -314,6 +316,7 @@ func TestMCPServerToolOutputGuardrail(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = srv.Close(context.Background()) })
+		defer srv.BindSessionTurn("sess_guard_mcp_01", context.Background(), nil)()
 
 		// Poisoned sandbox_exec output must be blocked without leaking payload.
 		execBlocked := callMCP(t, srv, map[string]any{
@@ -372,6 +375,7 @@ func TestMCPServerToolOutputGuardrail(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = closedSrv.Close(context.Background()) })
+		defer closedSrv.BindSessionTurn("sess_guard_mcp_01", context.Background(), nil)()
 
 		resClosed := callMCP(t, closedSrv, map[string]any{
 			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -387,6 +391,7 @@ func TestMCPServerToolOutputGuardrail(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = openSrv.Close(context.Background()) })
+		defer openSrv.BindSessionTurn("sess_guard_mcp_01", context.Background(), nil)()
 
 		resOpen := callMCP(t, openSrv, map[string]any{
 			"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -565,11 +570,17 @@ func TestMCPServerReadOnlyPlanningBoundary(t *testing.T) {
 		t.Fatalf("expected sandbox_read_file allowed in read-only mode, got %s", readRes)
 	}
 
-	// After unbinding read-only planning, writes work normally.
+	// After unbinding read-only planning with no active turn, writes are denied (B-1).
 	unbindRO()
+	writeUnbound := call("sandbox_write_file", map[string]any{"path": "new.txt", "content": "nope"})
+	if !strings.Contains(writeUnbound, `"isError":true`) || !strings.Contains(writeUnbound, "no active turn") {
+		t.Fatalf("expected sandbox_write_file denied with no active turn, got %s", writeUnbound)
+	}
+	// When a regular read-write turn is bound, writes work normally.
+	defer srv.BindSessionTurn(sessionID, context.Background(), nil)()
 	writeOK := call("sandbox_write_file", map[string]any{"path": "new.txt", "content": "allowed"})
 	if strings.Contains(writeOK, `"isError":true`) {
-		t.Fatalf("expected sandbox_write_file allowed after unbind, got %s", writeOK)
+		t.Fatalf("expected sandbox_write_file allowed in read-write turn, got %s", writeOK)
 	}
 }
 

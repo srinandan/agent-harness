@@ -195,12 +195,18 @@ const (
 )
 
 type turnBudget struct {
-	timeout      time.Duration
-	maxToolCalls int
-	maxTokens    int
-	toolCalls    atomic.Int32
-	reason       atomic.Value // string
-	cancel       context.CancelFunc
+	timeout       time.Duration
+	maxToolCalls  int
+	maxTokens     int
+	toolCalls     atomic.Int32
+	execToolCalls atomic.Int32
+	reason        atomic.Value // string
+	cancel        context.CancelFunc
+
+	timerMu sync.Mutex
+	timer   *time.Timer
+	armed   bool
+	stopped bool
 }
 
 func (c *Coordinator) startTurnBudget(parent context.Context) (context.Context, *turnBudget, func()) {
@@ -208,14 +214,63 @@ func (c *Coordinator) startTurnBudget(parent context.Context) (context.Context, 
 	if timeout <= 0 {
 		timeout = DefaultTurnTimeout
 	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithCancel(parent)
 	b := &turnBudget{
 		timeout:      timeout,
 		maxToolCalls: c.deps.MaxToolCallsPerTurn,
 		maxTokens:    c.deps.MaxTokensPerTurn,
 		cancel:       cancel,
 	}
-	return ctx, b, cancel
+	stop := func() {
+		b.timerMu.Lock()
+		b.stopped = true
+		if b.timer != nil {
+			b.timer.Stop()
+		}
+		b.timerMu.Unlock()
+		cancel()
+	}
+	return ctx, b, stop
+}
+
+func (b *turnBudget) armTimeout() {
+	if b == nil || b.timeout <= 0 {
+		return
+	}
+	b.timerMu.Lock()
+	defer b.timerMu.Unlock()
+	if b.armed || b.stopped {
+		return
+	}
+	b.armed = true
+	b.timer = time.AfterFunc(b.timeout, func() {
+		b.setReason(fmt.Sprintf("turn exceeded turn_timeout budget (%s)", b.timeout))
+		b.cancel()
+	})
+}
+
+func (b *turnBudget) allowToolExecution() error {
+	if b == nil || b.maxToolCalls <= 0 {
+		return nil
+	}
+	n := int(b.execToolCalls.Add(1))
+	if n > b.maxToolCalls {
+		msg := fmt.Sprintf("turn exceeded max_tool_calls_per_turn budget (%d)", b.maxToolCalls)
+		b.setReason(msg)
+		b.cancel()
+		return errors.New(msg)
+	}
+	return nil
+}
+
+func (b *turnBudget) recordUsageUpdate(used, _ int64) {
+	if b == nil || b.maxTokens <= 0 || used <= 0 {
+		return
+	}
+	if used > int64(b.maxTokens) {
+		b.setReason(fmt.Sprintf("turn exceeded max_tokens_per_turn budget (%d > %d)", used, b.maxTokens))
+		b.cancel()
+	}
 }
 
 func (b *turnBudget) recordToolCall() bool {
@@ -462,7 +517,7 @@ func (c *Coordinator) ListSessions(ctx context.Context, caller auth.CallerIdenti
 		PageToken:    strings.TrimSpace(pageToken),
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid page_token") {
+		if errors.Is(err, state.ErrInvalidPageToken) || strings.Contains(err.Error(), "invalid page_token") {
 			return state.ListSessionsResult{}, &Error{Code: "invalid_request", HTTPStatus: http.StatusBadRequest, Message: err.Error(), Err: err}
 		}
 		return state.ListSessionsResult{}, &Error{Code: "state_error", HTTPStatus: http.StatusInternalServerError, Message: "failed to list sessions", Err: err}
@@ -613,9 +668,16 @@ func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInp
 	}
 
 	if sessionID != "" {
-		_ = c.deps.Sessions.UpdateSessionState(ctx, sessionID, map[string]any{
+		releaseTurn, lockErr := c.AcquireSessionTurn(ctx, sessionID)
+		if lockErr != nil {
+			return "", &Error{Code: "request_canceled", HTTPStatus: http.StatusRequestTimeout, Message: "canceled while waiting for active turn on session", Err: lockErr}
+		}
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = c.deps.Sessions.UpdateSessionState(persistCtx, sessionID, map[string]any{
 			stateKeyPendingConsent: nil,
 		})
+		cancelPersist()
+		releaseTurn()
 	}
 	c.deps.Logger.InfoContext(ctx, "3lo consent finalized",
 		"session_id", sessionID,
@@ -729,9 +791,25 @@ func (c *Coordinator) PrepareTurn(ctx context.Context, sess state.Session, messa
 }
 
 // WriteSessionFile writes raw bytes (up to MaxWorkspaceFileBytes) into relPath
-// inside sessionID's confined workspace after verifying ownership and rejecting
-// traversal or writes into staged skill directories (.agents/).
+// inside sessionID's confined workspace, serializing against session deletion
+// and active turns via AcquireSessionTurn (C-6).
 func (c *Coordinator) WriteSessionFile(ctx context.Context, sessionID, relPath string, data []byte, caller auth.CallerIdentity) (string, error) {
+	if err := hands.ValidateSessionID(sessionID); err != nil {
+		return "", &Error{Code: "invalid_session_id", HTTPStatus: http.StatusBadRequest, Message: "invalid session_id format", Err: err}
+	}
+	releaseTurn, err := c.AcquireSessionTurn(ctx, sessionID)
+	if err != nil {
+		return "", &Error{Code: "request_canceled", HTTPStatus: http.StatusRequestTimeout, Message: "canceled while waiting for active turn on session", Err: err}
+	}
+	defer releaseTurn()
+
+	return c.WriteSessionFileLocked(ctx, sessionID, relPath, data, caller)
+}
+
+// WriteSessionFileLocked writes raw bytes into relPath inside sessionID's
+// confined workspace for callers that already hold AcquireSessionTurn (e.g.,
+// A2A inline FilePart staging).
+func (c *Coordinator) WriteSessionFileLocked(ctx context.Context, sessionID, relPath string, data []byte, caller auth.CallerIdentity) (string, error) {
 	if _, err := c.GetSession(ctx, sessionID, caller); err != nil {
 		return "", err
 	}
@@ -826,6 +904,13 @@ func (c *Coordinator) ExecuteTurn(
 	}
 	mode, _ := NormalizeExecutionMode(rawMode)
 	_, hasPending := PendingPlanFromSession(sess)
+	if opts.PlanDecision != nil && !hasPending {
+		return TurnOutcome{
+			SessionID: sess.SessionID,
+			ErrCode:   "no_pending_plan",
+			Err:       errors.New("no pending plan awaiting decision on this session"),
+		}
+	}
 	if mode == ExecutionModePlanExecuteReview || hasPending {
 		return c.executePlanExecuteReviewTurn(ctx, sess, workDir, message, opts, memories, cb)
 	}
@@ -886,10 +971,13 @@ func (c *Coordinator) ExecuteTurn(
 		turnSpan.RecordSkill(telemetrySkillFromBrain(sk))
 	}
 
-	unbindHandsTurn := c.deps.HandsMCP.BindSessionTurn(sess.SessionID, ctx, func(res hands.StagedSkillResult) {
-		prov := brainSkillFromStaged(res, "lazy_stage_skill")
-		recorder.recordSkill(prov)
-		turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
+	unbindHandsTurn := c.deps.HandsMCP.BindSessionTurnWithOptions(sess.SessionID, ctx, hands.TurnBindingOptions{
+		OnSkill: func(res hands.StagedSkillResult) {
+			prov := brainSkillFromStaged(res, "lazy_stage_skill")
+			recorder.recordSkill(prov)
+			turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
+		},
+		BeforeToolCall: budget.allowToolExecution,
 	})
 	defer unbindHandsTurn()
 
@@ -898,7 +986,8 @@ func (c *Coordinator) ExecuteTurn(
 		pendingConsent *auth.ConsentRequiredError
 	)
 	unbindProxyTurn := c.deps.MCPProxy.BindSessionTurn(sess.SessionID, ctx, mcpproxy.TurnBinding{
-		Caller: opts.Caller,
+		Caller:         opts.Caller,
+		BeforeToolCall: budget.allowToolExecution,
 		OnConsentRequired: func(ce auth.ConsentRequiredError) {
 			consentMu.Lock()
 			if pendingConsent == nil {
@@ -932,17 +1021,23 @@ func (c *Coordinator) ExecuteTurn(
 
 	guardrailEnabled := c.deps.Guardrail.Enabled()
 
+	if _, slotManaged := c.deps.Harness.(brain.SlotManagedHarness); !slotManaged {
+		budget.armTimeout()
+	}
+
 	result, err := c.deps.Harness.RunTurn(ctx, brain.TurnRequest{
-		SessionID:      sess.SessionID,
-		WorkDir:        workDir,
-		Message:        message,
-		Model:          requestedModel,
-		History:        sess.Events,
-		Memories:       memories,
-		Skills:         loadedSkills,
-		ContextHints:   c.deps.ContextHints,
-		MCPServers:     mcpSpecs,
-		RefreshSession: refreshProviders,
+		SessionID:         sess.SessionID,
+		WorkDir:           workDir,
+		Message:           message,
+		Model:             requestedModel,
+		History:           sess.Events,
+		Memories:          memories,
+		Skills:            loadedSkills,
+		ContextHints:      c.deps.ContextHints,
+		MCPServers:        mcpSpecs,
+		RefreshSession:    refreshProviders,
+		OnSessionAcquired: budget.armTimeout,
+		OnUsageUpdate:     budget.recordUsageUpdate,
 	}, func(ev brain.Event) {
 		cbMu.Lock()
 		defer cbMu.Unlock()
@@ -993,7 +1088,9 @@ func (c *Coordinator) ExecuteTurn(
 	consent := pendingConsent
 	consentMu.Unlock()
 	if consent != nil {
-		c.savePendingConsent(ctx, sess.SessionID, *consent)
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		c.savePendingConsent(persistCtx, sess.SessionID, *consent)
+		cancelPersist()
 		resolvedModel := result.Model
 		if resolvedModel == "" {
 			resolvedModel = requestedModel
@@ -1005,6 +1102,17 @@ func (c *Coordinator) ExecuteTurn(
 			Usage:        result.Usage,
 			AuthRequired: consent,
 			Trajectory:   recorder.finish("auth_required", resolvedModel, "", result.Usage, nil),
+		}
+	}
+
+	if errors.Is(err, brain.ErrHarnessBusy) {
+		turnSpan.End(requestedModel, "", err)
+		return TurnOutcome{
+			SessionID:  sess.SessionID,
+			Model:      requestedModel,
+			Trajectory: recorder.finish("busy", requestedModel, "", brain.TokenUsage{}, err),
+			ErrCode:    "harness_busy",
+			Err:        err,
 		}
 	}
 
@@ -1080,7 +1188,12 @@ func (c *Coordinator) ExecuteTurn(
 		return block
 	}
 
-	if err := c.deps.Sessions.AppendEvent(ctx, sess.SessionID, userEvent); err != nil {
+	// Persist completed turn history on a short detached context so turns that
+	// finish near TURN_TIMEOUT are not lost or misreported as state_error (B-5).
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelPersist()
+
+	if err := c.deps.Sessions.AppendEvent(persistCtx, sess.SessionID, userEvent); err != nil {
 		turnSpan.End(resolvedModel, "", err)
 		return TurnOutcome{
 			SessionID:  sess.SessionID,
@@ -1088,6 +1201,20 @@ func (c *Coordinator) ExecuteTurn(
 			Trajectory: recorder.finish("error", resolvedModel, "", result.Usage, err),
 			ErrCode:    "state_error",
 			Err:        errors.New("failed to record user event"),
+		}
+	}
+
+	assistantEvent := state.TurnEvent{Role: "assistant", Text: finalText, Timestamp: time.Now().UTC()}
+	if err := c.deps.Sessions.AppendEvent(persistCtx, sess.SessionID, assistantEvent); err != nil {
+		c.deps.Logger.ErrorContext(persistCtx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
+		turnSpan.End(resolvedModel, "", err)
+		return TurnOutcome{
+			SessionID:  sess.SessionID,
+			Model:      resolvedModel,
+			Usage:      result.Usage,
+			Trajectory: recorder.finish("error", resolvedModel, "", result.Usage, err),
+			ErrCode:    "state_error",
+			Err:        errors.New("failed to record assistant event"),
 		}
 	}
 
@@ -1099,12 +1226,7 @@ func (c *Coordinator) ExecuteTurn(
 
 	turnSpan.End(resolvedModel, finalText, nil)
 
-	assistantEvent := state.TurnEvent{Role: "assistant", Text: finalText, Timestamp: time.Now().UTC()}
-	if err := c.deps.Sessions.AppendEvent(ctx, sess.SessionID, assistantEvent); err != nil {
-		c.deps.Logger.WarnContext(ctx, "failed to persist assistant event", "session_id", sess.SessionID, "error", err)
-	}
-
-	memUpdated := c.scheduleMemoryGeneration(ctx, sess.SessionID, MemoryScopeForSession(sess), []state.TurnEvent{userEvent, assistantEvent})
+	memUpdated := c.scheduleMemoryGeneration(persistCtx, sess.SessionID, MemoryScopeForSession(sess), []state.TurnEvent{userEvent, assistantEvent})
 
 	return TurnOutcome{
 		SessionID:       sess.SessionID,

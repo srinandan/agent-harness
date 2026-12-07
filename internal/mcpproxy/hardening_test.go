@@ -258,6 +258,7 @@ func TestUpstreamURLValidationAndToolResponseGuardrail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer proxy.BindSessionTurn("sess_guard_mcp1", context.Background(), TurnBinding{})()
 	req, _ := http.NewRequest(http.MethodPost, spec.URL, strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fetch"}}`))
 	req.Header.Set(ProxyTokenHeader, spec.Headers[ProxyTokenHeader])
 	resp, err := http.DefaultClient.Do(req)

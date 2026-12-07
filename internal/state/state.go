@@ -27,6 +27,9 @@ var ErrNotFound = errors.New("session not found")
 // session metadata field (such as owner_subject or scope) through UpdateSessionState.
 var ErrReservedStateKey = errors.New("reserved session state key")
 
+// ErrInvalidPageToken indicates a malformed pagination cursor was passed to ListSessions.
+var ErrInvalidPageToken = errors.New("invalid page_token")
+
 // IsReservedStateKey reports whether key is owned by the SessionStore metadata
 // layer and must not be overwritten via UpdateSessionState.
 func IsReservedStateKey(key string) bool {
