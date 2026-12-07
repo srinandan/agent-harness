@@ -41,7 +41,7 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
 
 	t.Run("static skills and forwarded host", func(t *testing.T) {
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions:         store,
 			Memories:         store,
 			Hands:            exec,
@@ -104,7 +104,7 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 	})
 
 	t.Run("fallback skill and PublicBaseURL override", func(t *testing.T) {
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions:      store,
 			Memories:      store,
 			Hands:         exec,
@@ -141,7 +141,7 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 				},
 			},
 		}
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions:      store,
 			Memories:      store,
 			Hands:         exec,
@@ -443,7 +443,7 @@ func (v stubTokenVerifier) Verify(_ context.Context, rawToken string) (auth.Call
 func TestA2AJWTVerification(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:         store,
 		Memories:         store,
 		Hands:            exec,

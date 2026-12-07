@@ -57,7 +57,7 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 		"bob-jwt":   {Subject: "sub-bob", Email: "bob@example.com"},
 	}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:         store,
 		Memories:         store,
 		Hands:            exec,
@@ -236,7 +236,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		},
 	}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,

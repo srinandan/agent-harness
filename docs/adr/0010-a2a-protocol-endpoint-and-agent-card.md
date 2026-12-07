@@ -34,4 +34,4 @@ Add a pure Go stdlib A2A protocol adapter directly on the control plane HTTP ser
 
 - Any Agent Harness deployment or fork is immediately discoverable by Agent Registry and callable by Gemini Enterprise, ADK `RemoteA2aAgent`, and standard A2A clients without extra sidecars or third-party dependencies.
 - Security invariants (Model Armor zero-leak screening, `ValidateSessionID` confinement, Brain/Hands isolation) are enforced identically across REST and A2A via one shared turn coordinator.
-- As a trade-off, `tasks/get` reads from an in-memory bounded task map (re-hydrating task history across cold restarts via `SessionStore` if `contextId` is reused); full durable multi-replica task storage remains out of scope while Cloud Run stays bounded to `maxScale: 1`.
+- As a trade-off in the initial release, `tasks/get` read only from an in-memory bounded task map; [ADR-0016](0016-durable-control-plane-state-in-session-state.md) supersedes this trade-off by persisting sanitized A2A tasks in `sessionState` across Cloud Run cold starts.

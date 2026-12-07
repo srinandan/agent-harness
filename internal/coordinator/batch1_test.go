@@ -133,8 +133,8 @@ func TestReadSessionFileMapsOversizeAndNonRegularErrors(t *testing.T) {
 	}
 	_, _, err = coord.ReadSessionFile(context.Background(), sess.SessionID, "subdir", auth.CallerIdentity{})
 	var ce *Error
-	if !errors.As(err, &ce) || ce.HTTPStatus != 400 || ce.Code != "invalid_path" {
-		t.Fatalf("directory ReadSessionFile err = %v, want 400 invalid_path", err)
+	if !errors.As(err, &ce) || ce.Kind != KindInvalidRequest || ce.Code != "invalid_path" {
+		t.Fatalf("directory ReadSessionFile err = %v, want invalid_request invalid_path", err)
 	}
 
 	// 2. 256 MiB sparse file maps to 413 file_too_large without allocating 256 MiB.
@@ -150,7 +150,7 @@ func TestReadSessionFileMapsOversizeAndNonRegularErrors(t *testing.T) {
 	_ = f.Close()
 
 	_, _, err = coord.ReadSessionFile(context.Background(), sess.SessionID, "sparse.bin", auth.CallerIdentity{})
-	if !errors.As(err, &ce) || ce.HTTPStatus != 413 || ce.Code != "file_too_large" {
-		t.Fatalf("sparse file ReadSessionFile err = %v, want 413 file_too_large", err)
+	if !errors.As(err, &ce) || ce.Kind != KindTooLarge || ce.Code != "file_too_large" {
+		t.Fatalf("sparse file ReadSessionFile err = %v, want too_large file_too_large", err)
 	}
 }

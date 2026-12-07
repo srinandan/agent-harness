@@ -16,8 +16,6 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,24 +32,13 @@ import (
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/coordinator"
-	"github.com/srinandan/agent-harness/internal/eval"
-	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
-	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
-const (
-	ExecutionModeDirect            = coordinator.ExecutionModeDirect
-	ExecutionModePlanExecuteReview = coordinator.ExecutionModePlanExecuteReview
-	maxPlanIterations              = coordinator.MaxPlanIterations
-	maxTrackedA2ATasks             = 256
-)
-
-// RegistryMCPProvider aliases coordinator.RegistryMCPProvider for callers and tests.
-type RegistryMCPProvider = coordinator.RegistryMCPProvider
+const maxTrackedA2ATasks = 256
 
 // TokenVerifier validates a raw HTTP Bearer token (for example a Google OIDC
 // ID token when CALLER_VERIFY_JWT_AUDIENCE or A2A_VERIFY_JWT_AUDIENCE is
@@ -61,8 +48,6 @@ type TokenVerifier interface {
 }
 
 // Dependencies configures the thin HTTP/SSE and A2A transport server.
-// Production callers pass a pre-built Coordinator; tests may alternatively
-// supply individual seam fields and NewServer will construct a Coordinator.
 type Dependencies struct {
 	Coordinator *coordinator.Coordinator
 
@@ -78,31 +63,6 @@ type Dependencies struct {
 	AgentName               string
 	AgentDescription        string
 	PublicBaseURL           string
-
-	// Optional convenience seam fields used when Coordinator is nil (tests).
-	Sessions              state.SessionStore
-	Memories              state.MemoryStore
-	Hands                 hands.Executor
-	HandsMCP              *hands.MCPServer
-	MCPProxy              *mcpproxy.Proxy
-	Harness               brain.Harness
-	DynamicSkills         providers.SkillProvider
-	StaticTools           providers.ToolProvider
-	BoundTools            providers.ToolProvider
-	RegistryMCP           RegistryMCPProvider
-	Guardrail             guardrails.Guardrail
-	GuardrailFailOpen     bool
-	Evaluator             eval.Evaluator
-	Reviewer              eval.Reviewer
-	AsyncMemoryGeneration bool
-	ContextHints          []string
-	DefaultModel          string
-	HandsMode             string
-	StateMode             string
-	OTelMode              string
-	TurnTimeout           time.Duration
-	MaxToolCallsPerTurn   int
-	MaxTokensPerTurn      int
 }
 
 type taskCacheKey struct {
@@ -126,47 +86,17 @@ type Server struct {
 	activeTasks   map[taskCacheKey]*activeA2ATask
 }
 
-// NewServer constructs an HTTP/SSE API server backed by Coordinator.
+// NewServer constructs an HTTP/SSE API server backed by a non-nil Coordinator.
 func NewServer(deps Dependencies) *Server {
+	if deps.Coordinator == nil {
+		panic("api.NewServer requires a non-nil Dependencies.Coordinator")
+	}
 	if deps.Logger == nil {
 		deps.Logger = slog.Default()
 	}
-	coord := deps.Coordinator
-	if coord == nil {
-		coord = coordinator.New(coordinator.Dependencies{
-			Logger:                deps.Logger,
-			Sessions:              deps.Sessions,
-			Memories:              deps.Memories,
-			Hands:                 deps.Hands,
-			HandsMCP:              deps.HandsMCP,
-			MCPProxy:              deps.MCPProxy,
-			Harness:               deps.Harness,
-			StaticSkills:          deps.StaticSkills,
-			DynamicSkills:         deps.DynamicSkills,
-			StaticTools:           deps.StaticTools,
-			BoundTools:            deps.BoundTools,
-			RegistryMCP:           deps.RegistryMCP,
-			Guardrail:             deps.Guardrail,
-			GuardrailFailOpen:     deps.GuardrailFailOpen,
-			Evaluator:             deps.Evaluator,
-			Reviewer:              deps.Reviewer,
-			AsyncMemoryGeneration: deps.AsyncMemoryGeneration,
-			Telemetry:             deps.Telemetry,
-			ContextHints:          deps.ContextHints,
-			AgentName:             deps.AgentName,
-			AgentDescription:      deps.AgentDescription,
-			DefaultModel:          deps.DefaultModel,
-			HandsMode:             deps.HandsMode,
-			StateMode:             deps.StateMode,
-			OTelMode:              deps.OTelMode,
-			TurnTimeout:           deps.TurnTimeout,
-			MaxToolCallsPerTurn:   deps.MaxToolCallsPerTurn,
-			MaxTokensPerTurn:      deps.MaxTokensPerTurn,
-		})
-	}
 	s := &Server{
 		deps:        deps,
-		coord:       coord,
+		coord:       deps.Coordinator,
 		mux:         http.NewServeMux(),
 		tasks:       make(map[taskCacheKey]trackedA2ATask),
 		taskMisses:  make(map[taskCacheKey]time.Time),
@@ -189,9 +119,6 @@ func NewServer(deps Dependencies) *Server {
 	return s
 }
 
-// Coordinator returns the underlying transport-agnostic Coordinator.
-func (s *Server) Coordinator() *coordinator.Coordinator { return s.coord }
-
 // Close drains in-flight asynchronous memory and evaluation workers.
 func (s *Server) Close(ctx context.Context) error {
 	return s.coord.Close(ctx)
@@ -206,7 +133,7 @@ func (s *Server) Handler() http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			traced.ServeHTTP(w, r)
 			if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/messages") || r.URL.Path == "/a2a") {
-				flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				flushCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
 				defer cancel()
 				_ = s.deps.Telemetry.ForceFlush(flushCtx)
 			}
@@ -219,7 +146,7 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
 		if reqID == "" {
-			reqID = newPrefixedID("req_")
+			reqID = coordinator.NewPrefixedID("req_")
 		}
 		w.Header().Set("X-Request-ID", reqID)
 		// In unverified/local-dev mode, block cross-origin browser mutation
@@ -300,39 +227,6 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		resp["owner_subject"] = sess.OwnerSubject
 	}
 	writeJSON(w, http.StatusCreated, resp)
-}
-
-func (s *Server) createSessionRecord(
-	ctx context.Context,
-	sessionID string,
-	scope string,
-	ownerSubject string,
-	requestedSkills []string,
-	requestedModel string,
-	useRegistry bool,
-	executionMode string,
-) (state.Session, string, int, string) {
-	sess, err := s.coord.CreateSession(ctx, coordinator.CreateSessionRequest{
-		SessionID:       sessionID,
-		Scope:           scope,
-		OwnerSubject:    ownerSubject,
-		RequestedSkills: requestedSkills,
-		Model:           requestedModel,
-		UseRegistry:     useRegistry,
-		ExecutionMode:   executionMode,
-	})
-	if err != nil {
-		var ce *coordinator.Error
-		if errors.As(err, &ce) {
-			return state.Session{}, ce.Code, ce.HTTPStatus, ce.Message
-		}
-		return state.Session{}, "internal_error", http.StatusInternalServerError, err.Error()
-	}
-	return sess, "", 0, ""
-}
-
-func (s *Server) hasPendingPlan(sessionID string) bool {
-	return s.coord.HasPendingPlan(context.Background(), sessionID)
 }
 
 type sessionSummaryResponse struct {
@@ -553,62 +447,11 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	releaseTurn, err := s.coord.AcquireSessionTurn(r.Context(), sessionID)
-	if err != nil {
-		writeError(w, http.StatusRequestTimeout, "request_canceled", "canceled while waiting for active turn on session")
-		return
-	}
-	defer releaseTurn()
-
-	sess, err := s.coord.GetSession(r.Context(), sessionID, caller)
-	if err != nil {
-		s.writeCoordError(r, w, err)
-		return
-	}
-	if planDecision != nil {
-		if _, hasPending := coordinator.PendingPlanFromSession(sess); !hasPending {
-			writeError(w, http.StatusConflict, "no_pending_plan", "no pending plan awaiting decision on this session")
-			return
-		}
-	}
-
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "streaming not supported")
 		return
 	}
-
-	workDir, memories, err := s.coord.PrepareTurn(r.Context(), sess, req.Message)
-	if err != nil {
-		s.writeCoordError(r, w, err)
-		return
-	}
-
-	s.streamTurn(r.Context(), w, flusher, sess, workDir, req.Message, coordinator.TurnOptions{
-		OverrideModel:       req.Model,
-		RefreshProviders:    req.RefreshProviders,
-		ExecutionMode:       execMode,
-		MaxIterations:       req.MaxIterations,
-		RequirePlanApproval: req.RequirePlanApproval,
-		PlanDecision:        planDecision,
-		Caller:              caller,
-	}, memories)
-}
-
-func (s *Server) streamTurn(
-	ctx context.Context,
-	w http.ResponseWriter,
-	flusher http.Flusher,
-	sess state.Session,
-	workDir string,
-	message string,
-	opts coordinator.TurnOptions,
-	memories []state.Memory,
-) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
 
 	rc := http.NewResponseController(w)
 	var sseMu sync.Mutex
@@ -624,10 +467,29 @@ func (s *Server) streamTurn(
 		sseMu.Unlock()
 	}
 
-	outcome := s.coord.ExecuteTurn(ctx, sess, workDir, message, opts, memories, coordinator.TurnCallbacks{
+	_, outcome, err := s.coord.RunTurn(r.Context(), coordinator.RunTurnRequest{
+		SessionID: sessionID,
+		Message:   req.Message,
+		Options: coordinator.TurnOptions{
+			OverrideModel:       req.Model,
+			RefreshProviders:    req.RefreshProviders,
+			ExecutionMode:       execMode,
+			MaxIterations:       req.MaxIterations,
+			RequirePlanApproval: req.RequirePlanApproval,
+			PlanDecision:        planDecision,
+			Caller:              caller,
+		},
+		BeforeStream: func(_ state.Session) error {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.WriteHeader(http.StatusOK)
+			return nil
+		},
+	}, coordinator.TurnCallbacks{
 		OnSessionReady: func(model string, loadedSkills []string, memoriesInjected int) {
 			emitSSE("session_ready", map[string]any{
-				"session_id":        sess.SessionID,
+				"session_id":        sessionID,
 				"model":             model,
 				"loaded_skills":     loadedSkills,
 				"memories_injected": memoriesInjected,
@@ -637,7 +499,14 @@ func (s *Server) streamTurn(
 			emitSSE(string(ev.Type), ev.Data)
 		},
 	})
+	if err != nil {
+		s.writeCoordError(r, w, err)
+		return
+	}
+	emitTurnOutcomeSSE(emitSSE, outcome)
+}
 
+func emitTurnOutcomeSSE(emitSSE func(eventType string, payload any), outcome coordinator.TurnOutcome) {
 	if outcome.GuardrailBlocked {
 		matched := outcome.BlockFilters
 		if matched == nil {
@@ -920,13 +789,35 @@ func stripBearerScheme(raw string) string {
 	return val
 }
 
+func httpStatusForKind(kind coordinator.ErrorKind) int {
+	switch kind {
+	case coordinator.KindInvalidRequest:
+		return http.StatusBadRequest
+	case coordinator.KindUnauthorized:
+		return http.StatusUnauthorized
+	case coordinator.KindForbidden:
+		return http.StatusForbidden
+	case coordinator.KindNotFound:
+		return http.StatusNotFound
+	case coordinator.KindConflict:
+		return http.StatusConflict
+	case coordinator.KindTooLarge:
+		return http.StatusRequestEntityTooLarge
+	case coordinator.KindCanceled:
+		return http.StatusRequestTimeout
+	case coordinator.KindNotImplemented:
+		return http.StatusNotImplemented
+	case coordinator.KindBadGateway:
+		return http.StatusBadGateway
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
 func (s *Server) writeCoordError(r *http.Request, w http.ResponseWriter, err error) {
 	var ce *coordinator.Error
 	if errors.As(err, &ce) {
-		status := ce.HTTPStatus
-		if status == 0 {
-			status = http.StatusInternalServerError
-		}
+		status := httpStatusForKind(ce.Kind)
 		if status >= http.StatusInternalServerError {
 			underlying := err
 			if ce.Err != nil {
@@ -960,12 +851,4 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]string{"code": code, "message": msg})
-}
-
-func newPrefixedID(prefix string) string {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return fmt.Sprintf("%s%d", prefix, time.Now().UnixNano())
-	}
-	return prefix + hex.EncodeToString(buf)
 }

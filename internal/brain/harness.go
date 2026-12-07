@@ -59,7 +59,6 @@ type TurnRequest struct {
 	WorkDir           string
 	Message           string
 	Model             string
-	SystemPrompt      string
 	History           []state.TurnEvent
 	Memories          []state.Memory
 	Skills            []string

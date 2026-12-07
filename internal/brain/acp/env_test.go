@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package agy
+package acp
 
 import (
 	"slices"
@@ -32,6 +32,8 @@ func TestSanitizedHarnessEnvStripsControlPlaneSecrets(t *testing.T) {
 		"GEAP_AGENT_ENGINE_ID=9999",
 		"MODEL_ARMOR_TEMPLATE=projects/p/locations/l/templates/t",
 		"UNRELATED_SECRET=must-not-leak",
+		"MALFORMED_NO_EQUALS",
+		"=empty-key",
 	}
 
 	got := SanitizedHarnessEnv(in)

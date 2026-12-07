@@ -45,7 +45,8 @@ type AdapterOptions struct {
 	DefaultModel       string
 	SystemPrompt       string // portable system prompt injected on cold-start hydration
 	BeforeStart        func(ctx context.Context) error
-	MaxActiveSessions  int           // defaults to 2 when --process-per-session is enabled
+	ProcessPerSession  bool          // defaults MaxActiveSessions to 2 when true and MaxActiveSessions <= 0
+	MaxActiveSessions  int           // defaults to 2 when ProcessPerSession is enabled
 	SessionMaxAge      time.Duration // defaults to 45m; negative disables automatic TTL refresh
 	SlotAcquireTimeout time.Duration // defaults to 15s; bounded wait when all slots are busy
 	SessionCWD         string        // optional read-only empty directory for ACP session cwd (never the session workspace)
@@ -96,11 +97,6 @@ func (a *Adapter) Name() string {
 	return filepath.Base(a.opts.Binary)
 }
 
-// Args returns a copy of the resolved CLI arguments passed to the ACP binary.
-func (a *Adapter) Args() []string {
-	return append([]string(nil), a.opts.Args...)
-}
-
 // Start launches the ACP subprocess and completes the initialize/auth handshake.
 func (a *Adapter) Start(ctx context.Context) error {
 	a.mu.Lock()
@@ -138,11 +134,7 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 		a.releaseSession(req.SessionID, entry)
 	}()
 
-	systemPrompt := strings.TrimSpace(req.SystemPrompt)
-	if systemPrompt == "" {
-		systemPrompt = strings.TrimSpace(a.opts.SystemPrompt)
-	}
-	promptText := BuildHydratedPrompt(req, systemPrompt, coldStart)
+	promptText := BuildHydratedPrompt(req, strings.TrimSpace(a.opts.SystemPrompt), coldStart)
 
 	var (
 		textMu  sync.Mutex
@@ -264,7 +256,7 @@ func (a *Adapter) effectiveMaxSessions() int {
 	if a.opts.MaxActiveSessions > 0 {
 		return a.opts.MaxActiveSessions
 	}
-	if slices.Contains(a.opts.Args, "--process-per-session") {
+	if a.opts.ProcessPerSession || slices.Contains(a.opts.Args, "--process-per-session") {
 		return defaultProcessPerSessionLimit
 	}
 	return 0

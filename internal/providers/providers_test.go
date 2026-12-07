@@ -116,9 +116,9 @@ func TestStaticProvidersAndStaging(t *testing.T) {
 
 	// Stage skills into isolated session workspace.
 	exec := hands.NewLocalExecutor(t.TempDir())
-	staged, err := StageSkills(ctx, exec, "sess_stage_001", skills)
-	if err != nil || len(staged) != 1 || staged[0] != "weather-briefing" {
-		t.Fatalf("StageSkills = (%v, %v)", staged, err)
+	staged, err := StageSkillsDetailed(ctx, exec, "sess_stage_001", skills)
+	if err != nil || len(staged) != 1 || staged[0].Name != "weather-briefing" {
+		t.Fatalf("StageSkillsDetailed = (%+v, %v)", staged, err)
 	}
 	gotMD, err := exec.ReadFile(ctx, "sess_stage_001", ".agents/skills/weather-briefing/SKILL.md")
 	if err != nil || string(gotMD) != "# Weather Briefing" {
@@ -126,10 +126,10 @@ func TestStaticProvidersAndStaging(t *testing.T) {
 	}
 
 	// Reject malicious skill name and traversal path during staging.
-	if _, err := StageSkills(ctx, exec, "sess_stage_001", []Skill{{Name: "../evil"}}); err == nil {
+	if _, err := StageSkillsDetailed(ctx, exec, "sess_stage_001", []Skill{{Name: "../evil"}}); err == nil {
 		t.Fatal("expected invalid skill name error")
 	}
-	if _, err := StageSkills(ctx, exec, "sess_stage_001", []Skill{{Name: "good", Files: map[string][]byte{"../../pwn": []byte("x")}}}); err == nil {
+	if _, err := StageSkillsDetailed(ctx, exec, "sess_stage_001", []Skill{{Name: "good", Files: map[string][]byte{"../../pwn": []byte("x")}}}); err == nil {
 		t.Fatal("expected traversal error during staging")
 	}
 }

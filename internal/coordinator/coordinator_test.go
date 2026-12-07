@@ -17,7 +17,6 @@ package coordinator
 import (
 	"context"
 	"errors"
-	"net/http"
 	"sync/atomic"
 	"testing"
 
@@ -93,13 +92,13 @@ func TestCoordinatorTransportAgnosticLifecycleAndBindingsInvalidation(t *testing
 		t.Fatalf("MemoryScopeForSession = %q", got)
 	}
 
-	// Cross-owner GetSession and DeleteSession return 403 coordinator.Error.
+	// Cross-owner GetSession and DeleteSession return forbidden coordinator.Error.
 	var coordErr *Error
-	if _, err := coord.GetSession(ctx, sess.SessionID, bob); !errors.As(err, &coordErr) || coordErr.HTTPStatus != http.StatusForbidden {
-		t.Fatalf("bob GetSession err = %v, want 403", err)
+	if _, err := coord.GetSession(ctx, sess.SessionID, bob); !errors.As(err, &coordErr) || coordErr.Kind != KindForbidden {
+		t.Fatalf("bob GetSession err = %v, want forbidden", err)
 	}
-	if err := coord.DeleteSession(ctx, sess.SessionID, bob); !errors.As(err, &coordErr) || coordErr.HTTPStatus != http.StatusForbidden {
-		t.Fatalf("bob DeleteSession err = %v, want 403", err)
+	if err := coord.DeleteSession(ctx, sess.SessionID, bob); !errors.As(err, &coordErr) || coordErr.Kind != KindForbidden {
+		t.Fatalf("bob DeleteSession err = %v, want forbidden", err)
 	}
 
 	// ExecuteTurn with RefreshProviders=true invalidates bindings cache.

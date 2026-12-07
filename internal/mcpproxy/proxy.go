@@ -232,7 +232,9 @@ func StartProxy(opts Options) (*Proxy, error) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
-		_ = p.server.Serve(ln)
+		if err := p.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			p.logger.Error("loopback MCP auth proxy exited unexpectedly", "error", err)
+		}
 	}()
 	return p, nil
 }
@@ -1229,12 +1231,4 @@ func randomKey(numBytes int) ([]byte, error) {
 		return nil, err
 	}
 	return buf, nil
-}
-
-func isToolsListRequest(body []byte) bool {
-	if len(body) == 0 {
-		return false
-	}
-	var hdr jsonRPCHeader
-	return json.Unmarshal(body, &hdr) == nil && hdr.Method == "tools/list"
 }

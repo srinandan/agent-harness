@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package agy
+package acp
 
 import "strings"
 
@@ -48,9 +48,9 @@ var allowedHarnessEnvKeys = map[string]struct{}{
 }
 
 // SanitizedHarnessEnv filters the control-plane environment down to an explicit
-// allowlist required by the ACP Brain subprocess (`agy acp`), preventing
-// control-plane secrets (such as OBO_STS_CLIENT_SECRET) from leaking into the
-// child process.
+// allowlist required by ACP Brain subprocesses (such as agy acp or pi-acp),
+// preventing control-plane secrets (such as OBO_STS_CLIENT_SECRET) from leaking
+// into the child process.
 func SanitizedHarnessEnv(environ []string) []string {
 	filtered := make([]string, 0, len(allowedHarnessEnvKeys))
 	for _, kv := range environ {

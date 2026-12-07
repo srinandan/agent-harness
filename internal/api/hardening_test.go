@@ -75,7 +75,7 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 		"bob-tok":   {Subject: "sub-bob", Email: "bob@example.com"},
 	}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:         baseStore,
 		Memories:         spyMem,
 		Hands:            exec,
@@ -160,7 +160,7 @@ func TestUserAssertionHardeningAndUnverifiedIgnore(t *testing.T) {
 	exec := hands.NewLocalExecutor(t.TempDir())
 
 	// 1. When A2ATokenVerifier == nil, X-User-Assertion must be ignored completely.
-	unverifiedSrv := NewServer(Dependencies{
+	unverifiedSrv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -174,7 +174,7 @@ func TestUserAssertionHardeningAndUnverifiedIgnore(t *testing.T) {
 	}
 
 	// 2. When TrustedAssertionCallers is set, untrusted callers cannot inject X-User-Assertion.
-	trustedSrv := NewServer(Dependencies{
+	trustedSrv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -201,7 +201,7 @@ func TestUserAssertionHardeningAndUnverifiedIgnore(t *testing.T) {
 	}
 
 	// 3. When UserAssertionVerifier is set, X-User-Assertion is verified and rebinds Subject/Email.
-	verifiedAssertionSrv := NewServer(Dependencies{
+	verifiedAssertionSrv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -231,7 +231,7 @@ func TestUserAssertionHardeningAndUnverifiedIgnore(t *testing.T) {
 func TestIAPCallerVerificationAndIsolation(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -316,7 +316,7 @@ func TestWriteCoordErrorLogs5xxUnderlyingError(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	store := state.NewInMemoryStore()
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Logger:   logger,
 		Sessions: store,
 		Memories: store,
@@ -328,10 +328,10 @@ func TestWriteCoordErrorLogs5xxUnderlyingError(t *testing.T) {
 	req404 := httptest.NewRequest(http.MethodGet, "/v1/sessions/missing", nil)
 	rec404 := httptest.NewRecorder()
 	srv.writeCoordError(req404, rec404, &coordinator.Error{
-		Code:       "not_found",
-		HTTPStatus: http.StatusNotFound,
-		Message:    "session not found",
-		Err:        state.ErrNotFound,
+		Code:    "not_found",
+		Kind:    coordinator.KindNotFound,
+		Message: "session not found",
+		Err:     state.ErrNotFound,
 	})
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("404 status = %d, want 404", rec404.Code)
@@ -344,10 +344,10 @@ func TestWriteCoordErrorLogs5xxUnderlyingError(t *testing.T) {
 	req500 := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
 	rec500 := httptest.NewRecorder()
 	srv.writeCoordError(req500, rec500, &coordinator.Error{
-		Code:       "state_error",
-		HTTPStatus: http.StatusInternalServerError,
-		Message:    "failed to list sessions",
-		Err:        errors.New("geap 403 aiplatform.sessions.list denied"),
+		Code:    "state_error",
+		Kind:    coordinator.KindInternal,
+		Message: "failed to list sessions",
+		Err:     errors.New("geap 403 aiplatform.sessions.list denied"),
 	})
 	if rec500.Code != http.StatusInternalServerError {
 		t.Fatalf("500 status = %d, want 500", rec500.Code)
@@ -389,7 +389,7 @@ func TestDeleteSessionSerializesWithInFlightTurn(t *testing.T) {
 		},
 	}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -399,7 +399,7 @@ func TestDeleteSessionSerializesWithInFlightTurn(t *testing.T) {
 	})
 	handler := srv.Handler()
 
-	sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess_del_race_1", "default", "", nil, "", false, ExecutionModeDirect)
+	sess := testCreateSession(t, srv, "sess_del_race_1", "default", "", nil, "", false, coordinator.ExecutionModeDirect)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -447,7 +447,7 @@ func TestSessionCreationEdgeCasesAndUppercaseExecutionMode(t *testing.T) {
 		},
 	}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions:     store,
 		Memories:     store,
 		Hands:        exec,
@@ -525,7 +525,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 			},
 		}
 
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions: store,
 			Memories: store,
 			Hands:    exec,
@@ -535,7 +535,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 			}},
 		})
 		handler := srv.Handler()
-		sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess_plan_fix_1", "default", "", nil, "", false, ExecutionModePlanExecuteReview)
+		sess := testCreateSession(t, srv, "sess_plan_fix_1", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
 
 		// 1. Initial plan pauses for approval.
 		r1 := httptest.NewRecorder()
@@ -560,7 +560,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 		if !strings.Contains(r3.Body.String(), "event: error\n") {
 			t.Fatalf("expected transient error on first approve, got %s", r3.Body.String())
 		}
-		if !srv.hasPendingPlan(sess.SessionID) {
+		if !testHasPendingPlan(srv, sess.SessionID) {
 			t.Fatal("pendingPlan was destructively popped before Phase 2 succeeded")
 		}
 
@@ -571,7 +571,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 		if !strings.Contains(r4.Body.String(), "event: done\n") || !strings.Contains(r4.Body.String(), "Final report with charts.") {
 			t.Fatalf("expected completed turn on retry approve, got %s", r4.Body.String())
 		}
-		if srv.hasPendingPlan(sess.SessionID) {
+		if testHasPendingPlan(srv, sess.SessionID) {
 			t.Fatal("pendingPlan should be cleared after successful completion")
 		}
 
@@ -611,14 +611,14 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 			},
 		}
 
-		srv := NewServer(Dependencies{
+		srv := newServerForTest(testServerConfig{
 			Sessions: store,
 			Memories: store,
 			Hands:    exec,
 			Harness:  harness,
 			Reviewer: eval.NewHeuristicReviewer(nil),
 		})
-		sess, _, _, _ := srv.createSessionRecord(context.Background(), "sess_heur_recov", "default", "", nil, "", false, ExecutionModePlanExecuteReview)
+		sess := testCreateSession(t, srv, "sess_heur_recov", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"compute 42","max_iterations":2}`)))

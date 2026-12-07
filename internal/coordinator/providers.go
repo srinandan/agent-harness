@@ -1,0 +1,185 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package coordinator
+
+import (
+	"context"
+	"errors"
+
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/mcpproxy"
+	"github.com/srinandan/agent-harness/internal/providers"
+	"github.com/srinandan/agent-harness/internal/telemetry"
+)
+
+func (c *Coordinator) resolveAndStageProviders(
+	ctx context.Context,
+	sessionID string,
+	requestedSkills []string,
+	useRegistry bool,
+) ([]string, []string, error) {
+	var selected []providers.Skill
+	if len(requestedSkills) > 0 {
+		skillProviders := []providers.SkillProvider{c.deps.StaticSkills}
+		if useRegistry && c.deps.DynamicSkills != nil {
+			skillProviders = append(skillProviders, c.deps.DynamicSkills)
+		}
+		comp := providers.NewCompositeSkillProvider(c.deps.Logger, skillProviders...)
+		for _, id := range requestedSkills {
+			sk, err := comp.GetSkill(ctx, id)
+			if err != nil {
+				if errors.Is(err, providers.ErrSkillNotFound) {
+					continue
+				}
+				return nil, nil, err
+			}
+			selected = append(selected, sk)
+		}
+	} else {
+		if c.deps.StaticSkills != nil {
+			staticList, err := c.deps.StaticSkills.ListSkills(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			selected = append(selected, staticList...)
+		}
+		if useRegistry && c.deps.DynamicSkills != nil && c.deps.RegistryMCP == nil {
+			dynList, err := c.deps.DynamicSkills.ListSkills(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			selected = append(selected, dynList...)
+		}
+	}
+
+	stagedDetailed, err := providers.StageSkillsDetailed(ctx, c.deps.Hands, sessionID, selected)
+	if err != nil {
+		return nil, nil, err
+	}
+	var genAI *telemetry.GenAI
+	if c.deps.Telemetry != nil {
+		genAI = c.deps.Telemetry.GenAI
+	}
+	stagedNames := make([]string, 0, len(stagedDetailed))
+	provenances := make([]brain.SkillProvenance, 0, len(stagedDetailed))
+	for _, res := range stagedDetailed {
+		stagedNames = append(stagedNames, res.Name)
+		prov := brainSkillFromStaged(res, "session_init")
+		provenances = append(provenances, prov)
+
+		stageCtx, endStage := genAI.StartSkillStage(ctx, sessionID, res.Name, "session_init")
+		endStage(telemetrySkillFromBrain(prov), nil)
+		c.deps.Logger.InfoContext(stageCtx, "skill_staged",
+			"session_id", sessionID,
+			"skill", res.Name,
+			"skill_uid", res.UID,
+			"skill_id", res.SkillID,
+			"skill_revision", res.Revision,
+			"skill_revision_id", res.RevisionID,
+			"skill_source", res.Source,
+			"stage_trigger", "session_init",
+		)
+	}
+	c.setSessionSkills(sessionID, provenances)
+
+	mcpSpecs := c.buildSessionMCPSpecs(ctx, sessionID, useRegistry)
+	mcpNames := make([]string, 0, len(mcpSpecs))
+	for _, spec := range mcpSpecs {
+		mcpNames = append(mcpNames, spec.Name)
+	}
+	return stagedNames, mcpNames, nil
+}
+
+func (c *Coordinator) invalidateBindingsCache() {
+	if inv, ok := c.deps.RegistryMCP.(bindingsCacheInvalidator); ok {
+		inv.InvalidateBindingsCache()
+	}
+	if inv, ok := c.deps.BoundTools.(bindingsCacheInvalidator); ok {
+		inv.InvalidateBindingsCache()
+	}
+}
+
+func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string, useRegistry bool) []brain.MCPServerSpec {
+	specs := []brain.MCPServerSpec{}
+	if c.hasHandsMCP() {
+		url, headers := c.deps.HandsMCP.EndpointForSession(sessionID)
+		specs = append(specs, brain.MCPServerSpec{Name: "hands", URL: url, Headers: headers})
+	}
+
+	var remoteConfigs []providers.MCPServerConfig
+	if useRegistry && c.deps.RegistryMCP != nil {
+		spec, err := c.deps.RegistryMCP.MCPServerSpec(ctx)
+		if err != nil {
+			c.deps.Logger.WarnContext(ctx, "agent registry MCP spec failed", "session_id", sessionID, "error", err)
+		} else {
+			remoteConfigs = append(remoteConfigs, spec)
+		}
+	}
+	toolProviders := []providers.ToolProvider{c.deps.StaticTools}
+	if useRegistry && c.deps.BoundTools != nil {
+		toolProviders = append(toolProviders, c.deps.BoundTools)
+	}
+	discovered, err := providers.NewCompositeToolProvider(c.deps.Logger, toolProviders...).ListMCPServers(ctx)
+	if err != nil {
+		c.deps.Logger.WarnContext(ctx, "tool provider discovery failed", "session_id", sessionID, "error", err)
+	} else {
+		remoteConfigs = append(remoteConfigs, discovered...)
+	}
+
+	for _, cfg := range remoteConfigs {
+		if !c.hasMCPProxy() {
+			specs = append(specs, cfg.ToBrainSpec())
+			continue
+		}
+		rewritten, proxyErr := c.deps.MCPProxy.EndpointForSession(sessionID, mcpproxy.UpstreamSpec{
+			Name:           cfg.Name,
+			URL:            cfg.URL,
+			Headers:        cfg.Headers,
+			AuthMode:       cfg.AuthMode,
+			AuthProviderID: cfg.AuthProviderID,
+			HeaderName:     cfg.HeaderName,
+			Audience:       cfg.Audience,
+			Scopes:         cfg.Scopes,
+			ContinueURI:    cfg.ContinueURI,
+			QuotaProject:   cfg.QuotaProject,
+		})
+		if proxyErr != nil {
+			c.deps.Logger.WarnContext(ctx, "mcp proxy registration failed; skipping server",
+				"session_id", sessionID, "server_name", cfg.Name, "error", proxyErr)
+			continue
+		}
+		specs = append(specs, rewritten)
+	}
+	return specs
+}
+
+func (c *Coordinator) setSessionSkills(sessionID string, skills []brain.SkillProvenance) {
+	c.sessionSkillsMu.Lock()
+	c.sessionSkills[sessionID] = append([]brain.SkillProvenance(nil), skills...)
+	c.sessionSkillsMu.Unlock()
+}
+
+func (c *Coordinator) getSessionSkills(sessionID string) []brain.SkillProvenance {
+	c.sessionSkillsMu.RLock()
+	out := append([]brain.SkillProvenance(nil), c.sessionSkills[sessionID]...)
+	c.sessionSkillsMu.RUnlock()
+	return out
+}
+
+func (c *Coordinator) deleteSessionSkills(sessionID string) {
+	c.sessionSkillsMu.Lock()
+	delete(c.sessionSkills, sessionID)
+	c.sessionSkillsMu.Unlock()
+}

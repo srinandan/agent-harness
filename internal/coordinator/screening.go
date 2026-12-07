@@ -1,0 +1,108 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package coordinator
+
+import (
+	"context"
+
+	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/telemetry"
+)
+
+func (c *Coordinator) screenTurnContent(
+	ctx context.Context,
+	genAI *telemetry.GenAI,
+	sessionID string,
+	stage guardrails.Stage,
+	prompt string,
+	response string,
+) (TurnOutcome, bool) {
+	if !c.deps.Guardrail.Enabled() {
+		return TurnOutcome{}, false
+	}
+
+	checkCtx, endCheck := genAI.StartGuardrailCheck(ctx, telemetry.GuardrailCheckParams{
+		SessionID: sessionID,
+		Stage:     string(stage),
+	})
+
+	var (
+		decision guardrails.Decision
+		err      error
+	)
+	if stage == guardrails.StageUserPrompt {
+		decision, err = c.deps.Guardrail.ScreenUserPrompt(checkCtx, prompt)
+	} else {
+		decision, err = c.deps.Guardrail.ScreenModelResponse(checkCtx, prompt, response)
+	}
+
+	if err != nil {
+		if c.deps.GuardrailFailOpen {
+			endCheck("fail_open", nil, err)
+			c.deps.Logger.WarnContext(ctx, "guardrail screening failed; allowing (fail-open)",
+				"session_id", sessionID, "stage", string(stage), "error", err)
+			return TurnOutcome{}, false
+		}
+		endCheck("error", nil, err)
+		c.deps.Logger.ErrorContext(ctx, "guardrail screening failed; blocking (fail-closed)",
+			"session_id", sessionID, "stage", string(stage), "error", err)
+		return TurnOutcome{
+			GuardrailBlocked: true,
+			BlockStage:       stage,
+			BlockReason:      "guardrail_error",
+			BlockFilters:     []string{},
+			BlockMessage:     guardrailErrorMessage(stage),
+		}, true
+	}
+
+	if !decision.Allowed {
+		matched := decision.MatchedFilters
+		if matched == nil {
+			matched = []string{}
+		}
+		endCheck("blocked", matched, nil)
+		c.deps.Logger.WarnContext(ctx, "guardrail blocked content",
+			"session_id", sessionID,
+			"stage", string(stage),
+			"template", decision.Template,
+			"matched_filters", matched,
+			"reason", decision.Reason,
+		)
+		return TurnOutcome{
+			GuardrailBlocked: true,
+			BlockStage:       stage,
+			BlockReason:      decision.Reason,
+			BlockFilters:     matched,
+			BlockMessage:     guardrailPolicyMessage(stage),
+		}, true
+	}
+
+	endCheck("allowed", nil, nil)
+	return TurnOutcome{}, false
+}
+
+func guardrailPolicyMessage(stage guardrails.Stage) string {
+	if stage == guardrails.StageModelResponse {
+		return "Response blocked by Model Armor guardrail."
+	}
+	return "Request blocked by Model Armor guardrail."
+}
+
+func guardrailErrorMessage(stage guardrails.Stage) string {
+	if stage == guardrails.StageModelResponse {
+		return "Response blocked because guardrail screening failed (fail-closed)."
+	}
+	return "Request blocked because guardrail screening failed (fail-closed)."
+}

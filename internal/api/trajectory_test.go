@@ -163,7 +163,7 @@ func TestExecuteTurnAssemblesTrajectoryAndCorrelatesSkillProvenance(t *testing.T
 		},
 	}
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Logger:       tel.Logger,
 		Sessions:     memStore,
 		Memories:     memStore,
@@ -285,7 +285,7 @@ func TestExecuteTurnAssemblesTrajectoryAndCorrelatesSkillProvenance(t *testing.T
 func TestExecuteTurnGuardrailBlockRecordsTrajectory(t *testing.T) {
 	memStore := state.NewInMemoryStore()
 	handsExec := hands.NewLocalExecutor(t.TempDir())
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Sessions: memStore,
 		Memories: memStore,
 		Hands:    handsExec,
@@ -362,7 +362,7 @@ func TestExecuteTurnRunsAsyncOnlineEvaluationAndDrainsOnClose(t *testing.T) {
 	memStore := state.NewInMemoryStore()
 	handsExec := hands.NewLocalExecutor(t.TempDir())
 
-	srv := NewServer(Dependencies{
+	srv := newServerForTest(testServerConfig{
 		Logger:   tel.Logger,
 		Sessions: memStore,
 		Memories: memStore,

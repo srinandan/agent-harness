@@ -1,0 +1,439 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package coordinator
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/srinandan/agent-harness/internal/auth"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/mcpproxy"
+	"github.com/srinandan/agent-harness/internal/state"
+	"github.com/srinandan/agent-harness/internal/telemetry"
+)
+
+type harnessPhaseParams struct {
+	genAI            *telemetry.GenAI
+	turnSpan         *telemetry.AgentTurnSpan
+	recorder         *trajectoryRecorder
+	sess             state.Session
+	workDir          string
+	prompt           string
+	requestedModel   string
+	loadedSkills     []string
+	mcpSpecs         []brain.MCPServerSpec
+	memories         []state.Memory
+	refreshSession   bool
+	readOnly         bool
+	caller           auth.CallerIdentity
+	bufferTextDeltas bool
+	cb               TurnCallbacks
+	budget           *turnBudget
+}
+
+type harnessPhaseOutcome struct {
+	result  brain.TurnResult
+	deltas  []brain.Event
+	consent *auth.ConsentRequiredError
+	err     error
+}
+
+func (c *Coordinator) prepareSessionProviders(ctx context.Context, sess state.Session, refreshProviders bool) ([]brain.MCPServerSpec, []string) {
+	if refreshProviders {
+		c.invalidateBindingsCache()
+	}
+	mcpSpecs := c.buildSessionMCPSpecs(ctx, sess.SessionID, sess.UseRegistry)
+	loadedSkills := sess.LoadedSkills
+	if refreshProviders {
+		refreshedSkills, _, err := c.resolveAndStageProviders(ctx, sess.SessionID, nil, sess.UseRegistry)
+		if err != nil {
+			c.deps.Logger.WarnContext(ctx, "refresh providers failed", "session_id", sess.SessionID, "error", err)
+		} else {
+			loadedSkills = refreshedSkills
+		}
+	}
+	return mcpSpecs, loadedSkills
+}
+
+func (c *Coordinator) recordInitialSessionSkills(sessionID string, recorder *trajectoryRecorder, turnSpan *telemetry.AgentTurnSpan) {
+	for _, sk := range c.getSessionSkills(sessionID) {
+		recorder.recordSkill(sk)
+		turnSpan.RecordSkill(telemetrySkillFromBrain(sk))
+	}
+}
+
+// runBoundHarnessPhase binds HandsMCP and MCPProxy for the duration of a single
+// harness turn (direct, plan, or execute iteration), streams or buffers events
+// through one shared callback, and captures any 3LO consent requirement.
+func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhaseParams) harnessPhaseOutcome {
+	var unbindHands func()
+	if c.hasHandsMCP() {
+		unbindHands = c.deps.HandsMCP.BindSessionTurnWithOptions(p.sess.SessionID, ctx, hands.TurnBindingOptions{
+			ReadOnly: p.readOnly,
+			OnSkill: func(res hands.StagedSkillResult) {
+				prov := brainSkillFromStaged(res, "lazy_stage_skill")
+				p.recorder.recordSkill(prov)
+				p.turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
+			},
+			BeforeToolCall: p.budget.allowToolExecution,
+		})
+	} else {
+		unbindHands = func() {}
+	}
+	defer unbindHands()
+
+	var (
+		consentMu      sync.Mutex
+		pendingConsent *auth.ConsentRequiredError
+	)
+	var unbindProxy func()
+	if c.hasMCPProxy() {
+		unbindProxy = c.deps.MCPProxy.BindSessionTurn(p.sess.SessionID, ctx, mcpproxy.TurnBinding{
+			Caller:         p.caller,
+			ReadOnly:       p.readOnly,
+			BeforeToolCall: p.budget.allowToolExecution,
+			OnConsentRequired: func(ce auth.ConsentRequiredError) {
+				consentMu.Lock()
+				if pendingConsent == nil {
+					cp := ce
+					pendingConsent = &cp
+				}
+				consentMu.Unlock()
+			},
+		})
+	} else {
+		unbindProxy = func() {}
+	}
+	defer unbindProxy()
+
+	var (
+		cbMu         sync.Mutex
+		turnFinished bool
+		openTools    = make(map[string]func(string, any, error))
+		deltas       []brain.Event
+	)
+	closeRemainingTools := func() {
+		cbMu.Lock()
+		turnFinished = true
+		for id, endFn := range openTools {
+			endFn("completed", nil, nil)
+			delete(openTools, id)
+		}
+		cbMu.Unlock()
+	}
+
+	if _, slotManaged := c.deps.Harness.(brain.SlotManagedHarness); !slotManaged {
+		p.budget.armTimeout()
+	}
+
+	res, err := c.deps.Harness.RunTurn(ctx, brain.TurnRequest{
+		SessionID:         p.sess.SessionID,
+		WorkDir:           p.workDir,
+		Message:           p.prompt,
+		Model:             p.requestedModel,
+		History:           p.sess.Events,
+		Memories:          p.memories,
+		Skills:            p.loadedSkills,
+		ContextHints:      c.deps.ContextHints,
+		MCPServers:        p.mcpSpecs,
+		RefreshSession:    p.refreshSession,
+		OnSessionAcquired: p.budget.armTimeout,
+		OnUsageUpdate:     p.budget.recordUsageUpdate,
+	}, func(ev brain.Event) {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		if turnFinished {
+			return
+		}
+		if ev.Type == brain.EventToolCall {
+			if p.budget.recordToolCall() {
+				return
+			}
+		}
+		p.recorder.recordEvent(ev)
+		if p.genAI != nil {
+			switch ev.Type {
+			case brain.EventToolCall:
+				callID, _ := ev.Data["call_id"].(string)
+				toolName, _ := ev.Data["name"].(string)
+				if callID != "" {
+					_, endTool := p.genAI.StartToolCall(ctx, telemetry.ToolCallParams{
+						SessionID: p.sess.SessionID,
+						CallID:    callID,
+						ToolName:  toolName,
+						ToolType:  "extension",
+						Args:      ev.Data["args"],
+					})
+					openTools[callID] = endTool
+				}
+			case brain.EventToolResult:
+				callID, _ := ev.Data["call_id"].(string)
+				status, _ := ev.Data["status"].(string)
+				if endTool, ok := openTools[callID]; ok {
+					endTool(status, ev.Data["output"], nil)
+					delete(openTools, callID)
+				}
+			}
+		}
+		if ev.Type == brain.EventTextDelta {
+			if p.bufferTextDeltas {
+				deltas = append(deltas, ev)
+				return
+			}
+		}
+		if p.cb.OnEvent != nil {
+			p.cb.OnEvent(ev)
+		}
+	})
+	closeRemainingTools()
+
+	consentMu.Lock()
+	consent := pendingConsent
+	consentMu.Unlock()
+
+	return harnessPhaseOutcome{
+		result:  res,
+		deltas:  deltas,
+		consent: consent,
+		err:     err,
+	}
+}
+
+type phaseFailureClass int
+
+const (
+	phaseOK phaseFailureClass = iota
+	phaseConsentRequired
+	phaseBusy
+	phaseBudgetExceeded
+	phaseHarnessError
+)
+
+func (c *Coordinator) classifyPhaseResult(
+	ctx context.Context,
+	parentCtx context.Context,
+	sessID string,
+	model string,
+	priorUsage brain.TokenUsage,
+	phase harnessPhaseOutcome,
+	budget *turnBudget,
+	recorder *trajectoryRecorder,
+	turnSpan *telemetry.AgentTurnSpan,
+	endPhaseSpan func(status string, err error),
+	logLabel string,
+) (phaseFailureClass, TurnOutcome) {
+	if endPhaseSpan == nil {
+		endPhaseSpan = func(string, error) {}
+	}
+	combinedUsage := addTokenUsage(priorUsage, phase.result.Usage)
+
+	if phase.consent != nil {
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		c.savePendingConsent(persistCtx, sessID, *phase.consent)
+		cancelPersist()
+		resolvedModel := phase.result.Model
+		if resolvedModel == "" {
+			resolvedModel = model
+		}
+		endPhaseSpan("auth_required", nil)
+		turnSpan.End(resolvedModel, "", nil)
+		return phaseConsentRequired, TurnOutcome{
+			SessionID:    sessID,
+			Model:        resolvedModel,
+			Usage:        combinedUsage,
+			AuthRequired: phase.consent,
+			Trajectory:   recorder.finish("auth_required", resolvedModel, "", combinedUsage, nil),
+		}
+	}
+
+	if errors.Is(phase.err, brain.ErrHarnessBusy) {
+		endPhaseSpan("busy", phase.err)
+		return phaseBusy, TurnOutcome{
+			SessionID: sessID,
+			Model:     model,
+			Usage:     priorUsage,
+			ErrCode:   "harness_busy",
+			Err:       phase.err,
+		}
+	}
+
+	if reason, exceeded := budget.exceededReason(parentCtx, phase.err); exceeded {
+		budgetErr := errors.New(reason)
+		endPhaseSpan("budget_exceeded", budgetErr)
+		c.deps.Logger.WarnContext(parentCtx, "turn budget exceeded", "session_id", sessID, "reason", reason)
+		return phaseBudgetExceeded, TurnOutcome{
+			SessionID: sessID,
+			Model:     model,
+			Usage:     combinedUsage,
+			ErrCode:   "budget_exceeded",
+			Err:       budgetErr,
+		}
+	}
+
+	if phase.err != nil {
+		endPhaseSpan("", phase.err)
+		c.deps.Logger.ErrorContext(ctx, logLabel+" failed", "session_id", sessID, "error", phase.err)
+		return phaseHarnessError, TurnOutcome{
+			SessionID: sessID,
+			Model:     model,
+			Usage:     priorUsage,
+			ErrCode:   "harness_error",
+			Err:       phase.err,
+		}
+	}
+
+	if reason, exceeded := budget.checkTokens(combinedUsage); exceeded {
+		budgetErr := errors.New(reason)
+		endPhaseSpan("budget_exceeded", budgetErr)
+		c.deps.Logger.WarnContext(parentCtx, "turn token budget exceeded", "session_id", sessID, "reason", reason)
+		return phaseBudgetExceeded, TurnOutcome{
+			SessionID: sessID,
+			Model:     model,
+			Usage:     combinedUsage,
+			ErrCode:   "budget_exceeded",
+			Err:       budgetErr,
+		}
+	}
+
+	return phaseOK, TurnOutcome{}
+}
+
+func recordTurnSpanUsage(turnSpan *telemetry.AgentTurnSpan, usage brain.TokenUsage) {
+	if usage.IsZero() {
+		return
+	}
+	turnSpan.RecordUsage(telemetry.TokenUsage{
+		InputTokens:       usage.InputTokens,
+		OutputTokens:      usage.OutputTokens,
+		CachedReadTokens:  usage.CachedReadTokens,
+		CachedWriteTokens: usage.CachedWriteTokens,
+		ThoughtTokens:     usage.ThoughtTokens,
+		TotalTokens:       usage.TotalTokens,
+		ContextUsed:       usage.ContextUsed,
+		ContextSize:       usage.ContextSize,
+	})
+}
+
+type finishTurnParams struct {
+	genAI              *telemetry.GenAI
+	turnSpan           *telemetry.AgentTurnSpan
+	recorder           *trajectoryRecorder
+	sess               state.Session
+	resolvedModel      string
+	promptForScreening string
+	userEvent          state.TurnEvent
+	finalText          string
+	usage              brain.TokenUsage
+	bufferedTextDeltas []brain.Event
+	clearPendingPlan   bool
+	reviewSummary      *ReviewSummary
+	cb                 TurnCallbacks
+}
+
+func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOutcome {
+	recordTurnSpanUsage(p.turnSpan, p.usage)
+
+	// Persist completed turn history on a short detached context so turns that
+	// finish near TURN_TIMEOUT are not lost or misreported as state_error (B-5).
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelPersist()
+
+	if p.clearPendingPlan {
+		if clearErr := c.ClearPendingPlan(persistCtx, p.sess.SessionID); clearErr != nil {
+			c.deps.Logger.ErrorContext(persistCtx, "clear pending plan failed", "session_id", p.sess.SessionID, "error", clearErr)
+			p.turnSpan.End(p.resolvedModel, "", clearErr)
+			return TurnOutcome{
+				SessionID:  p.sess.SessionID,
+				Model:      p.resolvedModel,
+				Usage:      p.usage,
+				Trajectory: p.recorder.finish("error", p.resolvedModel, "", p.usage, clearErr),
+				ErrCode:    "state_error",
+				Err:        errors.New("failed to clear pending plan"),
+			}
+		}
+	}
+
+	if block, blocked := c.screenTurnContent(persistCtx, p.genAI, p.sess.SessionID, guardrails.StageModelResponse, p.promptForScreening, p.finalText); blocked {
+		p.recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
+		p.turnSpan.End(p.resolvedModel, "", nil)
+		block.SessionID = p.sess.SessionID
+		block.Model = p.resolvedModel
+		block.Usage = p.usage
+		block.Trajectory = p.recorder.finish("guardrail_blocked", p.resolvedModel, "", p.usage, nil)
+		return block
+	}
+
+	if err := c.deps.Sessions.AppendEvent(persistCtx, p.sess.SessionID, p.userEvent); err != nil {
+		p.turnSpan.End(p.resolvedModel, "", err)
+		return TurnOutcome{
+			SessionID:  p.sess.SessionID,
+			Model:      p.resolvedModel,
+			Usage:      p.usage,
+			Trajectory: p.recorder.finish("error", p.resolvedModel, "", p.usage, err),
+			ErrCode:    "state_error",
+			Err:        errors.New("failed to record user event"),
+		}
+	}
+
+	assistantEvent := state.TurnEvent{Role: "assistant", Text: p.finalText, Timestamp: time.Now().UTC()}
+	if err := c.deps.Sessions.AppendEvent(persistCtx, p.sess.SessionID, assistantEvent); err != nil {
+		c.deps.Logger.ErrorContext(persistCtx, "failed to persist assistant event", "session_id", p.sess.SessionID, "error", err)
+		p.turnSpan.End(p.resolvedModel, "", err)
+		return TurnOutcome{
+			SessionID:  p.sess.SessionID,
+			Model:      p.resolvedModel,
+			Usage:      p.usage,
+			Trajectory: p.recorder.finish("error", p.resolvedModel, "", p.usage, err),
+			ErrCode:    "state_error",
+			Err:        errors.New("failed to record assistant event"),
+		}
+	}
+
+	if p.cb.OnEvent != nil {
+		for _, ev := range p.bufferedTextDeltas {
+			p.cb.OnEvent(ev)
+		}
+	}
+
+	p.turnSpan.End(p.resolvedModel, p.finalText, nil)
+
+	memUpdated := c.scheduleMemoryGeneration(persistCtx, p.sess.SessionID, MemoryScopeForSession(p.sess), []state.TurnEvent{p.userEvent, assistantEvent})
+
+	return TurnOutcome{
+		SessionID:       p.sess.SessionID,
+		Model:           p.resolvedModel,
+		FinalText:       p.finalText,
+		Usage:           p.usage,
+		MemoriesUpdated: memUpdated,
+		ReviewSummary:   p.reviewSummary,
+		Trajectory:      p.recorder.finish("ok", p.resolvedModel, p.finalText, p.usage, nil),
+	}
+}
+
+func joinTextDeltas(events []brain.Event) string {
+	var b strings.Builder
+	for _, ev := range events {
+		if delta, ok := ev.Data["delta"].(string); ok {
+			b.WriteString(delta)
+		}
+	}
+	return b.String()
+}
