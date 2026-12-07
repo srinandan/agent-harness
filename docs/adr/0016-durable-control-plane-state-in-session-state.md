@@ -6,7 +6,7 @@ Accepted. Supersedes the in-memory-only task tracking trade-off in [ADR-0010](00
 
 ## Context
 
-Cloud Run scales Agent Harness to zero when idle and can replace container instances between user turns. Early releases kept paused Plan-Execute-Review plans, A2A task records, and pending 3LO OAuth consent state only in process memory. When a container restarted between turns, a caller attempting to approve a pending plan, poll `tasks/get`, cancel a paused task, or finalize a 3LO consent callback lost state.
+Cloud Run scales Agent Harness to zero when idle and can replace container instances between user turns. Early releases kept paused Plan-Execute-Review plans, A2A task records, and pending 3LO OAuth consent state only in process memory. When a container restarted between turns, a caller attempting to approve a pending plan, poll `GetTask`, cancel a paused task, or finalize a 3LO consent callback lost state.
 
 Adding a second database alongside GEAP Sessions would complicate setup, credentials, and operational footprint for every fork. GEAP Sessions already exposes a mutable `sessionState` JSON map on each session resource.
 
@@ -18,7 +18,7 @@ Persist durable control plane workflow state inside `state.Session.State` (backe
 2. **Per-session serialized patches and explicit key deletion**: `geap.Client.UpdateSessionState` serializes concurrent patches per session ID to avoid read-modify-write races, sends explicit JSON `null` values for keys set to `nil` so deletion works under both merge and replace semantics, and surfaces GEAP 8 MiB payload limit errors clearly.
 3. **Control plane keys**:
    - `pending_plan` holds paused Plan-Execute-Review plans (`Plan`, original goal, model, max iterations) across cold starts until approved, revised, rejected, or canceled.
-   - `a2a_tasks` stores up to 20 sanitized recent A2A tasks per session (each capped at 64 KiB). `sanitizeA2ATaskForStorage` strips inline file bytes (preserving `workspace_path`, `size_bytes`, and `sha256` references) and strips single-use consent secrets (`consent_url`, `consent_nonce`, `uid`). Harness-minted task IDs embed the owning `session_id` so `tasks/get` and `tasks/cancel` resolve in one lookup after cold starts, with a bounded negative miss cache and owner-scoped `ListSessions` fallback for custom caller task IDs.
+   - `a2a_tasks` stores up to 20 sanitized recent A2A tasks per session (each capped at 64 KiB). `sanitizeA2ATaskForStorage` strips inline file bytes (preserving `workspace_path`, `size_bytes`, and `sha256` references) and strips single-use consent secrets (`consent_url`, `consent_nonce`, `uid`). Harness-minted task IDs embed the owning `session_id` so `GetTask` and `CancelTask` resolve in one lookup after cold starts, with a bounded negative miss cache and owner-scoped `ListSessions` fallback for custom caller task IDs.
    - `pending_consent` binds an outstanding 3LO consent nonce, Auth Manager UID, and auth provider ID to the session owner until `POST /v1/auth/finalize` or `GET /v1/auth/callback` completes.
 4. **Pagination and multi-tenant listing**: `ListSessions` filters by `owner_subject` and optional `scope`, using composite cursors (`pageToken` + item offset) in `geap.Client` so filtered pages never skip or duplicate sessions.
 

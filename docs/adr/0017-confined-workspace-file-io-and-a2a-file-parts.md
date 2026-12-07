@@ -17,9 +17,9 @@ Expose owner-scoped workspace file endpoints and A2A file part staging through `
 1. **REST workspace file endpoints**:
    - `PUT /v1/sessions/{session_id}/files/{path...}` writes a file up to 10 MiB (`MaxWorkspaceFileBytes`) under the session's confined workspace directory.
    - `GET /v1/sessions/{session_id}/files/{path...}` streams a workspace file with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
-2. **A2A `FilePart` staging and output artifacts**:
-   - `SendMessage` and `SendStreamingMessage` accept up to 5 inline base64 `FilePart` attachments (5 MiB decoded each), reject remote URIs (zero server-side fetches), sanitize filenames, and stage files under `uploads/<filename>` before the turn begins.
-   - Callers can list workspace paths in `metadata.output_files` to return completed workspace outputs as base64 A2A `FilePart` artifacts alongside `workspace_path`, `size_bytes`, and `sha256` metadata. Persisted A2A tasks omit raw bytes and re-hydrate file bytes on demand during `tasks/get`.
+2. **A2A binary `Part` staging and output artifacts**:
+   - `SendMessage` and `SendStreamingMessage` accept up to 5 inline base64 A2A v1.0 binary `Part` attachments (`raw`, `filename`, `mediaType`; 5 MiB decoded each), reject remote `url` references (zero server-side fetches), sanitize filenames, and stage files under `uploads/<filename>` before the turn begins.
+   - Callers can list workspace paths in `metadata.output_files` to return completed workspace outputs as base64 A2A v1.0 binary `Part` artifacts alongside `workspace_path`, `size_bytes`, and `sha256` metadata. Persisted A2A tasks omit `raw` bytes and re-hydrate file bytes on demand during `GetTask`.
 3. **Security boundaries**:
    - Every read and write verifies session ownership (`owner_subject`) and acquires the per-session turn lock so file mutations never race in-flight turns or atomic writes.
    - `sanitizeWorkspaceRelPath` rejects empty paths, absolute paths, `..` traversal segments, and writes under `.agents/` so callers cannot inject malicious skills or alter staged `SKILL.md` files.

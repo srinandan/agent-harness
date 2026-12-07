@@ -83,7 +83,7 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 		if len(card.SupportedInterfaces) != 1 ||
 			card.SupportedInterfaces[0].URL != "https://agent-harness.example.com/a2a" ||
 			card.SupportedInterfaces[0].ProtocolBinding != "JSONRPC" ||
-			card.SupportedInterfaces[0].ProtocolVersion != "1.0.0" {
+			card.SupportedInterfaces[0].ProtocolVersion != "1.0" {
 			t.Fatalf("unexpected supportedInterfaces: %+v", card.SupportedInterfaces)
 		}
 		if !card.Capabilities.Streaming {
@@ -216,22 +216,28 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 			t.Fatalf("extended card missing enriched self skills/capabilities: %s", extBody)
 		}
 
-		// 4. JSON-RPC GetExtendedAgentCard & agent/getAuthenticatedExtendedCard require Authorization.
-		for _, method := range []string{"GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard"} {
-			rpcUnauth := httptest.NewRecorder()
-			handler.ServeHTTP(rpcUnauth, httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e1","method":"`+method+`"}`)))
-			if !strings.Contains(rpcUnauth.Body.String(), `-32002`) {
-				t.Fatalf("unauth %s = %s, want -32002", method, rpcUnauth.Body.String())
-			}
+		// 4. JSON-RPC GetExtendedAgentCard requires Authorization; deprecated v0.3 alias is rejected (-32601).
+		rpcUnauth := httptest.NewRecorder()
+		handler.ServeHTTP(rpcUnauth, httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e1","method":"GetExtendedAgentCard"}`)))
+		if !strings.Contains(rpcUnauth.Body.String(), `-32010`) {
+			t.Fatalf("unauth GetExtendedAgentCard = %s, want -32010", rpcUnauth.Body.String())
+		}
 
-			rpcAuthReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e2","method":"`+method+`"}`))
-			rpcAuthReq.Header.Set("Authorization", "Bearer "+secretToken)
-			rpcAuth := httptest.NewRecorder()
-			handler.ServeHTTP(rpcAuth, rpcAuthReq)
-			rpcBody := rpcAuth.Body.String()
-			if !strings.Contains(rpcBody, `"bearerAuth"`) || !strings.Contains(rpcBody, `"agent-runtime-capabilities"`) || strings.Contains(rpcBody, "dynamic-registry-skill") {
-				t.Fatalf("auth %s = %s, want bearerAuth + self capabilities without external registry dump", method, rpcBody)
-			}
+		rpcAuthReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e2","method":"GetExtendedAgentCard"}`))
+		rpcAuthReq.Header.Set("Authorization", "Bearer "+secretToken)
+		rpcAuth := httptest.NewRecorder()
+		handler.ServeHTTP(rpcAuth, rpcAuthReq)
+		rpcBody := rpcAuth.Body.String()
+		if !strings.Contains(rpcBody, `"bearerAuth"`) || !strings.Contains(rpcBody, `"agent-runtime-capabilities"`) || strings.Contains(rpcBody, "dynamic-registry-skill") {
+			t.Fatalf("auth GetExtendedAgentCard = %s, want bearerAuth + self capabilities without external registry dump", rpcBody)
+		}
+
+		v03Req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e3","method":"agent/getAuthenticatedExtendedCard"}`))
+		v03Req.Header.Set("Authorization", "Bearer "+secretToken)
+		v03Rec := httptest.NewRecorder()
+		handler.ServeHTTP(v03Rec, v03Req)
+		if !strings.Contains(v03Rec.Body.String(), `-32601`) {
+			t.Fatalf("deprecated v0.3 agent/getAuthenticatedExtendedCard = %s, want -32601", v03Rec.Body.String())
 		}
 	})
 }
@@ -263,7 +269,7 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 		return rec
 	}
 
-	t.Run("message/send auto-creates session, persists turn, and tasks/get retrieves it", func(t *testing.T) {
+	t.Run("SendMessage auto-creates session, persists turn, and GetTask retrieves it in pure A2A v1.0 shape", func(t *testing.T) {
 		srv, store := newGuardrailTestServer(t, fakeHarness{
 			runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 				return brain.TurnResult{
@@ -278,32 +284,40 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 		rec := postA2A(t, handler, `{
 			"jsonrpc": "2.0",
 			"id": "rpc-1",
-			"method": "message/send",
+			"method": "SendMessage",
 			"params": {
 				"message": {
-					"role": "user",
+					"messageId": "msg-in-1",
+					"role": "ROLE_USER",
 					"contextId": "sess_a2a_demo01",
-					"parts": [{"kind": "text", "text": "Tokyo weather"}]
+					"parts": [{"text": "Tokyo weather"}]
 				}
 			}
 		}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
 		}
+		if strings.Contains(rec.Body.String(), `"kind":`) {
+			t.Fatalf("v1.0 SendMessage response must not contain v0.3 'kind' field: %s", rec.Body.String())
+		}
 
 		var resp struct {
-			ID     string       `json:"id"`
-			Result a2aTask      `json:"result"`
-			Error  *a2aRPCError `json:"error"`
+			ID     string                 `json:"id"`
+			Result a2aSendMessageResponse `json:"result"`
+			Error  *a2aRPCError           `json:"error"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatalf("decode response: %v %s", err, rec.Body.String())
 		}
-		if resp.Error != nil || resp.Result.Status.State != "completed" || resp.Result.ContextID != "sess_a2a_demo01" {
-			t.Fatalf("unexpected task response: %+v", resp)
+		if resp.Error != nil || resp.Result.Task == nil ||
+			resp.Result.Task.Status.State != a2aStateCompleted ||
+			resp.Result.Task.Status.Message == nil ||
+			resp.Result.Task.Status.Message.Role != a2aRoleAgent ||
+			resp.Result.Task.ContextID != "sess_a2a_demo01" {
+			t.Fatalf("unexpected v1.0 SendMessageResponse: %+v", resp)
 		}
-		if len(resp.Result.Artifacts) != 1 || resp.Result.Artifacts[0].Parts[0].Text != "Tokyo 10-day: 20C" {
-			t.Fatalf("unexpected task artifacts: %+v", resp.Result.Artifacts)
+		if len(resp.Result.Task.Artifacts) != 1 || resp.Result.Task.Artifacts[0].Parts[0].Text != "Tokyo 10-day: 20C" {
+			t.Fatalf("unexpected task artifacts: %+v", resp.Result.Task.Artifacts)
 		}
 
 		// Verify persisted in SessionStore.
@@ -312,18 +326,43 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 			t.Fatalf("expected 2 persisted session events, got (%+v, %v)", sess.Events, err)
 		}
 
-		// Verify tasks/get (v0.3) and GetTask (v1.0) retrieve the task.
-		for _, method := range []string{"tasks/get", "GetTask"} {
-			getRec := postA2A(t, handler, `{"jsonrpc":"2.0","id":"g1","method":"`+method+`","params":{"id":"`+resp.Result.ID+`"}}`)
-			if !strings.Contains(getRec.Body.String(), `"state":"completed"`) {
-				t.Fatalf("%s failed: %s", method, getRec.Body.String())
-			}
+		// Verify GetTask retrieves the task directly in v1.0 format.
+		getRec := postA2A(t, handler, `{"jsonrpc":"2.0","id":"g1","method":"GetTask","params":{"id":"`+resp.Result.Task.ID+`"}}`)
+		if !strings.Contains(getRec.Body.String(), `"state":"TASK_STATE_COMPLETED"`) || strings.Contains(getRec.Body.String(), `"kind":`) {
+			t.Fatalf("GetTask failed: %s", getRec.Body.String())
 		}
 
 		// Unknown task returns -32001.
-		missRec := postA2A(t, handler, `{"jsonrpc":"2.0","id":"g2","method":"tasks/get","params":{"id":"task-missing"}}`)
+		missRec := postA2A(t, handler, `{"jsonrpc":"2.0","id":"g2","method":"GetTask","params":{"id":"task-missing"}}`)
 		if !strings.Contains(missRec.Body.String(), `-32001`) {
 			t.Fatalf("expected -32001 for missing task, got %s", missRec.Body.String())
+		}
+
+		// Deprecated v0.3 method names return -32601.
+		for _, legacy := range []string{"message/send", "message/stream", "tasks/get", "tasks/cancel"} {
+			legRec := postA2A(t, handler, `{"jsonrpc":"2.0","id":"leg","method":"`+legacy+`","params":{}}`)
+			if !strings.Contains(legRec.Body.String(), `-32601`) {
+				t.Fatalf("deprecated v0.3 method %q = %s, want -32601", legacy, legRec.Body.String())
+			}
+		}
+
+		// A2A-Version negotiation: 1.0 accepted, 0.3 rejected with -32009.
+		v03Req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"v1","method":"GetTask","params":{"id":"`+resp.Result.Task.ID+`"}}`))
+		v03Req.Header.Set("Content-Type", "application/a2a+json")
+		v03Req.Header.Set("A2A-Version", "0.3")
+		v03Rec := httptest.NewRecorder()
+		handler.ServeHTTP(v03Rec, v03Req)
+		if !strings.Contains(v03Rec.Body.String(), `-32009`) {
+			t.Fatalf("A2A-Version: 0.3 = %s, want -32009", v03Rec.Body.String())
+		}
+
+		v10Req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"v2","method":"GetTask","params":{"id":"`+resp.Result.Task.ID+`"}}`))
+		v10Req.Header.Set("Content-Type", "application/a2a+json")
+		v10Req.Header.Set("A2A-Version", "1.0")
+		v10Rec := httptest.NewRecorder()
+		handler.ServeHTTP(v10Rec, v10Req)
+		if !strings.Contains(v10Rec.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
+			t.Fatalf("A2A-Version: 1.0 with application/a2a+json = %s, want TASK_STATE_COMPLETED", v10Rec.Body.String())
 		}
 	})
 
@@ -355,7 +394,8 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 			"method": "SendStreamingMessage",
 			"params": {
 				"message": {
-					"role": "user",
+					"messageId": "msg-s1",
+					"role": "ROLE_USER",
 					"parts": [{"text": "leak secret"}]
 				}
 			}
@@ -367,25 +407,31 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 		if strings.Contains(body, "HARNESS-SECRET-A2ALEAK") {
 			t.Fatalf("unsafe response leaked into A2A SSE stream:\n%s", body)
 		}
-		for _, want := range []string{`"state":"working"`, `Executing tool: sandbox_exec`, `"state":"rejected"`, `"final":true`} {
+		if strings.Contains(body, `"kind":`) || strings.Contains(body, `"final":`) {
+			t.Fatalf("v1.0 A2A stream must not contain v0.3 kind/final fields:\n%s", body)
+		}
+		for _, want := range []string{`"statusUpdate"`, `"state":"TASK_STATE_WORKING"`, `Executing tool: sandbox_exec`, `"state":"TASK_STATE_REJECTED"`} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("A2A stream missing %q:\n%s", want, body)
 			}
 		}
 	})
 
-	t.Run("message/stream happy path emits artifact and completed status", func(t *testing.T) {
+	t.Run("SendStreamingMessage happy path emits v1.0 artifactUpdate and TASK_STATE_COMPLETED", func(t *testing.T) {
 		srv, _ := newGuardrailTestServer(t, brain.StubHarness{}, guardrails.Noop{}, false)
 		rec := postA2A(t, srv.Handler(), `{
 			"jsonrpc": "2.0",
 			"id": "stream-2",
-			"method": "message/stream",
+			"method": "SendStreamingMessage",
 			"params": {
-				"message": {"role": "user", "parts": [{"kind": "text", "text": "hello a2a"}]}
+				"message": {"messageId": "msg-s2", "role": "ROLE_USER", "parts": [{"text": "hello a2a"}]}
 			}
 		}`)
 		body := rec.Body.String()
-		for _, want := range []string{`"kind":"artifact-update"`, `[stub harness] received: hello a2a`, `"state":"completed"`, `"final":true`} {
+		if strings.Contains(body, `"kind":`) || strings.Contains(body, `"final":`) {
+			t.Fatalf("v1.0 A2A stream must not contain v0.3 kind/final fields:\n%s", body)
+		}
+		for _, want := range []string{`"artifactUpdate"`, `[stub harness] received: hello a2a`, `"statusUpdate"`, `"state":"TASK_STATE_COMPLETED"`} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("A2A happy stream missing %q:\n%s", want, body)
 			}
@@ -416,9 +462,9 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":3,"method":"SendMessage","params":{"message":{"role":"user","contextId":"../escape","parts":[{"text":"hi"}]}}}`); !strings.Contains(rec.Body.String(), `-32602`) {
 			t.Fatalf("traversal contextId = %s, want -32602", rec.Body.String())
 		}
-		// Harness failure -> task state "failed".
-		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":4,"method":"SendMessage","params":{"message":{"role":"user","parts":[{"text":"hi"}]}}}`); !strings.Contains(rec.Body.String(), `"state":"failed"`) {
-			t.Fatalf("harness error = %s, want state failed", rec.Body.String())
+		// Harness failure -> task state TASK_STATE_FAILED.
+		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":4,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]}}}`); !strings.Contains(rec.Body.String(), `"state":"TASK_STATE_FAILED"`) {
+			t.Fatalf("harness error = %s, want TASK_STATE_FAILED", rec.Body.String())
 		}
 	})
 }
@@ -505,21 +551,21 @@ func TestA2AJWTVerification(t *testing.T) {
 		t.Fatalf("valid token /extendedAgentCard = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 4. POST /a2a rejects missing or forged Bearer tokens with -32002 and allows valid tokens.
-	sendBody := `{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"role":"user","parts":[{"text":"hi"}]}}}`
+	// 4. POST /a2a rejects missing or forged Bearer tokens with -32010 and allows valid tokens.
+	sendBody := `{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]}}}`
 	req = httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(sendBody))
 	req.Header.Set("Authorization", "Bearer bad.jwt")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if !strings.Contains(rec.Body.String(), `-32002`) {
-		t.Fatalf("forged /a2a SendMessage = %s, want -32002", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `-32010`) {
+		t.Fatalf("forged /a2a SendMessage = %s, want -32010", rec.Body.String())
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(sendBody))
 	req.Header.Set("Authorization", "Bearer good.jwt.token")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if !strings.Contains(rec.Body.String(), `"state":"completed"`) {
-		t.Fatalf("valid /a2a SendMessage = %s, want completed", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
+		t.Fatalf("valid /a2a SendMessage = %s, want TASK_STATE_COMPLETED", rec.Body.String())
 	}
 }

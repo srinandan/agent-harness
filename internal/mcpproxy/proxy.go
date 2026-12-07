@@ -770,7 +770,7 @@ func (p *Proxy) handleAuthError(
 		)
 		// Never include the ConsentURL in the tool result returned to the Brain
 		// model; the control plane surfaces the trusted ConsentURL directly via
-		// SSE `auth_required` / A2A `input-required`.
+		// SSE `auth_required` / A2A `TASK_STATE_AUTH_REQUIRED`.
 		msg := fmt.Sprintf("User authorization is required for MCP server %q. Do not retry this tool; inform the user that authorization is required.", target.Name)
 		writeProxyError(w, isJSONRPC, rpcReq, http.StatusForbidden, msg)
 		return

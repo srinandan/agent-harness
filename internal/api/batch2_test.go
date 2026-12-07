@@ -190,17 +190,17 @@ func TestBatch2InFlightA2ATaskIDIsolation(t *testing.T) {
 	<-bobStarted
 
 	// Alice cancels her own in-flight "dup-1"; Bob's must NOT be canceled.
-	cancelReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tasks/cancel","params":{"id":"dup-1"}}`))
+	cancelReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"CancelTask","params":{"id":"dup-1"}}`))
 	cancelReq.Header.Set("Authorization", "Bearer alice-tok")
 	cancelRec := httptest.NewRecorder()
 	handler.ServeHTTP(cancelRec, cancelReq)
-	if !strings.Contains(cancelRec.Body.String(), `"state":"canceled"`) {
-		t.Fatalf("alice cancel dup-1 = %s, want canceled", cancelRec.Body.String())
+	if !strings.Contains(cancelRec.Body.String(), `"state":"TASK_STATE_CANCELED"`) {
+		t.Fatalf("alice cancel dup-1 = %s, want TASK_STATE_CANCELED", cancelRec.Body.String())
 	}
 
 	close(releaseBob)
 	wg.Wait()
-	if !strings.Contains(bobDoneRec.Body.String(), `"state":"completed"`) {
+	if !strings.Contains(bobDoneRec.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
 		t.Fatalf("bob dup-1 was disrupted by alice cancel: %s", bobDoneRec.Body.String())
 	}
 }
@@ -284,20 +284,17 @@ func TestBatch2ConsentFinalizeSecurityAndVendorParams(t *testing.T) {
 	handler := srv.Handler()
 
 	// Trigger 3LO consent via A2A so both pending_consent and a2a_tasks are persisted.
-	a2aReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","parts":[{"text":"run bq"}]}}}`))
+	a2aReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"run bq"}]}}}`))
 	a2aReq.Header.Set("Authorization", "Bearer alice-tok")
 	a2aRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aRec, a2aReq)
 	var rpcResp struct {
-		Result struct {
-			ContextID string         `json:"contextId"`
-			Metadata  map[string]any `json:"metadata"`
-		} `json:"result"`
+		Result a2aSendMessageResponse `json:"result"`
 	}
-	if err := json.Unmarshal(a2aRec.Body.Bytes(), &rpcResp); err != nil {
-		t.Fatalf("unmarshal a2a: %v", err)
+	if err := json.Unmarshal(a2aRec.Body.Bytes(), &rpcResp); err != nil || rpcResp.Result.Task == nil {
+		t.Fatalf("unmarshal a2a: %v (%s)", err, a2aRec.Body.String())
 	}
-	sessID := rpcResp.Result.ContextID
+	sessID := rpcResp.Result.Task.ContextID
 
 	// D-2: Persisted a2a_tasks in Session.State must NOT retain consent_url/consent_nonce/uid.
 	sess, err := store.GetSession(context.Background(), sessID)

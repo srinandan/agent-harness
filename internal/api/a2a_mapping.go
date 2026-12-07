@@ -34,75 +34,94 @@ import (
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
+const (
+	a2aRoleUser  = "ROLE_USER"
+	a2aRoleAgent = "ROLE_AGENT"
+
+	a2aStateSubmitted     = "TASK_STATE_SUBMITTED"
+	a2aStateWorking       = "TASK_STATE_WORKING"
+	a2aStateCompleted     = "TASK_STATE_COMPLETED"
+	a2aStateFailed        = "TASK_STATE_FAILED"
+	a2aStateCanceled      = "TASK_STATE_CANCELED"
+	a2aStateInputRequired = "TASK_STATE_INPUT_REQUIRED"
+	a2aStateRejected      = "TASK_STATE_REJECTED"
+	a2aStateAuthRequired  = "TASK_STATE_AUTH_REQUIRED"
+)
+
 type a2aSendMessageParams struct {
+	Tenant   string         `json:"tenant,omitempty"`
 	Message  a2aMessage     `json:"message"`
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
+type a2aSendMessageResponse struct {
+	Task    *a2aTask    `json:"task,omitempty"`
+	Message *a2aMessage `json:"message,omitempty"`
+}
+
+type a2aStreamResponse struct {
+	Task           *a2aTask                    `json:"task,omitempty"`
+	Message        *a2aMessage                 `json:"message,omitempty"`
+	StatusUpdate   *a2aTaskStatusUpdateEvent   `json:"statusUpdate,omitempty"`
+	ArtifactUpdate *a2aTaskArtifactUpdateEvent `json:"artifactUpdate,omitempty"`
+}
+
 type a2aMessage struct {
-	Kind      string         `json:"kind,omitempty"`
-	MessageID string         `json:"messageId,omitempty"`
-	Role      string         `json:"role"`
+	MessageID string         `json:"messageId"`
 	ContextID string         `json:"contextId,omitempty"`
 	TaskID    string         `json:"taskId,omitempty"`
+	Role      string         `json:"role"`
 	Parts     []a2aPart      `json:"parts"`
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
-type a2aFile struct {
-	Name     string `json:"name,omitempty"`
-	MimeType string `json:"mimeType,omitempty"`
-	Bytes    string `json:"bytes,omitempty"`
-	URI      string `json:"uri,omitempty"`
-}
-
 type a2aPart struct {
-	Kind      string   `json:"kind,omitempty"`
-	Type      string   `json:"type,omitempty"`
-	Text      string   `json:"text,omitempty"`
-	File      *a2aFile `json:"file,omitempty"`
-	Raw       string   `json:"raw,omitempty"`
-	Filename  string   `json:"filename,omitempty"`
-	MediaType string   `json:"mediaType,omitempty"`
+	Text      string         `json:"text,omitempty"`
+	Raw       string         `json:"raw,omitempty"`
+	URL       string         `json:"url,omitempty"`
+	Data      any            `json:"data,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+	Filename  string         `json:"filename,omitempty"`
+	MediaType string         `json:"mediaType,omitempty"`
 }
 
 type a2aTask struct {
-	Kind      string         `json:"kind"`
 	ID        string         `json:"id"`
 	ContextID string         `json:"contextId"`
 	Status    a2aTaskStatus  `json:"status"`
 	Artifacts []a2aArtifact  `json:"artifacts,omitempty"`
+	History   []a2aMessage   `json:"history,omitempty"`
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
 type a2aTaskStatus struct {
 	State     string      `json:"state"`
 	Message   *a2aMessage `json:"message,omitempty"`
-	Timestamp string      `json:"timestamp"`
+	Timestamp string      `json:"timestamp,omitempty"`
 }
 
 type a2aArtifact struct {
-	ArtifactID string         `json:"artifactId"`
-	Name       string         `json:"name,omitempty"`
-	Parts      []a2aPart      `json:"parts"`
-	Metadata   map[string]any `json:"metadata,omitempty"`
+	ArtifactID  string         `json:"artifactId"`
+	Name        string         `json:"name,omitempty"`
+	Description string         `json:"description,omitempty"`
+	Parts       []a2aPart      `json:"parts"`
+	Metadata    map[string]any `json:"metadata,omitempty"`
 }
 
 type a2aTaskStatusUpdateEvent struct {
-	Kind      string         `json:"kind"`
 	TaskID    string         `json:"taskId"`
 	ContextID string         `json:"contextId"`
 	Status    a2aTaskStatus  `json:"status"`
-	Final     bool           `json:"final"`
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
 type a2aTaskArtifactUpdateEvent struct {
-	Kind      string      `json:"kind"`
-	TaskID    string      `json:"taskId"`
-	ContextID string      `json:"contextId"`
-	Artifact  a2aArtifact `json:"artifact"`
-	LastChunk bool        `json:"lastChunk"`
+	TaskID    string         `json:"taskId"`
+	ContextID string         `json:"contextId"`
+	Artifact  a2aArtifact    `json:"artifact"`
+	Append    bool           `json:"append,omitempty"`
+	LastChunk bool           `json:"lastChunk,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
 // sanitizeA2ATaskForStorage strips raw/base64 file bytes (keeping workspace_path
@@ -141,11 +160,6 @@ func sanitizeA2ATaskForStorage(task a2aTask) a2aTask {
 				for j, p := range art.Parts {
 					pCopy := p
 					pCopy.Raw = ""
-					if p.File != nil {
-						fCopy := *p.File
-						fCopy.Bytes = ""
-						pCopy.File = &fCopy
-					}
 					artCopy.Parts[j] = pCopy
 				}
 			}
@@ -176,7 +190,7 @@ func sanitizeA2ATaskForStorage(task a2aTask) a2aTask {
 }
 
 // hydrateA2ATaskArtifacts re-reads workspace output files referenced by stored
-// artifact metadata when serving tasks/get, without storing file bytes in state.
+// artifact metadata when serving GetTask, without storing file bytes in state.
 func (s *Server) hydrateA2ATaskArtifacts(ctx context.Context, task a2aTask, caller auth.CallerIdentity) a2aTask {
 	if len(task.Artifacts) == 0 || strings.TrimSpace(task.ContextID) == "" {
 		return task
@@ -190,12 +204,10 @@ func (s *Server) hydrateA2ATaskArtifacts(ctx context.Context, task a2aTask, call
 			artCopy.Parts = make([]a2aPart, len(art.Parts))
 			copy(artCopy.Parts, art.Parts)
 			for j, p := range artCopy.Parts {
-				if p.File != nil && p.File.Bytes == "" {
+				if p.Raw == "" && p.Text == "" && p.Data == nil {
 					data, _, err := s.coord.ReadSessionFile(ctx, task.ContextID, relPath, caller)
 					if err == nil && len(data) <= maxA2AFilePartBytes {
-						fCopy := *p.File
-						fCopy.Bytes = base64.StdEncoding.EncodeToString(data)
-						artCopy.Parts[j].File = &fCopy
+						artCopy.Parts[j].Raw = base64.StdEncoding.EncodeToString(data)
 					}
 				}
 			}
@@ -253,7 +265,7 @@ func sessionIDFromTaskID(taskID string) (string, bool) {
 
 func isTerminalA2AState(st string) bool {
 	switch st {
-	case "completed", "failed", "rejected", "canceled":
+	case a2aStateCompleted, a2aStateFailed, a2aStateRejected, a2aStateCanceled:
 		return true
 	default:
 		return false
@@ -262,19 +274,17 @@ func isTerminalA2AState(st string) bool {
 
 func newCanceledA2ATask(taskID, sessionID string) a2aTask {
 	return a2aTask{
-		Kind:      "task",
 		ID:        taskID,
 		ContextID: sessionID,
 		Status: a2aTaskStatus{
-			State:     "canceled",
+			State:     a2aStateCanceled,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 			Message: &a2aMessage{
-				Kind:      "message",
 				MessageID: coordinator.NewPrefixedID("msg-"),
-				Role:      "agent",
+				Role:      a2aRoleAgent,
 				ContextID: sessionID,
 				TaskID:    taskID,
-				Parts:     []a2aPart{{Kind: "text", Text: "Task canceled by caller."}},
+				Parts:     []a2aPart{{Text: "Task canceled by caller."}},
 			},
 		},
 	}
@@ -325,19 +335,17 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 			"matched_filters": outcome.BlockFilters,
 		}
 		return a2aTask{
-			Kind:      "task",
 			ID:        taskID,
 			ContextID: outcome.SessionID,
 			Status: a2aTaskStatus{
-				State:     "rejected",
+				State:     a2aStateRejected,
 				Timestamp: now,
 				Message: &a2aMessage{
-					Kind:      "message",
 					MessageID: coordinator.NewPrefixedID("msg-"),
-					Role:      "agent",
+					Role:      a2aRoleAgent,
 					ContextID: outcome.SessionID,
 					TaskID:    taskID,
-					Parts:     []a2aPart{{Kind: "text", Text: outcome.BlockMessage}},
+					Parts:     []a2aPart{{Text: outcome.BlockMessage}},
 				},
 			},
 			Metadata: meta,
@@ -347,19 +355,17 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 	if outcome.PlanPendingApproval && outcome.PendingPlan != nil {
 		meta["plan"] = outcome.PendingPlan
 		return a2aTask{
-			Kind:      "task",
 			ID:        taskID,
 			ContextID: outcome.SessionID,
 			Status: a2aTaskStatus{
-				State:     "input-required",
+				State:     a2aStateInputRequired,
 				Timestamp: now,
 				Message: &a2aMessage{
-					Kind:      "message",
 					MessageID: coordinator.NewPrefixedID("msg-"),
-					Role:      "agent",
+					Role:      a2aRoleAgent,
 					ContextID: outcome.SessionID,
 					TaskID:    taskID,
-					Parts:     []a2aPart{{Kind: "text", Text: outcome.FinalText}},
+					Parts:     []a2aPart{{Text: outcome.FinalText}},
 				},
 			},
 			Metadata: meta,
@@ -382,19 +388,17 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 		}
 		meta["auth_required"] = authMeta
 		return a2aTask{
-			Kind:      "task",
 			ID:        taskID,
 			ContextID: outcome.SessionID,
 			Status: a2aTaskStatus{
-				State:     "input-required",
+				State:     a2aStateAuthRequired,
 				Timestamp: now,
 				Message: &a2aMessage{
-					Kind:      "message",
 					MessageID: coordinator.NewPrefixedID("msg-"),
-					Role:      "agent",
+					Role:      a2aRoleAgent,
 					ContextID: outcome.SessionID,
 					TaskID:    taskID,
-					Parts:     []a2aPart{{Kind: "text", Text: outcome.AuthRequired.Error()}},
+					Parts:     []a2aPart{{Text: outcome.AuthRequired.Error()}},
 				},
 			},
 			Metadata: meta,
@@ -406,19 +410,17 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 			meta["error_code"] = outcome.ErrCode
 		}
 		return a2aTask{
-			Kind:      "task",
 			ID:        taskID,
 			ContextID: outcome.SessionID,
 			Status: a2aTaskStatus{
-				State:     "failed",
+				State:     a2aStateFailed,
 				Timestamp: now,
 				Message: &a2aMessage{
-					Kind:      "message",
 					MessageID: coordinator.NewPrefixedID("msg-"),
-					Role:      "agent",
+					Role:      a2aRoleAgent,
 					ContextID: outcome.SessionID,
 					TaskID:    taskID,
-					Parts:     []a2aPart{{Kind: "text", Text: outcome.Err.Error()}},
+					Parts:     []a2aPart{{Text: outcome.Err.Error()}},
 				},
 			},
 			Metadata: meta,
@@ -426,26 +428,24 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 	}
 
 	return a2aTask{
-		Kind:      "task",
 		ID:        taskID,
 		ContextID: outcome.SessionID,
 		Status: a2aTaskStatus{
-			State:     "completed",
+			State:     a2aStateCompleted,
 			Timestamp: now,
 			Message: &a2aMessage{
-				Kind:      "message",
 				MessageID: coordinator.NewPrefixedID("msg-"),
-				Role:      "agent",
+				Role:      a2aRoleAgent,
 				ContextID: outcome.SessionID,
 				TaskID:    taskID,
-				Parts:     []a2aPart{{Kind: "text", Text: outcome.FinalText}},
+				Parts:     []a2aPart{{Text: outcome.FinalText}},
 			},
 		},
 		Artifacts: []a2aArtifact{
 			{
 				ArtifactID: coordinator.NewPrefixedID("art-"),
 				Name:       "response",
-				Parts:      []a2aPart{{Kind: "text", Text: outcome.FinalText}},
+				Parts:      []a2aPart{{Text: outcome.FinalText}},
 			},
 		},
 		Metadata: meta,
@@ -470,26 +470,18 @@ type decodedA2AFile struct {
 func extractA2AFileParts(parts []a2aPart) ([]decodedA2AFile, error) {
 	var out []decodedA2AFile
 	for i, p := range parts {
-		var (
-			rawB64 string
-			name   string
-		)
-		if p.File != nil {
-			rawB64 = strings.TrimSpace(p.File.Bytes)
-			name = strings.TrimSpace(p.File.Name)
-		} else if strings.TrimSpace(p.Raw) != "" {
-			rawB64 = strings.TrimSpace(p.Raw)
-			name = strings.TrimSpace(p.Filename)
-		} else if strings.EqualFold(p.Kind, "file") || strings.EqualFold(p.Type, "file") {
-			return nil, errors.New("file part must include inline base64 bytes")
-		} else {
+		if strings.TrimSpace(p.URL) != "" {
+			return nil, errors.New("file part must include inline base64 raw bytes (remote URLs are not fetched)")
+		}
+		rawB64 := strings.TrimSpace(p.Raw)
+		if rawB64 == "" {
+			if strings.TrimSpace(p.Text) == "" && p.Data == nil && (strings.TrimSpace(p.Filename) != "" || strings.TrimSpace(p.MediaType) != "") {
+				return nil, errors.New("file part must include inline base64 raw bytes")
+			}
 			continue
 		}
 		if len(out) >= maxA2AFileParts {
 			return nil, fmt.Errorf("too many file parts: maximum %d per message", maxA2AFileParts)
-		}
-		if rawB64 == "" {
-			return nil, errors.New("file part must include inline base64 bytes (remote URIs are not fetched)")
 		}
 		// Quick pre-decode upper bound check to avoid allocating huge buffers.
 		if base64.StdEncoding.DecodedLen(len(rawB64)) > maxA2AFilePartBytes+3 {
@@ -502,7 +494,7 @@ func extractA2AFileParts(parts []a2aPart) ([]decodedA2AFile, error) {
 		if len(decoded) > maxA2AFilePartBytes {
 			return nil, fmt.Errorf("file part exceeds maximum size of %d bytes", maxA2AFilePartBytes)
 		}
-		safeName := sanitizeA2AFilename(name, i)
+		safeName := sanitizeA2AFilename(strings.TrimSpace(p.Filename), i)
 		out = append(out, decodedA2AFile{name: safeName, data: decoded})
 	}
 	return out, nil
@@ -580,12 +572,9 @@ func (s *Server) loadA2AOutputArtifacts(ctx context.Context, sessionID string, p
 			ArtifactID: coordinator.NewPrefixedID("art-"),
 			Name:       path.Base(cleanRel),
 			Parts: []a2aPart{{
-				Kind: "file",
-				File: &a2aFile{
-					Name:     path.Base(cleanRel),
-					MimeType: ct,
-					Bytes:    base64.StdEncoding.EncodeToString(data),
-				},
+				Raw:       base64.StdEncoding.EncodeToString(data),
+				Filename:  path.Base(cleanRel),
+				MediaType: ct,
 			}},
 			Metadata: map[string]any{
 				artifactMetaWorkspacePath: cleanRel,

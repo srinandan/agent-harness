@@ -172,47 +172,47 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 		return out
 	}
 
-	rAuto := sendA2A(srvA.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","parts":[{"text":"hello durable"}]}}}`)
-	autoTask := rAuto["result"].(map[string]any)
+	rAuto := sendA2A(srvA.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hello durable"}]}}}`)
+	autoTask := rAuto["result"].(map[string]any)["task"].(map[string]any)
 	autoTaskID := autoTask["id"].(string)
 	autoCtxID := autoTask["contextId"].(string)
 	if !strings.HasPrefix(autoTaskID, "task_"+autoCtxID+"_") {
 		t.Fatalf("expected session-encoded task ID, got %q (contextId=%q)", autoTaskID, autoCtxID)
 	}
 
-	rCustom := sendA2A(srvA.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"user","contextId":"`+autoCtxID+`","taskId":"custom-task-42","parts":[{"text":"custom task"}]}}}`)
-	if rCustom["result"].(map[string]any)["id"] != "custom-task-42" {
+	rCustom := sendA2A(srvA.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"`+autoCtxID+`","taskId":"custom-task-42","parts":[{"text":"custom task"}]}}}`)
+	if rCustom["result"].(map[string]any)["task"].(map[string]any)["id"] != "custom-task-42" {
 		t.Fatalf("unexpected custom task response: %+v", rCustom)
 	}
 
 	// Bob also creates a session so we verify owner-scoped listing.
-	_ = sendA2A(srvA.Handler(), "bob-jwt", `{"jsonrpc":"2.0","id":3,"method":"SendMessage","params":{"message":{"role":"user","parts":[{"text":"bob turn"}]}}}`)
+	_ = sendA2A(srvA.Handler(), "bob-jwt", `{"jsonrpc":"2.0","id":3,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"bob turn"}]}}}`)
 
 	// 2. Cold-start instance B (empty in-memory task cache!) resolves both tasks.
 	srvB := newInstance(brain.StubHarness{})
 
 	// O(1) lookup for auto-generated task ID.
-	gotAuto := sendA2A(srvB.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{"id":"`+autoTaskID+`"}}`)
+	gotAuto := sendA2A(srvB.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":4,"method":"GetTask","params":{"id":"`+autoTaskID+`"}}`)
 	if gotAuto["result"] == nil || gotAuto["result"].(map[string]any)["id"] != autoTaskID {
 		t.Fatalf("cold-start O(1) GetTask failed: %+v", gotAuto)
 	}
 
 	// ListSessions fallback for custom task ID.
-	gotCustom := sendA2A(srvB.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":5,"method":"tasks/get","params":{"id":"custom-task-42"}}`)
+	gotCustom := sendA2A(srvB.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":5,"method":"GetTask","params":{"id":"custom-task-42"}}`)
 	if gotCustom["result"] == nil || gotCustom["result"].(map[string]any)["id"] != "custom-task-42" {
 		t.Fatalf("cold-start custom GetTask fallback failed: %+v", gotCustom)
 	}
 
-	// Cross-owner Bob gets -32003 on Alice's durable task on cold instance B.
-	bobForbidden := sendA2A(srvB.Handler(), "bob-jwt", `{"jsonrpc":"2.0","id":6,"method":"tasks/get","params":{"id":"`+autoTaskID+`"}}`)
-	if bobForbidden["error"] == nil || bobForbidden["error"].(map[string]any)["code"].(float64) != -32003 {
-		t.Fatalf("expected -32003 for Bob's cold-start GetTask, got %+v", bobForbidden)
+	// Cross-owner Bob gets -32011 on Alice's durable task on cold instance B.
+	bobForbidden := sendA2A(srvB.Handler(), "bob-jwt", `{"jsonrpc":"2.0","id":6,"method":"GetTask","params":{"id":"`+autoTaskID+`"}}`)
+	if bobForbidden["error"] == nil || bobForbidden["error"].(map[string]any)["code"].(float64) != -32011 {
+		t.Fatalf("expected -32011 for Bob's cold-start GetTask, got %+v", bobForbidden)
 	}
 
-	// Canceling an already-completed task returns -32004.
-	cancelCompleted := sendA2A(srvB.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":7,"method":"tasks/cancel","params":{"id":"`+autoTaskID+`"}}`)
-	if cancelCompleted["error"] == nil || cancelCompleted["error"].(map[string]any)["code"].(float64) != -32004 {
-		t.Fatalf("expected -32004 canceling completed task, got %+v", cancelCompleted)
+	// Canceling an already-completed task returns -32002 (A2A v1.0 TaskNotCancelableError).
+	cancelCompleted := sendA2A(srvB.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":7,"method":"CancelTask","params":{"id":"`+autoTaskID+`"}}`)
+	if cancelCompleted["error"] == nil || cancelCompleted["error"].(map[string]any)["code"].(float64) != -32002 {
+		t.Fatalf("expected -32002 canceling completed task, got %+v", cancelCompleted)
 	}
 
 	// Owner-scoped GET /v1/sessions returns only Alice's session for Alice, 401 without JWT.
@@ -232,21 +232,21 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 		t.Fatalf("Alice GET /v1/sessions = %d %s", aliceListRec.Code, aliceListRec.Body.String())
 	}
 
-	// 3. Cancel an input-required task across cold start -> transitions to canceled & clears pending plan.
-	rPaused := sendA2A(srvA.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":8,"method":"SendMessage","params":{"message":{"role":"user","contextId":"`+autoCtxID+`","parts":[{"text":"plan something"}]},"metadata":{"execution_mode":"plan_execute_review","require_plan_approval":true}}}`)
-	pausedTaskID := rPaused["result"].(map[string]any)["id"].(string)
+	// 3. Cancel an input-required task across cold start -> transitions to TASK_STATE_CANCELED & clears pending plan.
+	rPaused := sendA2A(srvA.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":8,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"`+autoCtxID+`","parts":[{"text":"plan something"}]},"metadata":{"execution_mode":"plan_execute_review","require_plan_approval":true}}}`)
+	pausedTaskID := rPaused["result"].(map[string]any)["task"].(map[string]any)["id"].(string)
 	if !testHasPendingPlan(srvB, autoCtxID, "sub-alice") {
 		t.Fatal("expected pending plan visible on instance B")
 	}
-	canceledPaused := sendA2A(srvB.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":9,"method":"tasks/cancel","params":{"id":"`+pausedTaskID+`"}}`)
-	if canceledPaused["result"] == nil || canceledPaused["result"].(map[string]any)["status"].(map[string]any)["state"] != "canceled" {
-		t.Fatalf("expected canceled task state, got %+v", canceledPaused)
+	canceledPaused := sendA2A(srvB.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":9,"method":"CancelTask","params":{"id":"`+pausedTaskID+`"}}`)
+	if canceledPaused["result"] == nil || canceledPaused["result"].(map[string]any)["status"].(map[string]any)["state"] != a2aStateCanceled {
+		t.Fatalf("expected TASK_STATE_CANCELED task state, got %+v", canceledPaused)
 	}
 	if testHasPendingPlan(srvB, autoCtxID, "sub-alice") {
-		t.Fatal("expected tasks/cancel to clear persisted pending plan")
+		t.Fatal("expected CancelTask to clear persisted pending plan")
 	}
 
-	// 4. Cancel an in-flight A2A turn via tasks/cancel.
+	// 4. Cancel an in-flight A2A turn via CancelTask.
 	started := make(chan struct{})
 	slowSrv := newInstance(fakeHarness{runFn: func(ctx context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 		close(started)
@@ -255,21 +255,21 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 	}})
 	inFlightDone := make(chan map[string]any, 1)
 	go func() {
-		inFlightDone <- sendA2A(slowSrv.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":10,"method":"SendMessage","params":{"message":{"role":"user","taskId":"inflight-task-1","parts":[{"text":"slow work"}]}}}`)
+		inFlightDone <- sendA2A(slowSrv.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":10,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","taskId":"inflight-task-1","parts":[{"text":"slow work"}]}}}`)
 	}()
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for in-flight turn to start")
 	}
-	cancelRes := sendA2A(slowSrv.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":11,"method":"tasks/cancel","params":{"id":"inflight-task-1"}}`)
-	if cancelRes["result"] == nil || cancelRes["result"].(map[string]any)["status"].(map[string]any)["state"] != "canceled" {
+	cancelRes := sendA2A(slowSrv.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":11,"method":"CancelTask","params":{"id":"inflight-task-1"}}`)
+	if cancelRes["result"] == nil || cancelRes["result"].(map[string]any)["status"].(map[string]any)["state"] != a2aStateCanceled {
 		t.Fatalf("in-flight cancel result = %+v", cancelRes)
 	}
 	select {
 	case turnRes := <-inFlightDone:
-		if turnRes["result"] == nil || turnRes["result"].(map[string]any)["status"].(map[string]any)["state"] != "canceled" {
-			t.Fatalf("in-flight turn terminal result = %+v, want canceled", turnRes)
+		if turnRes["result"] == nil || turnRes["result"].(map[string]any)["task"].(map[string]any)["status"].(map[string]any)["state"] != a2aStateCanceled {
+			t.Fatalf("in-flight turn terminal result = %+v, want TASK_STATE_CANCELED", turnRes)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for canceled in-flight turn to return")

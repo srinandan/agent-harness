@@ -144,16 +144,17 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	// Send A2A message requesting metadata.output_files.
+	// Send A2A v1.0 SendMessage requesting metadata.output_files.
 	rpcBody := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
-		"method":  "message/send",
+		"method":  "SendMessage",
 		"params": map[string]any{
 			"message": map[string]any{
-				"role":      "user",
+				"messageId": "msg-d1-1",
+				"role":      "ROLE_USER",
 				"contextId": created.SessionID,
-				"parts":     []map[string]any{{"kind": "text", "text": "return report"}},
+				"parts":     []map[string]any{{"text": "return report"}},
 			},
 			"metadata": map[string]any{
 				"output_files": []string{"outputs/report.bin"},
@@ -169,22 +170,22 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 		t.Fatalf("A2A send status = %d body=%s", sendRec.Code, sendRec.Body.String())
 	}
 	var sendResp struct {
-		Result a2aTask `json:"result"`
+		Result a2aSendMessageResponse `json:"result"`
 	}
 	if err := json.Unmarshal(sendRec.Body.Bytes(), &sendResp); err != nil {
 		t.Fatalf("decode send response: %v", err)
 	}
-	taskID := sendResp.Result.ID
-	if taskID == "" {
+	if sendResp.Result.Task == nil || sendResp.Result.Task.ID == "" {
 		t.Fatalf("missing task ID in response: %s", sendRec.Body.String())
 	}
+	taskID := sendResp.Result.Task.ID
 
-	// Immediate message/send response must contain the file bytes and workspace_path reference.
+	// Immediate SendMessage response must contain the raw base64 bytes and workspace_path reference.
 	foundImmediateBytes := false
-	for _, art := range sendResp.Result.Artifacts {
+	for _, art := range sendResp.Result.Task.Artifacts {
 		for _, p := range art.Parts {
-			if p.File != nil && p.File.Bytes != "" {
-				decoded, err := base64.StdEncoding.DecodeString(p.File.Bytes)
+			if p.Raw != "" {
+				decoded, err := base64.StdEncoding.DecodeString(p.Raw)
 				if err != nil || !bytes.Equal(decoded, payload) {
 					t.Fatalf("immediate artifact bytes mismatch")
 				}
@@ -196,7 +197,7 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 		}
 	}
 	if !foundImmediateBytes {
-		t.Fatalf("expected file bytes in immediate message/send response")
+		t.Fatalf("expected file bytes in immediate SendMessage response")
 	}
 
 	// Persisted sessionState["a2a_tasks"] must stay small (no base64 bytes stored!).
@@ -212,11 +213,11 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 		t.Fatalf("persisted sessionState size = %d bytes, want < 16 KiB (file bytes must not be persisted)", len(stateJSON))
 	}
 
-	// tasks/get must still hydrate the file bytes on demand from the workspace.
+	// GetTask must still hydrate the raw file bytes on demand from the workspace.
 	getBody, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
-		"method":  "tasks/get",
+		"method":  "GetTask",
 		"params":  map[string]any{"id": taskID},
 	})
 	getReq := httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(getBody))
@@ -227,13 +228,13 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 		Result a2aTask `json:"result"`
 	}
 	if err := json.Unmarshal(getRec.Body.Bytes(), &getResp); err != nil {
-		t.Fatalf("decode tasks/get response: %v", err)
+		t.Fatalf("decode GetTask response: %v", err)
 	}
 	hydrated := false
 	for _, art := range getResp.Result.Artifacts {
 		for _, p := range art.Parts {
-			if p.File != nil && p.File.Bytes != "" {
-				decoded, err := base64.StdEncoding.DecodeString(p.File.Bytes)
+			if p.Raw != "" {
+				decoded, err := base64.StdEncoding.DecodeString(p.Raw)
 				if err == nil && bytes.Equal(decoded, payload) {
 					hydrated = true
 				}
@@ -241,7 +242,7 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 		}
 	}
 	if !hydrated {
-		t.Fatalf("expected tasks/get to hydrate file bytes from workspace")
+		t.Fatalf("expected GetTask to hydrate file bytes from workspace")
 	}
 	_ = auth.CallerIdentity{}
 }

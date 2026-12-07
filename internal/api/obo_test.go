@@ -112,14 +112,14 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 		}
 	}
 
-	// 4. Bob also cannot hijack Alice's session via A2A SendMessage (-32003).
-	a2aBody := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","contextId":"` + created.SessionID + `","parts":[{"text":"hi"}]}}}`
+	// 4. Bob also cannot hijack Alice's session via A2A SendMessage (-32011).
+	a2aBody := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"` + created.SessionID + `","parts":[{"text":"hi"}]}}}`
 	a2aBobReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(a2aBody))
 	a2aBobReq.Header.Set("Authorization", "Bearer bob-jwt")
 	a2aBobRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aBobRec, a2aBobReq)
-	if !strings.Contains(a2aBobRec.Body.String(), `-32003`) {
-		t.Fatalf("bob A2A cross-user session access = %s, want -32003", a2aBobRec.Body.String())
+	if !strings.Contains(a2aBobRec.Body.String(), `-32011`) {
+		t.Fatalf("bob A2A cross-user session access = %s, want -32011", a2aBobRec.Body.String())
 	}
 
 	// 5. Alice can invoke A2A SendMessage on her own session, and Bob cannot read her task via GetTask.
@@ -128,19 +128,19 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 	a2aAliceRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aAliceRec, a2aAliceReq)
 	var a2aResp struct {
-		Result a2aTask `json:"result"`
+		Result a2aSendMessageResponse `json:"result"`
 	}
-	if err := json.Unmarshal(a2aAliceRec.Body.Bytes(), &a2aResp); err != nil || a2aResp.Result.Status.State != "completed" {
+	if err := json.Unmarshal(a2aAliceRec.Body.Bytes(), &a2aResp); err != nil || a2aResp.Result.Task == nil || a2aResp.Result.Task.Status.State != a2aStateCompleted {
 		t.Fatalf("alice A2A SendMessage = %s", a2aAliceRec.Body.String())
 	}
 
-	getTaskBody := `{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"` + a2aResp.Result.ID + `"}}`
+	getTaskBody := `{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"` + a2aResp.Result.Task.ID + `"}}`
 	bobTaskReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(getTaskBody))
 	bobTaskReq.Header.Set("Authorization", "Bearer bob-jwt")
 	bobTaskRec := httptest.NewRecorder()
 	handler.ServeHTTP(bobTaskRec, bobTaskReq)
-	if !strings.Contains(bobTaskRec.Body.String(), `-32003`) {
-		t.Fatalf("bob A2A GetTask on Alice's task = %s, want -32003", bobTaskRec.Body.String())
+	if !strings.Contains(bobTaskRec.Body.String(), `-32011`) {
+		t.Fatalf("bob A2A GetTask on Alice's task = %s, want -32011", bobTaskRec.Body.String())
 	}
 
 	// 6. Alice can GET and DELETE her own session.
@@ -308,16 +308,17 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		}
 	}
 
-	// Turn 1 (A2A): also maps 3LO consent required to A2A `input-required` with metadata.auth_required.
+	// Turn 1 (A2A): maps 3LO consent required to native A2A v1.0 TASK_STATE_AUTH_REQUIRED with metadata.auth_required.
 	a2aBody, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "SendMessage",
 		"params": map[string]any{
 			"message": map[string]any{
-				"role":      "user",
+				"messageId": "msg-obo-1",
+				"role":      "ROLE_USER",
 				"contextId": created.SessionID,
-				"parts":     []map[string]string{{"kind": "text", "text": "Run BQ query"}},
+				"parts":     []map[string]string{{"text": "Run BQ query"}},
 			},
 		},
 	})
@@ -325,11 +326,11 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	a2aReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	a2aRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aRec, a2aReq)
-	if !strings.Contains(a2aRec.Body.String(), `"state":"input-required"`) ||
+	if !strings.Contains(a2aRec.Body.String(), `"state":"TASK_STATE_AUTH_REQUIRED"`) ||
 		!strings.Contains(a2aRec.Body.String(), `"consent_url":"https://consent.example/authorize?user=alice"`) ||
 		!strings.Contains(a2aRec.Body.String(), `"consent_nonce":"nonce-alice-123"`) ||
 		!strings.Contains(a2aRec.Body.String(), `"uid":"uid-alice-456"`) {
-		t.Fatalf("expected A2A input-required with consent_url/consent_nonce/uid, got: %s", a2aRec.Body.String())
+		t.Fatalf("expected A2A TASK_STATE_AUTH_REQUIRED with consent_url/consent_nonce/uid, got: %s", a2aRec.Body.String())
 	}
 
 	// Simulate end-to-end 3LO finalize via POST /v1/auth/finalize (resolving durable

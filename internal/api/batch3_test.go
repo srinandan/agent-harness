@@ -77,7 +77,7 @@ func TestBatch3PlanDecisionWithoutPendingPlanAndTaskLookupErrorPropagation(t *te
 	}
 
 	// A-5: A2A plan_decision with no pending plan returns JSON-RPC -32602.
-	a2aReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","contextId":"`+sid+`","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`))
+	a2aReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"`+sid+`","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`))
 	a2aReq.Header.Set("Authorization", "Bearer alice-tok")
 	a2aRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aRec, a2aReq)
@@ -85,12 +85,12 @@ func TestBatch3PlanDecisionWithoutPendingPlanAndTaskLookupErrorPropagation(t *te
 		t.Fatalf("A2A plan_decision without pending plan = %s, want -32602", a2aRec.Body.String())
 	}
 
-	// D-8: Backend ListSessions error on tasks/get returns -32603 (not -32001 task not found).
-	getReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"custom-missing-task"}}`))
+	// D-8: Backend ListSessions error on GetTask returns -32603 (not -32001 task not found).
+	getReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"custom-missing-task"}}`))
 	getReq.Header.Set("Authorization", "Bearer alice-tok")
 	getRec := httptest.NewRecorder()
 	handler.ServeHTTP(getRec, getReq)
 	if !strings.Contains(getRec.Body.String(), `-32603`) {
-		t.Fatalf("tasks/get backend error = %s, want -32603", getRec.Body.String())
+		t.Fatalf("GetTask backend error = %s, want -32603", getRec.Body.String())
 	}
 }
