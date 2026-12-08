@@ -16,6 +16,7 @@ package state
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -24,6 +25,32 @@ import (
 	"sync"
 	"time"
 )
+
+const memCursorPrefix = "mem1:"
+
+func encodeMemCursor(createdAt time.Time, sessionID string) string {
+	payload := fmt.Sprintf("%d|%s", createdAt.UTC().UnixNano(), sessionID)
+	return memCursorPrefix + base64.RawURLEncoding.EncodeToString([]byte(payload))
+}
+
+func decodeMemCursor(tok string) (int64, string, error) {
+	if !strings.HasPrefix(tok, memCursorPrefix) {
+		return 0, "", fmt.Errorf("%w: invalid cursor format", ErrInvalidPageToken)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(tok, memCursorPrefix))
+	if err != nil {
+		return 0, "", fmt.Errorf("%w: malformed cursor", ErrInvalidPageToken)
+	}
+	tsStr, sid, ok := strings.Cut(string(raw), "|")
+	if !ok || sid == "" {
+		return 0, "", fmt.Errorf("%w: incomplete cursor", ErrInvalidPageToken)
+	}
+	ns, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return 0, "", fmt.Errorf("%w: invalid cursor timestamp", ErrInvalidPageToken)
+	}
+	return ns, sid, nil
+}
 
 // InMemoryStore implements SessionStore and MemoryStore in memory for local
 // development and unit tests.
@@ -43,7 +70,10 @@ func NewInMemoryStore() *InMemoryStore {
 }
 
 // CreateSession stores a new session record.
-func (s *InMemoryStore) CreateSession(_ context.Context, session Session) error {
+func (s *InMemoryStore) CreateSession(ctx context.Context, session Session) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("create session: %w", err)
+	}
 	if session.SessionID == "" {
 		return fmt.Errorf("create session: session_id is required")
 	}
@@ -59,12 +89,26 @@ func (s *InMemoryStore) CreateSession(_ context.Context, session Session) error 
 	if session.Events == nil {
 		session.Events = []TurnEvent{}
 	}
-	s.sessions[session.SessionID] = cloneSession(session)
+	cp := cloneSession(session)
+	if len(cp.State) > 0 {
+		for k := range cp.State {
+			if IsReservedStateKey(k) {
+				delete(cp.State, k)
+			}
+		}
+		if len(cp.State) == 0 {
+			cp.State = nil
+		}
+	}
+	s.sessions[session.SessionID] = cp
 	return nil
 }
 
 // GetSession retrieves a session snapshot by ID.
-func (s *InMemoryStore) GetSession(_ context.Context, sessionID string) (Session, error) {
+func (s *InMemoryStore) GetSession(ctx context.Context, sessionID string) (Session, error) {
+	if err := ctx.Err(); err != nil {
+		return Session{}, fmt.Errorf("get session %q: %w", sessionID, err)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -76,7 +120,12 @@ func (s *InMemoryStore) GetSession(_ context.Context, sessionID string) (Session
 }
 
 // ListSessions returns paginated session summaries filtered by owner and scope.
-func (s *InMemoryStore) ListSessions(_ context.Context, opts ListSessionsOptions) (ListSessionsResult, error) {
+// Uses a stable (created_at, session_id) keyset cursor so concurrent inserts
+// between pages never duplicate rows (S-21).
+func (s *InMemoryStore) ListSessions(ctx context.Context, opts ListSessionsOptions) (ListSessionsResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ListSessionsResult{}, fmt.Errorf("list sessions: %w", err)
+	}
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = 20
@@ -84,13 +133,17 @@ func (s *InMemoryStore) ListSessions(_ context.Context, opts ListSessionsOptions
 	if limit > 100 {
 		limit = 100
 	}
-	offset := 0
+	var hasCursor bool
+	var cursorNS int64
+	var cursorID string
 	if tok := strings.TrimSpace(opts.PageToken); tok != "" {
-		parsed, err := strconv.Atoi(tok)
-		if err != nil || parsed < 0 {
-			return ListSessionsResult{}, fmt.Errorf("list sessions: %w %q", ErrInvalidPageToken, tok)
+		ns, sid, err := decodeMemCursor(tok)
+		if err != nil {
+			return ListSessionsResult{}, fmt.Errorf("list sessions: %w", err)
 		}
-		offset = parsed
+		hasCursor = true
+		cursorNS = ns
+		cursorID = sid
 	}
 
 	s.mu.RLock()
@@ -115,25 +168,38 @@ func (s *InMemoryStore) ListSessions(_ context.Context, opts ListSessionsOptions
 		return matched[i].SessionID < matched[j].SessionID
 	})
 
-	if offset >= len(matched) {
+	if hasCursor {
+		filtered := matched[:0]
+		for _, sess := range matched {
+			ns := sess.CreatedAt.UTC().UnixNano()
+			if ns < cursorNS || (ns == cursorNS && sess.SessionID > cursorID) {
+				filtered = append(filtered, sess)
+			}
+		}
+		matched = filtered
+	}
+
+	if len(matched) == 0 {
 		return ListSessionsResult{Sessions: []Session{}}, nil
 	}
-	end := offset + limit
 	var nextToken string
-	if end < len(matched) {
-		nextToken = strconv.Itoa(end)
-	} else {
-		end = len(matched)
+	if len(matched) > limit {
+		last := matched[limit-1]
+		nextToken = encodeMemCursor(last.CreatedAt, last.SessionID)
+		matched = matched[:limit]
 	}
 	return ListSessionsResult{
-		Sessions:      matched[offset:end],
+		Sessions:      matched,
 		NextPageToken: nextToken,
 	}, nil
 }
 
 // UpdateSessionState merges patch keys into the session's durable state map
 // (deleting keys whose patch value is nil).
-func (s *InMemoryStore) UpdateSessionState(_ context.Context, sessionID string, patch map[string]any) error {
+func (s *InMemoryStore) UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("update session state %q: %w", sessionID, err)
+	}
 	for k := range patch {
 		if IsReservedStateKey(k) {
 			return fmt.Errorf("update session state %q: %w %q", sessionID, ErrReservedStateKey, k)
@@ -162,7 +228,10 @@ func (s *InMemoryStore) UpdateSessionState(_ context.Context, sessionID string, 
 }
 
 // AppendEvent appends a chronological turn event to an existing session.
-func (s *InMemoryStore) AppendEvent(_ context.Context, sessionID string, event TurnEvent) error {
+func (s *InMemoryStore) AppendEvent(ctx context.Context, sessionID string, event TurnEvent) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("append event to %q: %w", sessionID, err)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -180,7 +249,10 @@ func (s *InMemoryStore) AppendEvent(_ context.Context, sessionID string, event T
 
 // DeleteSession removes a session record from memory, returning ErrNotFound
 // when the session does not exist.
-func (s *InMemoryStore) DeleteSession(_ context.Context, sessionID string) error {
+func (s *InMemoryStore) DeleteSession(ctx context.Context, sessionID string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("delete session %q: %w", sessionID, err)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

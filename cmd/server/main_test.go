@@ -15,11 +15,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -192,6 +195,258 @@ func TestBuildServerValidationErrorsFailClosed(t *testing.T) {
 		cfg.StaticSkillsDirExplicit = true
 		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "STATIC_SKILLS_DIR") {
 			t.Fatalf("err = %v, want STATIC_SKILLS_DIR error", err)
+		}
+	})
+}
+
+// TestHelperMainACPProcess acts as a minimal ACP subprocess invoked by
+// TestBuildServerHTTPWiringVerifiersHandsGuardrailAndBudgets via os.Args[0].
+func TestHelperMainACPProcess(t *testing.T) {
+	isHelper := false
+	for _, arg := range os.Args {
+		if arg == "-test.run=^TestHelperMainACPProcess$" {
+			isHelper = true
+			break
+		}
+	}
+	if !isHelper {
+		return
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	write := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = fmt.Fprintln(os.Stdout, string(b))
+	}
+	var sawHands bool
+	for scanner.Scan() {
+		var msg struct {
+			ID     any             `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{"protocolVersion": 1},
+			})
+		case "session/new":
+			var p struct {
+				MCPServers []struct {
+					Name string `json:"name"`
+				} `json:"mcpServers"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			for _, s := range p.MCPServers {
+				if s.Name == "hands" {
+					sawHands = true
+				}
+			}
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{"sessionId": "main-acp-1"},
+			})
+		case "session/prompt":
+			var p struct {
+				Prompt []struct {
+					Text string `json:"text"`
+				} `json:"prompt"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			promptText := ""
+			if len(p.Prompt) > 0 {
+				promptText = p.Prompt[0].Text
+			}
+			if strings.Contains(promptText, "trigger-two-tools") {
+				for i := 1; i <= 2; i++ {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": "main-acp-1",
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    fmt.Sprintf("tc-%d", i),
+								"title":         "hands/sandbox_exec",
+								"status":        "pending",
+							},
+						},
+					})
+				}
+			}
+			reply := fmt.Sprintf("hands_wired=%v", sawHands)
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "main-acp-1",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": reply},
+					},
+				},
+			})
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{"stopReason": "end_turn"},
+			})
+		case "session/cancel":
+			// Ack cancel cleanly.
+		case "session/close":
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+		}
+	}
+	os.Exit(0)
+}
+
+func TestBuildServerHTTPWiringVerifiersHandsGuardrailAndBudgets(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Verifiers wired: unauthenticated REST, A2A, and extendedAgentCard return 401 (Q-7 M27).
+	t.Run("verifiers enforce 401 on unauthenticated requests", func(t *testing.T) {
+		cfg := baseStubConfig(t)
+		cfg.CallerVerifyJWTAudience = "https://harness.example"
+		cfg.A2AJWKSURL = "https://jwks.example/certs"
+		cfg.IAPVerifyJWTAudience = "/projects/123/global/backendServices/456"
+		cfg.IAPJWKSURL = "https://iap-jwks.example/certs"
+		built, err := buildServer(ctx, cfg)
+		if err != nil {
+			t.Fatalf("buildServer: %v", err)
+		}
+		defer func() {
+			_ = built.apiServer.Close(ctx)
+			built.Close(ctx)
+		}()
+		h := built.apiServer.Handler()
+
+		for _, tc := range []struct {
+			name   string
+			method string
+			path   string
+			body   string
+		}{
+			{"REST create session", http.MethodPost, "/v1/sessions", `{}`},
+			{"A2A SendMessage", http.MethodPost, "/a2a", `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]}}}`},
+			{"Extended Agent Card", http.MethodGet, "/extendedAgentCard", ""},
+		} {
+			var req *http.Request
+			if tc.body != "" {
+				req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+			} else {
+				req = httptest.NewRequest(tc.method, tc.path, nil)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if tc.path == "/a2a" {
+				if rec.Code != http.StatusUnauthorized && !strings.Contains(rec.Body.String(), "authentication required") {
+					t.Fatalf("%s unauthenticated = %d %s, want 401 or JSON-RPC auth error", tc.name, rec.Code, rec.Body.String())
+				}
+			} else if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s unauthenticated status = %d %s, want 401", tc.name, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	// 2. Hands MCP bridge and MaxToolCallsPerTurn budget wired through ACP adapter (Q-7 M28, M30).
+	t.Run("hands bridge and tool call budget wired end to end", func(t *testing.T) {
+		cfg := baseStubConfig(t)
+		cfg.HarnessBin = os.Args[0]
+		cfg.HarnessArgs = []string{"-test.run=^TestHelperMainACPProcess$"}
+		cfg.MaxToolCallsPerTurn = 1
+		built, err := buildServer(ctx, cfg)
+		if err != nil {
+			t.Fatalf("buildServer with ACP helper: %v", err)
+		}
+		defer func() {
+			_ = built.apiServer.Close(ctx)
+			built.Close(ctx)
+		}()
+		h := built.apiServer.Handler()
+
+		cReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+		cReq.Header.Set("Content-Type", "application/json")
+		cRec := httptest.NewRecorder()
+		h.ServeHTTP(cRec, cReq)
+		if cRec.Code != http.StatusCreated {
+			t.Fatalf("create session = %d %s", cRec.Code, cRec.Body.String())
+		}
+		var created struct {
+			SessionID        string   `json:"session_id"`
+			LoadedMCPServers []string `json:"loaded_mcp_servers"`
+		}
+		_ = json.Unmarshal(cRec.Body.Bytes(), &created)
+
+		// Turn 1: ACP helper echoes hands_wired=true, proving HandsMCP reached session/new.
+		m1Req := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"check hands"}`))
+		m1Req.Header.Set("Content-Type", "application/json")
+		m1Rec := httptest.NewRecorder()
+		h.ServeHTTP(m1Rec, m1Req)
+		if m1Rec.Code != http.StatusOK || !strings.Contains(m1Rec.Body.String(), "hands_wired=true") {
+			t.Fatalf("turn 1 did not observe wired hands MCP server: %d %s", m1Rec.Code, m1Rec.Body.String())
+		}
+
+		// Turn 2: Emitting 2 tool calls with MaxToolCallsPerTurn=1 triggers budget_exceeded.
+		m2Req := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"trigger-two-tools"}`))
+		m2Req.Header.Set("Content-Type", "application/json")
+		m2Rec := httptest.NewRecorder()
+		h.ServeHTTP(m2Rec, m2Req)
+		if m2Rec.Code != http.StatusOK || !strings.Contains(m2Rec.Body.String(), "budget_exceeded") {
+			t.Fatalf("turn 2 with MaxToolCallsPerTurn=1 did not emit budget_exceeded: %d %s", m2Rec.Code, m2Rec.Body.String())
+		}
+	})
+
+	// 3. Guardrail wired: ModelArmorEnabled blocks fail-closed instead of running Noop (Q-7 M29).
+	t.Run("model armor guardrail wired into coordinator", func(t *testing.T) {
+		maSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer maSrv.Close()
+
+		cfg := baseStubConfig(t)
+		cfg.ModelArmorEnabled = true
+		cfg.ModelArmorFailClosed = true
+		cfg.ModelArmorTemplate = "projects/p/locations/us-central1/templates/t"
+		cfg.ModelArmorBaseURL = maSrv.URL
+		built, err := buildServer(ctx, cfg)
+		if err != nil {
+			t.Fatalf("buildServer with model armor: %v", err)
+		}
+		defer func() {
+			_ = built.apiServer.Close(ctx)
+			built.Close(ctx)
+		}()
+		h := built.apiServer.Handler()
+
+		cReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+		cReq.Header.Set("Content-Type", "application/json")
+		cRec := httptest.NewRecorder()
+		h.ServeHTTP(cRec, cReq)
+		var created struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(cRec.Body.Bytes(), &created)
+
+		mReq := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"hello"}`))
+		mReq.Header.Set("Content-Type", "application/json")
+		mRec := httptest.NewRecorder()
+		h.ServeHTTP(mRec, mReq)
+		if !strings.Contains(mRec.Body.String(), "event: guardrail_block") {
+			t.Fatalf("expected guardrail_block when Model Armor wired fail-closed, got %d:\n%s", mRec.Code, mRec.Body.String())
+		}
+	})
+
+	// 4. ListenAddr and Port wired onto http.Server (Q-7).
+	t.Run("listen addr wired onto http server", func(t *testing.T) {
+		cfg := baseStubConfig(t)
+		cfg.ListenAddr = "127.0.0.1"
+		cfg.Port = 9091
+		srv := newHTTPServer(cfg, http.NewServeMux())
+		if srv.Addr != "127.0.0.1:9091" {
+			t.Fatalf("httpServer.Addr = %q, want 127.0.0.1:9091", srv.Addr)
 		}
 	})
 }

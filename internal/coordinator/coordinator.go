@@ -500,7 +500,7 @@ func (c *Coordinator) ListSessions(ctx context.Context, caller auth.CallerIdenti
 		PageToken:    strings.TrimSpace(pageToken),
 	})
 	if err != nil {
-		if errors.Is(err, state.ErrInvalidPageToken) || strings.Contains(err.Error(), "invalid page_token") {
+		if errors.Is(err, state.ErrInvalidPageToken) {
 			return state.ListSessionsResult{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
 		}
 		return state.ListSessionsResult{}, &Error{Code: "state_error", Kind: KindInternal, Message: "failed to list sessions", Err: err}

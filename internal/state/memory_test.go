@@ -108,15 +108,25 @@ func TestInMemoryStoreListAndUpdateSessionState(t *testing.T) {
 		t.Fatalf("UpdateSessionState missing = %v, want ErrNotFound", err)
 	}
 
-	// Owner-filtered + paginated ListSessions (newest first).
+	// Owner-filtered + paginated ListSessions (newest first, keyset cursor).
 	page1, err := store.ListSessions(ctx, ListSessionsOptions{OwnerSubject: "alice", Limit: 1})
-	if err != nil || len(page1.Sessions) != 1 || page1.Sessions[0].SessionID != "sess-a2" || page1.NextPageToken != "1" {
+	if err != nil || len(page1.Sessions) != 1 || page1.Sessions[0].SessionID != "sess-a2" || page1.NextPageToken == "" {
 		t.Fatalf("page1 = (%+v, %v)", page1, err)
+	}
+	// S-21: Creating a newer session between page 1 and page 2 must NOT duplicate sess-a2.
+	if err := store.CreateSession(ctx, Session{
+		SessionID:    "sess-a3-new",
+		OwnerSubject: "alice",
+		Scope:        "default",
+		CreatedAt:    time.Now().UTC().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateSession concurrent insert: %v", err)
 	}
 	page2, err := store.ListSessions(ctx, ListSessionsOptions{OwnerSubject: "alice", Limit: 1, PageToken: page1.NextPageToken})
 	if err != nil || len(page2.Sessions) != 1 || page2.Sessions[0].SessionID != "sess-a1" || page2.NextPageToken != "" {
 		t.Fatalf("page2 = (%+v, %v)", page2, err)
 	}
+	_ = store.DeleteSession(ctx, "sess-a3-new")
 	scoped, err := store.ListSessions(ctx, ListSessionsOptions{OwnerSubject: "alice", Scope: "finance"})
 	if err != nil || len(scoped.Sessions) != 1 || scoped.Sessions[0].SessionID != "sess-a1" {
 		t.Fatalf("scoped = (%+v, %v)", scoped, err)

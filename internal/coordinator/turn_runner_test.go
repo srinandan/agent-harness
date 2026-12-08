@@ -57,14 +57,13 @@ func (f *fakeHandsBridge) BindSessionTurnWithOptions(sessionID string, _ context
 
 // fakeMCPProxyBridge implements MCPProxyBridge without opening a loopback listener.
 type fakeMCPProxyBridge struct {
-	mu               sync.Mutex
-	providerName     string
-	finalizeErr      error
-	lastFinalizeReq  auth.FinalizeConsentRequest
-	removedSessions  []string
-	activeBinding    mcpproxy.TurnBinding
-	triggerConsentOn bool
-	consentErr       *auth.ConsentRequiredError
+	mu              sync.Mutex
+	providerName    string
+	finalizeErr     error
+	lastFinalizeReq auth.FinalizeConsentRequest
+	removedSessions []string
+	activeBinding   mcpproxy.TurnBinding
+	consentErr      *auth.ConsentRequiredError
 }
 
 func (f *fakeMCPProxyBridge) OBOProviderName() string {

@@ -472,6 +472,16 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	}, nil
 }
 
+func newHTTPServer(cfg config.Config, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.Port),
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
 func run() error {
 	cfg, err := config.Load()
 	if err != nil {
@@ -488,14 +498,8 @@ func run() error {
 		srv.Close(closeCtx)
 	}()
 
-	listenAddress := fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.Port)
-	httpServer := &http.Server{
-		Addr:              listenAddress,
-		Handler:           srv.apiServer.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       60 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
+	httpServer := newHTTPServer(cfg, srv.apiServer.Handler())
+	listenAddress := httpServer.Addr
 
 	errCh := make(chan error, 1)
 	go func() {
