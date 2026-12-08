@@ -94,7 +94,7 @@ func TestHealthzAndSessionLifecycle(t *testing.T) {
 	}
 
 	// 2. POST /v1/sessions
-	createBody := bytes.NewBufferString(`{"scope":"weather","skills":["weather-briefing"]}`)
+	createBody := bytes.NewBufferString(`{"scope":"weather"}`)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, newJSONPost("/v1/sessions", createBody))
 	if rec.Code != http.StatusCreated {

@@ -40,7 +40,7 @@ const (
 	maxPersistedA2ATaskBytes    = 64 * 1024 // 64 KiB cap per persisted task (20 tasks <= 1.28 MiB)
 	maxA2AFilePartBytes         = 5 << 20   // 5 MiB decoded per inline binary Part
 	maxA2AFileParts             = 5
-	maxA2ARequestBodyBytes      = 12 << 20 // accommodates base64 binary Parts up to 5 MiB
+	maxA2ARequestBodyBytes      = 36 << 20 // accommodates 5 base64-encoded 5 MiB binary Parts (~33.3 MiB) + JSON overhead (A-4)
 	artifactMetaWorkspacePath   = "workspace_path"
 	artifactMetaSizeBytes       = "size_bytes"
 	artifactMetaSHA256          = "sha256"
@@ -415,8 +415,13 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			if finalTask.Status.State == a2aStateCompleted && len(outputFiles) > 0 {
 				finalTask.Artifacts = append(finalTask.Artifacts, s.loadA2AOutputArtifacts(r.Context(), sess.SessionID, outputFiles, caller)...)
 			}
+			// A-9: Do not persist transient harness_busy rejections as failed
+			// tasks so they do not consume one of the 20 durable task slots.
+			if outcome.ErrCode == "harness_busy" {
+				return
+			}
 			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-			s.recordA2ATask(persistCtx, sess, finalTask)
+			_ = s.recordA2ATask(persistCtx, sess, finalTask)
 			cancelPersist()
 		},
 	}, callbacks)
@@ -537,23 +542,35 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 			return
 		}
 		defer releaseTurn()
-		if sess, err := s.coord.GetSession(r.Context(), sessionID, caller); err == nil {
-			_ = s.coord.ClearPendingPlan(r.Context(), sessionID)
-			task.Status = a2aTaskStatus{
-				State:     a2aStateCanceled,
-				Timestamp: time.Now().UTC().Format(time.RFC3339),
-				Message: &a2aMessage{
-					MessageID: coordinator.NewPrefixedID("msg-"),
-					Role:      a2aRoleAgent,
-					ContextID: sessionID,
-					TaskID:    task.ID,
-					Parts:     []a2aPart{{Text: "Task canceled by caller."}},
-				},
-			}
-			s.recordA2ATask(r.Context(), sess, task)
-			writeA2AResult(w, req.ID, task)
+		sess, sessErr := s.coord.GetSession(r.Context(), sessionID, caller)
+		if sessErr != nil {
+			s.deps.Logger.ErrorContext(r.Context(), "a2a cancel task load session failed", "task_id", taskID, "session_id", sessionID, "error", sessErr)
+			writeA2AError(w, req.ID, a2aErrorCodeForCoordErr(sessErr), "failed to load session for task cancellation")
 			return
 		}
+		if clearErr := s.coord.ClearPendingPlan(r.Context(), sessionID); clearErr != nil {
+			s.deps.Logger.ErrorContext(r.Context(), "a2a cancel task clear pending plan failed", "task_id", taskID, "session_id", sessionID, "error", clearErr)
+			writeA2AError(w, req.ID, -32603, "failed to clear pending plan during task cancellation")
+			return
+		}
+		task.Status = a2aTaskStatus{
+			State:     a2aStateCanceled,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+			Message: &a2aMessage{
+				MessageID: coordinator.NewPrefixedID("msg-"),
+				Role:      a2aRoleAgent,
+				ContextID: sessionID,
+				TaskID:    task.ID,
+				Parts:     []a2aPart{{Text: "Task canceled by caller."}},
+			},
+		}
+		if recErr := s.recordA2ATask(r.Context(), sess, task); recErr != nil {
+			s.deps.Logger.ErrorContext(r.Context(), "a2a cancel task persist failed", "task_id", taskID, "session_id", sessionID, "error", recErr)
+			writeA2AError(w, req.ID, -32603, "failed to persist canceled task state")
+			return
+		}
+		writeA2AResult(w, req.ID, task)
+		return
 	}
 
 	task.Status = a2aTaskStatus{
@@ -707,9 +724,11 @@ func (s *Server) evictSessionTasks(sessionID string) {
 	s.taskOrder = kept
 }
 
-func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2aTask) {
+func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2aTask) error {
 	stored := sanitizeA2ATaskForStorage(task)
-	s.cacheA2ATask(stored, sess.OwnerSubject)
+	// Keep the owner-scoped in-memory cache with consent_url recovery metadata
+	// (A-9) while persisting strictly the sanitized copy (zero secrets, D-2).
+	s.cacheA2ATask(task, sess.OwnerSubject)
 	// Re-read the session fresh so merging this task does not overwrite
 	// tasks persisted concurrently since the turn began.
 	freshSess := sess
@@ -737,5 +756,7 @@ func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2a
 		stateKeyA2ATasks: updated,
 	}); err != nil {
 		s.deps.Logger.WarnContext(ctx, "persist a2a task failed", "session_id", sess.SessionID, "task_id", stored.ID, "error", err)
+		return err
 	}
+	return nil
 }

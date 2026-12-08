@@ -191,11 +191,12 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 type createSessionRequest struct {
-	Scope         string   `json:"scope"`
-	Skills        []string `json:"skills"`
-	Model         string   `json:"model"`
-	UseRegistry   bool     `json:"use_registry"`
-	ExecutionMode string   `json:"execution_mode"`
+	Scope               string   `json:"scope"`
+	Skills              []string `json:"skills"`
+	Model               string   `json:"model"`
+	UseRegistry         bool     `json:"use_registry"`
+	ExecutionMode       string   `json:"execution_mode"`
+	RequirePlanApproval bool     `json:"require_plan_approval"`
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
@@ -215,12 +216,13 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess, err := s.coord.CreateSession(r.Context(), coordinator.CreateSessionRequest{
-		Scope:           req.Scope,
-		OwnerSubject:    caller.Subject,
-		RequestedSkills: req.Skills,
-		Model:           req.Model,
-		UseRegistry:     req.UseRegistry,
-		ExecutionMode:   req.ExecutionMode,
+		Scope:               req.Scope,
+		OwnerSubject:        caller.Subject,
+		RequestedSkills:     req.Skills,
+		Model:               req.Model,
+		UseRegistry:         req.UseRegistry,
+		ExecutionMode:       req.ExecutionMode,
+		RequirePlanApproval: req.RequirePlanApproval,
 	})
 	if err != nil {
 		s.writeCoordError(r, w, err)
@@ -228,14 +230,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"session_id":         sess.SessionID,
-		"scope":              sess.Scope,
-		"model":              sess.Model,
-		"use_registry":       sess.UseRegistry,
-		"execution_mode":     sess.ExecutionMode,
-		"loaded_skills":      sess.LoadedSkills,
-		"loaded_mcp_servers": sess.LoadedMCPServers,
-		"created_at":         sess.CreatedAt.Format(time.RFC3339),
+		"session_id":            sess.SessionID,
+		"scope":                 sess.Scope,
+		"model":                 sess.Model,
+		"use_registry":          sess.UseRegistry,
+		"execution_mode":        sess.ExecutionMode,
+		"require_plan_approval": sess.RequirePlanApproval,
+		"loaded_skills":         sess.LoadedSkills,
+		"loaded_mcp_servers":    sess.LoadedMCPServers,
+		"created_at":            sess.CreatedAt.Format(time.RFC3339),
 	}
 	if sess.OwnerSubject != "" {
 		resp["owner_subject"] = sess.OwnerSubject
@@ -351,6 +354,12 @@ func (s *Server) handlePutSessionFile(w http.ResponseWriter, r *http.Request) {
 	relPath := r.PathValue("path")
 	if err := hands.ValidateSessionID(sessionID); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
+		return
+	}
+	// C-4: Verify session existence and ownership BEFORE reading the upload
+	// body so cross-owner callers cannot force the server to buffer 10 MiB.
+	if _, err := s.coord.GetSession(r.Context(), sessionID, caller); err != nil {
+		s.writeCoordError(r, w, err)
 		return
 	}
 
@@ -918,6 +927,8 @@ func httpStatusForKind(kind coordinator.ErrorKind) int {
 		return http.StatusConflict
 	case coordinator.KindTooLarge:
 		return http.StatusRequestEntityTooLarge
+	case coordinator.KindTooManyRequests:
+		return http.StatusTooManyRequests
 	case coordinator.KindCanceled:
 		return http.StatusRequestTimeout
 	case coordinator.KindNotImplemented:

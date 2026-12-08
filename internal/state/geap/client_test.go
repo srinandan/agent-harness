@@ -533,3 +533,79 @@ func TestClientDoJSONResponseOverflowReturnsExplicitError(t *testing.T) {
 		t.Fatalf("doJSON oversized err = %v, want exceeded maximum size", err)
 	}
 }
+
+func TestGEAPStateLocksEvictedWhenIdleAndListPageSizeCapped(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	var gotPageSize string
+	bigValue := strings.Repeat("x", (9 << 20)) // 9 MiB > 8 MiB list cap, < 16 MiB single-session cap
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions":
+			gotPageSize = r.URL.Query().Get("pageSize")
+			_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-big":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":   base + "/sessions/sess-big",
+				"userId": "default",
+				"sessionState": map[string]any{
+					"scope": "default",
+					"blob":  bigValue,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-lock":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":         base + "/sessions/sess-lock",
+				"userId":       "default",
+				"sessionState": map[string]any{"scope": "default"},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == base+"/sessions/sess-lock":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": base + "/sessions/sess-lock"})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-big/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"sessionEvents": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// D-1: ListSessions caps upstream pageSize at 20.
+	if _, err := client.ListSessions(context.Background(), state.ListSessionsOptions{Limit: 100}); err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if gotPageSize != "20" {
+		t.Fatalf("upstream pageSize = %q, want 20", gotPageSize)
+	}
+
+	// D-1: Single GetSession succeeds above old 8 MiB limit (up to 16 MiB).
+	sess, err := client.GetSession(context.Background(), "sess-big")
+	if err != nil {
+		t.Fatalf("GetSession 9 MiB failed: %v", err)
+	}
+	if sess.SessionID != "sess-big" {
+		t.Fatalf("SessionID = %q, want sess-big", sess.SessionID)
+	}
+
+	// D-10: Per-session stateLocks map evicts idle locks after UpdateSessionState.
+	if err := client.UpdateSessionState(context.Background(), "sess-lock", map[string]any{"k": "v"}); err != nil {
+		t.Fatalf("UpdateSessionState: %v", err)
+	}
+	client.stateLockMu.Lock()
+	remaining := len(client.stateLocks)
+	client.stateLockMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("stateLocks len = %d after UpdateSessionState, want 0 (D-10)", remaining)
+	}
+}

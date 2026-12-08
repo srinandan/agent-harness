@@ -105,6 +105,39 @@ func RemoveSessionDir(root, sessionID string) error {
 	return nil
 }
 
+// WorkspaceDirSize returns the total size in bytes of regular files inside
+// sessionDir (excluding staged read-only skills under .agents/).
+func WorkspaceDirSize(sessionDir string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(sessionDir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if os.IsNotExist(walkErr) {
+				return nil
+			}
+			return walkErr
+		}
+		if d.IsDir() {
+			rel, err := filepath.Rel(sessionDir, p)
+			if err == nil && (rel == ".agents" || strings.HasPrefix(filepath.ToSlash(rel), ".agents/")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total, err
+}
+
 // ResolvePath resolves relPath strictly inside sessionDir, rejecting empty
 // paths, absolute paths, ".." traversal, null bytes, and symlink escapes.
 func ResolvePath(sessionDir, relPath string) (string, error) {

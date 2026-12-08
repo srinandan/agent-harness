@@ -124,8 +124,27 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		handsExec = hands.NewLocalExecutor(cfg.WorkspaceRoot)
 	}
 
+	// A-3: Validate explicitly configured STATIC_SKILLS_DIR and STATIC_MCP_CONFIG
+	// at startup so missing/broken paths fail fast instead of starting silently empty.
+	if cfg.StaticSkillsDirExplicit {
+		info, err := os.Stat(cfg.StaticSkillsDir)
+		if err != nil {
+			rollback()
+			return nil, fmt.Errorf("validate STATIC_SKILLS_DIR %q: %w", cfg.StaticSkillsDir, err)
+		}
+		if !info.IsDir() {
+			rollback()
+			return nil, fmt.Errorf("validate STATIC_SKILLS_DIR %q: not a directory", cfg.StaticSkillsDir)
+		}
+	}
 	staticSkills := providers.NewStaticSkillProvider(cfg.StaticSkillsDir)
 	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
+	if cfg.StaticMCPConfig != "" {
+		if _, err := staticTools.ListMCPServers(ctx); err != nil {
+			rollback()
+			return nil, fmt.Errorf("validate STATIC_MCP_CONFIG %q: %w", cfg.StaticMCPConfig, err)
+		}
+	}
 	var dynamicSkills providers.SkillProvider
 	var boundTools providers.ToolProvider
 	var registryMCP coordinator.RegistryMCPProvider
@@ -395,33 +414,35 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	}
 
 	coord := coordinator.New(coordinator.Dependencies{
-		Logger:                logger,
-		Sessions:              sessionStore,
-		Memories:              memoryStore,
-		Hands:                 handsExec,
-		HandsMCP:              mcpServer,
-		MCPProxy:              mcpProxy,
-		Harness:               harness,
-		StaticSkills:          staticSkills,
-		DynamicSkills:         dynamicSkills,
-		StaticTools:           staticTools,
-		BoundTools:            boundTools,
-		RegistryMCP:           registryMCP,
-		Guardrail:             guardrail,
-		GuardrailFailOpen:     !cfg.ModelArmorFailClosed,
-		Evaluator:             evaluator,
-		Reviewer:              reviewer,
-		AsyncMemoryGeneration: cfg.AsyncMemoryGeneration,
-		Telemetry:             tel,
-		ContextHints:          contextHints,
-		AgentName:             agentName,
-		DefaultModel:          cfg.HarnessModel,
-		HandsMode:             cfg.HandsMode,
-		StateMode:             cfg.StateStoreMode,
-		OTelMode:              cfg.OTelMode,
-		TurnTimeout:           cfg.TurnTimeout,
-		MaxToolCallsPerTurn:   cfg.MaxToolCallsPerTurn,
-		MaxTokensPerTurn:      cfg.MaxTokensPerTurn,
+		Logger:                      logger,
+		Sessions:                    sessionStore,
+		Memories:                    memoryStore,
+		Hands:                       handsExec,
+		HandsMCP:                    mcpServer,
+		MCPProxy:                    mcpProxy,
+		Harness:                     harness,
+		StaticSkills:                staticSkills,
+		DynamicSkills:               dynamicSkills,
+		StaticTools:                 staticTools,
+		BoundTools:                  boundTools,
+		RegistryMCP:                 registryMCP,
+		Guardrail:                   guardrail,
+		GuardrailFailOpen:           !cfg.ModelArmorFailClosed,
+		Evaluator:                   evaluator,
+		Reviewer:                    reviewer,
+		AsyncMemoryGeneration:       cfg.AsyncMemoryGeneration,
+		Telemetry:                   tel,
+		ContextHints:                contextHints,
+		AgentName:                   agentName,
+		DefaultModel:                cfg.HarnessModel,
+		HandsMode:                   cfg.HandsMode,
+		StateMode:                   cfg.StateStoreMode,
+		OTelMode:                    cfg.OTelMode,
+		TurnTimeout:                 cfg.TurnTimeout,
+		MaxToolCallsPerTurn:         cfg.MaxToolCallsPerTurn,
+		MaxTokensPerTurn:            cfg.MaxTokensPerTurn,
+		MaxWorkspaceBytesPerSession: cfg.MaxWorkspaceBytesPerSession,
+		MaxSessionsPerOwner:         cfg.MaxSessionsPerOwner,
 	})
 
 	apiServer := api.NewServer(api.Dependencies{

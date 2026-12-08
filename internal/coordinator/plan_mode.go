@@ -263,7 +263,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 	c.recordInitialSessionSkills(sess.SessionID, recorder, turnSpan)
 
 	goal := message
-	requireApproval := opts.RequirePlanApproval
+	requireApproval := opts.RequirePlanApproval || sess.RequirePlanApproval
 	var plan eval.Plan
 	var totalUsage brain.TokenUsage
 	resolvedModel := requestedModel

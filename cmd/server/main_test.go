@@ -177,4 +177,21 @@ func TestBuildServerValidationErrorsFailClosed(t *testing.T) {
 			t.Fatalf("err = %v, want sts error", err)
 		}
 	})
+
+	t.Run("missing STATIC_MCP_CONFIG fails closed at startup (A-3)", func(t *testing.T) {
+		cfg := baseStubConfig(t)
+		cfg.StaticMCPConfig = "/nonexistent/mcp.json"
+		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "STATIC_MCP_CONFIG") {
+			t.Fatalf("err = %v, want STATIC_MCP_CONFIG error", err)
+		}
+	})
+
+	t.Run("explicitly configured missing STATIC_SKILLS_DIR fails closed at startup (A-3)", func(t *testing.T) {
+		cfg := baseStubConfig(t)
+		cfg.StaticSkillsDir = "/nonexistent/skills"
+		cfg.StaticSkillsDirExplicit = true
+		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "STATIC_SKILLS_DIR") {
+			t.Fatalf("err = %v, want STATIC_SKILLS_DIR error", err)
+		}
+	})
 }

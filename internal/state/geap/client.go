@@ -38,10 +38,17 @@ import (
 )
 
 const (
-	maxResponseBytes = 8 << 20 // 8 MiB
-	lroPollInterval  = 200 * time.Millisecond
-	lroMaxPolls      = 25
+	maxResponseBytes      = 8 << 20  // 8 MiB default response cap
+	maxSingleSessionBytes = 16 << 20 // 16 MiB cap for single GetSession so oversized legacy sessions remain readable/deletable (D-1)
+	maxGEAPListPageSize   = 20       // keep ListSessions pages safely under 8 MiB (D-1)
+	lroPollInterval       = 200 * time.Millisecond
+	lroMaxPolls           = 25
 )
+
+type sessionLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
 
 // Config configures the GEAP Sessions and Memory Bank REST client.
 type Config struct {
@@ -66,7 +73,7 @@ type Client struct {
 	pollInterval  time.Duration
 
 	stateLockMu sync.Mutex
-	stateLocks  map[string]*sync.Mutex
+	stateLocks  map[string]*sessionLockEntry
 }
 
 // NewClient constructs a validated GEAP Sessions & Memory Bank REST client.
@@ -101,23 +108,35 @@ func NewClient(cfg Config) (*Client, error) {
 		httpClient:    httpClient,
 		tokens:        tokens,
 		pollInterval:  lroPollInterval,
-		stateLocks:    make(map[string]*sync.Mutex),
+		stateLocks:    make(map[string]*sessionLockEntry),
 	}, nil
 }
 
+// lockSessionState serializes read-modify-write state patches per session and
+// evicts the map entry once no goroutine holds or waits on it (D-10).
 func (c *Client) lockSessionState(sessionID string) func() {
 	c.stateLockMu.Lock()
 	if c.stateLocks == nil {
-		c.stateLocks = make(map[string]*sync.Mutex)
+		c.stateLocks = make(map[string]*sessionLockEntry)
 	}
-	mu, ok := c.stateLocks[sessionID]
+	entry, ok := c.stateLocks[sessionID]
 	if !ok {
-		mu = &sync.Mutex{}
-		c.stateLocks[sessionID] = mu
+		entry = &sessionLockEntry{}
+		c.stateLocks[sessionID] = entry
 	}
+	entry.refs++
 	c.stateLockMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		c.stateLockMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && c.stateLocks[sessionID] == entry {
+			delete(c.stateLocks, sessionID)
+		}
+		c.stateLockMu.Unlock()
+	}
 }
 
 const listCursorPrefix = "v1:"
@@ -194,6 +213,9 @@ func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
 	if mode := strings.TrimSpace(sess.ExecutionMode); mode != "" {
 		sessionState["execution_mode"] = mode
 	}
+	if sess.RequirePlanApproval {
+		sessionState["require_plan_approval"] = true
+	}
 	if owner := strings.TrimSpace(sess.OwnerSubject); owner != "" {
 		sessionState["owner_subject"] = owner
 	}
@@ -251,7 +273,7 @@ type geapPartDTO struct {
 // GetSession retrieves session metadata and all chronological events from GEAP.
 func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Session, error) {
 	sessURL := fmt.Sprintf("%s/%s/sessions/%s", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
-	raw, err := c.doJSON(ctx, http.MethodGet, sessURL, nil)
+	raw, err := c.doJSONWithLimit(ctx, http.MethodGet, sessURL, nil, maxSingleSessionBytes)
 	if err != nil {
 		if isNotFound(err) {
 			return state.Session{}, fmt.Errorf("geap get session %q: %w", sessionID, state.ErrNotFound)
@@ -295,7 +317,11 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 	for range maxPages {
 		curPageToken := pageToken
 		q := url.Values{}
-		q.Set("pageSize", strconv.Itoa(limit))
+		pageSize := limit
+		if pageSize > maxGEAPListPageSize {
+			pageSize = maxGEAPListPageSize
+		}
+		q.Set("pageSize", strconv.Itoa(pageSize))
 		if curPageToken != "" {
 			q.Set("pageToken", curPageToken)
 		}
@@ -371,7 +397,7 @@ func (c *Client) UpdateSessionState(ctx context.Context, sessionID string, patch
 	defer unlock()
 
 	sessURL := fmt.Sprintf("%s/%s/sessions/%s", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
-	raw, err := c.doJSON(ctx, http.MethodGet, sessURL, nil)
+	raw, err := c.doJSONWithLimit(ctx, http.MethodGet, sessURL, nil, maxSingleSessionBytes)
 	if err != nil {
 		if isNotFound(err) {
 			return fmt.Errorf("geap update session state %q: %w", sessionID, state.ErrNotFound)
@@ -436,7 +462,7 @@ func sessionFromDTO(sessionID string, dto geapSessionDTO) state.Session {
 			continue
 		}
 		switch k {
-		case "scope", "owner_subject", "model", "use_registry", "execution_mode", "loaded_skills", "loaded_mcp_servers":
+		case "scope", "owner_subject", "model", "use_registry", "execution_mode", "require_plan_approval", "loaded_skills", "loaded_mcp_servers":
 			continue
 		default:
 			extraState[k] = v
@@ -445,18 +471,20 @@ func sessionFromDTO(sessionID string, dto geapSessionDTO) state.Session {
 	if len(extraState) == 0 {
 		extraState = nil
 	}
+	requireApproval, _ := boolFromState(dto.SessionState, "require_plan_approval")
 
 	return state.Session{
-		SessionID:        sessionID,
-		Scope:            scope,
-		OwnerSubject:     stringFromState(dto.SessionState, "owner_subject"),
-		Model:            stringFromState(dto.SessionState, "model"),
-		UseRegistry:      useRegistry,
-		ExecutionMode:    stringFromState(dto.SessionState, "execution_mode"),
-		LoadedSkills:     stringSliceFromState(dto.SessionState, "loaded_skills"),
-		LoadedMCPServers: loadedMCPServers,
-		CreatedAt:        createdAt,
-		State:            extraState,
+		SessionID:           sessionID,
+		Scope:               scope,
+		OwnerSubject:        stringFromState(dto.SessionState, "owner_subject"),
+		Model:               stringFromState(dto.SessionState, "model"),
+		UseRegistry:         useRegistry,
+		ExecutionMode:       stringFromState(dto.SessionState, "execution_mode"),
+		RequirePlanApproval: requireApproval,
+		LoadedSkills:        stringSliceFromState(dto.SessionState, "loaded_skills"),
+		LoadedMCPServers:    loadedMCPServers,
+		CreatedAt:           createdAt,
+		State:               extraState,
 	}
 }
 
@@ -680,6 +708,10 @@ func (c *Client) waitLRO(ctx context.Context, op lroResponse) error {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, reqURL string, body any) ([]byte, error) {
+	return c.doJSONWithLimit(ctx, method, reqURL, body, maxResponseBytes)
+}
+
+func (c *Client) doJSONWithLimit(ctx context.Context, method, reqURL string, body any, maxBytes int64) ([]byte, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -708,13 +740,13 @@ func (c *Client) doJSON(ctx context.Context, method, reqURL string, body any) ([
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response %s: %w", reqURL, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if len(raw) > maxResponseBytes {
-			raw = raw[:maxResponseBytes]
+		if int64(len(raw)) > maxBytes {
+			raw = raw[:maxBytes]
 		}
 		return nil, &apiError{
 			status: resp.StatusCode,
@@ -722,8 +754,8 @@ func (c *Client) doJSON(ctx context.Context, method, reqURL string, body any) ([
 			body:   strings.TrimSpace(string(raw)),
 		}
 	}
-	if len(raw) > maxResponseBytes {
-		return nil, fmt.Errorf("GEAP API %s response exceeded maximum size of %d bytes", reqURL, maxResponseBytes)
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("GEAP API %s response exceeded maximum size of %d bytes", reqURL, maxBytes)
 	}
 	return raw, nil
 }
