@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -265,8 +264,21 @@ type Coordinator struct {
 	sessionSkills   map[string][]brain.SkillProvenance
 }
 
-// New constructs a Coordinator over the injected seams.
+// New constructs a Coordinator over the injected seams. It panics if any
+// required core dependency (Sessions, Memories, Hands, Harness) is nil (Q-8).
 func New(deps Dependencies) *Coordinator {
+	if deps.Sessions == nil {
+		panic("coordinator.New: Sessions store is required")
+	}
+	if deps.Memories == nil {
+		panic("coordinator.New: Memories store is required")
+	}
+	if deps.Hands == nil {
+		panic("coordinator.New: Hands executor is required")
+	}
+	if deps.Harness == nil {
+		panic("coordinator.New: Harness is required")
+	}
 	if deps.Logger == nil {
 		deps.Logger = slog.Default()
 	}
@@ -279,12 +291,6 @@ func New(deps Dependencies) *Coordinator {
 	if deps.Reviewer == nil {
 		deps.Reviewer = eval.NewHeuristicReviewer(nil)
 	}
-	if isNilInterface(deps.HandsMCP) {
-		deps.HandsMCP = nil
-	}
-	if isNilInterface(deps.MCPProxy) {
-		deps.MCPProxy = nil
-	}
 	return &Coordinator{
 		deps:          deps,
 		memSem:        make(chan struct{}, maxConcurrentMemoryJobs),
@@ -292,19 +298,6 @@ func New(deps Dependencies) *Coordinator {
 		turnLockCh:    make(chan struct{}),
 		activeTurns:   make(map[string]struct{}),
 		sessionSkills: make(map[string][]brain.SkillProvenance),
-	}
-}
-
-func isNilInterface(v any) bool {
-	if v == nil {
-		return true
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
-		return rv.IsNil()
-	default:
-		return false
 	}
 }
 
@@ -508,9 +501,9 @@ func (c *Coordinator) ListSessions(ctx context.Context, caller auth.CallerIdenti
 	return res, nil
 }
 
-// UpdateSessionState merges control-plane metadata keys into the durable
+// updateSessionState merges control-plane metadata keys into the durable
 // session state map (a nil value deletes that key).
-func (c *Coordinator) UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error {
+func (c *Coordinator) updateSessionState(ctx context.Context, sessionID string, patch map[string]any) error {
 	if err := c.deps.Sessions.UpdateSessionState(ctx, sessionID, patch); err != nil {
 		if errors.Is(err, state.ErrNotFound) {
 			return &Error{Code: "not_found", Kind: KindNotFound, Message: "session not found", Err: err}
@@ -621,7 +614,7 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 		}
 	}
 
-	workDir, memories, err := c.PrepareTurn(turnCtx, sess, message)
+	workDir, memories, err := c.prepareTurn(turnCtx, sess, message)
 	if err != nil {
 		return sess, TurnOutcome{}, err
 	}
@@ -632,17 +625,17 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 		}
 	}
 
-	outcome := c.ExecuteTurn(turnCtx, sess, workDir, message, req.Options, memories, cb)
+	outcome := c.executeTurn(turnCtx, sess, workDir, message, req.Options, memories, cb)
 	if req.AfterExecute != nil {
 		req.AfterExecute(sess, outcome)
 	}
 	return sess, outcome, nil
 }
 
-// PrepareTurn prepares the session workspace, re-stages any loaded skills
+// prepareTurn prepares the session workspace, re-stages any loaded skills
 // missing after a container cold start (P-2), and retrieves tenant-scoped
 // long-term memories. Callers must hold the per-session turn lock.
-func (c *Coordinator) PrepareTurn(ctx context.Context, sess state.Session, message string) (string, []state.Memory, error) {
+func (c *Coordinator) prepareTurn(ctx context.Context, sess state.Session, message string) (string, []state.Memory, error) {
 	workDir, err := c.deps.Hands.PrepareWorkspace(ctx, sess.SessionID)
 	if err != nil {
 		return "", nil, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare workspace", Err: err}
@@ -656,10 +649,10 @@ func (c *Coordinator) PrepareTurn(ctx context.Context, sess state.Session, messa
 	return workDir, memories, nil
 }
 
-// ExecuteTurn runs a single turn in either `direct` or `plan_execute_review`
+// executeTurn runs a single turn in either `direct` or `plan_execute_review`
 // execution mode, enforcing Model Armor zero-leak screening, OTel telemetry,
 // trajectory capture, and async memory/eval workers.
-func (c *Coordinator) ExecuteTurn(
+func (c *Coordinator) executeTurn(
 	ctx context.Context,
 	sess state.Session,
 	workDir string,

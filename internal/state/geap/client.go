@@ -216,11 +216,13 @@ func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
 	if sess.RequirePlanApproval {
 		sessionState["require_plan_approval"] = true
 	}
+	userID := scope
 	if owner := strings.TrimSpace(sess.OwnerSubject); owner != "" {
 		sessionState["owner_subject"] = owner
+		userID = owner
 	}
 	body := map[string]any{
-		"userId":       scope,
+		"userId":       userID,
 		"sessionState": sessionState,
 	}
 
@@ -312,6 +314,8 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 	}
 	base := fmt.Sprintf("%s/%s/sessions", c.baseURL, c.engineParent())
 	out := make([]state.Session, 0, limit)
+	seen := make(map[string]struct{}, limit)
+	ownerFilter := strings.TrimSpace(opts.OwnerSubject)
 	const maxPages = 10
 
 	for range maxPages {
@@ -322,6 +326,9 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 			pageSize = maxGEAPListPageSize
 		}
 		q.Set("pageSize", strconv.Itoa(pageSize))
+		if ownerFilter != "" {
+			q.Set("filter", fmt.Sprintf("user_id=%q", ownerFilter))
+		}
 		if curPageToken != "" {
 			q.Set("pageToken", curPageToken)
 		}
@@ -346,6 +353,9 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 			if sid == "" || sid == "." || sid == "/" {
 				continue
 			}
+			if _, dup := seen[sid]; dup {
+				continue
+			}
 			sess := sessionFromDTO(sid, dto)
 			if opts.OwnerSubject != "" && sess.OwnerSubject != opts.OwnerSubject {
 				continue
@@ -353,6 +363,7 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 			if opts.Scope != "" && sess.Scope != opts.Scope {
 				continue
 			}
+			seen[sid] = struct{}{}
 			out = append(out, sess)
 			if len(out) >= limit {
 				// If more items remain on this GEAP page, encode a composite

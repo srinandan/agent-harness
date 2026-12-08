@@ -651,3 +651,90 @@ func TestGEAPUpdateSessionStateEmitsExplicitJSONNullForDeletedKey(t *testing.T) 
 		t.Fatalf("PATCH body = %s, want explicit \"doomed\":null tombstone (D-7 / Q-7)", rawPatchBody)
 	}
 }
+
+func TestGEAPCreateAndListUseOwnerSubjectServerSideFilter(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	var gotCreateUserID string
+	var gotListFilter string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == base+"/sessions":
+			var body struct {
+				UserID string `json:"userId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotCreateUserID = body.UserID
+			_ = json.NewEncoder(w).Encode(map[string]any{"done": true})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions":
+			gotListFilter = r.URL.Query().Get("filter")
+			// Return duplicate session IDs across pages to verify D-11 deduplication.
+			if r.URL.Query().Get("pageToken") == "" {
+				_ = json.NewEncoder(w).Encode(geapListSessionsResponse{
+					Sessions: []geapSessionDTO{{
+						Name:         base + "/sessions/sess-dup-1",
+						UserID:       "accounts.google.com:alice",
+						SessionState: map[string]any{"owner_subject": "accounts.google.com:alice", "scope": "default"},
+					}},
+					NextPageToken: "p2",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(geapListSessionsResponse{
+				Sessions: []geapSessionDTO{
+					{
+						Name:         base + "/sessions/sess-dup-1",
+						UserID:       "accounts.google.com:alice",
+						SessionState: map[string]any{"owner_subject": "accounts.google.com:alice", "scope": "default"},
+					},
+					{
+						Name:         base + "/sessions/sess-dup-2",
+						UserID:       "accounts.google.com:alice",
+						SessionState: map[string]any{"owner_subject": "accounts.google.com:alice", "scope": "default"},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.CreateSession(context.Background(), state.Session{
+		SessionID:    "sess-owned-1",
+		Scope:        "finance",
+		OwnerSubject: "accounts.google.com:alice",
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if gotCreateUserID != "accounts.google.com:alice" {
+		t.Fatalf("CreateSession userId = %q, want accounts.google.com:alice (ADR-0019)", gotCreateUserID)
+	}
+
+	res, err := client.ListSessions(context.Background(), state.ListSessionsOptions{
+		OwnerSubject: "accounts.google.com:alice",
+		Limit:        10,
+	})
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	wantFilter := `user_id="accounts.google.com:alice"`
+	if gotListFilter != wantFilter {
+		t.Fatalf("ListSessions filter = %q, want %q (ADR-0019 / D-6)", gotListFilter, wantFilter)
+	}
+	if len(res.Sessions) != 2 || res.Sessions[0].SessionID != "sess-dup-1" || res.Sessions[1].SessionID != "sess-dup-2" {
+		t.Fatalf("expected deduplicated [sess-dup-1, sess-dup-2], got %+v (D-11)", res.Sessions)
+	}
+}

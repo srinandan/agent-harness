@@ -362,3 +362,29 @@ type staticTestToolProvider struct {
 func (s staticTestToolProvider) ListMCPServers(_ context.Context) ([]providers.MCPServerConfig, error) {
 	return s.specs, nil
 }
+
+func TestCoordinatorNewFailsFastOnNilRequiredDeps(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	harness := brain.StubHarness{}
+
+	cases := []struct {
+		name string
+		deps Dependencies
+	}{
+		{"nil Sessions", Dependencies{Memories: store, Hands: exec, Harness: harness}},
+		{"nil Memories", Dependencies{Sessions: store, Hands: exec, Harness: harness}},
+		{"nil Hands", Dependencies{Sessions: store, Memories: store, Harness: harness}},
+		{"nil Harness", Dependencies{Sessions: store, Memories: store, Hands: exec}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("coordinator.New(%s) did not panic (Q-8)", tc.name)
+				}
+			}()
+			_ = New(tc.deps)
+		})
+	}
+}

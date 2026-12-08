@@ -80,12 +80,12 @@ func TestBatch2PlanTextScreenedByGuardrail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	workDir, memories, err := coord.PrepareTurn(context.Background(), sess, "make a plan")
+	workDir, memories, err := coord.prepareTurn(context.Background(), sess, "make a plan")
 	if err != nil {
 		t.Fatalf("PrepareTurn: %v", err)
 	}
 	var sawPlanEvent bool
-	outcome := coord.ExecuteTurn(context.Background(), sess, workDir, "make a plan", TurnOptions{
+	outcome := coord.executeTurn(context.Background(), sess, workDir, "make a plan", TurnOptions{
 		ExecutionMode:       ExecutionModePlanExecuteReview,
 		RequirePlanApproval: true,
 		Caller:              auth.CallerIdentity{Subject: "sub-alice"},
