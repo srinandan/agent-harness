@@ -7,7 +7,7 @@ Agent Harness is a headless Go HTTP and SSE agent server built for Cloud Run. It
 The design splits reasoning from execution into a Brain and Hands model:
 
 - The Brain is an Agent Client Protocol (ACP) harness (`agy acp` by default, behind a swappable Go interface) running in the main Cloud Run container (`sandboxLauncher: true`). It handles model inference, planning, session state, and long-term memory.
-- Hands are ephemeral Cloud Run Sandboxes that run skill scripts, shell commands, and code inside isolated per-session `subPath` workspaces holding zero model or cloud-admin secrets.
+- Hands are ephemeral distroless Python 3 Cloud Run Sandboxes (no `/bin/sh`) that run skill scripts and Python code inside isolated per-session `subPath` workspaces holding zero model or cloud-admin secrets.
 
 ## Why this architecture
 

@@ -27,7 +27,7 @@ Add an **opt-in** control-plane execution mode (`execution_mode: "plan_execute_r
    - Phase 1 (Plan):
      - Invoke the Brain with a read-only planning prompt and restricted tool policy (read-only skill/catalog discovery allowed; mutating tools such as `sandbox_write_file` and mutating commands denied) to produce a structured plan: ordered steps and explicit acceptance criteria.
      - Emit an SSE `plan` event (`steps`, `acceptance_criteria`, `iteration`).
-     - If `require_plan_approval: true`, persist the pending plan on the session, emit `plan_pending_approval` (and map to A2A task state `input-required`), and pause until the caller approves or revises the plan in a follow-up turn.
+     - If `require_plan_approval: true`, persist the pending plan on the session, emit `plan_pending_approval` (and map to A2A task state `TASK_STATE_INPUT_REQUIRED`), and pause until the caller approves or revises the plan in a follow-up turn.
    - Phase 2 (Execute):
      - Execute the approved plan via `brain.Harness.RunTurn` with the session's full Hands and MCP tool set.
      - Capture the complete per-turn `Trajectory` (ADR-0011), including staged skill `uid`/`revision`, tool calls, arguments, results, and candidate answer.

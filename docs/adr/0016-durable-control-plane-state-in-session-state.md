@@ -14,16 +14,21 @@ Adding a second database alongside GEAP Sessions would complicate setup, credent
 
 Persist durable control plane workflow state inside `state.Session.State` (backed by GEAP `sessionState` via `UpdateSessionState` and mirrored by `InMemoryStore` locally):
 
-1. **Reserved metadata protection**: `state.IsReservedStateKey` protects immutable session metadata (`scope`, `owner_subject`, `model`, `use_registry`, `execution_mode`, `loaded_skills`, `loaded_mcp_servers`) so callers cannot overwrite ownership or configuration through `UpdateSessionState`.
-2. **Per-session serialized patches and explicit key deletion**: `geap.Client.UpdateSessionState` serializes concurrent patches per session ID to avoid read-modify-write races, sends explicit JSON `null` values for keys set to `nil` so deletion works under both merge and replace semantics, and surfaces GEAP 8 MiB payload limit errors clearly.
+1. **Reserved metadata protection**: `state.IsReservedStateKey` protects immutable session metadata (`scope`, `owner_subject`, `model`, `use_registry`, `execution_mode`, `require_plan_approval`, `loaded_skills`, `loaded_mcp_servers`) so callers cannot overwrite ownership or configuration through `CreateSession` `State` or `UpdateSessionState`.
+2. **Per-session serialized patches and explicit key deletion**: `geap.Client.UpdateSessionState` serializes concurrent patches per session ID within the single Cloud Run instance (`maxScale: 1`, evicting idle per-session locks via ref-counting), sends explicit JSON `null` values for keys set to `nil` so deletion works under both merge and replace semantics, caps list responses at 8 MiB (`pageSize <= 20`), and allows single-session reads up to 16 MiB so oversized sessions remain readable and deletable.
 3. **Control plane keys**:
    - `pending_plan` holds paused Plan-Execute-Review plans (`Plan`, original goal, model, max iterations) across cold starts until approved, revised, rejected, or canceled.
-   - `a2a_tasks` stores up to 20 sanitized recent A2A tasks per session (each capped at 64 KiB). `sanitizeA2ATaskForStorage` strips inline file bytes (preserving `workspace_path`, `size_bytes`, and `sha256` references) and strips single-use consent secrets (`consent_url`, `consent_nonce`, `uid`). Harness-minted task IDs embed the owning `session_id` so `GetTask` and `CancelTask` resolve in one lookup after cold starts, with a bounded negative miss cache and owner-scoped `ListSessions` fallback for custom caller task IDs.
-   - `pending_consent` binds an outstanding 3LO consent nonce, Auth Manager UID, and auth provider ID to the session owner until `POST /v1/auth/finalize` or `GET /v1/auth/callback` completes.
-4. **Pagination and multi-tenant listing**: `ListSessions` filters by `owner_subject` and optional `scope`, using composite cursors (`pageToken` + item offset) in `geap.Client` so filtered pages never skip or duplicate sessions.
+   - `a2a_tasks` stores up to 20 sanitized recent A2A tasks per session, strictly capped at 64 KiB each (re-checking serialized size after text trimming and dropping bulky `plan`/`review` metadata when necessary). `sanitizeA2ATaskForStorage` strips inline file bytes (preserving `workspace_path`, `size_bytes`, and `sha256` references) and strips single-use consent secrets (`consent_url`, `consent_nonce`, `uid`) while warm in-memory lookup retains `consent_url` for the session owner. Transient `harness_busy` errors are not persisted.
+   - `pending_consent` binds an outstanding 3LO consent nonce, Auth Manager UID, and auth provider ID to the session owner until `POST /v1/auth/finalize` completes.
+4. **Pagination and multi-tenant listing**: `ListSessions` filters by `owner_subject` and optional `scope`. `InMemoryStore` uses stable `(created_at, session_id)` keyset cursors (`mem1:...`) so concurrent inserts never duplicate rows; `geap.Client` uses composite cursors (`v1:...`) with `pageSize <= 20`.
+
+## Alternatives considered
+
+- **Provisioning Firestore or Cloud SQL alongside GEAP**: Adds a second database, IAM role set, and migration surface to every fork; rejected to keep Agent Harness zero-dependency beyond GEAP Sessions.
+- **In-memory-only task and consent storage**: Loses paused plans, consent nonces, and task history on every Cloud Run scale-to-zero event; rejected.
 
 ## Consequences
 
-- Paused plans, A2A tasks, and pending 3LO consent records survive Cloud Run scale-to-zero and instance replacement without provisioning an external database.
+- Paused plans, A2A tasks, and pending 3LO consent records survive Cloud Run scale-to-zero and instance replacement without provisioning an external database (within the single-instance `maxScale: 1` serialization model).
 - `InMemoryStore` and `geap.Client` share a conformance test suite (`internal/state/statetest`) verifying parity across `CreateSession`, `GetSession`, `ListSessions`, `UpdateSessionState`, `AppendEvent`, and `DeleteSession`.
-- Storing workflow metadata in `sessionState` requires strict payload hygiene (no raw file blobs, no consent secrets, bounded task history) to stay well under GEAP's 8 MiB session state limit.
+- Storing workflow metadata in `sessionState` requires strict payload hygiene (no raw file blobs, no consent secrets, strict 64 KiB task cap, bounded task history) so paginated list responses stay well under the client's 8 MiB read cap.
