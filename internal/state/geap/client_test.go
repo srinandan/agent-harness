@@ -181,7 +181,8 @@ func TestClientUpdateSessionStateAndListSessions(t *testing.T) {
 		"owner_subject": "alice",
 		"model":         "auto",
 	}
-	var patchCount atomic.Int32
+	var events []geapSessionEvent
+	var stateDeltaCount atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -192,24 +193,24 @@ func TestClientUpdateSessionStateAndListSessions(t *testing.T) {
 				CreateTime:   "2026-12-06T12:00:00Z",
 				SessionState: sessionState,
 			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-patch-1/events":
+			_ = json.NewEncoder(w).Encode(geapListEventsResponse{SessionEvents: events})
 		case r.Method == http.MethodPatch && r.URL.Path == base+"/sessions/sess-patch-1":
-			if r.URL.Query().Get("updateMask") != "sessionState" {
-				http.Error(w, "missing updateMask=sessionState", http.StatusBadRequest)
-				return
-			}
-			var body struct {
-				SessionState map[string]any `json:"sessionState"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "Can't update the session state, you can only update it by appending an event.", http.StatusBadRequest)
+		case r.Method == http.MethodPost && r.URL.Path == base+"/sessions/sess-patch-1:appendEvent":
+			var ev geapSessionEvent
+			if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			sessionState = body.SessionState
-			patchCount.Add(1)
-			_ = json.NewEncoder(w).Encode(geapSessionDTO{
-				Name:         base + "/sessions/sess-patch-1",
-				SessionState: sessionState,
-			})
+			events = append(events, ev)
+			if ev.Actions != nil {
+				for k, v := range ev.Actions.StateDelta {
+					sessionState[k] = v
+				}
+				stateDeltaCount.Add(1)
+			}
+			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions":
 			if r.URL.Query().Get("pageToken") == "" {
 				_ = json.NewEncoder(w).Encode(geapListSessionsResponse{
@@ -245,13 +246,25 @@ func TestClientUpdateSessionStateAndListSessions(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	if err := client.AppendEvent(ctx, "sess-patch-1", state.TurnEvent{Role: "user", Text: "hello"}); err != nil {
+		t.Fatalf("AppendEvent failed: %v", err)
+	}
 	if err := client.UpdateSessionState(ctx, "sess-patch-1", map[string]any{
 		"pending_plan": map[string]any{"original_goal": "audit Q4"},
 	}); err != nil {
 		t.Fatalf("UpdateSessionState set failed: %v", err)
 	}
-	if patchCount.Load() != 1 || sessionState["owner_subject"] != "alice" || sessionState["pending_plan"] == nil {
-		t.Fatalf("unexpected patched sessionState: %+v", sessionState)
+	if stateDeltaCount.Load() != 1 || sessionState["owner_subject"] != "alice" || sessionState["pending_plan"] == nil {
+		t.Fatalf("unexpected updated sessionState: %+v", sessionState)
+	}
+
+	// GetSession filters out state-delta-only events so sess.Events keeps only conversation turns.
+	loaded, err := client.GetSession(ctx, "sess-patch-1")
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if len(loaded.Events) != 1 || loaded.Events[0].Text != "hello" {
+		t.Fatalf("GetSession Events = %+v, want only the 1 user event", loaded.Events)
 	}
 
 	// ListSessions filters by owner without calling /events.
@@ -553,14 +566,8 @@ func TestGEAPStateLocksEvictedWhenIdleAndListPageSizeCapped(t *testing.T) {
 					"blob":  bigValue,
 				},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-lock":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"name":         base + "/sessions/sess-lock",
-				"userId":       "default",
-				"sessionState": map[string]any{"scope": "default"},
-			})
-		case r.Method == http.MethodPatch && r.URL.Path == base+"/sessions/sess-lock":
-			_ = json.NewEncoder(w).Encode(map[string]any{"name": base + "/sessions/sess-lock"})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/sessions/sess-lock:appendEvent":
+			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-big/events":
 			_ = json.NewEncoder(w).Encode(map[string]any{"sessionEvents": []any{}})
 		default:
@@ -612,21 +619,15 @@ func TestGEAPStateLocksEvictedWhenIdleAndListPageSizeCapped(t *testing.T) {
 
 func TestGEAPUpdateSessionStateEmitsExplicitJSONNullForDeletedKey(t *testing.T) {
 	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
-	var rawPatchBody string
+	var rawAppendBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-null":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"name":         base + "/sessions/sess-null",
-				"userId":       "default",
-				"sessionState": map[string]any{"scope": "default", "doomed": "bye", "keep": "yes"},
-			})
-		case r.Method == http.MethodPatch && r.URL.Path == base+"/sessions/sess-null":
+		case r.Method == http.MethodPost && r.URL.Path == base+"/sessions/sess-null:appendEvent":
 			var raw json.RawMessage
 			_ = json.NewDecoder(r.Body).Decode(&raw)
-			rawPatchBody = string(raw)
-			_ = json.NewEncoder(w).Encode(map[string]any{"name": base + "/sessions/sess-null"})
+			rawAppendBody = string(raw)
+			_, _ = w.Write([]byte(`{}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -647,8 +648,8 @@ func TestGEAPUpdateSessionStateEmitsExplicitJSONNullForDeletedKey(t *testing.T) 
 	if err := client.UpdateSessionState(context.Background(), "sess-null", map[string]any{"doomed": nil}); err != nil {
 		t.Fatalf("UpdateSessionState: %v", err)
 	}
-	if !strings.Contains(rawPatchBody, `"doomed":null`) {
-		t.Fatalf("PATCH body = %s, want explicit \"doomed\":null tombstone (D-7 / Q-7)", rawPatchBody)
+	if !strings.Contains(rawAppendBody, `"stateDelta":{"doomed":null}`) {
+		t.Fatalf("appendEvent body = %s, want explicit stateDelta \"doomed\":null tombstone (D-7 / Q-7)", rawAppendBody)
 	}
 }
 

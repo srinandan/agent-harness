@@ -62,14 +62,16 @@ func TestBatch3GEAPPagingMidPageCursorAndConcurrentStateUpdates(t *testing.T) {
 				Name:         "projects/p/locations/us-central1/reasoningEngines/e1/sessions/s1",
 				SessionState: cp,
 			})
-		case r.Method == http.MethodPatch && r.URL.Path == "/projects/p/locations/us-central1/reasoningEngines/e1/sessions/s1":
-			var body struct {
-				SessionState map[string]any `json:"sessionState"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/p/locations/us-central1/reasoningEngines/e1/sessions/s1:appendEvent":
+			var ev geapSessionEvent
+			_ = json.NewDecoder(r.Body).Decode(&ev)
 			time.Sleep(15 * time.Millisecond)
 			mu.Lock()
-			sessStates["s1"] = body.SessionState
+			if ev.Actions != nil {
+				for k, v := range ev.Actions.StateDelta {
+					sessStates["s1"][k] = v
+				}
+			}
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{}`))
 		default:

@@ -134,6 +134,16 @@ func TestGEAPClientSessionStoreConformance(t *testing.T) {
 					}
 					var ev geapSessionEvent
 					_ = json.NewDecoder(r.Body).Decode(&ev)
+					if ev.Actions != nil && len(ev.Actions.StateDelta) > 0 {
+						if rec.dto.SessionState == nil {
+							rec.dto.SessionState = map[string]any{}
+						}
+						// Mirror real GEAP semantics: stateDelta values (including explicit null)
+						// are merged directly into sessionState and stored on the event log.
+						for k, v := range ev.Actions.StateDelta {
+							rec.dto.SessionState[k] = v
+						}
+					}
 					rec.events = append(rec.events, ev)
 					_, _ = w.Write([]byte(`{}`))
 
@@ -155,28 +165,8 @@ func TestGEAPClientSessionStoreConformance(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(rec.dto)
 
 				case r.Method == http.MethodPatch:
-					rec, ok := sessions[rest]
-					if !ok {
-						http.Error(w, "not found", http.StatusNotFound)
-						return
-					}
-					var body struct {
-						SessionState map[string]any `json:"sessionState"`
-					}
-					_ = json.NewDecoder(r.Body).Decode(&body)
-					// Merge semantics: a key is only removed if explicitly sent
-					// as JSON null, pinning D-7 null-tombstone behavior.
-					if rec.dto.SessionState == nil {
-						rec.dto.SessionState = map[string]any{}
-					}
-					for k, v := range body.SessionState {
-						if v == nil {
-							delete(rec.dto.SessionState, k)
-						} else {
-							rec.dto.SessionState[k] = v
-						}
-					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"done": true})
+					// Real GEAP rejects direct PATCH on sessionState; updates must use :appendEvent actions.stateDelta.
+					http.Error(w, "Can't update the session state, you can only update it by appending an event.", http.StatusBadRequest)
 
 				case r.Method == http.MethodDelete:
 					if _, ok := sessions[rest]; !ok {
