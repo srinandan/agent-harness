@@ -639,13 +639,15 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 	return sess, outcome, nil
 }
 
-// PrepareTurn prepares the session workspace and retrieves tenant-scoped
+// PrepareTurn prepares the session workspace, re-stages any loaded skills
+// missing after a container cold start (P-2), and retrieves tenant-scoped
 // long-term memories. Callers must hold the per-session turn lock.
 func (c *Coordinator) PrepareTurn(ctx context.Context, sess state.Session, message string) (string, []state.Memory, error) {
 	workDir, err := c.deps.Hands.PrepareWorkspace(ctx, sess.SessionID)
 	if err != nil {
 		return "", nil, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare workspace", Err: err}
 	}
+	c.ensureSessionSkillsStaged(ctx, sess)
 	memories, memErr := c.deps.Memories.RetrieveMemories(ctx, MemoryScopeForSession(sess), message, 5)
 	if memErr != nil {
 		c.deps.Logger.WarnContext(ctx, "memory retrieval failed", "session_id", sess.SessionID, "error", memErr)
