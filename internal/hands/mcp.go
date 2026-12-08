@@ -587,7 +587,7 @@ func handsToolSchemas(includeStageSkill bool) []map[string]any {
 	tools := []map[string]any{
 		{
 			"name":        "sandbox_exec",
-			"description": "Execute a command inside the isolated Cloud Run Sandbox workspace.",
+			"description": "Execute a command inside the isolated Cloud Run Sandbox workspace. The default Hands image is distroless Python 3 with no shell (/bin/sh); invoke python3 directly (for example, [\"python3\", \"scripts/run.py\"] or [\"python3\", \"-c\", \"...\"]).",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"command"},

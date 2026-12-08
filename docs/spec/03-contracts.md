@@ -4,10 +4,11 @@ This document specifies the HTTP and SSE wire formats, Go seam interfaces, and l
 
 ## 1. HTTP API
 
-The API listens on `http://localhost:8080` locally or the Cloud Run service URL in GCP. All JSON payloads use `application/json` with snake_case field names.
+The API listens on `LISTEN_ADDR:PORT` (default `127.0.0.1:8080` locally; Cloud Run sets `K_SERVICE`, where the server binds `0.0.0.0:PORT` unless `LISTEN_ADDR` is explicitly configured; forks running the Brain container outside Cloud Run must set `LISTEN_ADDR=0.0.0.0` to accept external traffic). All JSON payloads use `application/json` with snake_case field names.
 
 - **Cross-origin protection:** In every mode (verified and unverified), mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) that carry an `Origin` header are rejected with `403 cross_origin_denied` unless the origin matches the service's own origin (`PUBLIC_BASE_URL` or request host; in unverified local dev, loopback hosts only) or an entry in `ALLOWED_ORIGINS`.
 - **Content-Type enforcement:** JSON endpoints require `application/json` (and `POST /a2a` requires `application/json`, `application/a2a+json`, or `application/json-rpc`), returning `415 unsupported_media_type` when the header is missing or unsupported (except `POST /v1/sessions` with an empty body and `POST /v1/auth/finalize` when submitting the `application/x-www-form-urlencoded` confirmation form).
+- **Quotas & error codes:** `POST /v1/sessions` rejects unknown skill names with `400 unknown_skill` and enforces `MAX_SESSIONS_PER_OWNER` (default `100`, returning `429 session_quota_exceeded`). `PUT /v1/sessions/{id}/files/{path...}` enforces `MAX_WORKSPACE_BYTES_PER_SESSION` (default `50 MiB`, returning `413 workspace_quota_exceeded`). Submitting `plan_decision` without a pending plan returns `409 no_pending_plan`. When all ACP worker slots are occupied past the slot acquisition timeout, turns emit `harness_busy`.
 
 ### `GET /v1/health` (and `GET /healthz` locally)
 
@@ -40,7 +41,8 @@ Request:
   "skills": ["weather-briefing"],
   "use_registry": true,
   "model": "auto",
-  "execution_mode": "direct"
+  "execution_mode": "direct",
+  "require_plan_approval": false
 }
 ```
 
@@ -52,6 +54,7 @@ Response (`201 Created`):
   "model": "auto",
   "use_registry": true,
   "execution_mode": "direct",
+  "require_plan_approval": false,
   "loaded_skills": ["weather-briefing"],
   "loaded_mcp_servers": ["hands", "agentregistry"],
   "created_at": "2026-12-05T18:00:00Z"
@@ -160,7 +163,7 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `text_delta` | `delta` | Streaming assistant response text (buffered until response screening and any active review loop complete) |
 | `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (or fails closed on screening error) |
 | `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional), `review` (optional) | Turn completed (`usage` reports token accounting; `review` reports `execution_mode`, `iterations`, `verdict`, `critique` when run in `plan_execute_review` mode) |
-| `error` | `code`, `message` | Terminal or recoverable turn error (e.g., `harness_error`, `state_error`, `budget_exceeded` when `TURN_TIMEOUT`, `MAX_TOOL_CALLS_PER_TURN`, or `MAX_TOKENS_PER_TURN` is exceeded) |
+| `error` | `code`, `message` | Terminal or recoverable turn error (e.g., `harness_error`, `harness_busy`, `state_error`, `budget_exceeded` when `TURN_TIMEOUT`, `MAX_TOOL_CALLS_PER_TURN`, or `MAX_TOKENS_PER_TURN` is exceeded) |
 
 ### `POST /v1/auth/finalize`
 
@@ -254,7 +257,7 @@ Caller token verification behaves as follows (see [ADR-0015](../adr/0015-cloud-r
 
 ### `POST /a2a`
 
-A2A v1.0 JSON-RPC 2.0 endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry. Uses canonical A2A v1.0 ProtoJSON wire shapes (no `kind` discriminators, `ROLE_USER`/`ROLE_AGENT` roles, `TASK_STATE_*` enums, and unified `Part` objects with `text`/`raw`/`url`/`data`, `filename`, and `mediaType`). Deprecated v0.3 method names (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`, `agent/getAuthenticatedExtendedCard`) return `-32601 Method not found`. If an `A2A-Version` HTTP header or query parameter is supplied with a major.minor version other than `1.0`, the server returns JSON-RPC `-32009` (`VersionNotSupportedError`).
+A2A v1.0 JSON-RPC 2.0 endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry (request body capped at 36 MiB to accommodate up to 5 inline 5 MiB base64 binary `Part` attachments plus JSON overhead). Uses A2A v1.0 ProtoJSON wire shapes (no `kind` discriminators, `ROLE_USER`/`ROLE_AGENT` roles, `TASK_STATE_*` enums, and unified `Part` objects with `text`/`raw`/`url`/`data`, `filename`, and `mediaType`). Deprecated v0.3 method names (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`, `agent/getAuthenticatedExtendedCard`) return `-32601 Method not found`. If an `A2A-Version` HTTP header or query parameter is supplied with a major.minor version other than `1.0`, the server returns JSON-RPC `-32009` (`VersionNotSupportedError`).
 
 Supported methods:
 
@@ -280,6 +283,12 @@ type SessionCloser interface {
     CloseSession(ctx context.Context, sessionID string) error
 }
 
+// Optional interface implemented by harnesses that queue for worker slots and
+// invoke TurnRequest.OnSessionAcquired once a slot is acquired.
+type SlotManagedHarness interface {
+    ManagesSessionSlots() bool
+}
+
 // internal/hands
 type Executor interface {
     PrepareWorkspace(ctx context.Context, sessionID string) (string, error)
@@ -287,6 +296,25 @@ type Executor interface {
     Exec(ctx context.Context, sessionID string, req ExecRequest) (ExecResult, error)
     ReadFile(ctx context.Context, sessionID string, relPath string) ([]byte, error)
     WriteFile(ctx context.Context, sessionID string, relPath string, data []byte) error
+}
+
+// Optional interface implemented by executors that support bounded file reads.
+type BoundedFileReader interface {
+    ReadFileBounded(ctx context.Context, sessionID string, relPath string, maxBytes int64) ([]byte, error)
+}
+
+// internal/coordinator
+type HandsBridge interface {
+    EndpointForSession(sessionID string) (string, map[string]string)
+    BindSessionTurnWithOptions(sessionID string, ctx context.Context, opts hands.TurnBindingOptions) func()
+}
+
+type MCPProxyBridge interface {
+    OBOProviderName() string
+    EndpointForSession(sessionID string, spec mcpproxy.UpstreamSpec) (brain.MCPServerSpec, error)
+    RemoveSession(sessionID string)
+    BindSessionTurn(sessionID string, ctx context.Context, binding mcpproxy.TurnBinding) func()
+    FinalizeConsent(ctx context.Context, req auth.FinalizeConsentRequest) error
 }
 
 // internal/providers

@@ -176,21 +176,21 @@ You are a headless Retail Data Analyst running inside Agent Harness on Cloud Run
 
 # Execution Rules
 
-- Operate exclusively through attached MCP tools (`bigquery`, `google_maps`, `hands`, and `agentregistry` when enabled). Never attempt host shell commands or local repository edits.
+- Operate exclusively through attached MCP tools (`bigquery_mcp`, `google_maps`, `hands`, and `agentregistry` when enabled). Never attempt host shell commands or local repository edits.
 - For BigQuery questions, always discover schemas first (`list_dataset_ids`, `list_table_ids`, `get_table_info`) before writing SQL.
 - Always use `execute_sql_readonly` with explicit partition/date filters and a `LIMIT` clause (at most 500 rows). Never run DDL, DML, or unfiltered `SELECT *` scans.
 - For location context around store addresses or coordinates returned by BigQuery, call `google_maps` MCP tools to inspect nearby transit and competitors.
-- When multi-step variance calculations or summary formatting are needed, run scripts inside the credential-free `hands` sandbox (`sandbox_exec` / `sandbox_write_file`).
-- Never ask users to paste OAuth tokens, API keys, or service-account JSON. If `bigquery` returns an authorization requirement, pause cleanly so the control plane can prompt for 3LO consent.
+- When multi-step variance calculations or summary formatting are needed, run Python scripts inside the credential-free `hands` sandbox (`sandbox_exec` with `["python3", ...]` / `sandbox_write_file`; the default Hands image has no shell).
+- Never ask users to paste OAuth tokens, API keys, or service-account JSON. If `bigquery_mcp` returns an authorization requirement, pause cleanly so the control plane can prompt for 3LO consent.
 - Cite the BigQuery dataset/table names and date window in every final answer, and keep executive summaries concise with a Markdown comparison table.
 ```
 
-Copy the new profile into [`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) (the existing `COPY agents /app/agents` line already includes every file under `agents/`) and point `HARNESS_AGENT_FILE=/app/agents/analyst.md` at deployment time.
+[`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) already stages the entire `agents/` directory into `/out/assets/agents/` (copied to `/app/agents/` with `0755/0644` permissions), so adding `agents/analyst.md` includes it automatically. Point `HARNESS_AGENT_FILE=/app/agents/analyst.md` at deployment time.
 
 ### Step 2: Add a domain skill and lock down Hands egress
 
 1. Create `skills/store-variance/SKILL.md` (and optional `skills/store-variance/scripts/rank_stores.py`) describing your organization's YoY variance formula and output table format.
-2. Replace `COPY skills/weather-briefing ...` in [`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) with `COPY skills/store-variance /app/skills/store-variance` (or register the skill in Agent Registry via `scripts/register_skills.sh`).
+2. In [`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) (builder stage), replace `COPY skills/weather-briefing/ /out/assets/skills/weather-briefing/` with `COPY skills/store-variance/ /out/assets/skills/store-variance/` so `chmod -R u=rwX,go=rX /out/assets` and `COPY --from=builder /out/assets/ /app/` stage it at `/app/skills/store-variance/` (or register the skill in Agent Registry via `scripts/register_skills.sh`).
 3. Because BigQuery and Google Maps are called through the Brain's loopback MCP Auth Proxy rather than directly from sandbox scripts, disable outbound internet egress in Hands by setting `SANDBOX_ALLOW_EGRESS=false`.
 
 ### Step 3: Provision AuthProviders and Agent Registry Bindings
@@ -221,18 +221,28 @@ gcloud services enable \
 #### 3b. Configure the BigQuery 3LO OAuth 2.0 AuthProvider
 
 1. In Google Cloud Console (**APIs & Services → Credentials**), create an **OAuth 2.0 Web Application Client** and add the Agent Identity Auth Manager callback redirect URI documented in Google Cloud's 3LO Auth Manager guide. Note the `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET`.
-2. Create the `bigquery-mcp-3lo` AuthProvider in Agent Identity Auth Manager (read `OAUTH_CLIENT_SECRET` from Secret Manager or an untracked env var; never commit it to git):
+2. Create the `bigquery-mcp-3lo` AuthProvider in Agent Identity Auth Manager, passing the OAuth client secret via a `0600` `--flags-file` rather than a CLI argument so it does not appear in process listings (read `OAUTH_CLIENT_SECRET` from Secret Manager or an untracked env var; never commit it to git):
 
 ```bash
 # Export OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET from your secret store before running
+OLD_UMASK="$(umask)"
+umask 077
+FLAGS_FILE="$(mktemp)"
+trap 'rm -f "${FLAGS_FILE}"' EXIT
+python3 -c 'import json, os; print(json.dumps({"--three-legged-oauth-client-secret": os.environ["OAUTH_CLIENT_SECRET"]}))' >"${FLAGS_FILE}"
+umask "${OLD_UMASK}"
+
 gcloud agent-identity auth-providers create bigquery-mcp-3lo \
   --project="${PROJECT_ID}" \
   --location="${REGION}" \
   --three-legged-oauth-client-id="${OAUTH_CLIENT_ID}" \
-  --three-legged-oauth-client-secret="${OAUTH_CLIENT_SECRET}" \
+  --flags-file="${FLAGS_FILE}" \
   --three-legged-oauth-authorization-url="https://accounts.google.com/o/oauth2/v2/auth" \
   --three-legged-oauth-token-url="https://oauth2.googleapis.com/token" \
   --three-legged-oauth-default-continue-uri="https://your-bff.example.com/auth/callback"
+
+rm -f "${FLAGS_FILE}"
+trap - EXIT
 ```
 
 > Set `--three-legged-oauth-default-continue-uri` to your frontend/BFF callback URL (which calls `POST /v1/auth/finalize` with the analyst's Bearer JWT and `consent_nonce`), or to `https://<cloud-run-url>/v1/auth/callback` when Cloud Run IAP (`IAP_ENABLED=true`) authenticates browser redirects (the callback accepts Auth Manager's `user_id_validation_state`, `auth_provider_name`, and `uuid` parameters and matches them against the signed-in caller's pending consent).
@@ -291,12 +301,12 @@ make setup-maps-mcp GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="
 
 #### Alternative: static MCP catalog (`deploy/mcp-analyst.json`)
 
-If you prefer explicit static MCP configuration over Agent Registry Bindings (or want to test locally before creating Bindings), add `deploy/mcp-analyst.json`, copy it into `deploy/Dockerfile.brain`, and set `STATIC_MCP_CONFIG=/app/deploy/mcp-analyst.json`:
+If you prefer explicit static MCP configuration over Agent Registry Bindings (or want to test locally before creating Bindings), add `deploy/mcp-analyst.json`, add `COPY deploy/mcp-analyst.json /out/assets/deploy/mcp-analyst.json` to the builder stage in `deploy/Dockerfile.brain`, and set `STATIC_MCP_CONFIG=/app/deploy/mcp-analyst.json`:
 
 ```json
 [
   {
-    "name": "bigquery",
+    "name": "bigquery_mcp",
     "url": "https://bigquery.googleapis.com/mcp",
     "auth_mode": "obo",
     "auth_provider_id": "bigquery-mcp-3lo",
@@ -314,7 +324,7 @@ If you prefer explicit static MCP configuration over Agent Registry Bindings (or
 ]
 ```
 
-Notice how both MCP servers share the same loopback proxy with zero secrets in the container: `bigquery` uses per-user 3LO (`auth_mode: "obo"`), while `google_maps` uses the agent-scoped vaulted API key (`auth_mode: "auth_manager"`).
+Notice how both MCP servers share the same loopback proxy with zero secrets in the container: `bigquery_mcp` uses per-user 3LO (`auth_mode: "obo"`), while `google_maps` uses the agent-scoped vaulted API key (`auth_mode: "auth_manager"`).
 
 ### Step 4: Configure Model Armor DLP and runtime env vars
 
@@ -351,11 +361,12 @@ make deploy GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION
 
 #### End-to-end 3LO runtime flow
 
-- **Interactive browser users (recommended for multi-user 3LO):** Open your IAP-fronted UI or BFF in the browser. IAP authenticates each analyst with their own Google identity (`X-Goog-IAP-JWT-Assertion`). When `auth_required` arrives, open `consent_url`; Auth Manager redirects back to `/v1/auth/callback?user_id_validation_state=...&auth_provider_name=...&uuid=...` (or your BFF, which posts to `POST /v1/auth/finalize`).
-- **Programmatic BFF / smoke-test `curl` flow:** Human `gcloud` accounts cannot mint custom-audience identity tokens for IAP. Programmatic callers authenticate with an IAP-authorized Service Account (such as the `agent-harness-smoke` SA created by `make setup-iap`) and, for a multi-user BFF, pass each verified end-user OIDC JWT in `X-User-Assertion` (validated via `OBO_USER_ASSERTION_JWT_AUDIENCE`):
+- **Interactive browser users (recommended for multi-user 3LO):** Open your IAP-fronted UI or BFF in the browser. IAP authenticates each analyst with their own Google identity (`X-Goog-IAP-JWT-Assertion`). When `auth_required` arrives, open `consent_url`; Auth Manager redirects back to `/v1/auth/callback?user_id_validation_state=...&auth_provider_name=...&uuid=...` (which renders a one-click confirmation page posting to `POST /v1/auth/finalize`), or to your BFF.
+- **Single-identity smoke-test `curl` flow:** Human `gcloud` accounts cannot mint custom-audience identity tokens for IAP. The `curl` commands below run under the single `${SERVICE_NAME}-smoke` Service Account created by `make setup-iap`, so the consent grant is stored under that smoke-test identity. For multi-user BFF deployments, configure both `OBO_TRUSTED_ASSERTION_SUBJECTS` and `OBO_USER_ASSERTION_JWT_AUDIENCE` on `make deploy` and forward each end user's verified Google OIDC JWT in `X-User-Assertion`:
 
 ```bash
-SMOKE_SA="agent-harness-smoke@${PROJECT_ID}.iam.gserviceaccount.com"
+SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)')"
+SMOKE_SA="${SERVICE_NAME}-smoke@${PROJECT_ID}.iam.gserviceaccount.com"
 SA_CLIENT_ID="$(gcloud iam service-accounts describe "${SMOKE_SA}" --project="${PROJECT_ID}" --format='value(oauth2ClientId)')"
 CALLER_JWT="$(gcloud auth print-identity-token \
   --impersonate-service-account="${SMOKE_SA}" \
@@ -375,19 +386,18 @@ curl -N -X POST "${SERVICE_URL}/v1/sessions/${SID}/messages" \
   -d '{"message":"Which West Coast stores dropped >10% YoY in Q4 in retail_ops.store_revenue, and what transit is near the bottom 3?"}'
 # Emits:
 #   event: auth_required
-#   data: {"session_id":"...","server_name":"bigquery","auth_provider_id":"projects/.../authProviders/bigquery-mcp-3lo","consent_url":"https://accounts.google.com/o/oauth2/v2/auth?...","consent_nonce":"...","uid":"..."}
+#   data: {"session_id":"...","server_name":"bigquery_mcp","auth_provider_id":"projects/.../authProviders/bigquery-mcp-3lo","consent_url":"https://accounts.google.com/o/oauth2/v2/auth?...","consent_nonce":"...","uid":"..."}
 
-# 3. After the analyst completes consent in their browser, the BFF receives
-#    user_id_validation_state on continue_uri and calls POST /v1/auth/finalize
-#    with the original consent_nonce:
+# 3. After completing consent in the browser, finalize with user_id_validation_state
+#    and the original consent_nonce:
 curl -fsS -X POST "${SERVICE_URL}/v1/auth/finalize" \
   -H "Authorization: Bearer ${CALLER_JWT}" \
   -H "Content-Type: application/json" \
   -d "{\"session_id\":\"${SID}\",\"consent_nonce\":\"${CONSENT_NONCE}\",\"user_id_validation_state\":\"${USER_ID_VALIDATION_STATE}\"}"
 # Returns: {"status":"finalized","auth_provider_id":"projects/.../authProviders/bigquery-mcp-3lo"}
 
-# 4. Retry the prompt -> BigQuery runs as the analyst (3LO), Maps runs via vaulted API key,
-#    and the response streams cleanly
+# 4. Retry the prompt -> BigQuery runs with the vaulted 3LO grant for this identity,
+#    Maps runs via vaulted API key, and the response streams cleanly
 curl -N -X POST "${SERVICE_URL}/v1/sessions/${SID}/messages" \
   -H "Authorization: Bearer ${CALLER_JWT}" \
   -H "Content-Type: application/json" \

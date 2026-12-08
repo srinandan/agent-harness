@@ -85,12 +85,22 @@ if gcloud agent-identity auth-providers describe "${AUTH_PROVIDER_ID}" \
   --location="${REGION}" >/dev/null 2>&1; then
   echo "    Reusing existing AuthProvider: ${AUTH_PROVIDER_RESOURCE}"
 else
+  # Pass the API key via a private 0600 flags file instead of argv so it does
+  # not appear in process listings (X-5).
+  OLD_UMASK="$(umask)"
+  umask 077
+  FLAGS_FILE="$(mktemp)"
+  trap 'rm -f "${FLAGS_FILE}"' EXIT
+  printf '%s' "${MAPS_API_KEY}" | python3 -c 'import json, sys; print(json.dumps({"--api-key": sys.stdin.read()}))' >"${FLAGS_FILE}"
+  umask "${OLD_UMASK}"
   gcloud agent-identity auth-providers create "${AUTH_PROVIDER_ID}" \
     --project="${PROJECT_ID}" \
     --location="${REGION}" \
-    --api-key="${MAPS_API_KEY}" \
+    --flags-file="${FLAGS_FILE}" \
     --description="Google Maps MCP API key for Agent Harness loopback proxy" \
     --quiet >/dev/null
+  rm -f "${FLAGS_FILE}"
+  trap - EXIT
   echo "    Created AuthProvider: ${AUTH_PROVIDER_RESOURCE}"
 fi
 unset MAPS_API_KEY

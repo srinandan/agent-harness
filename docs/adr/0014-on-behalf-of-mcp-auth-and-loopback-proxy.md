@@ -110,7 +110,7 @@ Adapters behind this seam:
 
 - If an MCP tool invocation fails with `ConsentRequiredError` (3LO user consent required):
   - The loopback proxy records the pending consent challenge on the active turn and returns a structured MCP error to the Brain instructing it to stop retrying that tool.
-  - The control plane emits a terminal SSE event `auth_required` (`session_id`, `server_name`, `consent_url`, `message`) and maps the task to A2A `input-required` with the `consent_url` in task metadata, reusing the pause/resume control-plane pattern introduced in ADR-0013 (`plan_pending_approval`).
+  - The control plane emits a terminal SSE event `auth_required` (`session_id`, `server_name`, `consent_url`, `message`) and maps the task to A2A `TASK_STATE_AUTH_REQUIRED` with the `consent_url` in task metadata, reusing the pause/resume control-plane pattern introduced in ADR-0013 (`plan_pending_approval`).
   - Once the user completes consent in their browser and sends a follow-up turn, the next `RetrieveCredentials` call succeeds automatically.
 
 ### 6. Observability
@@ -137,5 +137,5 @@ Adapters behind this seam:
 - Swapping to `GatewayPassthroughProvider` later (#39) requires no changes to `internal/brain`, `internal/hands`, or session ownership enforcement.
 - Rollout proceeds in three phases:
   1. `CallerIdentity` + `owner_subject` session binding + `internal/auth` seam (`STSProvider` + fakes) + `internal/mcpproxy` loopback reverse proxy (migrating `agentregistry` MCP off frozen headers too).
-  2. `AuthManagerProvider` (`agentidentitycredentials.googleapis.com` `RetrieveCredentials` + `FinalizeCredentials`) + 3LO `auth_required` SSE / A2A `input-required` consent flow (exposing `auth_provider_id`, `consent_nonce`, `uid`) + authenticated `POST /v1/auth/finalize` and optional `GET /v1/auth/callback` endpoints.
+  2. `AuthManagerProvider` (`agentidentitycredentials.googleapis.com` `RetrieveCredentials` + `FinalizeCredentials`) + 3LO `auth_required` SSE / A2A `TASK_STATE_AUTH_REQUIRED` consent flow (exposing `auth_provider_id`, `consent_nonce`, `uid`) + authenticated `POST /v1/auth/finalize` and optional `GET /v1/auth/callback` endpoints.
   3. Optional `GatewayPassthroughProvider` adapter aligned with #39 when Agent Gateway OBO brokering is available on Cloud Run.
