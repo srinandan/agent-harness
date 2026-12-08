@@ -256,11 +256,18 @@ type geapListEventsResponse struct {
 	NextPageToken string             `json:"nextPageToken"`
 }
 
+type geapEventActions struct {
+	StateDelta map[string]any `json:"stateDelta,omitempty"`
+}
+
+const stateDeltaEventAuthor = "system"
+
 type geapSessionEvent struct {
-	Author       string          `json:"author"`
-	InvocationID string          `json:"invocationId,omitempty"`
-	Timestamp    string          `json:"timestamp,omitempty"`
-	Content      *geapContentDTO `json:"content,omitempty"`
+	Author       string            `json:"author"`
+	InvocationID string            `json:"invocationId,omitempty"`
+	Timestamp    string            `json:"timestamp,omitempty"`
+	Content      *geapContentDTO   `json:"content,omitempty"`
+	Actions      *geapEventActions `json:"actions,omitempty"`
 }
 
 type geapContentDTO struct {
@@ -393,62 +400,43 @@ func (c *Client) ListSessions(ctx context.Context, opts state.ListSessionsOption
 	}, nil
 }
 
-// UpdateSessionState merges patch keys into GEAP's sessionState map via PATCH
-// with updateMask=sessionState (a nil value removes that key). Writes to the
-// same session are serialized per-session to prevent lost read-modify-write
-// updates (D-4), and deleted keys emit explicit JSON null so removal works
-// whether GEAP replaces or merges sessionState (D-7).
+// UpdateSessionState merges patch keys into GEAP's sessionState map by
+// appending a state-delta event via POST .../sessions/{id}:appendEvent
+// (GEAP rejects direct PATCH on sessionState). Keys set to nil emit explicit
+// JSON null tombstones in actions.stateDelta so sessionFromDTO omits them on
+// subsequent reads. Writes to the same session are serialized per-session
+// within this process to preserve deterministic write ordering (D-4, D-10).
 func (c *Client) UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error {
 	for k := range patch {
 		if state.IsReservedStateKey(k) {
 			return fmt.Errorf("geap update session state %q: %w %q", sessionID, state.ErrReservedStateKey, k)
 		}
 	}
+	if len(patch) == 0 {
+		return ctx.Err()
+	}
 	unlock := c.lockSessionState(sessionID)
 	defer unlock()
 
-	sessURL := fmt.Sprintf("%s/%s/sessions/%s", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
-	raw, err := c.doJSONWithLimit(ctx, http.MethodGet, sessURL, nil, maxSingleSessionBytes)
-	if err != nil {
+	delta := make(map[string]any, len(patch))
+	for k, v := range patch {
+		delta[k] = v
+	}
+
+	endpoint := fmt.Sprintf("%s/%s/sessions/%s:appendEvent", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
+	payload := geapSessionEvent{
+		Author:       stateDeltaEventAuthor,
+		InvocationID: newInvocationID(),
+		Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
+		Actions: &geapEventActions{
+			StateDelta: delta,
+		},
+	}
+	if _, err := c.doJSON(ctx, http.MethodPost, endpoint, payload); err != nil {
 		if isNotFound(err) {
 			return fmt.Errorf("geap update session state %q: %w", sessionID, state.ErrNotFound)
 		}
 		return fmt.Errorf("geap update session state %q: %w", sessionID, err)
-	}
-	var dto geapSessionDTO
-	if err := json.Unmarshal(raw, &dto); err != nil {
-		return fmt.Errorf("decode geap session %q before patch: %w", sessionID, err)
-	}
-	merged := make(map[string]any, len(dto.SessionState)+len(patch))
-	for k, v := range dto.SessionState {
-		if v == nil {
-			continue
-		}
-		merged[k] = v
-	}
-	for k, v := range patch {
-		if v == nil {
-			// Emit explicit null so GEAP clears the key under both replace and merge semantics (D-7).
-			merged[k] = nil
-		} else {
-			merged[k] = v
-		}
-	}
-	patchURL := sessURL + "?updateMask=sessionState"
-	patchRaw, err := c.doJSON(ctx, http.MethodPatch, patchURL, map[string]any{
-		"sessionState": merged,
-	})
-	if err != nil {
-		if isNotFound(err) {
-			return fmt.Errorf("geap patch session state %q: %w", sessionID, state.ErrNotFound)
-		}
-		return fmt.Errorf("geap patch session state %q: %w", sessionID, err)
-	}
-	var op lroResponse
-	if json.Unmarshal(patchRaw, &op) == nil && strings.Contains(op.Name, "/operations/") {
-		if err := c.waitLRO(ctx, op); err != nil {
-			return fmt.Errorf("geap patch session state %q operation: %w", sessionID, err)
-		}
 	}
 	return nil
 }
@@ -513,6 +501,9 @@ func (c *Client) listEvents(ctx context.Context, sessionID string) ([]state.Turn
 			return nil, fmt.Errorf("decode geap events %q: %w", sessionID, err)
 		}
 		for _, ev := range page.SessionEvents {
+			if isStateOnlyEvent(ev) {
+				continue
+			}
 			events = append(events, toTurnEvent(ev))
 		}
 		if page.NextPageToken == "" {
@@ -769,6 +760,20 @@ func (c *Client) doJSONWithLimit(ctx context.Context, method, reqURL string, bod
 func isNotFound(err error) bool {
 	var ae *apiError
 	return errors.As(err, &ae) && ae.status == http.StatusNotFound
+}
+
+func isStateOnlyEvent(ev geapSessionEvent) bool {
+	if ev.Content != nil {
+		for _, p := range ev.Content.Parts {
+			if strings.TrimSpace(p.Text) != "" {
+				return false
+			}
+		}
+	}
+	if ev.Actions != nil && len(ev.Actions.StateDelta) > 0 {
+		return true
+	}
+	return ev.Author == stateDeltaEventAuthor
 }
 
 func toTurnEvent(ev geapSessionEvent) state.TurnEvent {

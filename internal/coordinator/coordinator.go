@@ -508,6 +508,7 @@ func (c *Coordinator) updateSessionState(ctx context.Context, sessionID string, 
 		if errors.Is(err, state.ErrNotFound) {
 			return &Error{Code: "not_found", Kind: KindNotFound, Message: "session not found", Err: err}
 		}
+		c.deps.Logger.WarnContext(ctx, "session state update failed", "session_id", sessionID, "error", err)
 		return &Error{Code: "state_error", Kind: KindInternal, Message: "failed to update session state", Err: err}
 	}
 	return nil
