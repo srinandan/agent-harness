@@ -31,6 +31,13 @@ type failingListStore struct {
 	*state.InMemoryStore
 }
 
+func (s failingListStore) GetSession(ctx context.Context, sessionID string) (state.Session, error) {
+	if sessionID == "sess-backenderr01" {
+		return state.Session{}, errors.New("geap 503 backend unavailable")
+	}
+	return s.InMemoryStore.GetSession(ctx, sessionID)
+}
+
 func (s failingListStore) ListSessions(context.Context, state.ListSessionsOptions) (state.ListSessionsResult, error) {
 	return state.ListSessionsResult{}, errors.New("geap 403 list denied")
 }
@@ -85,8 +92,8 @@ func TestBatch3PlanDecisionWithoutPendingPlanAndTaskLookupErrorPropagation(t *te
 		t.Fatalf("A2A plan_decision without pending plan = %s, want -32602", a2aRec.Body.String())
 	}
 
-	// D-8: Backend ListSessions error on GetTask returns -32603 (not -32001 task not found).
-	getReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"custom-missing-task"}}`))
+	// D-8: Backend store error on GetTask returns -32603 (not -32001 task not found).
+	getReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"task_sess-backenderr01_deadbeef01234567"}}`))
 	getReq.Header.Set("Authorization", "Bearer alice-tok")
 	getRec := httptest.NewRecorder()
 	handler.ServeHTTP(getRec, getReq)

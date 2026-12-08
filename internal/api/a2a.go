@@ -46,13 +46,15 @@ const (
 	artifactMetaSHA256          = "sha256"
 	a2aTaskMissCacheTTL         = 15 * time.Second
 
-	// A2A v1.0 JSON-RPC error codes (Section 5.4) plus server-defined auth codes
-	// outside the spec-reserved -32001..-32009 range.
-	a2aErrTaskNotFound        = -32001
-	a2aErrTaskNotCancelable   = -32002
-	a2aErrVersionNotSupported = -32009
-	a2aErrUnauthenticated     = -32010
-	a2aErrForbidden           = -32011
+	// A2A v1.0.1 JSON-RPC error codes (§5.4 / §9.5) plus application-defined
+	// auth codes outside the JSON-RPC and A2A reserved -32768..-32000 range.
+	a2aErrTaskNotFound         = -32001
+	a2aErrTaskNotCancelable    = -32002
+	a2aErrPushNotSupported     = -32003
+	a2aErrUnsupportedOperation = -32004
+	a2aErrVersionNotSupported  = -32009
+	a2aErrUnauthenticated      = -31001
+	a2aErrForbidden            = -31003
 )
 
 // A2A JSON-RPC 2.0 wire types.
@@ -66,7 +68,7 @@ type a2aRPCRequest struct {
 
 type a2aRPCResponse struct {
 	JSONRPC string       `json:"jsonrpc"`
-	ID      any          `json:"id,omitempty"`
+	ID      any          `json:"id"`
 	Result  any          `json:"result,omitempty"`
 	Error   *a2aRPCError `json:"error,omitempty"`
 }
@@ -148,11 +150,6 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !validateA2AVersion(r) {
-		writeA2AError(w, nil, a2aErrVersionNotSupported, "unsupported A2A-Version: only 1.0 is supported")
-		return
-	}
-
 	var (
 		authSchemeKey  string
 		authHTTPScheme a2aHTTPAuthSecurityScheme
@@ -184,6 +181,11 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validateA2AVersion(r) {
+		writeA2AError(w, req.ID, a2aErrVersionNotSupported, "unsupported A2A-Version: only 1.0 is supported")
+		return
+	}
+
 	switch req.Method {
 	case "SendMessage":
 		s.handleA2ASend(w, r, req, caller, false)
@@ -195,6 +197,8 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		s.handleA2ACancelTask(w, r, req, caller)
 	case "GetExtendedAgentCard":
 		s.handleA2AGetExtendedAgentCard(w, r, req, authSchemeKey, authHTTPScheme, authenticated)
+	case "SetTaskPushNotificationConfig", "GetTaskPushNotificationConfig", "ListTaskPushNotificationConfigs", "DeleteTaskPushNotificationConfig":
+		writeA2AError(w, req.ID, a2aErrPushNotSupported, "push notifications are not supported")
 	default:
 		writeA2AError(w, req.ID, -32601, "method not found: "+req.Method)
 	}
@@ -244,14 +248,61 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		}
 	}
 
-	sessionID := strings.TrimSpace(params.Message.ContextID)
-	if sessionID != "" {
-		if err := hands.ValidateSessionID(sessionID); err != nil {
+	requestedContextID := strings.TrimSpace(params.Message.ContextID)
+	if requestedContextID != "" {
+		if err := hands.ValidateSessionID(requestedContextID); err != nil {
 			writeA2AError(w, req.ID, -32602, "invalid contextId format")
 			return
 		}
+	}
+
+	requestedTaskID := strings.TrimSpace(params.Message.TaskID)
+	if requestedTaskID != "" && (len(requestedTaskID) > 128 || strings.ContainsAny(requestedTaskID, " \t\r\n")) {
+		writeA2AError(w, req.ID, -32602, "invalid taskId format")
+		return
+	}
+
+	var (
+		sessionID  string
+		taskID     string
+		activeTask *activeA2ATask
+		finalTask  a2aTask
+		emitFrame  func(result any)
+	)
+	if requestedTaskID != "" {
+		// A2A v1.0.1 §3.4.2 / §3.1.1 / §3.4.3: taskId must reference an existing
+		// non-terminal task owned by this caller; contextId must match if given
+		// and is inferred from the task when omitted.
+		existingTask, found, forbidden, lookupErr := s.resolveA2ATask(r.Context(), requestedTaskID, caller)
+		if lookupErr != nil {
+			s.deps.Logger.ErrorContext(r.Context(), "a2a task lookup before send failed", "task_id", requestedTaskID, "error", lookupErr)
+			writeA2AError(w, req.ID, -32603, "failed to load task")
+			return
+		}
+		if forbidden {
+			writeA2AError(w, req.ID, a2aErrForbidden, "forbidden: task belongs to a different caller")
+			return
+		}
+		if !found {
+			writeA2AError(w, req.ID, a2aErrTaskNotFound, "task not found")
+			return
+		}
+		if isTerminalA2AState(existingTask.Status.State) {
+			writeA2AError(w, req.ID, a2aErrUnsupportedOperation, "task is in terminal state "+existingTask.Status.State)
+			return
+		}
+		if requestedContextID != "" && requestedContextID != existingTask.ContextID {
+			writeA2AError(w, req.ID, -32602, "contextId does not match task contextId")
+			return
+		}
+		sessionID = existingTask.ContextID
+		taskID = existingTask.ID
 	} else {
-		sessionID = coordinator.NewPrefixedID("sess-")
+		sessionID = requestedContextID
+		if sessionID == "" {
+			sessionID = coordinator.NewPrefixedID("sess-")
+		}
+		taskID = newA2ATaskID(sessionID)
 	}
 
 	scope := "default"
@@ -271,19 +322,6 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	}
 	requireApproval, _ := params.Metadata["require_plan_approval"].(bool)
 	outputFiles := parseA2AOutputFiles(params.Metadata)
-
-	requestedTaskID := strings.TrimSpace(params.Message.TaskID)
-	if requestedTaskID != "" && (len(requestedTaskID) > 128 || strings.ContainsAny(requestedTaskID, " \t\r\n")) {
-		writeA2AError(w, req.ID, -32602, "invalid taskId format")
-		return
-	}
-
-	var (
-		taskID     string
-		activeTask *activeA2ATask
-		finalTask  a2aTask
-		emitFrame  func(result any)
-	)
 
 	reqCtx, cancelReq := context.WithCancel(r.Context())
 	defer cancelReq()
@@ -324,9 +362,11 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("Connection", "keep-alive")
 			w.WriteHeader(http.StatusOK)
+			// A2A v1.0.1 §3.1.2: a task stream begins with the Task object
+			// before any statusUpdate or artifactUpdate events.
 			emitFrame(a2aStreamResponse{
-				StatusUpdate: &a2aTaskStatusUpdateEvent{
-					TaskID:    taskID,
+				Task: &a2aTask{
+					ID:        taskID,
 					ContextID: sess.SessionID,
 					Status: a2aTaskStatus{
 						State:     a2aStateWorking,
@@ -388,18 +428,6 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 					}
 				}
 				msg = msg + "\n\n[Attached workspace files: " + strings.Join(stagedPaths, ", ") + "]"
-			}
-			if requestedTaskID == "" {
-				taskID = newA2ATaskID(sess.SessionID)
-			} else {
-				if s.isTaskOwnedByOther(ctx, requestedTaskID, caller) {
-					return ctx, msg, nil, &coordinator.Error{
-						Code:    "forbidden",
-						Kind:    coordinator.KindForbidden,
-						Message: "forbidden: task belongs to a different caller",
-					}
-				}
-				taskID = requestedTaskID
 			}
 			turnCtx, cancelTurn := context.WithCancel(ctx)
 			activeTask = s.registerActiveA2ATask(taskID, sess.SessionID, sess.OwnerSubject, cancelTurn)
@@ -650,31 +678,8 @@ func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.
 		return a2aTask{}, false, false, nil
 	}
 
-	// 3. Bounded ListSessions fallback for custom caller-supplied task IDs.
-	// Disabled when caller verification is off so unverified deployments never
-	// enumerate sessions across callers.
-	if !s.hasCallerVerifier() {
-		return a2aTask{}, false, false, nil
-	}
-	pageToken := ""
-	for range 5 {
-		res, err := s.coord.ListSessions(ctx, caller, "", 100, pageToken)
-		if err != nil {
-			return a2aTask{}, false, false, err
-		}
-		for _, sess := range res.Sessions {
-			for _, t := range tasksFromSession(sess) {
-				if t.ID == taskID {
-					s.cacheA2ATask(t, sess.OwnerSubject)
-					return t, true, false, nil
-				}
-			}
-		}
-		if res.NextPageToken == "" {
-			break
-		}
-		pageToken = res.NextPageToken
-	}
+	// 3. All valid tasks use server-generated task_<session_id>_<hex> IDs
+	// (§3.4.2), so any other ID is unknown without scanning ListSessions (D-6).
 	s.recordTaskMiss(key)
 	return a2aTask{}, false, false, nil
 }
@@ -686,11 +691,6 @@ func (s *Server) recordTaskMiss(key taskCacheKey) {
 	}
 	s.taskMisses[key] = time.Now().Add(a2aTaskMissCacheTTL)
 	s.taskMu.Unlock()
-}
-
-func (s *Server) isTaskOwnedByOther(ctx context.Context, taskID string, caller auth.CallerIdentity) bool {
-	_, _, forbidden, _ := s.resolveA2ATask(ctx, taskID, caller)
-	return forbidden
 }
 
 func (s *Server) cacheA2ATask(task a2aTask, ownerSubject string) {

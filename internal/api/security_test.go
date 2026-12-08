@@ -163,8 +163,8 @@ func TestUntrustedAssertionCallerReturnsForbiddenOnA2AAndREST(t *testing.T) {
 	a2aReq.Header.Set("X-User-Assertion", "alice-jwt")
 	a2aRec := httptest.NewRecorder()
 	h.ServeHTTP(a2aRec, a2aReq)
-	if !strings.Contains(a2aRec.Body.String(), "-32011") {
-		t.Fatalf("A2A untrusted X-User-Assertion = %s, want -32011", a2aRec.Body.String())
+	if !strings.Contains(a2aRec.Body.String(), "-31003") {
+		t.Fatalf("A2A untrusted X-User-Assertion = %s, want -31003", a2aRec.Body.String())
 	}
 }
 
