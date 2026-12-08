@@ -135,7 +135,9 @@ func TestBatch3PreExecutionToolCapAndMidTurnUsageBudget(t *testing.T) {
 		t.Fatal("second.txt was written despite MaxToolCallsPerTurn=1!")
 	}
 
-	// B-3: Mid-turn OnUsageUpdate cancels turn immediately when used > MaxTokensPerTurn.
+	// B-3: Mid-turn OnUsageUpdate cancels turn immediately when per-turn growth
+	// (used - baseline) exceeds MaxTokensPerTurn, without tripping on pre-existing
+	// context occupancy.
 	coordTok := New(Dependencies{
 		Sessions:         store,
 		Memories:         store,
@@ -144,7 +146,8 @@ func TestBatch3PreExecutionToolCapAndMidTurnUsageBudget(t *testing.T) {
 		MaxTokensPerTurn: 500,
 		Harness: batch3Harness{run: func(ctx context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 			if req.OnUsageUpdate != nil {
-				req.OnUsageUpdate(1200, 100000)
+				req.OnUsageUpdate(2000, 100000)
+				req.OnUsageUpdate(2700, 100000)
 			}
 			<-ctx.Done()
 			return brain.TurnResult{}, ctx.Err()

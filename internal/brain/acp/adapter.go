@@ -32,36 +32,39 @@ import (
 const (
 	defaultProcessPerSessionLimit = 2
 	// defaultSessionMaxAge forces warm ACP sessions to refresh periodically.
-	defaultSessionMaxAge      = 45 * time.Minute
-	defaultSlotAcquireTimeout = 15 * time.Second
+	defaultSessionMaxAge       = 45 * time.Minute
+	defaultSlotAcquireTimeout  = 15 * time.Second
+	defaultSessionSetupTimeout = 30 * time.Second
 )
 
 // AdapterOptions configures the generic ACP Brain adapter for any ACP-compliant
 // stdio harness binary (e.g., agy, pi-acp).
 type AdapterOptions struct {
-	Binary             string
-	Args               []string
-	AuthMethod         string
-	DefaultModel       string
-	SystemPrompt       string // portable system prompt injected on cold-start hydration
-	BeforeStart        func(ctx context.Context) error
-	ProcessPerSession  bool          // defaults MaxActiveSessions to 2 when true and MaxActiveSessions <= 0
-	MaxActiveSessions  int           // defaults to 2 when ProcessPerSession is enabled
-	SessionMaxAge      time.Duration // defaults to 45m; negative disables automatic TTL refresh
-	SlotAcquireTimeout time.Duration // defaults to 15s; bounded wait when all slots are busy
-	SessionCWD         string        // optional read-only empty directory for ACP session cwd (never the session workspace)
-	PermissionConfig   PermissionPolicyConfig
-	Now                func() time.Time
-	Env                []string
-	Logger             *slog.Logger
+	Binary              string
+	Args                []string
+	AuthMethod          string
+	DefaultModel        string
+	SystemPrompt        string // portable system prompt injected on cold-start hydration
+	BeforeStart         func(ctx context.Context) error
+	ProcessPerSession   bool          // defaults MaxActiveSessions to 2 when true and MaxActiveSessions <= 0
+	MaxActiveSessions   int           // defaults to 2 when ProcessPerSession is enabled
+	SessionMaxAge       time.Duration // defaults to 45m; negative disables automatic TTL refresh
+	SlotAcquireTimeout  time.Duration // defaults to 15s; bounded wait when all slots are busy
+	SessionSetupTimeout time.Duration // defaults to 30s; bounds initialize/session_new/set_model (B-6)
+	SessionCWD          string        // optional read-only empty directory for ACP session cwd (never the session workspace)
+	PermissionConfig    PermissionPolicyConfig
+	Now                 func() time.Time
+	Env                 []string
+	Logger              *slog.Logger
 }
 
 type activeSession struct {
-	acpID     string
-	cwd       string
-	model     string
-	createdAt time.Time
-	inFlight  int
+	acpID           string
+	cwd             string
+	model           string
+	lastContextUsed int64
+	createdAt       time.Time
+	inFlight        int
 }
 
 // Adapter implements brain.Harness and brain.SessionCloser over any ACP stdio
@@ -123,12 +126,24 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 	dropSession := false
 	defer func() {
 		if dropSession {
-			a.dropReservation(req.SessionID, entry)
 			if entry != nil && entry.acpID != "" && client != nil && client.Alive() {
 				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				a.closeSessionBestEffort(closeCtx, client, entry.acpID, req.SessionID)
+				closeErr := client.CloseSession(closeCtx, entry.acpID)
 				cancel()
+				if closeErr != nil {
+					// Agent ignored both cancel and close; kill the wedged
+					// subprocess so the next turn starts cleanly instead of
+					// sharing a leaked session slot (B-8).
+					a.logger.WarnContext(context.Background(), "acp session close failed after cancel; restarting subprocess",
+						"session_id", req.SessionID,
+						"acp_session_id", entry.acpID,
+						"error", closeErr,
+					)
+					a.invalidateClient(client)
+					go func(c *Client) { _ = c.Close() }(client)
+				}
 			}
+			a.dropReservation(req.SessionID, entry)
 			return
 		}
 		a.releaseSession(req.SessionID, entry)
@@ -136,24 +151,17 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 
 	promptText := BuildHydratedPrompt(req, strings.TrimSpace(a.opts.SystemPrompt), coldStart)
 
-	var (
-		textMu  sync.Mutex
-		textBuf strings.Builder
-	)
-	wrappedEmit := func(ev brain.Event) {
-		if ev.Type == brain.EventTextDelta {
-			if delta, ok := ev.Data["delta"].(string); ok {
-				textMu.Lock()
-				textBuf.WriteString(delta)
-				textMu.Unlock()
-			}
-		}
-		if emit != nil {
-			emit(ev)
-		}
+	a.mu.Lock()
+	prevContextUsed := entry.lastContextUsed
+	a.mu.Unlock()
+
+	if req.OnUsageUpdate != nil && prevContextUsed > 0 {
+		// Seed the turn's context-occupancy baseline from the prior turn on
+		// this warm session so mid-turn token growth is measured accurately (B-3).
+		req.OnUsageUpdate(prevContextUsed, 0)
 	}
 
-	promptRes, err := client.PromptWithUsage(ctx, entry.acpID, promptText, wrappedEmit, req.OnUsageUpdate)
+	promptRes, err := client.PromptWithUsage(ctx, entry.acpID, promptText, emit, req.OnUsageUpdate)
 	if err != nil {
 		if !client.Alive() {
 			a.invalidateClient(client)
@@ -164,6 +172,17 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 			dropSession = true
 		}
 		return brain.TurnResult{}, fmt.Errorf("%s run turn: %w", a.Name(), err)
+	}
+	if promptRes.DroppedEvents > 0 {
+		a.logger.WarnContext(ctx, "acp stream dropped events due to slow consumer",
+			"session_id", req.SessionID,
+			"dropped_events", promptRes.DroppedEvents,
+		)
+	}
+	if promptRes.ContextUsed > 0 {
+		a.mu.Lock()
+		entry.lastContextUsed = promptRes.ContextUsed
+		a.mu.Unlock()
 	}
 	var usage brain.TokenUsage
 	if promptRes.Usage != nil {
@@ -176,11 +195,8 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 	}
 	usage.ContextUsed = promptRes.ContextUsed
 	usage.ContextSize = promptRes.ContextSize
-	textMu.Lock()
-	finalText := strings.TrimSpace(textBuf.String())
-	textMu.Unlock()
 	return brain.TurnResult{
-		FinalText: finalText,
+		FinalText: promptRes.FinalText,
 		Model:     activeModel,
 		Usage:     usage,
 	}, nil
@@ -337,13 +353,22 @@ func (a *Adapter) effectiveSlotAcquireTimeout() time.Duration {
 	return defaultSlotAcquireTimeout
 }
 
+func (a *Adapter) effectiveSessionSetupTimeout() time.Duration {
+	if a.opts.SessionSetupTimeout > 0 {
+		return a.opts.SessionSetupTimeout
+	}
+	return defaultSessionSetupTimeout
+}
+
 func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*Client, *activeSession, string, bool, error) {
 	slotTimer := time.NewTimer(a.effectiveSlotAcquireTimeout())
 	defer slotTimer.Stop()
 
 	for {
 		a.mu.Lock()
-		client, err := a.ensureClientLocked(ctx)
+		setupCtx, cancelSetup := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
+		client, err := a.ensureClientLocked(setupCtx)
+		cancelSetup()
 		if err != nil {
 			a.mu.Unlock()
 			return nil, nil, "", false, err
@@ -393,7 +418,9 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 			activeModel := entry.model
 			a.mu.Unlock()
 
-			activeModel, err = a.ensureModel(ctx, client, entry, acpID, activeModel, req.Model)
+			modelCtx, cancelModel := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
+			activeModel, err = a.ensureModel(modelCtx, client, entry, acpID, activeModel, req.Model)
+			cancelModel()
 			if err != nil {
 				a.releaseSession(req.SessionID, entry)
 				return nil, nil, "", false, err
@@ -441,10 +468,11 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 		a.mu.Unlock()
 
 		// Start ACP sessions in an empty isolated directory (never the
-		// sandbox-writable session workspace) so uploaded or sandbox-written
-		// files (AGENTS.md, GEMINI.md, .gemini/settings.json) cannot inject
-		// instructions or hooks into the Brain harness.
-		res, err := client.NewSessionWithInfo(ctx, sessionCWD, ConvertMCPServers(req.MCPServers))
+		// sandbox-writable session workspace) with a bounded setup timeout so a
+		// wedged initialize/session_new cannot hang forever (B-6).
+		newSessCtx, cancelNewSess := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
+		res, err := client.NewSessionWithInfo(newSessCtx, sessionCWD, ConvertMCPServers(req.MCPServers))
+		cancelNewSess()
 		if err != nil {
 			a.dropReservation(req.SessionID, entry)
 			return nil, nil, "", false, fmt.Errorf("create acp session: %w", err)
@@ -466,7 +494,9 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 		activeModel := entry.model
 		a.mu.Unlock()
 
-		activeModel, err = a.ensureModel(ctx, client, entry, res.SessionID, activeModel, req.Model)
+		modelCtx, cancelModel := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
+		activeModel, err = a.ensureModel(modelCtx, client, entry, res.SessionID, activeModel, req.Model)
+		cancelModel()
 		if err != nil {
 			a.releaseSession(req.SessionID, entry)
 			return nil, nil, "", false, err

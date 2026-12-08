@@ -69,6 +69,14 @@ func (e *LocalExecutor) Exec(ctx context.Context, sessionID string, req ExecRequ
 	cmd := exec.CommandContext(runCtx, req.Command[0], req.Command[1:]...)
 	cmd.Dir = dir
 	cmd.Env = SanitizedEnv(dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdout := &limitedBuffer{limit: maxOutputBytes}
 	stderr := &limitedBuffer{limit: maxOutputBytes}
@@ -164,11 +172,12 @@ func writeWorkspaceFile(root, sessionID, relPath string, data []byte) error {
 			return fmt.Errorf("create parent dir for %q: %w", relPath, err)
 		}
 	}
-	// Write to a unique sibling temporary file inside *os.Root and atomically
-	// rename over cleanRel so concurrent writes never interleave bytes (C-6).
+	// Write to a unique fixed-length sibling temporary file inside *os.Root and
+	// atomically rename over cleanRel so concurrent writes never interleave
+	// bytes (C-6) and long 234..255 byte filenames never hit ENAMETOOLONG (C-8).
 	var suffix [8]byte
 	_, _ = rand.Read(suffix[:])
-	tmpName := fmt.Sprintf(".%s.tmp.%s", filepath.Base(cleanRel), hex.EncodeToString(suffix[:]))
+	tmpName := fmt.Sprintf(".ah-tmp-%s", hex.EncodeToString(suffix[:]))
 	tmpRel := tmpName
 	if parent != "." && parent != "" {
 		tmpRel = filepath.Join(parent, tmpName)

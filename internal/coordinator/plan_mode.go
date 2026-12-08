@@ -63,6 +63,7 @@ type PendingPlan struct {
 	MaxIterations       int       `json:"max_iterations"`
 	Model               string    `json:"model,omitempty"`
 	RequirePlanApproval bool      `json:"require_plan_approval"`
+	Executing           bool      `json:"executing,omitempty"`
 }
 
 // NormalizeExecutionMode validates and canonicalizes an execution_mode value.
@@ -353,8 +354,32 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		hasCompletedCandidate bool
 	)
 
+	if hasPending && approved {
+		// Mark the approved plan as executing before iteration 1 so a timeout
+		// or error during step 1 does not leave the plan unstarted and cause a
+		// blind retry to repeat side effects (B-2).
+		executingPlan := resumed
+		executingPlan.Executing = true
+		markCtx, cancelMark := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if markErr := c.deps.Sessions.UpdateSessionState(markCtx, sess.SessionID, map[string]any{
+			stateKeyPendingPlan: executingPlan,
+		}); markErr != nil {
+			cancelMark()
+			turnSpan.End(resolvedModel, "", markErr)
+			return TurnOutcome{
+				SessionID:  sess.SessionID,
+				Model:      resolvedModel,
+				Usage:      totalUsage,
+				Trajectory: recorder.finish("error", resolvedModel, "", totalUsage, markErr),
+				ErrCode:    "state_error",
+				Err:        errors.New("failed to mark pending plan as executing"),
+			}
+		}
+		cancelMark()
+	}
+
 	for iter := 1; iter <= maxIter; iter++ {
-		if iter > 1 && deadlineApproaching(ctx, minIterationTimeMargin) {
+		if iter > 1 && budget.deadlineApproaching(ctx, minIterationTimeMargin) {
 			c.deps.Logger.WarnContext(ctx, "stopping plan_execute_review loop early due to request deadline",
 				"session_id", sess.SessionID, "completed_iterations", iterationsRun)
 			break
@@ -418,6 +443,16 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		})
 		if reviewErr != nil {
 			endReviewSpan("error", reviewErr)
+			if _, exceeded := budget.exceededReason(parentCtx, reviewErr); exceeded || ctx.Err() != nil {
+				c.deps.Logger.WarnContext(parentCtx, "independent reviewer interrupted by turn budget or cancellation",
+					"session_id", sess.SessionID, "iteration", iter, "reviewer", reviewer.Name(), "error", reviewErr)
+				lastVerdict = eval.ReviewVerdict{
+					Verdict:  "incomplete",
+					Score:    0,
+					Critique: "review interrupted before completion",
+				}
+				break
+			}
 			c.deps.Logger.WarnContext(reviewCtx, "independent reviewer failed; accepting best-effort candidate",
 				"session_id", sess.SessionID, "iteration", iter, "reviewer", reviewer.Name(), "error", reviewErr)
 			lastVerdict = eval.ReviewVerdict{

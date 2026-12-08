@@ -471,6 +471,9 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	turnCtx, cancelTurn := context.WithCancel(r.Context())
+	defer cancelTurn()
+
 	rc := http.NewResponseController(w)
 	var sseMu sync.Mutex
 	emitSSE := func(eventType string, payload any) {
@@ -479,13 +482,19 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sseMu.Lock()
-		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
-		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, data)
+		defer sseMu.Unlock()
+		if err := rc.SetWriteDeadline(time.Now().Add(15 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			s.deps.Logger.WarnContext(turnCtx, "sse set write deadline failed", "session_id", sessionID, "error", err)
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, data); err != nil {
+			s.deps.Logger.WarnContext(turnCtx, "sse write failed; canceling turn", "session_id", sessionID, "error", err)
+			cancelTurn()
+			return
+		}
 		flusher.Flush()
-		sseMu.Unlock()
 	}
 
-	_, outcome, err := s.coord.RunTurn(r.Context(), coordinator.RunTurnRequest{
+	_, outcome, err := s.coord.RunTurn(turnCtx, coordinator.RunTurnRequest{
 		SessionID: sessionID,
 		Message:   req.Message,
 		Options: coordinator.TurnOptions{

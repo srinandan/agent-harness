@@ -161,7 +161,7 @@ func TestTurnSinkWaitsForInFlightAndDropsLateEvents(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	delivered := 0
-	sink := newTurnSink(func(ev brain.Event) {
+	sink := newTurnSink(context.Background(), func(ev brain.Event) {
 		if ev.Type == brain.EventToolCall {
 			close(started)
 			<-release
@@ -228,5 +228,48 @@ func TestAdapterPerSessionIsolatedReadOnlyCWD(t *testing.T) {
 		if _, err := os.Stat(d); !os.IsNotExist(err) {
 			t.Fatalf("expected isolated CWD %q removed on Close, stat err=%v", d, err)
 		}
+	}
+}
+
+func TestTurnSinkPreservesFinalTextAndCountsDroppedEventsWhenConsumerStalls(t *testing.T) {
+	block := make(chan struct{})
+	sink := newTurnSink(context.Background(), func(ev brain.Event) {
+		<-block
+	}, nil)
+	for i := 0; i < turnSinkBufSize+50; i++ {
+		sink.emitEvent(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "x"}})
+	}
+	sink.emitEvent(brain.Event{Type: brain.EventToolCall, Data: map[string]any{"name": "t1"}})
+	close(block)
+	sink.close()
+
+	finalText, toolCalls, dropped := sink.snapshotStats()
+	if len(finalText) != turnSinkBufSize+50 {
+		t.Fatalf("FinalText len = %d, want %d (must not drop chunks under backpressure)", len(finalText), turnSinkBufSize+50)
+	}
+	if toolCalls != 1 {
+		t.Fatalf("toolCalls = %d, want 1", toolCalls)
+	}
+	if dropped == 0 {
+		t.Fatal("expected dropped > 0 when consumer is stalled beyond queue capacity")
+	}
+}
+
+func TestAdapterSessionSetupTimeoutBoundsHungInitialize(t *testing.T) {
+	// Subprocess sleeps forever without answering initialize.
+	a := NewAdapter(AdapterOptions{
+		Binary:              "sh",
+		Args:                []string{"-c", "sleep 30"},
+		SessionSetupTimeout: 150 * time.Millisecond,
+	})
+	defer func() { _ = a.Close() }()
+
+	start := time.Now()
+	_, err := a.RunTurn(context.Background(), brain.TurnRequest{SessionID: "sess-b6", Message: "hi"}, nil)
+	if err == nil {
+		t.Fatal("expected SessionSetupTimeout error on hung initialize")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("hung initialize took %s, expected bounded SessionSetupTimeout", elapsed)
 	}
 }

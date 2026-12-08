@@ -34,10 +34,15 @@ type turnBudget struct {
 	reason        atomic.Value // string
 	cancel        context.CancelFunc
 
-	timerMu sync.Mutex
-	timer   *time.Timer
-	armed   bool
-	stopped bool
+	timerMu  sync.Mutex
+	timer    *time.Timer
+	deadline time.Time
+	armed    bool
+	stopped  bool
+
+	usageMu       sync.Mutex
+	hasBaseline   bool
+	usageBaseline int64
 }
 
 func (c *Coordinator) startTurnBudget(parent context.Context) (context.Context, *turnBudget, func()) {
@@ -74,10 +79,27 @@ func (b *turnBudget) armTimeout() {
 		return
 	}
 	b.armed = true
+	b.deadline = time.Now().Add(b.timeout)
 	b.timer = time.AfterFunc(b.timeout, func() {
 		b.setReason(fmt.Sprintf("turn exceeded turn_timeout budget (%s)", b.timeout))
 		b.cancel()
 	})
+}
+
+func (b *turnBudget) deadlineApproaching(ctx context.Context, margin time.Duration) bool {
+	if deadlineApproaching(ctx, margin) {
+		return true
+	}
+	if b == nil {
+		return false
+	}
+	b.timerMu.Lock()
+	d := b.deadline
+	b.timerMu.Unlock()
+	if d.IsZero() {
+		return false
+	}
+	return time.Until(d) < margin
 }
 
 func (b *turnBudget) allowToolExecution() error {
@@ -94,12 +116,26 @@ func (b *turnBudget) allowToolExecution() error {
 	return nil
 }
 
+// recordUsageUpdate compares per-turn context-window growth against maxTokens
+// rather than raw cumulative session occupancy (B-3). The first update on a
+// cold turn sets the baseline; subsequent growth exceeding maxTokens cancels
+// the turn mid-flight. Authoritative per-turn totalTokens is also checked by
+// checkTokens at turn completion.
 func (b *turnBudget) recordUsageUpdate(used, _ int64) {
 	if b == nil || b.maxTokens <= 0 || used <= 0 {
 		return
 	}
-	if used > int64(b.maxTokens) {
-		b.setReason(fmt.Sprintf("turn exceeded max_tokens_per_turn budget (%d > %d)", used, b.maxTokens))
+	b.usageMu.Lock()
+	if !b.hasBaseline {
+		b.usageBaseline = used
+		b.hasBaseline = true
+		b.usageMu.Unlock()
+		return
+	}
+	delta := used - b.usageBaseline
+	b.usageMu.Unlock()
+	if delta > int64(b.maxTokens) {
+		b.setReason(fmt.Sprintf("turn exceeded max_tokens_per_turn budget (%d > %d)", delta, b.maxTokens))
 		b.cancel()
 	}
 }
