@@ -219,8 +219,8 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 		// 4. JSON-RPC GetExtendedAgentCard requires Authorization; deprecated v0.3 alias is rejected (-32601).
 		rpcUnauth := httptest.NewRecorder()
 		handler.ServeHTTP(rpcUnauth, newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e1","method":"GetExtendedAgentCard"}`)))
-		if !strings.Contains(rpcUnauth.Body.String(), `-32010`) {
-			t.Fatalf("unauth GetExtendedAgentCard = %s, want -32010", rpcUnauth.Body.String())
+		if !strings.Contains(rpcUnauth.Body.String(), `-31001`) {
+			t.Fatalf("unauth GetExtendedAgentCard = %s, want -31001", rpcUnauth.Body.String())
 		}
 
 		rpcAuthReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e2","method":"GetExtendedAgentCard"}`))
@@ -551,14 +551,14 @@ func TestA2AJWTVerification(t *testing.T) {
 		t.Fatalf("valid token /extendedAgentCard = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 4. POST /a2a rejects missing or forged Bearer tokens with -32010 and allows valid tokens.
+	// 4. POST /a2a rejects missing or forged Bearer tokens with -31001 and allows valid tokens.
 	sendBody := `{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]}}}`
 	req = newJSONPost("/a2a", strings.NewReader(sendBody))
 	req.Header.Set("Authorization", "Bearer bad.jwt")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if !strings.Contains(rec.Body.String(), `-32010`) {
-		t.Fatalf("forged /a2a SendMessage = %s, want -32010", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `-31001`) {
+		t.Fatalf("forged /a2a SendMessage = %s, want -31001", rec.Body.String())
 	}
 
 	req = newJSONPost("/a2a", strings.NewReader(sendBody))

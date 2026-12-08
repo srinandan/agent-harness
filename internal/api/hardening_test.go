@@ -125,10 +125,10 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 		t.Fatalf("GenerateMemories scopes = %v, want [%s, %s]", genScopes, wantAlice, wantBob)
 	}
 
-	// Cross-caller custom A2A taskIds are isolated per owner namespace (I-4):
-	// Bob using "shared-task-1" runs in Bob's own namespace and cannot overwrite
-	// or read Alice's task, while Alice's GetTask still returns Alice's task.
-	aliceA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","taskId":"shared-task-1","parts":[{"text":"alice-hi"}]}}}`
+	// Cross-caller A2A taskIds are server-generated and owner-isolated (I-4, §3.4.2):
+	// Bob attempting to reuse or fetch Alice's taskId is refused with -31003,
+	// while Alice's GetTask still returns Alice's task.
+	aliceA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"alice-hi"}]}}}`
 	reqA := newJSONPost("/a2a", strings.NewReader(aliceA2A))
 	reqA.Header.Set("Authorization", "Bearer alice-tok")
 	recA := httptest.NewRecorder()
@@ -136,22 +136,32 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 	if !strings.Contains(recA.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
 		t.Fatalf("alice task failed: %s", recA.Body.String())
 	}
+	var aliceResp struct {
+		Result struct {
+			Task struct {
+				ID string `json:"id"`
+			} `json:"task"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recA.Body.Bytes(), &aliceResp); err != nil || aliceResp.Result.Task.ID == "" {
+		t.Fatalf("decode alice task: %v %s", err, recA.Body.String())
+	}
 
-	bobA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","taskId":"shared-task-1","parts":[{"text":"bob-hi"}]}}}`
+	bobA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","taskId":"` + aliceResp.Result.Task.ID + `","parts":[{"text":"bob-hi"}]}}}`
 	reqB := newJSONPost("/a2a", strings.NewReader(bobA2A))
 	reqB.Header.Set("Authorization", "Bearer bob-tok")
 	recB := httptest.NewRecorder()
 	handler.ServeHTTP(recB, reqB)
-	if !strings.Contains(recB.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
-		t.Fatalf("bob task in own namespace failed: %s", recB.Body.String())
+	if !strings.Contains(recB.Body.String(), `-31003`) {
+		t.Fatalf("bob reusing alice's taskId = %s, want -31003", recB.Body.String())
 	}
 
-	getA := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"shared-task-1"}}`))
+	getA := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"`+aliceResp.Result.Task.ID+`"}}`))
 	getA.Header.Set("Authorization", "Bearer alice-tok")
 	recGetA := httptest.NewRecorder()
 	handler.ServeHTTP(recGetA, getA)
 	if !strings.Contains(recGetA.Body.String(), "alice-hi") || strings.Contains(recGetA.Body.String(), "bob-hi") {
-		t.Fatalf("alice's shared-task-1 was clobbered by bob: %s", recGetA.Body.String())
+		t.Fatalf("alice's task was clobbered by bob: %s", recGetA.Body.String())
 	}
 }
 

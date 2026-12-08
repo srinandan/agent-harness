@@ -169,14 +169,14 @@ func TestBatch2InFlightA2ATaskIDIsolation(t *testing.T) {
 	})
 	handler := srv.Handler()
 
-	// Alice and Bob concurrently start in-flight turns with the exact same custom taskId.
+	// Alice and Bob concurrently start in-flight turns with server-generated task IDs.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	aliceDoneRec := httptest.NewRecorder()
 	bobDoneRec := httptest.NewRecorder()
 	go func() {
 		defer wg.Done()
-		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","taskId":"dup-1","parts":[{"text":"alice-slow"}]}}}`))
+		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"alice-slow"}]}}}`))
 		req.Header.Set("Authorization", "Bearer alice-tok")
 		handler.ServeHTTP(aliceDoneRec, req)
 	}()
@@ -184,25 +184,47 @@ func TestBatch2InFlightA2ATaskIDIsolation(t *testing.T) {
 
 	go func() {
 		defer wg.Done()
-		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"user","taskId":"dup-1","parts":[{"text":"bob-slow"}]}}}`))
+		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"bob-slow"}]}}}`))
 		req.Header.Set("Authorization", "Bearer bob-tok")
 		handler.ServeHTTP(bobDoneRec, req)
 	}()
 	<-bobStarted
 
-	// Alice cancels her own in-flight "dup-1"; Bob's must NOT be canceled.
-	cancelReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"CancelTask","params":{"id":"dup-1"}}`))
+	// Locate Alice's server-generated active taskId.
+	var aliceTaskID string
+	srv.activeTasksMu.Lock()
+	for k := range srv.activeTasks {
+		if k.ownerSubject == "sub-alice" {
+			aliceTaskID = k.taskID
+		}
+	}
+	srv.activeTasksMu.Unlock()
+	if aliceTaskID == "" {
+		t.Fatal("expected active task for sub-alice")
+	}
+
+	// Bob attempting to cancel Alice's in-flight task must fail (-31003) and NOT cancel Alice.
+	bobCancelReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":30,"method":"CancelTask","params":{"id":"`+aliceTaskID+`"}}`))
+	bobCancelReq.Header.Set("Authorization", "Bearer bob-tok")
+	bobCancelRec := httptest.NewRecorder()
+	handler.ServeHTTP(bobCancelRec, bobCancelReq)
+	if !strings.Contains(bobCancelRec.Body.String(), `-31003`) {
+		t.Fatalf("bob cancel alice's in-flight task = %s, want -31003", bobCancelRec.Body.String())
+	}
+
+	// Alice cancels her own in-flight task; Bob's must NOT be canceled.
+	cancelReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"CancelTask","params":{"id":"`+aliceTaskID+`"}}`))
 	cancelReq.Header.Set("Authorization", "Bearer alice-tok")
 	cancelRec := httptest.NewRecorder()
 	handler.ServeHTTP(cancelRec, cancelReq)
 	if !strings.Contains(cancelRec.Body.String(), `"state":"TASK_STATE_CANCELED"`) {
-		t.Fatalf("alice cancel dup-1 = %s, want TASK_STATE_CANCELED", cancelRec.Body.String())
+		t.Fatalf("alice cancel %s = %s, want TASK_STATE_CANCELED", aliceTaskID, cancelRec.Body.String())
 	}
 
 	close(releaseBob)
 	wg.Wait()
 	if !strings.Contains(bobDoneRec.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
-		t.Fatalf("bob dup-1 was disrupted by alice cancel: %s", bobDoneRec.Body.String())
+		t.Fatalf("bob task was disrupted by alice cancel: %s", bobDoneRec.Body.String())
 	}
 }
 
