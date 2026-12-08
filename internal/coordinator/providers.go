@@ -17,6 +17,7 @@ package coordinator
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
@@ -41,7 +42,12 @@ func (c *Coordinator) resolveAndStageProviders(
 			sk, err := comp.GetSkill(ctx, id)
 			if err != nil {
 				if errors.Is(err, providers.ErrSkillNotFound) {
-					continue
+					return nil, nil, &Error{
+						Code:    "unknown_skill",
+						Kind:    KindInvalidRequest,
+						Message: fmt.Sprintf("requested skill %q was not found", id),
+						Err:     err,
+					}
 				}
 				return nil, nil, err
 			}

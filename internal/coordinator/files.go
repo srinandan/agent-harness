@@ -56,6 +56,24 @@ func (c *Coordinator) WriteSessionFileLocked(ctx context.Context, sessionID, rel
 	if err != nil {
 		return "", &Error{Code: "invalid_path", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
 	}
+	if c.deps.MaxWorkspaceBytesPerSession > 0 {
+		if dir, dirErr := c.deps.Hands.PrepareWorkspace(ctx, sessionID); dirErr == nil {
+			used, sizeErr := hands.WorkspaceDirSize(dir)
+			var existingSize int64
+			if resolved, resErr := hands.ResolvePath(dir, cleanRel); resErr == nil {
+				if info, statErr := os.Stat(resolved); statErr == nil && info.Mode().IsRegular() {
+					existingSize = info.Size()
+				}
+			}
+			if sizeErr == nil && used-existingSize+int64(len(data)) > c.deps.MaxWorkspaceBytesPerSession {
+				return "", &Error{
+					Code:    "workspace_quota_exceeded",
+					Kind:    KindTooLarge,
+					Message: fmt.Sprintf("session workspace exceeds maximum quota of %d bytes", c.deps.MaxWorkspaceBytesPerSession),
+				}
+			}
+		}
+	}
 	if err := c.deps.Hands.WriteFile(ctx, sessionID, cleanRel, data); err != nil {
 		if errors.Is(err, hands.ErrPathEscape) {
 			return "", &Error{Code: "invalid_path", Kind: KindInvalidRequest, Message: "invalid workspace file path", Err: err}

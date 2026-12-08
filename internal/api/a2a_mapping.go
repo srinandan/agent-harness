@@ -167,30 +167,57 @@ func sanitizeA2ATaskForStorage(task a2aTask) a2aTask {
 		}
 	}
 	if encoded, err := json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
-		const maxTextBytes = 16 * 1024
-		for i := range out.Artifacts {
-			for j := range out.Artifacts[i].Parts {
-				if len(out.Artifacts[i].Parts[j].Text) > maxTextBytes {
-					out.Artifacts[i].Parts[j].Text = out.Artifacts[i].Parts[j].Text[:maxTextBytes] + "...[truncated]"
+		truncateA2ATaskText(&out, 16*1024)
+		// D-1: Re-check serialized size after text trimming; drop bulky plan
+		// or review metadata and tighten text cap so every stored task strictly
+		// fits within maxPersistedA2ATaskBytes (64 KiB).
+		if encoded, err = json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
+			if out.Metadata != nil {
+				trimmedMeta := map[string]any{}
+				for k, v := range out.Metadata {
+					if k == "plan" || k == "review" {
+						trimmedMeta[k+"_truncated"] = true
+						continue
+					}
+					trimmedMeta[k] = v
 				}
+				out.Metadata = trimmedMeta
 			}
-		}
-		if out.Status.Message != nil {
-			msgCopy := *out.Status.Message
-			msgCopy.Parts = append([]a2aPart(nil), out.Status.Message.Parts...)
-			for i := range msgCopy.Parts {
-				if len(msgCopy.Parts[i].Text) > maxTextBytes {
-					msgCopy.Parts[i].Text = msgCopy.Parts[i].Text[:maxTextBytes] + "...[truncated]"
-				}
+			if encoded, err = json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
+				truncateA2ATaskText(&out, 4*1024)
 			}
-			out.Status.Message = &msgCopy
+			if encoded, err = json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
+				out.Metadata = map[string]any{"truncated": true}
+				truncateA2ATaskText(&out, 1024)
+			}
 		}
 	}
 	return out
 }
 
+func truncateA2ATaskText(task *a2aTask, maxTextBytes int) {
+	for i := range task.Artifacts {
+		for j := range task.Artifacts[i].Parts {
+			if len(task.Artifacts[i].Parts[j].Text) > maxTextBytes {
+				task.Artifacts[i].Parts[j].Text = task.Artifacts[i].Parts[j].Text[:maxTextBytes] + "...[truncated]"
+			}
+		}
+	}
+	if task.Status.Message != nil {
+		msgCopy := *task.Status.Message
+		msgCopy.Parts = append([]a2aPart(nil), task.Status.Message.Parts...)
+		for i := range msgCopy.Parts {
+			if len(msgCopy.Parts[i].Text) > maxTextBytes {
+				msgCopy.Parts[i].Text = msgCopy.Parts[i].Text[:maxTextBytes] + "...[truncated]"
+			}
+		}
+		task.Status.Message = &msgCopy
+	}
+}
+
 // hydrateA2ATaskArtifacts re-reads workspace output files referenced by stored
 // artifact metadata when serving GetTask, without storing file bytes in state.
+// Flags missing or digest-changed files in artifact metadata (D-1).
 func (s *Server) hydrateA2ATaskArtifacts(ctx context.Context, task a2aTask, caller auth.CallerIdentity) a2aTask {
 	if len(task.Artifacts) == 0 || strings.TrimSpace(task.ContextID) == "" {
 		return task
@@ -199,14 +226,38 @@ func (s *Server) hydrateA2ATaskArtifacts(ctx context.Context, task a2aTask, call
 	out.Artifacts = make([]a2aArtifact, len(task.Artifacts))
 	for i, art := range task.Artifacts {
 		artCopy := art
+		if len(art.Metadata) > 0 {
+			metaCopy := make(map[string]any, len(art.Metadata)+2)
+			for k, v := range art.Metadata {
+				metaCopy[k] = v
+			}
+			artCopy.Metadata = metaCopy
+		}
 		relPath, _ := art.Metadata[artifactMetaWorkspacePath].(string)
+		expectedSHA, _ := art.Metadata[artifactMetaSHA256].(string)
 		if relPath != "" && len(art.Parts) > 0 {
 			artCopy.Parts = make([]a2aPart, len(art.Parts))
 			copy(artCopy.Parts, art.Parts)
 			for j, p := range artCopy.Parts {
 				if p.Raw == "" && p.Text == "" && p.Data == nil {
 					data, _, err := s.coord.ReadSessionFile(ctx, task.ContextID, relPath, caller)
-					if err == nil && len(data) <= maxA2AFilePartBytes {
+					if err != nil {
+						if artCopy.Metadata == nil {
+							artCopy.Metadata = map[string]any{}
+						}
+						artCopy.Metadata["workspace_file_status"] = "missing"
+						continue
+					}
+					if len(data) <= maxA2AFilePartBytes {
+						sum := sha256.Sum256(data)
+						actualSHA := hex.EncodeToString(sum[:])
+						if expectedSHA != "" && actualSHA != expectedSHA {
+							if artCopy.Metadata == nil {
+								artCopy.Metadata = map[string]any{}
+							}
+							artCopy.Metadata["workspace_file_status"] = "modified"
+							artCopy.Metadata["actual_sha256"] = actualSHA
+						}
 						artCopy.Parts[j].Raw = base64.StdEncoding.EncodeToString(data)
 					}
 				}

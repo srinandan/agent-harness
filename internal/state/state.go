@@ -34,7 +34,7 @@ var ErrInvalidPageToken = errors.New("invalid page_token")
 // layer and must not be overwritten via UpdateSessionState.
 func IsReservedStateKey(key string) bool {
 	switch key {
-	case "scope", "owner_subject", "model", "use_registry", "execution_mode", "loaded_skills", "loaded_mcp_servers":
+	case "scope", "owner_subject", "model", "use_registry", "execution_mode", "require_plan_approval", "loaded_skills", "loaded_mcp_servers":
 		return true
 	default:
 		return false
@@ -43,17 +43,18 @@ func IsReservedStateKey(key string) bool {
 
 // Session represents a logical multi-turn conversation managed by the harness.
 type Session struct {
-	SessionID        string         `json:"session_id"`
-	Scope            string         `json:"scope"`
-	OwnerSubject     string         `json:"owner_subject,omitempty"`
-	Model            string         `json:"model,omitempty"`
-	UseRegistry      bool           `json:"use_registry"`
-	ExecutionMode    string         `json:"execution_mode,omitempty"`
-	LoadedSkills     []string       `json:"loaded_skills"`
-	LoadedMCPServers []string       `json:"loaded_mcp_servers"`
-	CreatedAt        time.Time      `json:"created_at"`
-	Events           []TurnEvent    `json:"events"`
-	State            map[string]any `json:"-"`
+	SessionID           string         `json:"session_id"`
+	Scope               string         `json:"scope"`
+	OwnerSubject        string         `json:"owner_subject,omitempty"`
+	Model               string         `json:"model,omitempty"`
+	UseRegistry         bool           `json:"use_registry"`
+	ExecutionMode       string         `json:"execution_mode,omitempty"`
+	RequirePlanApproval bool           `json:"require_plan_approval,omitempty"`
+	LoadedSkills        []string       `json:"loaded_skills"`
+	LoadedMCPServers    []string       `json:"loaded_mcp_servers"`
+	CreatedAt           time.Time      `json:"created_at"`
+	Events              []TurnEvent    `json:"events"`
+	State               map[string]any `json:"-"`
 }
 
 // ListSessionsOptions configures filtered, paginated session listing.

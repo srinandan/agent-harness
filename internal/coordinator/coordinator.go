@@ -67,33 +67,35 @@ type bindingsCacheInvalidator interface {
 
 // Dependencies bundles the transport-agnostic seams owned by Coordinator.
 type Dependencies struct {
-	Logger                *slog.Logger
-	Sessions              state.SessionStore
-	Memories              state.MemoryStore
-	Hands                 hands.Executor
-	HandsMCP              HandsBridge
-	MCPProxy              MCPProxyBridge
-	Harness               brain.Harness
-	StaticSkills          providers.SkillProvider
-	DynamicSkills         providers.SkillProvider
-	StaticTools           providers.ToolProvider
-	BoundTools            providers.ToolProvider
-	RegistryMCP           RegistryMCPProvider
-	Guardrail             guardrails.Guardrail
-	GuardrailFailOpen     bool
-	Evaluator             eval.Evaluator
-	Reviewer              eval.Reviewer
-	AsyncMemoryGeneration bool
-	Telemetry             *telemetry.Provider
-	ContextHints          []string
-	AgentName             string
-	DefaultModel          string
-	HandsMode             string
-	StateMode             string
-	OTelMode              string
-	TurnTimeout           time.Duration
-	MaxToolCallsPerTurn   int
-	MaxTokensPerTurn      int
+	Logger                      *slog.Logger
+	Sessions                    state.SessionStore
+	Memories                    state.MemoryStore
+	Hands                       hands.Executor
+	HandsMCP                    HandsBridge
+	MCPProxy                    MCPProxyBridge
+	Harness                     brain.Harness
+	StaticSkills                providers.SkillProvider
+	DynamicSkills               providers.SkillProvider
+	StaticTools                 providers.ToolProvider
+	BoundTools                  providers.ToolProvider
+	RegistryMCP                 RegistryMCPProvider
+	Guardrail                   guardrails.Guardrail
+	GuardrailFailOpen           bool
+	Evaluator                   eval.Evaluator
+	Reviewer                    eval.Reviewer
+	AsyncMemoryGeneration       bool
+	Telemetry                   *telemetry.Provider
+	ContextHints                []string
+	AgentName                   string
+	DefaultModel                string
+	HandsMode                   string
+	StateMode                   string
+	OTelMode                    string
+	TurnTimeout                 time.Duration
+	MaxToolCallsPerTurn         int
+	MaxTokensPerTurn            int
+	MaxWorkspaceBytesPerSession int64
+	MaxSessionsPerOwner         int
 }
 
 // ErrorKind classifies domain errors independently of any transport protocol.
@@ -107,6 +109,7 @@ const (
 	KindNotFound
 	KindConflict
 	KindTooLarge
+	KindTooManyRequests
 	KindCanceled
 	KindNotImplemented
 	KindBadGateway
@@ -151,13 +154,14 @@ type HealthStatus struct {
 
 // CreateSessionRequest holds inputs for creating a new session.
 type CreateSessionRequest struct {
-	SessionID       string
-	Scope           string
-	OwnerSubject    string
-	RequestedSkills []string
-	Model           string
-	UseRegistry     bool
-	ExecutionMode   string
+	SessionID           string
+	Scope               string
+	OwnerSubject        string
+	RequestedSkills     []string
+	Model               string
+	UseRegistry         bool
+	ExecutionMode       string
+	RequirePlanApproval bool
 }
 
 // PlanDecision carries an explicit caller decision when resuming a paused
@@ -373,6 +377,37 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 	if err != nil {
 		return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
 	}
+
+	owner := strings.TrimSpace(req.OwnerSubject)
+	if owner != "" && c.deps.MaxSessionsPerOwner > 0 {
+		count, countErr := c.countOwnerSessions(ctx, owner, c.deps.MaxSessionsPerOwner)
+		if countErr != nil {
+			c.deps.Logger.WarnContext(ctx, "count owner sessions for quota failed", "error", countErr)
+		} else if count >= c.deps.MaxSessionsPerOwner {
+			return state.Session{}, &Error{
+				Code:    "session_quota_exceeded",
+				Kind:    KindTooManyRequests,
+				Message: fmt.Sprintf("owner session quota exceeded (max %d sessions)", c.deps.MaxSessionsPerOwner),
+			}
+		}
+	}
+
+	if strings.TrimSpace(req.SessionID) != "" {
+		if _, getErr := c.deps.Sessions.GetSession(ctx, sessionID); getErr == nil {
+			return state.Session{}, &Error{Code: "session_exists", Kind: KindConflict, Message: "session already exists"}
+		} else if !errors.Is(getErr, state.ErrNotFound) {
+			c.deps.Logger.ErrorContext(ctx, "verify pre-existing session failed", "session_id", sessionID, "error", getErr)
+			return state.Session{}, &Error{Code: "state_error", Kind: KindBadGateway, Message: "failed to verify session", Err: getErr}
+		}
+	}
+
+	// I-7: Clear any leftover files on the shared volume for sessionID before
+	// preparing a brand-new session so a vanished/expired session record can
+	// never leak its workspace files to the next caller using that ID.
+	if err := c.deps.Hands.RemoveWorkspace(ctx, sessionID); err != nil {
+		c.deps.Logger.ErrorContext(ctx, "clean pre-existing workspace failed", "session_id", sessionID, "error", err)
+		return state.Session{}, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to clean session workspace", Err: err}
+	}
 	if _, err := c.deps.Hands.PrepareWorkspace(ctx, sessionID); err != nil {
 		c.deps.Logger.ErrorContext(ctx, "prepare workspace failed", "session_id", sessionID, "error", err)
 		return state.Session{}, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare session workspace", Err: err}
@@ -380,6 +415,11 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 
 	loadedSkills, mcpNames, err := c.resolveAndStageProviders(ctx, sessionID, req.RequestedSkills, req.UseRegistry)
 	if err != nil {
+		_ = c.deps.Hands.RemoveWorkspace(ctx, sessionID)
+		var ce *Error
+		if errors.As(err, &ce) {
+			return state.Session{}, ce
+		}
 		c.deps.Logger.ErrorContext(ctx, "resolve providers failed", "session_id", sessionID, "error", err)
 		return state.Session{}, &Error{Code: "provider_error", Kind: KindBadGateway, Message: "failed to load tools or skills", Err: err}
 	}
@@ -393,22 +433,44 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 	}
 
 	sess := state.Session{
-		SessionID:        sessionID,
-		Scope:            scope,
-		OwnerSubject:     strings.TrimSpace(req.OwnerSubject),
-		Model:            model,
-		UseRegistry:      req.UseRegistry,
-		ExecutionMode:    execMode,
-		LoadedSkills:     loadedSkills,
-		LoadedMCPServers: mcpNames,
-		CreatedAt:        time.Now().UTC(),
-		Events:           []state.TurnEvent{},
+		SessionID:           sessionID,
+		Scope:               scope,
+		OwnerSubject:        owner,
+		Model:               model,
+		UseRegistry:         req.UseRegistry,
+		ExecutionMode:       execMode,
+		RequirePlanApproval: req.RequirePlanApproval,
+		LoadedSkills:        loadedSkills,
+		LoadedMCPServers:    mcpNames,
+		CreatedAt:           time.Now().UTC(),
+		Events:              []state.TurnEvent{},
 	}
 	if err := c.deps.Sessions.CreateSession(ctx, sess); err != nil {
 		c.deps.Logger.ErrorContext(ctx, "create session failed", "session_id", sessionID, "error", err)
 		return state.Session{}, &Error{Code: "state_error", Kind: KindInternal, Message: "failed to persist session", Err: err}
 	}
 	return sess, nil
+}
+
+func (c *Coordinator) countOwnerSessions(ctx context.Context, owner string, capLimit int) (int, error) {
+	count := 0
+	pageToken := ""
+	for range 10 {
+		res, err := c.deps.Sessions.ListSessions(ctx, state.ListSessionsOptions{
+			OwnerSubject: owner,
+			Limit:        20,
+			PageToken:    pageToken,
+		})
+		if err != nil {
+			return 0, err
+		}
+		count += len(res.Sessions)
+		if count >= capLimit || res.NextPageToken == "" {
+			return count, nil
+		}
+		pageToken = res.NextPageToken
+	}
+	return count, nil
 }
 
 // GetSession retrieves a session and enforces owner matching.

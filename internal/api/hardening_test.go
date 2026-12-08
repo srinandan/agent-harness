@@ -480,25 +480,21 @@ func TestSessionCreationEdgeCasesAndUppercaseExecutionMode(t *testing.T) {
 	if chunkedRec.Code != http.StatusCreated {
 		t.Fatalf("empty chunked POST /v1/sessions = %d %s, want 201", chunkedRec.Code, chunkedRec.Body.String())
 	}
+	var chunkedResp struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(chunkedRec.Body.Bytes(), &chunkedResp)
 
-	// 2. Requesting a non-existent skill does not falsely echo it in loaded_skills.
+	// 2. Requesting a non-existent skill fails closed with 400 unknown_skill (A-6).
 	missRec := httptest.NewRecorder()
 	handler.ServeHTTP(missRec, newJSONPost("/v1/sessions", strings.NewReader(`{"skills":["nonexistent-skill"]}`)))
-	if missRec.Code != http.StatusCreated {
-		t.Fatalf("POST /v1/sessions missing skill = %d", missRec.Code)
-	}
-	var missResp struct {
-		SessionID    string   `json:"session_id"`
-		LoadedSkills []string `json:"loaded_skills"`
-	}
-	_ = json.Unmarshal(missRec.Body.Bytes(), &missResp)
-	if len(missResp.LoadedSkills) != 0 {
-		t.Fatalf("loaded_skills = %v, want empty when requested skill not found", missResp.LoadedSkills)
+	if missRec.Code != http.StatusBadRequest || !strings.Contains(missRec.Body.String(), `"unknown_skill"`) {
+		t.Fatalf("POST /v1/sessions missing skill = %d %s, want 400 unknown_skill", missRec.Code, missRec.Body.String())
 	}
 
 	// 3. Uppercase execution_mode "PLAN_EXECUTE_REVIEW" activates plan mode instead of silently falling back to direct.
 	msgRec := httptest.NewRecorder()
-	handler.ServeHTTP(msgRec, newJSONPost("/v1/sessions/"+missResp.SessionID+"/messages",
+	handler.ServeHTTP(msgRec, newJSONPost("/v1/sessions/"+chunkedResp.SessionID+"/messages",
 		strings.NewReader(`{"message":"run plan","execution_mode":"PLAN_EXECUTE_REVIEW"}`)))
 	if msgRec.Code != http.StatusOK || !planPromptSeen.Load() {
 		t.Fatalf("uppercase PLAN_EXECUTE_REVIEW did not run planning phase (status=%d, body=%s)", msgRec.Code, msgRec.Body.String())

@@ -46,6 +46,7 @@ type Config struct {
 	GEAPLocation                  string
 	GEAPBaseURL                   string
 	StaticSkillsDir               string
+	StaticSkillsDirExplicit       bool
 	StaticMCPConfig               string
 	AgentRegistryEnabled          bool
 	AgentRegistryBaseURL          string
@@ -99,6 +100,8 @@ type Config struct {
 	TurnTimeout                   time.Duration
 	MaxToolCallsPerTurn           int
 	MaxTokensPerTurn              int
+	MaxWorkspaceBytesPerSession   int64
+	MaxSessionsPerOwner           int
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -274,6 +277,15 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maxWorkspaceBytes, err := parseNonNegativeInt(envOrDefault(getenv, "MAX_WORKSPACE_BYTES_PER_SESSION", strconv.Itoa(50<<20)), "MAX_WORKSPACE_BYTES_PER_SESSION")
+	if err != nil {
+		return Config{}, err
+	}
+	maxSessionsPerOwner, err := parseNonNegativeInt(envOrDefault(getenv, "MAX_SESSIONS_PER_OWNER", "100"), "MAX_SESSIONS_PER_OWNER")
+	if err != nil {
+		return Config{}, err
+	}
+	rawStaticSkillsDir := strings.TrimSpace(getenv("STATIC_SKILLS_DIR"))
 
 	return Config{
 		ListenAddr:                    listenAddr,
@@ -296,6 +308,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		GEAPLocation:                  envOrDefault(getenv, "GEAP_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1")),
 		GEAPBaseURL:                   strings.TrimSpace(getenv("GEAP_BASE_URL")),
 		StaticSkillsDir:               envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
+		StaticSkillsDirExplicit:       rawStaticSkillsDir != "",
 		StaticMCPConfig:               strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
 		AgentRegistryEnabled:          arEnabled,
 		AgentRegistryBaseURL:          strings.TrimSpace(getenv("AGENT_REGISTRY_BASE_URL")),
@@ -349,6 +362,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		TurnTimeout:                   turnTimeout,
 		MaxToolCallsPerTurn:           maxToolCallsPerTurn,
 		MaxTokensPerTurn:              maxTokensPerTurn,
+		MaxWorkspaceBytesPerSession:   int64(maxWorkspaceBytes),
+		MaxSessionsPerOwner:           maxSessionsPerOwner,
 	}, nil
 }
 
