@@ -17,8 +17,10 @@ package hands
 import (
 	"bytes"
 	"context"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestBatch3AtomicWorkspaceWritesNeverInterleave(t *testing.T) {
@@ -48,5 +50,37 @@ func TestBatch3AtomicWorkspaceWritesNeverInterleave(t *testing.T) {
 	}
 	if !bytes.Equal(got, payloadA) && !bytes.Equal(got, payloadB) {
 		t.Fatalf("concurrent WriteFile produced mixed/corrupt content (len=%d)", len(got))
+	}
+}
+
+func TestWriteFileSupportsMax255ByteFileName(t *testing.T) {
+	exec := NewLocalExecutor(t.TempDir())
+	longName := strings.Repeat("a", 250) + ".txt"
+	payload := []byte("long-filename-payload")
+	if err := exec.WriteFile(context.Background(), "sess-c8-longname", longName, payload); err != nil {
+		t.Fatalf("WriteFile 254-byte name failed: %v", err)
+	}
+	got, err := exec.ReadFile(context.Background(), "sess-c8-longname", longName)
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("ReadFile = (%q, %v), want %q", string(got), err, string(payload))
+	}
+}
+
+func TestLocalExecKillsChildProcessGroupOnTimeout(t *testing.T) {
+	exec := NewLocalExecutor(t.TempDir())
+	start := time.Now()
+	res, err := exec.Exec(context.Background(), "sess-s21-pgid", ExecRequest{
+		Command: []string{"sh", "-c", "sleep 30 & wait"},
+		Timeout: 1 * time.Second,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Exec returned unexpected error: %v", err)
+	}
+	if !res.TimedOut {
+		t.Fatalf("expected TimedOut=true, got %+v", res)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("local exec hung waiting on grandchild stdout: elapsed=%s", elapsed)
 	}
 }

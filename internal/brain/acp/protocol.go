@@ -131,10 +131,13 @@ type Usage struct {
 
 // PromptResult is returned when a session/prompt turn completes.
 type PromptResult struct {
-	StopReason  string `json:"stopReason"`
-	Usage       *Usage `json:"usage,omitempty"`
-	ContextUsed int64  `json:"-"`
-	ContextSize int64  `json:"-"`
+	StopReason    string `json:"stopReason"`
+	Usage         *Usage `json:"usage,omitempty"`
+	ContextUsed   int64  `json:"-"`
+	ContextSize   int64  `json:"-"`
+	FinalText     string `json:"-"`
+	ToolCalls     int    `json:"-"`
+	DroppedEvents int64  `json:"-"`
 }
 
 // SessionCancelParams requests cancellation of an in-flight prompt turn.

@@ -300,6 +300,7 @@ func (c *Coordinator) classifyPhaseResult(
 	}
 
 	if reason, exceeded := budget.checkTokens(combinedUsage); exceeded {
+		c.evictWarmHarnessSession(sessID)
 		budgetErr := errors.New(reason)
 		endPhaseSpan("budget_exceeded", budgetErr)
 		c.deps.Logger.WarnContext(parentCtx, "turn token budget exceeded", "session_id", sessID, "reason", reason)
@@ -313,6 +314,21 @@ func (c *Coordinator) classifyPhaseResult(
 	}
 
 	return phaseOK, TurnOutcome{}
+}
+
+// evictWarmHarnessSession closes any warm ACP session when the coordinator
+// discards a finished turn (token cap, Model Armor block, or persistence error)
+// so warm ACP state never drifts ahead of durable history (B-1).
+func (c *Coordinator) evictWarmHarnessSession(sessionID string) {
+	closer, ok := c.deps.Harness.(brain.SessionCloser)
+	if !ok || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	evictCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := closer.CloseSession(evictCtx, sessionID); err != nil {
+		c.deps.Logger.WarnContext(evictCtx, "evict warm harness session failed", "session_id", sessionID, "error", err)
+	}
 }
 
 func recordTurnSpanUsage(turnSpan *telemetry.AgentTurnSpan, usage brain.TokenUsage) {
@@ -350,6 +366,24 @@ type finishTurnParams struct {
 func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOutcome {
 	recordTurnSpanUsage(p.turnSpan, p.usage)
 
+	// Screen the model response on its own context (timeout >= Model Armor's
+	// 15s client timeout) BEFORE starting the 5-second persistence window so
+	// screening latency never starves persistence or causes false fail-closed
+	// errors (G-2).
+	screenCtx, cancelScreen := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	block, blocked := c.screenTurnContent(screenCtx, p.genAI, p.sess.SessionID, guardrails.StageModelResponse, p.promptForScreening, p.finalText)
+	cancelScreen()
+	if blocked {
+		c.evictWarmHarnessSession(p.sess.SessionID)
+		p.recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
+		p.turnSpan.End(p.resolvedModel, "", nil)
+		block.SessionID = p.sess.SessionID
+		block.Model = p.resolvedModel
+		block.Usage = p.usage
+		block.Trajectory = p.recorder.finish("guardrail_blocked", p.resolvedModel, "", p.usage, nil)
+		return block
+	}
+
 	// Persist completed turn history on a short detached context so turns that
 	// finish near TURN_TIMEOUT are not lost or misreported as state_error (B-5).
 	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -357,6 +391,7 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 
 	if p.clearPendingPlan {
 		if clearErr := c.ClearPendingPlan(persistCtx, p.sess.SessionID); clearErr != nil {
+			c.evictWarmHarnessSession(p.sess.SessionID)
 			c.deps.Logger.ErrorContext(persistCtx, "clear pending plan failed", "session_id", p.sess.SessionID, "error", clearErr)
 			p.turnSpan.End(p.resolvedModel, "", clearErr)
 			return TurnOutcome{
@@ -370,17 +405,8 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 		}
 	}
 
-	if block, blocked := c.screenTurnContent(persistCtx, p.genAI, p.sess.SessionID, guardrails.StageModelResponse, p.promptForScreening, p.finalText); blocked {
-		p.recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
-		p.turnSpan.End(p.resolvedModel, "", nil)
-		block.SessionID = p.sess.SessionID
-		block.Model = p.resolvedModel
-		block.Usage = p.usage
-		block.Trajectory = p.recorder.finish("guardrail_blocked", p.resolvedModel, "", p.usage, nil)
-		return block
-	}
-
 	if err := c.deps.Sessions.AppendEvent(persistCtx, p.sess.SessionID, p.userEvent); err != nil {
+		c.evictWarmHarnessSession(p.sess.SessionID)
 		p.turnSpan.End(p.resolvedModel, "", err)
 		return TurnOutcome{
 			SessionID:  p.sess.SessionID,
@@ -394,6 +420,7 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 
 	assistantEvent := state.TurnEvent{Role: "assistant", Text: p.finalText, Timestamp: time.Now().UTC()}
 	if err := c.deps.Sessions.AppendEvent(persistCtx, p.sess.SessionID, assistantEvent); err != nil {
+		c.evictWarmHarnessSession(p.sess.SessionID)
 		c.deps.Logger.ErrorContext(persistCtx, "failed to persist assistant event", "session_id", p.sess.SessionID, "error", err)
 		p.turnSpan.End(p.resolvedModel, "", err)
 		return TurnOutcome{

@@ -285,6 +285,9 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		emitFrame  func(result any)
 	)
 
+	reqCtx, cancelReq := context.WithCancel(r.Context())
+	defer cancelReq()
+
 	var beforeStream func(sess state.Session) error
 	var callbacks coordinator.TurnCallbacks
 	if streaming {
@@ -305,10 +308,16 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 				return
 			}
 			frameMu.Lock()
-			_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			defer frameMu.Unlock()
+			if err := rc.SetWriteDeadline(time.Now().Add(15 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				s.deps.Logger.WarnContext(reqCtx, "a2a sse set write deadline failed", "task_id", taskID, "error", err)
+			}
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+				s.deps.Logger.WarnContext(reqCtx, "a2a sse write failed; canceling turn", "task_id", taskID, "error", err)
+				cancelReq()
+				return
+			}
 			flusher.Flush()
-			frameMu.Unlock()
 		}
 		beforeStream = func(sess state.Session) error {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -353,7 +362,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		}
 	}
 
-	_, _, err := s.coord.RunTurn(r.Context(), coordinator.RunTurnRequest{
+	_, _, err := s.coord.RunTurn(reqCtx, coordinator.RunTurnRequest{
 		SessionID:          sessionID,
 		Message:            text,
 		CreateIfMissing:    true,

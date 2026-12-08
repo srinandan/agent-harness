@@ -54,14 +54,23 @@ type ClientConfig struct {
 type turnSink struct {
 	mu      sync.Mutex
 	closed  bool
+	ctx     context.Context
 	ch      chan brain.Event
 	done    chan struct{}
 	onEvent func(brain.Event)
 	onUsage func(used, size int64)
+
+	textBuf   strings.Builder
+	toolCalls int
+	dropped   int64
 }
 
-func newTurnSink(onEvent func(brain.Event), onUsage func(used, size int64)) *turnSink {
+func newTurnSink(ctx context.Context, onEvent func(brain.Event), onUsage func(used, size int64)) *turnSink {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ts := &turnSink{
+		ctx:     ctx,
 		onEvent: onEvent,
 		onUsage: onUsage,
 	}
@@ -70,8 +79,16 @@ func newTurnSink(onEvent func(brain.Event), onUsage func(used, size int64)) *tur
 		ts.done = make(chan struct{})
 		go func() {
 			defer close(ts.done)
-			for ev := range ts.ch {
-				onEvent(ev)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case ev, ok := <-ts.ch:
+					if !ok {
+						return
+					}
+					onEvent(ev)
+				}
 			}
 		}()
 	}
@@ -81,7 +98,21 @@ func newTurnSink(onEvent func(brain.Event), onUsage func(used, size int64)) *tur
 func (ts *turnSink) emitEvent(ev brain.Event) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if ts.closed || ts.ch == nil {
+	if ts.closed {
+		return
+	}
+	// Accumulate FinalText and tool-call count on the reader side BEFORE the
+	// bounded event queue so a slow SSE consumer never drops answer text or
+	// tool accounting (C-7).
+	switch ev.Type {
+	case brain.EventTextDelta:
+		if delta, ok := ev.Data["delta"].(string); ok {
+			ts.textBuf.WriteString(delta)
+		}
+	case brain.EventToolCall:
+		ts.toolCalls++
+	}
+	if ts.ch == nil {
 		return
 	}
 	// Non-blocking enqueue so a stalled SSE client never blocks the shared
@@ -89,7 +120,14 @@ func (ts *turnSink) emitEvent(ev brain.Event) {
 	select {
 	case ts.ch <- ev:
 	default:
+		ts.dropped++
 	}
+}
+
+func (ts *turnSink) snapshotStats() (finalText string, toolCalls int, dropped int64) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return strings.TrimSpace(ts.textBuf.String()), ts.toolCalls, ts.dropped
 }
 
 func (ts *turnSink) emitUsage(used, size int64) {
@@ -314,7 +352,7 @@ func (c *Client) PromptWithUsage(
 		contextUsed int64
 		contextSize int64
 	)
-	sink := newTurnSink(emit, func(used, size int64) {
+	sink := newTurnSink(ctx, emit, func(used, size int64) {
 		usageMu.Lock()
 		contextUsed = used
 		contextSize = size
@@ -364,6 +402,7 @@ func (c *Client) PromptWithUsage(
 		res.ContextUsed = contextUsed
 		res.ContextSize = contextSize
 		usageMu.Unlock()
+		res.FinalText, res.ToolCalls, res.DroppedEvents = sink.snapshotStats()
 		return res, nil
 	case <-c.done:
 		return PromptResult{}, fmt.Errorf("acp session/prompt: %w", c.subprocessErr())
@@ -477,7 +516,26 @@ func (c *Client) awaitCall(ctx context.Context, idKey string, ch chan RPCMessage
 		c.clearPending(idKey, nil)
 		return c.subprocessErr()
 	case <-ctx.Done():
-		c.clearPending(idKey, onLate)
+		// Check under pendMu whether handleIncoming already delivered the
+		// response into ch concurrently with cancellation so a session/new
+		// reply is never lost (C-9).
+		var alreadyArrived *RPCMessage
+		c.pendMu.Lock()
+		delete(c.pending, idKey)
+		select {
+		case resp, ok := <-ch:
+			if ok {
+				alreadyArrived = &resp
+			}
+		default:
+			if onLate != nil {
+				c.lateHandlers[idKey] = onLate
+			}
+		}
+		c.pendMu.Unlock()
+		if alreadyArrived != nil && onLate != nil {
+			go onLate(*alreadyArrived)
+		}
 		return ctx.Err()
 	}
 }

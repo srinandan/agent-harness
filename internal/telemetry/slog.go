@@ -199,3 +199,9 @@ func (s *statusRecorder) Flush() {
 		f.Flush()
 	}
 }
+
+// Unwrap exposes the underlying http.ResponseWriter so http.ResponseController
+// can set per-write SSE deadlines behind the OpenTelemetry middleware (C-3).
+func (s *statusRecorder) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
