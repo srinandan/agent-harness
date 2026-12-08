@@ -118,11 +118,11 @@ func TestBatch3PreExecutionToolCapAndMidTurnUsageBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workDir, memories, err := coord.PrepareTurn(context.Background(), sess, "write two files")
+	workDir, memories, err := coord.prepareTurn(context.Background(), sess, "write two files")
 	if err != nil {
 		t.Fatal(err)
 	}
-	outcome := coord.ExecuteTurn(context.Background(), sess, workDir, "write two files", TurnOptions{
+	outcome := coord.executeTurn(context.Background(), sess, workDir, "write two files", TurnOptions{
 		Caller: auth.CallerIdentity{Subject: "sub-a"},
 	}, memories, TurnCallbacks{})
 	if outcome.ErrCode != "budget_exceeded" {
@@ -153,7 +153,7 @@ func TestBatch3PreExecutionToolCapAndMidTurnUsageBudget(t *testing.T) {
 			return brain.TurnResult{}, ctx.Err()
 		}},
 	})
-	tokOutcome := coordTok.ExecuteTurn(context.Background(), sess, workDir, "big prompt", TurnOptions{
+	tokOutcome := coordTok.executeTurn(context.Background(), sess, workDir, "big prompt", TurnOptions{
 		Caller: auth.CallerIdentity{Subject: "sub-a"},
 	}, memories, TurnCallbacks{})
 	if tokOutcome.ErrCode != "budget_exceeded" || !strings.Contains(tokOutcome.Err.Error(), "max_tokens_per_turn") {
@@ -199,11 +199,11 @@ func TestBatch3PlanModePreservesLastCompletedCandidateOnIter2Timeout(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	workDir, memories, err := coord.PrepareTurn(context.Background(), sess, "analyze")
+	workDir, memories, err := coord.prepareTurn(context.Background(), sess, "analyze")
 	if err != nil {
 		t.Fatal(err)
 	}
-	outcome := coord.ExecuteTurn(context.Background(), sess, workDir, "analyze", TurnOptions{
+	outcome := coord.executeTurn(context.Background(), sess, workDir, "analyze", TurnOptions{
 		ExecutionMode: ExecutionModePlanExecuteReview,
 		MaxIterations: 3,
 		Caller:        auth.CallerIdentity{Subject: "sub-a"},
@@ -241,11 +241,11 @@ func TestBatch3FailedAssistantAppendReportsStateErrorAndUploadDeleteSerializes(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	workDir, memories, err := coord.PrepareTurn(context.Background(), sess, "hi")
+	workDir, memories, err := coord.prepareTurn(context.Background(), sess, "hi")
 	if err != nil {
 		t.Fatal(err)
 	}
-	outcome := coord.ExecuteTurn(context.Background(), sess, workDir, "hi", TurnOptions{
+	outcome := coord.executeTurn(context.Background(), sess, workDir, "hi", TurnOptions{
 		Caller: auth.CallerIdentity{Subject: "sub-a"},
 	}, memories, TurnCallbacks{})
 	if outcome.ErrCode != "state_error" || outcome.Err == nil {

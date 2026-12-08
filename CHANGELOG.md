@@ -2,6 +2,25 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.8.0] - 2026-12-08
+
+### Added
+- **A2A v1.0.1 wire compliance (#89, #98):** Server-generated `taskId`s (`§3.4.2`, eliminating `ListSessions` fallback scans on unknown task IDs), initial `Task` frame on `SendStreamingMessage` (`§3.1.2`), `-32004` rejection on terminal tasks (`§3.1.1`), `contextId` validation and inference (`§3.4.3`), `-32003` for unsupported push notification methods (`§3.3.4`), mandatory JSON-RPC `"id"` on every error response, and non-reserved server auth error codes (`-31001` unauthenticated, `-31003` forbidden, `§9.5`).
+- **Durability & graceful lifecycle (#90, #99):** Pre-execution `TASK_STATE_WORKING` persistence with cold-start orphan reconciliation (`TASK_STATE_FAILED`, `error_code: "turn_interrupted"`), automatic cold-start `loaded_skills` re-staging when `/workspaces` resets, graceful `SIGTERM` cancellation via `http.Server.BaseContext`, and bounded cold-start history replay (20 events / 32 KiB cap).
+- **GEAP server-side owner filtering (`ADR-0019`, #91):** Stores `owner_subject` in GEAP `userId` and passes `filter=user_id="<owner_subject>"` on `ListSessions` with per-call ID deduplication, eliminating cross-owner scans and foreign-session payload amplification.
+- **Per-owner and per-session quotas (#86, #95):** Configurable `MAX_SESSIONS_PER_OWNER` (default `100`, `429 session_quota_exceeded`), `MAX_WORKSPACE_BYTES_PER_SESSION` (default `50 MiB`, `413 workspace_quota_exceeded`), and fail-fast startup validation for `STATIC_MCP_CONFIG` and explicitly configured `STATIC_SKILLS_DIR`.
+
+### Changed
+- **Coordinator boundary cleanup (#91):** Moved A2A task cancellation orchestration (`CancelSessionTask`) and task state writes (`PersistA2ATasksLocked`) behind `internal/coordinator`, unexported lock-requiring `prepareTurn`/`executeTurn`/`updateSessionState`, and enforced fail-fast validation on required `coordinator.New` dependencies.
+- **Auth, CSRF & 3LO callback confirmation (#83, #92):** Fail-closed startup on partial BFF `X-User-Assertion` config, canonicalized Google OIDC subjects (`accounts.google.com:<sub>`), `Origin` and strict JSON `Content-Type` enforcement across all modes (`ALLOWED_ORIGINS`), one-click HTML confirmation on `GET /v1/auth/callback` with double-submit CSRF cookie posting to `POST /v1/auth/finalize`, `email_verified: true` allowlist enforcement, and minimal unauthenticated `/v1/health`.
+- **MCP proxy & ACP boundary hardening (#84, #93):** Full JSON-RPC batch/resource/SSE/GET screening in `internal/mcpproxy` with SSRF private-IP blocking (`DNS` resolution checks), removal of heuristic remote MCP read/write policy from `mcpproxy` (delegated to AI Perimeter Policy / Agent Gateway), per-session isolated `0500` ACP working directories, strict `kind` allowlist in `acp.PermissionPolicy`, and deploy warning when `SANDBOX_ALLOW_EGRESS=true`.
+- **Store conformance parity & regression wiring tests (#87, #96):** Stable `(created_at, session_id)` keyset cursor pagination (`mem1:...`) in `InMemoryStore`, reserved-key stripping on `CreateSession`, context-cancellation parity, merge-semantics GEAP conformance fake, and HTTP-level wiring tests in `cmd/server/main_test.go`.
+- Bumped `internal/version.Version` to `0.8.0`.
+
+### Fixed
+- **Reliability & streaming regressions (#85, #94):** Dedicated `>= 20s` response-screening context separate from the 5s persistence deadline, reader-side final text accumulation and tool counting in ACP event dispatch, `Unwrap()` on `telemetry.statusRecorder` so SSE write deadlines work under telemetry middleware, per-turn token delta tracking against warm session occupancy, 15s plan-mode deadline margin on `turnBudget`, ACP subprocess recycle on hung cancel/close, short random atomic temp filenames (fixing 234–255 byte names), process-group kill on local `sandbox_exec` timeouts, and `CancelTask` error propagation (`-32603` on store failure, #86/#95).
+- **Worked example, specs, ADRs, and CLI secret hygiene (#88, #97):** Fixed `docs/forking.md` asset staging (`/out/assets/`), `SMOKE_SA`, `SERVICE_URL`, `bigquery_mcp` naming, and `Makefile` `PROJECT_ID`/`REGION` precedence; updated `sandbox_exec` description for distroless Python 3 Hands; reconciled `ADR-0013` through `ADR-0018`; and replaced secret CLI flags in `scripts/setup_maps_mcp.sh` and `docs/forking.md` with `0600` `--flags-file` inputs.
+
 ## [v0.7] - 2026-12-07
 
 ### Added

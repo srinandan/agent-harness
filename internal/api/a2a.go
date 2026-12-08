@@ -577,23 +577,6 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 
 	sessionID := strings.TrimSpace(task.ContextID)
 	if sessionID != "" {
-		releaseTurn, err := s.coord.AcquireSessionTurn(r.Context(), sessionID)
-		if err != nil {
-			writeA2AError(w, req.ID, -32603, "canceled while waiting for active turn on session")
-			return
-		}
-		defer releaseTurn()
-		sess, sessErr := s.coord.GetSession(r.Context(), sessionID, caller)
-		if sessErr != nil {
-			s.deps.Logger.ErrorContext(r.Context(), "a2a cancel task load session failed", "task_id", taskID, "session_id", sessionID, "error", sessErr)
-			writeA2AError(w, req.ID, a2aErrorCodeForCoordErr(sessErr), "failed to load session for task cancellation")
-			return
-		}
-		if clearErr := s.coord.ClearPendingPlan(r.Context(), sessionID); clearErr != nil {
-			s.deps.Logger.ErrorContext(r.Context(), "a2a cancel task clear pending plan failed", "task_id", taskID, "session_id", sessionID, "error", clearErr)
-			writeA2AError(w, req.ID, -32603, "failed to clear pending plan during task cancellation")
-			return
-		}
 		task.Status = a2aTaskStatus{
 			State:     a2aStateCanceled,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -605,11 +588,17 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 				Parts:     []a2aPart{{Text: "Task canceled by caller."}},
 			},
 		}
-		if recErr := s.recordA2ATask(r.Context(), sess, task); recErr != nil {
-			s.deps.Logger.ErrorContext(r.Context(), "a2a cancel task persist failed", "task_id", taskID, "session_id", sessionID, "error", recErr)
-			writeA2AError(w, req.ID, -32603, "failed to persist canceled task state")
+		var ownerSubject string
+		cancelErr := s.coord.CancelSessionTask(r.Context(), sessionID, caller, func(sess state.Session) (any, error) {
+			ownerSubject = sess.OwnerSubject
+			return mergeA2ATaskList(tasksFromSession(sess), sanitizeA2ATaskForStorage(task)), nil
+		})
+		if cancelErr != nil {
+			s.deps.Logger.ErrorContext(r.Context(), "a2a cancel task failed", "task_id", taskID, "session_id", sessionID, "error", cancelErr)
+			writeA2AError(w, req.ID, a2aErrorCodeForCoordErr(cancelErr), cancelErr.Error())
 			return
 		}
+		s.cacheA2ATask(task, ownerSubject)
 		writeA2AResult(w, req.ID, task)
 		return
 	}
@@ -774,18 +763,7 @@ func (s *Server) evictSessionTasks(sessionID string) {
 	s.taskOrder = kept
 }
 
-func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2aTask) error {
-	stored := sanitizeA2ATaskForStorage(task)
-	// Keep the owner-scoped in-memory cache with consent_url recovery metadata
-	// (A-9) while persisting strictly the sanitized copy (zero secrets, D-2).
-	s.cacheA2ATask(task, sess.OwnerSubject)
-	// Re-read the session fresh so merging this task does not overwrite
-	// tasks persisted concurrently since the turn began.
-	freshSess := sess
-	if loaded, err := s.coord.GetSession(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
-		freshSess = loaded
-	}
-	existing := tasksFromSession(freshSess)
+func mergeA2ATaskList(existing []a2aTask, stored a2aTask) []a2aTask {
 	updated := make([]a2aTask, 0, len(existing)+1)
 	replaced := false
 	for _, t := range existing {
@@ -802,9 +780,22 @@ func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2a
 	if len(updated) > maxPersistedTasksPerSession {
 		updated = updated[len(updated)-maxPersistedTasksPerSession:]
 	}
-	if err := s.coord.UpdateSessionState(ctx, sess.SessionID, map[string]any{
-		stateKeyA2ATasks: updated,
-	}); err != nil {
+	return updated
+}
+
+func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2aTask) error {
+	stored := sanitizeA2ATaskForStorage(task)
+	// Keep the owner-scoped in-memory cache with consent_url recovery metadata
+	// (A-9) while persisting strictly the sanitized copy (zero secrets, D-2).
+	s.cacheA2ATask(task, sess.OwnerSubject)
+	// Re-read the session fresh so merging this task does not overwrite
+	// tasks persisted concurrently since the turn began.
+	freshSess := sess
+	if loaded, err := s.coord.GetSession(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
+		freshSess = loaded
+	}
+	updated := mergeA2ATaskList(tasksFromSession(freshSess), stored)
+	if err := s.coord.PersistA2ATasksLocked(ctx, sess.SessionID, updated); err != nil {
 		s.deps.Logger.WarnContext(ctx, "persist a2a task failed", "session_id", sess.SessionID, "task_id", stored.ID, "error", err)
 		return err
 	}
@@ -835,7 +826,5 @@ func (s *Server) removeA2ATask(ctx context.Context, sess state.Session, taskID s
 	if !removed {
 		return
 	}
-	_ = s.coord.UpdateSessionState(ctx, sess.SessionID, map[string]any{
-		stateKeyA2ATasks: filtered,
-	})
+	_ = s.coord.PersistA2ATasksLocked(ctx, sess.SessionID, filtered)
 }

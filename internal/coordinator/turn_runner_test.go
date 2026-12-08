@@ -328,7 +328,7 @@ func TestCoordinatorRunTurnFilesListAndWorkers(t *testing.T) {
 	}
 
 	// UpdateSessionState persists custom keys.
-	if err := coord.UpdateSessionState(ctx, sess.SessionID, map[string]any{"custom": "v1"}); err != nil {
+	if err := coord.updateSessionState(ctx, sess.SessionID, map[string]any{"custom": "v1"}); err != nil {
 		t.Fatalf("UpdateSessionState failed: %v", err)
 	}
 

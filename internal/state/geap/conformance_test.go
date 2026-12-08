@@ -80,10 +80,27 @@ func TestGEAPClientSessionStoreConformance(t *testing.T) {
 				if pageSize <= 0 {
 					pageSize = 20
 				}
+				var filterUserID string
+				if rawFilter := strings.TrimSpace(r.URL.Query().Get("filter")); strings.HasPrefix(rawFilter, "user_id=") {
+					if unq, err := strconv.Unquote(strings.TrimPrefix(rawFilter, "user_id=")); err == nil {
+						filterUserID = unq
+					}
+				}
+				var matching []geapSessionDTO
+				for _, sid := range order {
+					rec, ok := sessions[sid]
+					if !ok {
+						continue
+					}
+					if filterUserID != "" && rec.dto.UserID != filterUserID {
+						continue
+					}
+					matching = append(matching, rec.dto)
+				}
 				start := 0
 				if pt := r.URL.Query().Get("pageToken"); pt != "" {
 					idx, err := strconv.Atoi(pt)
-					if err != nil || idx < 0 || idx > len(order) {
+					if err != nil || idx < 0 || idx > len(matching) {
 						http.Error(w, "invalid pageToken", http.StatusBadRequest)
 						return
 					}
@@ -91,15 +108,13 @@ func TestGEAPClientSessionStoreConformance(t *testing.T) {
 				}
 				var list []geapSessionDTO
 				nextToken := ""
-				for i := start; i < len(order); i++ {
-					if rec, ok := sessions[order[i]]; ok {
-						list = append(list, rec.dto)
-						if len(list) >= pageSize {
-							if i+1 < len(order) {
-								nextToken = strconv.Itoa(i + 1)
-							}
-							break
+				for i := start; i < len(matching); i++ {
+					list = append(list, matching[i])
+					if len(list) >= pageSize {
+						if i+1 < len(matching) {
+							nextToken = strconv.Itoa(i + 1)
 						}
+						break
 					}
 				}
 				_ = json.NewEncoder(w).Encode(geapListSessionsResponse{

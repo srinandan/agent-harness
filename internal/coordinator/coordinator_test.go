@@ -102,11 +102,11 @@ func TestCoordinatorTransportAgnosticLifecycleAndBindingsInvalidation(t *testing
 	}
 
 	// ExecuteTurn with RefreshProviders=true invalidates bindings cache.
-	workDir, memories, err := coord.PrepareTurn(ctx, sess, "hello")
+	workDir, memories, err := coord.prepareTurn(ctx, sess, "hello")
 	if err != nil {
 		t.Fatalf("PrepareTurn failed: %v", err)
 	}
-	outcome := coord.ExecuteTurn(ctx, sess, workDir, "hello", TurnOptions{
+	outcome := coord.executeTurn(ctx, sess, workDir, "hello", TurnOptions{
 		RefreshProviders: true,
 		Caller:           alice,
 	}, memories, TurnCallbacks{})
