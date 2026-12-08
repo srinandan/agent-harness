@@ -55,6 +55,9 @@ IAP_ENABLED="${IAP_ENABLED:-false}"
 IAP_VERIFY_JWT_AUDIENCE="${IAP_VERIFY_JWT_AUDIENCE:-}"
 PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
 SANDBOX_ALLOW_EGRESS="${SANDBOX_ALLOW_EGRESS:-true}"
+if [[ "${SANDBOX_ALLOW_EGRESS}" == "true" ]]; then
+  echo "WARNING: SANDBOX_ALLOW_EGRESS=true (default for the weather-briefing proving sample). Set SANDBOX_ALLOW_EGRESS=false if your fork does not need outbound sandbox network access (see issue #39 for governed egress)." >&2
+fi
 AGENT_REGISTRY_ENABLED="${AGENT_REGISTRY_ENABLED:-true}"
 STATIC_MCP_CONFIG="${STATIC_MCP_CONFIG:-}"
 MCP_API_KEY_HEADERS_CONFIG="${MCP_API_KEY_HEADERS_CONFIG:-/app/deploy/mcp-api-key-headers.json}"

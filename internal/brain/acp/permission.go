@@ -165,13 +165,15 @@ func (p *PermissionPolicy) isAllowed(tc PermissionToolCall) (bool, string) {
 		return false, "host filesystem mutation denied on Brain container"
 	}
 
-	// Approved Hands or configured MCP tools (always kind="other" or "" in ACP).
-	if p.matchesAllowedMCP(title) {
+	// Approved Hands or configured MCP tools (strictly kind="other" or absent
+	// in ACP; never fall through from move/switch_mode/think kinds, H-1).
+	if (kind == "" || kind == "other") && p.matchesAllowedMCP(title) {
 		return true, "approved MCP tool"
 	}
 
-	// Allow pure non-I/O reasoning steps.
-	if kind == "think" {
+	// Allow pure non-I/O reasoning steps only when title is empty or a plain
+	// reasoning label (prevents arbitrary commands disguised as kind="think").
+	if kind == "think" && (title == "" || title == "think" || title == "thinking" || title == "reasoning") {
 		return true, "reasoning tool allowed"
 	}
 

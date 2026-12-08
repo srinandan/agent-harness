@@ -59,12 +59,13 @@ func TestBatch2PermissionPolicyStrictKindAndPrefix(t *testing.T) {
 
 func TestBatch2AdapterIsolatedSessionCWD(t *testing.T) {
 	a := NewAdapter(AdapterOptions{Binary: "agy"})
-	a.mu.Lock()
-	cwd, err := a.ensureIsolatedCWDLocked()
-	a.mu.Unlock()
+	cwd, err := a.createIsolatedSessionCWD()
 	if err != nil {
-		t.Fatalf("ensureIsolatedCWDLocked: %v", err)
+		t.Fatalf("createIsolatedSessionCWD: %v", err)
 	}
+	a.mu.Lock()
+	a.sessions["s1"] = &activeSession{cwd: cwd}
+	a.mu.Unlock()
 	info, err := os.Stat(cwd)
 	if err != nil || !info.IsDir() {
 		t.Fatalf("isolated cwd %q invalid: info=%v err=%v", cwd, info, err)

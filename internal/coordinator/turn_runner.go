@@ -108,7 +108,6 @@ func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhasePa
 	if c.hasMCPProxy() {
 		unbindProxy = c.deps.MCPProxy.BindSessionTurn(p.sess.SessionID, ctx, mcpproxy.TurnBinding{
 			Caller:         p.caller,
-			ReadOnly:       p.readOnly,
 			BeforeToolCall: p.budget.allowToolExecution,
 			OnConsentRequired: func(ce auth.ConsentRequiredError) {
 				consentMu.Lock()

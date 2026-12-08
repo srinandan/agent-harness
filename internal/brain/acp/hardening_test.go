@@ -16,6 +16,7 @@ package acp
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -191,5 +192,41 @@ func TestTurnSinkWaitsForInFlightAndDropsLateEvents(t *testing.T) {
 	sink.emitEvent(brain.Event{Type: brain.EventTextDelta})
 	if delivered != 1 {
 		t.Fatalf("delivered = %d, want 1 (late event should be dropped)", delivered)
+	}
+}
+
+func TestAdapterPerSessionIsolatedReadOnlyCWD(t *testing.T) {
+	a := NewAdapter(AdapterOptions{Binary: "fake-acp"})
+	dir1, err := a.createIsolatedSessionCWD()
+	if err != nil {
+		t.Fatalf("createIsolatedSessionCWD 1: %v", err)
+	}
+	dir2, err := a.createIsolatedSessionCWD()
+	if err != nil {
+		removeIsolatedCWD(dir1)
+		t.Fatalf("createIsolatedSessionCWD 2: %v", err)
+	}
+	if dir1 == dir2 {
+		removeIsolatedCWD(dir1)
+		t.Fatalf("expected distinct per-session isolated CWDs, both = %q", dir1)
+	}
+	info, err := os.Stat(dir1)
+	if err != nil {
+		t.Fatalf("stat %s: %v", dir1, err)
+	}
+	if info.Mode().Perm() != 0o500 {
+		t.Fatalf("isolated CWD mode = %o, want 0500", info.Mode().Perm())
+	}
+	a.mu.Lock()
+	a.sessions["s1"] = &activeSession{cwd: dir1}
+	a.sessions["s2"] = &activeSession{cwd: dir2}
+	a.mu.Unlock()
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for _, d := range []string{dir1, dir2} {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Fatalf("expected isolated CWD %q removed on Close, stat err=%v", d, err)
+		}
 	}
 }
