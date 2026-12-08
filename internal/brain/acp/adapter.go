@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/state"
 )
 
 const (
@@ -701,7 +702,11 @@ func BuildHydratedPrompt(req brain.TurnRequest, systemPrompt string, coldStart b
 
 	if coldStart && len(req.History) > 0 {
 		b.WriteString("[Prior Conversation Context]\n")
-		for _, ev := range req.History {
+		events := boundedColdStartHistory(req.History, maxColdStartHistoryEvents, maxColdStartHistoryBytes)
+		if len(events) < len(req.History) {
+			b.WriteString("[... earlier conversation history truncated ...]\n")
+		}
+		for _, ev := range events {
 			fmt.Fprintf(&b, "%s: %s\n", ev.Role, ev.Text)
 		}
 		b.WriteString("\n")
@@ -709,4 +714,46 @@ func BuildHydratedPrompt(req brain.TurnRequest, systemPrompt string, coldStart b
 
 	b.WriteString(req.Message)
 	return b.String()
+}
+
+const (
+	maxColdStartHistoryEvents = 20
+	maxColdStartHistoryBytes  = 32 * 1024
+)
+
+// boundedColdStartHistory returns the newest suffix of history bounded by both
+// event count and total serialized byte budget so cold starts stay bounded (P-4).
+func boundedColdStartHistory(history []state.TurnEvent, maxEvents, maxBytes int) []state.TurnEvent {
+	if len(history) == 0 {
+		return nil
+	}
+	if maxEvents > 0 && len(history) > maxEvents {
+		history = history[len(history)-maxEvents:]
+	}
+	if maxBytes <= 0 {
+		return history
+	}
+	total := 0
+	start := len(history)
+	for i := len(history) - 1; i >= 0; i-- {
+		evBytes := len(history[i].Role) + len(history[i].Text) + 3
+		if total+evBytes > maxBytes {
+			break
+		}
+		total += evBytes
+		start = i
+	}
+	if start < len(history) {
+		return history[start:]
+	}
+	// Even the single newest event exceeds maxBytes: keep a truncated copy of it.
+	last := history[len(history)-1]
+	keep := maxBytes - len(last.Role) - 24
+	if keep < 0 {
+		keep = 0
+	}
+	if len(last.Text) > keep {
+		last.Text = last.Text[:keep] + "...[truncated]"
+	}
+	return []state.TurnEvent{last}
 }

@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/state"
 )
 
 func TestHelperACPCWDVerifier(t *testing.T) {
@@ -111,5 +112,32 @@ func TestSessionNewReceivesIsolatedReadOnlyCWDAndShippedProfileDisablesCustomiza
 	}
 	if !strings.Contains(string(raw), "inheritCustomizations: false") {
 		t.Fatalf("shipped agents/default.md missing inheritCustomizations: false (H-2)")
+	}
+}
+
+func TestColdStartHistoryReplayIsBounded(t *testing.T) {
+	// P-4: Cold-start history replay bounds both event count and total bytes.
+	var many []state.TurnEvent
+	for i := 0; i < 40; i++ {
+		many = append(many, state.TurnEvent{
+			Role: "user",
+			Text: fmt.Sprintf("turn-%02d %s", i, strings.Repeat("x", 3000)),
+		})
+	}
+	prompt := BuildHydratedPrompt(brain.TurnRequest{
+		Message: "latest prompt",
+		History: many,
+	}, "", true)
+	if !strings.Contains(prompt, "earlier conversation history truncated") {
+		t.Fatalf("expected truncation marker for oversized history (P-4)")
+	}
+	if strings.Contains(prompt, "turn-00") {
+		t.Fatalf("oldest event turn-00 should have been dropped by bounded history cap")
+	}
+	if !strings.Contains(prompt, "turn-39") {
+		t.Fatalf("newest event turn-39 should be preserved in bounded history")
+	}
+	if len(prompt) > maxColdStartHistoryBytes+512 {
+		t.Fatalf("cold-start prompt size = %d bytes, want <= %d (P-4)", len(prompt), maxColdStartHistoryBytes+512)
 	}
 }

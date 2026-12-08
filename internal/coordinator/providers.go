@@ -18,10 +18,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/providers"
+	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
@@ -108,6 +110,64 @@ func (c *Coordinator) resolveAndStageProviders(
 	return stagedNames, mcpNames, nil
 }
 
+// ensureSessionSkillsStaged verifies that every skill listed in
+// sess.LoadedSkills exists under .agents/skills/<name>/SKILL.md inside the
+// session workspace and automatically re-stages any missing skill after a
+// Cloud Run cold start or scale-to-zero workspace reset (P-2).
+func (c *Coordinator) ensureSessionSkillsStaged(ctx context.Context, sess state.Session) {
+	if len(sess.LoadedSkills) == 0 || c.deps.Hands == nil {
+		return
+	}
+	var missing []string
+	for _, rawName := range sess.LoadedSkills {
+		name := strings.TrimSpace(rawName)
+		if name == "" {
+			continue
+		}
+		if _, err := c.deps.Hands.ReadFile(ctx, sess.SessionID, ".agents/skills/"+name+"/SKILL.md"); err != nil {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	skillProviders := []providers.SkillProvider{c.deps.StaticSkills}
+	if sess.UseRegistry && c.deps.DynamicSkills != nil {
+		skillProviders = append(skillProviders, c.deps.DynamicSkills)
+	}
+	comp := providers.NewCompositeSkillProvider(c.deps.Logger, skillProviders...)
+	var genAI *telemetry.GenAI
+	if c.deps.Telemetry != nil {
+		genAI = c.deps.Telemetry.GenAI
+	}
+	for _, name := range missing {
+		sk, err := comp.GetSkill(ctx, name)
+		if err != nil {
+			c.deps.Logger.WarnContext(ctx, "cold-start skill re-stage lookup failed", "session_id", sess.SessionID, "skill", name, "error", err)
+			continue
+		}
+		res, err := providers.StageSkill(ctx, c.deps.Hands, sess.SessionID, sk)
+		if err != nil {
+			c.deps.Logger.WarnContext(ctx, "cold-start skill re-stage failed", "session_id", sess.SessionID, "skill", name, "error", err)
+			continue
+		}
+		prov := brainSkillFromStaged(res, "cold_start_recovery")
+		c.appendSessionSkill(sess.SessionID, prov)
+		stageCtx, endStage := genAI.StartSkillStage(ctx, sess.SessionID, res.Name, "cold_start_recovery")
+		endStage(telemetrySkillFromBrain(prov), nil)
+		c.deps.Logger.InfoContext(stageCtx, "skill_staged",
+			"session_id", sess.SessionID,
+			"skill", res.Name,
+			"skill_uid", res.UID,
+			"skill_id", res.SkillID,
+			"skill_revision", res.Revision,
+			"skill_revision_id", res.RevisionID,
+			"skill_source", res.Source,
+			"stage_trigger", "cold_start_recovery",
+		)
+	}
+}
+
 func (c *Coordinator) invalidateBindingsCache() {
 	if inv, ok := c.deps.RegistryMCP.(bindingsCacheInvalidator); ok {
 		inv.InvalidateBindingsCache()
@@ -174,6 +234,12 @@ func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string
 func (c *Coordinator) setSessionSkills(sessionID string, skills []brain.SkillProvenance) {
 	c.sessionSkillsMu.Lock()
 	c.sessionSkills[sessionID] = append([]brain.SkillProvenance(nil), skills...)
+	c.sessionSkillsMu.Unlock()
+}
+
+func (c *Coordinator) appendSessionSkill(sessionID string, prov brain.SkillProvenance) {
+	c.sessionSkillsMu.Lock()
+	c.sessionSkills[sessionID] = append(c.sessionSkills[sessionID], prov)
 	c.sessionSkillsMu.Unlock()
 }
 

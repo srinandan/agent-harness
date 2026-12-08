@@ -439,14 +439,26 @@ func TestBuildServerHTTPWiringVerifiersHandsGuardrailAndBudgets(t *testing.T) {
 		}
 	})
 
-	// 4. ListenAddr and Port wired onto http.Server (Q-7).
-	t.Run("listen addr wired onto http server", func(t *testing.T) {
+	// 4. ListenAddr, Port, and cancellable BaseContext wired onto http.Server (Q-7, P-4).
+	t.Run("listen addr and cancellable base context wired onto http server", func(t *testing.T) {
 		cfg := baseStubConfig(t)
 		cfg.ListenAddr = "127.0.0.1"
 		cfg.Port = 9091
-		srv := newHTTPServer(cfg, http.NewServeMux())
+		baseCtx, cancelBase := context.WithCancel(context.Background())
+		srv := newHTTPServer(cfg, http.NewServeMux(), baseCtx)
 		if srv.Addr != "127.0.0.1:9091" {
 			t.Fatalf("httpServer.Addr = %q, want 127.0.0.1:9091", srv.Addr)
+		}
+		if srv.BaseContext == nil {
+			t.Fatal("httpServer.BaseContext is nil, want cancellable shutdown context (P-4)")
+		}
+		reqBase := srv.BaseContext(nil)
+		if reqBase.Err() != nil {
+			t.Fatalf("BaseContext already canceled: %v", reqBase.Err())
+		}
+		cancelBase()
+		if reqBase.Err() == nil {
+			t.Fatal("canceling baseCtx did not cancel httpServer.BaseContext (P-4)")
 		}
 	})
 }

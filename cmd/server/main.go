@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -472,10 +473,14 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	}, nil
 }
 
-func newHTTPServer(cfg config.Config, handler http.Handler) *http.Server {
+func newHTTPServer(cfg config.Config, handler http.Handler, baseCtx context.Context) *http.Server {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	return &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.Port),
 		Handler:           handler,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -498,7 +503,10 @@ func run() error {
 		srv.Close(closeCtx)
 	}()
 
-	httpServer := newHTTPServer(cfg, srv.apiServer.Handler())
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+
+	httpServer := newHTTPServer(cfg, srv.apiServer.Handler(), baseCtx)
 	listenAddress := httpServer.Addr
 
 	errCh := make(chan error, 1)
@@ -514,7 +522,10 @@ func run() error {
 
 	select {
 	case sig := <-sigCh:
-		srv.logger.Info("shutdown signal received", "signal", sig.String())
+		srv.logger.Info("shutdown signal received; canceling active turns", "signal", sig.String())
+		// P-4: Cancel the HTTP server's base context first so active turns
+		// unwind cleanly and record interrupted/canceled state before shutdown.
+		cancelBase()
 		httpCtx, httpCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		httpErr := httpServer.Shutdown(httpCtx)
 		httpCancel()

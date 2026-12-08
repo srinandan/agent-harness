@@ -26,18 +26,25 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
 func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 	sharedStore := state.NewInMemoryStore()
-	workRoot := t.TempDir()
-	exec := hands.NewLocalExecutor(workRoot)
-	handsMCP, err := hands.StartMCPServer(exec)
+	execA := hands.NewLocalExecutor(t.TempDir())
+	handsMCPA, err := hands.StartMCPServer(execA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
+	t.Cleanup(func() { _ = handsMCPA.Close(context.Background()) })
+
+	staticSkills := stubSkillProvider{skills: []providers.Skill{{
+		Name:     "weather-briefing",
+		Files:    map[string][]byte{"SKILL.md": []byte("# Weather Briefing\nFormat 10-day forecasts.")},
+		Revision: "sha256:test",
+		Source:   "static",
+	}}}
 
 	var planCalls atomic.Int32
 	var execCalls atomic.Int32
@@ -55,15 +62,22 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 		return brain.TurnResult{FinalText: "Execution complete with chart."}, nil
 	}}
 
-	// Instance A creates session and pauses plan for approval.
+	// Instance A creates session (staging weather-briefing), uploads an ephemeral file, and pauses plan for approval.
 	srvA := newServerForTest(testServerConfig{
-		Sessions: sharedStore,
-		Memories: sharedStore,
-		Hands:    exec,
-		HandsMCP: handsMCP,
-		Harness:  harness,
+		Sessions:     sharedStore,
+		Memories:     sharedStore,
+		Hands:        execA,
+		HandsMCP:     handsMCPA,
+		Harness:      harness,
+		StaticSkills: staticSkills,
 	})
 	sessID := createTestSession(t, srvA.Handler())
+	putReq := httptest.NewRequest(http.MethodPut, "/v1/sessions/"+sessID+"/files/ephemeral.txt", strings.NewReader("temp"))
+	putRec := httptest.NewRecorder()
+	srvA.Handler().ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT ephemeral.txt = %d %s", putRec.Code, putRec.Body.String())
+	}
 
 	pauseRec := httptest.NewRecorder()
 	srvA.Handler().ServeHTTP(pauseRec, newJSONPost("/v1/sessions/"+sessID+"/messages",
@@ -72,15 +86,34 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 		t.Fatalf("expected plan_pending_approval from instance A, got %d:\n%s", pauseRec.Code, pauseRec.Body.String())
 	}
 
-	// Simulate Cloud Run cold start / scale-out: brand-new Server instance B
-	// backed by the same SessionStore (zero shared RAM).
+	// Simulate Cloud Run cold start / scale-to-zero (P-2): brand-new Server
+	// instance B backed by the same SessionStore, with zero shared RAM and a
+	// completely fresh empty workspace executor.
+	execB := hands.NewLocalExecutor(t.TempDir())
+	handsMCPB, err := hands.StartMCPServer(execB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = handsMCPB.Close(context.Background()) })
 	srvB := newServerForTest(testServerConfig{
-		Sessions: sharedStore,
-		Memories: sharedStore,
-		Hands:    exec,
-		HandsMCP: handsMCP,
-		Harness:  harness,
+		Sessions:     sharedStore,
+		Memories:     sharedStore,
+		Hands:        execB,
+		HandsMCP:     handsMCPB,
+		Harness:      harness,
+		StaticSkills: staticSkills,
 	})
+
+	// Before the first resumed turn on instance B, the fresh workspace is empty
+	// (neither uploaded files nor staged skills exist yet).
+	if _, err := execB.ReadFile(context.Background(), sessID, ".agents/skills/weather-briefing/SKILL.md"); err == nil {
+		t.Fatal("expected fresh workspace on instance B before cold-start recovery")
+	}
+	getEphRec := httptest.NewRecorder()
+	srvB.Handler().ServeHTTP(getEphRec, httptest.NewRequest(http.MethodGet, "/v1/sessions/"+sessID+"/files/ephemeral.txt", nil))
+	if getEphRec.Code != http.StatusNotFound {
+		t.Fatalf("expected ephemeral uploaded file absent on cold-start instance B, got %d", getEphRec.Code)
+	}
 
 	// Unverified GET /v1/sessions is denied with 403 (I-1: prevents cross-user enumeration).
 	listRec := httptest.NewRecorder()
@@ -103,6 +136,10 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 		strings.NewReader(`{"plan_decision":{"decision":"revise","feedback":"include chart"}}`)))
 	if revRec.Code != http.StatusOK || !strings.Contains(revRec.Body.String(), "Build chart") || !strings.Contains(revRec.Body.String(), "event: plan_pending_approval") {
 		t.Fatalf("expected revised plan_pending_approval on instance B, got %d:\n%s", revRec.Code, revRec.Body.String())
+	}
+	// P-2: Resuming a turn on cold-start instance B automatically re-stages loaded_skills.
+	if skillBytes, err := execB.ReadFile(context.Background(), sessID, ".agents/skills/weather-briefing/SKILL.md"); err != nil || !strings.Contains(string(skillBytes), "Weather Briefing") {
+		t.Fatalf("expected weather-briefing skill automatically re-staged on cold start (P-2): err=%v content=%q", err, string(skillBytes))
 	}
 
 	// Structured approve (with empty message!) resumes execution on instance B.
@@ -133,19 +170,21 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 
 func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 	sharedStore := state.NewInMemoryStore()
-	exec := hands.NewLocalExecutor(t.TempDir())
-	handsMCP, err := hands.StartMCPServer(exec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
 	verifier := mapTokenVerifier{
 		"alice-jwt": {Subject: "sub-alice", Email: "alice@example.com"},
 		"bob-jwt":   {Subject: "sub-bob", Email: "bob@example.com"},
 	}
 
+	// P-2: Each simulated Cloud Run instance gets its own fresh empty workspace
+	// and Hands MCP server (zero shared RAM, zero shared workspace disk).
 	newInstance := func(h brain.Harness) *Server {
+		exec := hands.NewLocalExecutor(t.TempDir())
+		handsMCP, err := hands.StartMCPServer(exec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 		return newServerForTest(testServerConfig{
 			Sessions:         sharedStore,
 			Memories:         sharedStore,
@@ -268,6 +307,23 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 	if inFlightTaskID == "" {
 		t.Fatal("expected server-generated active task ID for sub-alice")
 	}
+	// P-1: In-flight GetTask on the same instance sees TASK_STATE_WORKING, and
+	// a cold-started instance seeing an orphaned WORKING record in durable state
+	// reports it as TASK_STATE_FAILED (error_code: "turn_interrupted").
+	workingGet := sendA2A(slowSrv.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":101,"method":"GetTask","params":{"id":"`+inFlightTaskID+`"}}`)
+	if workingGet["result"] == nil || workingGet["result"].(map[string]any)["status"].(map[string]any)["state"] != a2aStateWorking {
+		t.Fatalf("in-flight GetTask on live instance = %+v, want TASK_STATE_WORKING (P-1)", workingGet)
+	}
+	coldSrv := newInstance(brain.StubHarness{})
+	orphanedGet := sendA2A(coldSrv.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":102,"method":"GetTask","params":{"id":"`+inFlightTaskID+`"}}`)
+	if orphanedGet["result"] == nil {
+		t.Fatalf("orphaned GetTask on cold instance = %+v, want TASK_STATE_FAILED", orphanedGet)
+	}
+	orphanedTask := orphanedGet["result"].(map[string]any)
+	if orphanedTask["status"].(map[string]any)["state"] != a2aStateFailed || orphanedTask["metadata"].(map[string]any)["error_code"] != "turn_interrupted" {
+		t.Fatalf("orphaned working task on cold instance = %+v, want TASK_STATE_FAILED with error_code=turn_interrupted (P-1)", orphanedTask)
+	}
+
 	cancelRes := sendA2A(slowSrv.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":11,"method":"CancelTask","params":{"id":"`+inFlightTaskID+`"}}`)
 	if cancelRes["result"] == nil || cancelRes["result"].(map[string]any)["status"].(map[string]any)["state"] != a2aStateCanceled {
 		t.Fatalf("in-flight cancel result = %+v", cancelRes)

@@ -431,6 +431,18 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			}
 			turnCtx, cancelTurn := context.WithCancel(ctx)
 			activeTask = s.registerActiveA2ATask(taskID, sess.SessionID, sess.OwnerSubject, cancelTurn)
+			// P-1: Persist a compact TASK_STATE_WORKING record before execution
+			// begins so GetTask can observe in-flight tasks and detect orphaned
+			// tasks after a container restart.
+			workingTask := a2aTask{
+				ID:        taskID,
+				ContextID: sess.SessionID,
+				Status: a2aTaskStatus{
+					State:     a2aStateWorking,
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+				},
+			}
+			_ = s.recordA2ATask(ctx, sess, workingTask)
 			cleanup := func() {
 				cancelTurn()
 				s.unregisterActiveA2ATask(taskID, activeTask)
@@ -443,14 +455,15 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			if finalTask.Status.State == a2aStateCompleted && len(outputFiles) > 0 {
 				finalTask.Artifacts = append(finalTask.Artifacts, s.loadA2AOutputArtifacts(r.Context(), sess.SessionID, outputFiles, caller)...)
 			}
+			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancelPersist()
 			// A-9: Do not persist transient harness_busy rejections as failed
 			// tasks so they do not consume one of the 20 durable task slots.
 			if outcome.ErrCode == "harness_busy" {
+				s.removeA2ATask(persistCtx, sess, taskID)
 				return
 			}
-			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 			_ = s.recordA2ATask(persistCtx, sess, finalTask)
-			cancelPersist()
 		},
 	}, callbacks)
 	if err != nil {
@@ -636,6 +649,42 @@ func (s *Server) unregisterActiveA2ATask(taskID string, entry *activeA2ATask) {
 	close(entry.done)
 }
 
+func (s *Server) isActiveA2ATask(ownerSubject, taskID string) bool {
+	key := taskCacheKey{ownerSubject: strings.TrimSpace(ownerSubject), taskID: taskID}
+	s.activeTasksMu.Lock()
+	_, active := s.activeTasks[key]
+	s.activeTasksMu.Unlock()
+	return active
+}
+
+// reconcileOrphanedWorkingTask turns a persisted TASK_STATE_WORKING record with
+// no active turn on this instance (e.g. after a Cloud Run restart or crash)
+// into a terminal interrupted TASK_STATE_FAILED record (P-1).
+func (s *Server) reconcileOrphanedWorkingTask(task a2aTask, ownerSubject string) a2aTask {
+	if task.Status.State != a2aStateWorking || s.isActiveA2ATask(ownerSubject, task.ID) {
+		return task
+	}
+	out := task
+	out.Status = a2aTaskStatus{
+		State:     a2aStateFailed,
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		Message: &a2aMessage{
+			MessageID: coordinator.NewPrefixedID("msg-"),
+			Role:      a2aRoleAgent,
+			ContextID: task.ContextID,
+			TaskID:    task.ID,
+			Parts:     []a2aPart{{Text: "Task was interrupted by a server restart before completion."}},
+		},
+	}
+	meta := make(map[string]any, len(task.Metadata)+1)
+	for k, v := range task.Metadata {
+		meta[k] = v
+	}
+	meta["error_code"] = "turn_interrupted"
+	out.Metadata = meta
+	return out
+}
+
 func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.CallerIdentity) (a2aTask, bool, bool, error) {
 	owner := strings.TrimSpace(caller.Subject)
 	key := taskCacheKey{ownerSubject: owner, taskID: taskID}
@@ -646,7 +695,7 @@ func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.
 	missExp, hasMiss := s.taskMisses[key]
 	s.taskMu.RUnlock()
 	if ok {
-		return tracked.task, true, false, nil
+		return s.reconcileOrphanedWorkingTask(tracked.task, tracked.ownerSubject), true, false, nil
 	}
 	if hasMiss && time.Now().Before(missExp) {
 		return a2aTask{}, false, false, nil
@@ -670,8 +719,9 @@ func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.
 		}
 		for _, t := range tasksFromSession(sess) {
 			if t.ID == taskID {
-				s.cacheA2ATask(t, sess.OwnerSubject)
-				return t, true, false, nil
+				reconciled := s.reconcileOrphanedWorkingTask(t, sess.OwnerSubject)
+				s.cacheA2ATask(reconciled, sess.OwnerSubject)
+				return reconciled, true, false, nil
 			}
 		}
 		s.recordTaskMiss(key)
@@ -759,4 +809,33 @@ func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2a
 		return err
 	}
 	return nil
+}
+
+func (s *Server) removeA2ATask(ctx context.Context, sess state.Session, taskID string) {
+	owner := strings.TrimSpace(sess.OwnerSubject)
+	key := taskCacheKey{ownerSubject: owner, taskID: taskID}
+	s.taskMu.Lock()
+	delete(s.tasks, key)
+	s.taskMu.Unlock()
+
+	freshSess := sess
+	if loaded, err := s.coord.GetSession(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
+		freshSess = loaded
+	}
+	existing := tasksFromSession(freshSess)
+	filtered := make([]a2aTask, 0, len(existing))
+	removed := false
+	for _, t := range existing {
+		if t.ID == taskID {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, sanitizeA2ATaskForStorage(t))
+	}
+	if !removed {
+		return
+	}
+	_ = s.coord.UpdateSessionState(ctx, sess.SessionID, map[string]any{
+		stateKeyA2ATasks: filtered,
+	})
 }
