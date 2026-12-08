@@ -40,18 +40,23 @@ func RunSessionStoreConformance(t *testing.T, newStore func(t *testing.T) state.
 		// Create session with full metadata.
 		now := time.Now().UTC().Truncate(time.Second)
 		orig := state.Session{
-			SessionID:        "sess-conf-1",
-			Scope:            "analytics",
-			OwnerSubject:     "sub-alice",
-			Model:            "gemini-4-carbon-medium",
-			UseRegistry:      true,
-			ExecutionMode:    "plan_execute_review",
-			LoadedSkills:     []string{"weather-briefing"},
-			LoadedMCPServers: []string{"hands", "maps"},
-			CreatedAt:        now,
+			SessionID:           "sess-conf-1",
+			Scope:               "analytics",
+			OwnerSubject:        "sub-alice",
+			Model:               "gemini-4-carbon-medium",
+			UseRegistry:         true,
+			ExecutionMode:       "plan_execute_review",
+			RequirePlanApproval: true,
+			LoadedSkills:        []string{"weather-briefing"},
+			LoadedMCPServers:    []string{"hands", "maps"},
+			CreatedAt:           now,
 		}
 		if err := store.CreateSession(ctx, orig); err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
+		}
+		// Duplicate CreateSession with same ID fails.
+		if err := store.CreateSession(ctx, orig); err == nil {
+			t.Fatalf("duplicate CreateSession succeeded, want error")
 		}
 
 		// Append user and assistant events in order.
@@ -66,7 +71,7 @@ func RunSessionStoreConformance(t *testing.T, newStore func(t *testing.T) state.
 		if err != nil {
 			t.Fatalf("GetSession failed: %v", err)
 		}
-		if got.OwnerSubject != orig.OwnerSubject || got.Scope != orig.Scope || got.Model != orig.Model || got.ExecutionMode != orig.ExecutionMode || !got.UseRegistry {
+		if got.OwnerSubject != orig.OwnerSubject || got.Scope != orig.Scope || got.Model != orig.Model || got.ExecutionMode != orig.ExecutionMode || !got.UseRegistry || !got.RequirePlanApproval {
 			t.Fatalf("session metadata mismatch: got %+v, want %+v", got, orig)
 		}
 		if len(got.Events) != 2 || got.Events[0].Role != "user" || got.Events[0].Text != "hello" || got.Events[1].Role != "assistant" || got.Events[1].Text != "hi there" {
@@ -74,11 +79,39 @@ func RunSessionStoreConformance(t *testing.T, newStore func(t *testing.T) state.
 		}
 
 		// UpdateSessionState rejects reserved keys.
-		for _, reserved := range []string{"owner_subject", "scope", "model", "use_registry", "execution_mode", "loaded_skills", "loaded_mcp_servers"} {
+		for _, reserved := range []string{"owner_subject", "scope", "model", "use_registry", "execution_mode", "require_plan_approval", "loaded_skills", "loaded_mcp_servers"} {
 			if err := store.UpdateSessionState(ctx, orig.SessionID, map[string]any{reserved: "tampered"}); !errors.Is(err, state.ErrReservedStateKey) {
 				t.Fatalf("UpdateSessionState(%q) err = %v, want ErrReservedStateKey", reserved, err)
 			}
 		}
+
+		// CreateSession strips reserved keys from caller State (D-5).
+		unowned := state.Session{
+			SessionID: "sess-conf-unowned",
+			Scope:     "default",
+			State: map[string]any{
+				"owner_subject": "mallory",
+				"scope":         "evil",
+				"custom_ok":     "yes",
+			},
+		}
+		if err := store.CreateSession(ctx, unowned); err != nil {
+			t.Fatalf("CreateSession(unowned): %v", err)
+		}
+		gotUnowned, err := store.GetSession(ctx, unowned.SessionID)
+		if err != nil {
+			t.Fatalf("GetSession(unowned): %v", err)
+		}
+		if gotUnowned.OwnerSubject != "" || gotUnowned.Scope != "default" {
+			t.Fatalf("CreateSession State overwrote reserved fields: %+v", gotUnowned)
+		}
+		if gotUnowned.State["custom_ok"] != "yes" {
+			t.Fatalf("custom State key lost: %+v", gotUnowned.State)
+		}
+		if _, leaked := gotUnowned.State["owner_subject"]; leaked {
+			t.Fatalf("reserved key owner_subject leaked into State: %+v", gotUnowned.State)
+		}
+		_ = store.DeleteSession(ctx, unowned.SessionID)
 
 		// UpdateSessionState merges custom keys and deletes keys set to nil.
 		if err := store.UpdateSessionState(ctx, orig.SessionID, map[string]any{"k1": "v1", "k2": "v2"}); err != nil {
@@ -99,11 +132,27 @@ func RunSessionStoreConformance(t *testing.T, newStore func(t *testing.T) state.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if val, exists := got.State["k1"]; exists && val != nil {
-			t.Fatalf("expected k1 deleted, got %+v", got.State)
+		if _, exists := got.State["k1"]; exists {
+			t.Fatalf("expected k1 strictly absent after delete, got %+v", got.State)
 		}
 		if got.State["k2"] != "v2" {
 			t.Fatalf("expected k2 preserved, got %+v", got.State)
+		}
+
+		// Canceled context fails consistently across both stores (D-5).
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := store.GetSession(canceledCtx, orig.SessionID); err == nil {
+			t.Fatalf("GetSession(canceled) = nil, want error")
+		}
+		if _, err := store.ListSessions(canceledCtx, state.ListSessionsOptions{}); err == nil {
+			t.Fatalf("ListSessions(canceled) = nil, want error")
+		}
+		if err := store.AppendEvent(canceledCtx, orig.SessionID, state.TurnEvent{Role: "user", Text: "x"}); err == nil {
+			t.Fatalf("AppendEvent(canceled) = nil, want error")
+		}
+		if err := store.UpdateSessionState(canceledCtx, orig.SessionID, map[string]any{"k3": "v3"}); err == nil {
+			t.Fatalf("UpdateSessionState(canceled) = nil, want error")
 		}
 
 		// DeleteSession removes session so subsequent GetSession returns ErrNotFound.
@@ -171,9 +220,11 @@ func RunSessionStoreConformance(t *testing.T, newStore func(t *testing.T) state.
 			t.Fatalf("expected 3 unique alice sessions across pages, got %+v", seen)
 		}
 
-		// Malformed page token returns ErrInvalidPageToken.
-		if _, err := store.ListSessions(ctx, state.ListSessionsOptions{OwnerSubject: "sub-alice", PageToken: "!!!not-valid-token!!!"}); !errors.Is(err, state.ErrInvalidPageToken) {
-			t.Fatalf("invalid page token err = %v, want ErrInvalidPageToken", err)
+		// Malformed page tokens return ErrInvalidPageToken consistently (D-5).
+		for _, badTok := range []string{"!!!not-valid-token!!!", "v1:e30", "999999"} {
+			if _, err := store.ListSessions(ctx, state.ListSessionsOptions{OwnerSubject: "sub-alice", PageToken: badTok}); !errors.Is(err, state.ErrInvalidPageToken) {
+				t.Fatalf("invalid page token %q err = %v, want ErrInvalidPageToken", badTok, err)
+			}
 		}
 	})
 }

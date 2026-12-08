@@ -609,3 +609,45 @@ func TestGEAPStateLocksEvictedWhenIdleAndListPageSizeCapped(t *testing.T) {
 		t.Fatalf("stateLocks len = %d after UpdateSessionState, want 0 (D-10)", remaining)
 	}
 }
+
+func TestGEAPUpdateSessionStateEmitsExplicitJSONNullForDeletedKey(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	var rawPatchBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-null":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":         base + "/sessions/sess-null",
+				"userId":       "default",
+				"sessionState": map[string]any{"scope": "default", "doomed": "bye", "keep": "yes"},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == base+"/sessions/sess-null":
+			var raw json.RawMessage
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			rawPatchBody = string(raw)
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": base + "/sessions/sess-null"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.UpdateSessionState(context.Background(), "sess-null", map[string]any{"doomed": nil}); err != nil {
+		t.Fatalf("UpdateSessionState: %v", err)
+	}
+	if !strings.Contains(rawPatchBody, `"doomed":null`) {
+		t.Fatalf("PATCH body = %s, want explicit \"doomed\":null tombstone (D-7 / Q-7)", rawPatchBody)
+	}
+}

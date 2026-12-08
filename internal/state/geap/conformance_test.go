@@ -51,6 +51,10 @@ func TestGEAPClientSessionStoreConformance(t *testing.T) {
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == base+"/sessions":
 				sid := r.URL.Query().Get("sessionId")
+				if _, exists := sessions[sid]; exists {
+					http.Error(w, "already exists", http.StatusConflict)
+					return
+				}
 				var body struct {
 					UserID       string         `json:"userId"`
 					SessionState map[string]any `json:"sessionState"`
@@ -145,14 +149,18 @@ func TestGEAPClientSessionStoreConformance(t *testing.T) {
 						SessionState map[string]any `json:"sessionState"`
 					}
 					_ = json.NewDecoder(r.Body).Decode(&body)
-					next := make(map[string]any, len(body.SessionState))
+					// Merge semantics: a key is only removed if explicitly sent
+					// as JSON null, pinning D-7 null-tombstone behavior.
+					if rec.dto.SessionState == nil {
+						rec.dto.SessionState = map[string]any{}
+					}
 					for k, v := range body.SessionState {
 						if v == nil {
-							continue
+							delete(rec.dto.SessionState, k)
+						} else {
+							rec.dto.SessionState[k] = v
 						}
-						next[k] = v
 					}
-					rec.dto.SessionState = next
 					_ = json.NewEncoder(w).Encode(map[string]any{"done": true})
 
 				case r.Method == http.MethodDelete:

@@ -160,7 +160,7 @@ func decodeListCursor(rawToken string) (string, int, error) {
 		return "", 0, fmt.Errorf("%w: malformed cursor", state.ErrInvalidPageToken)
 	}
 	var cur geapListCursor
-	if err := json.Unmarshal(decoded, &cur); err != nil || cur.Skip < 0 {
+	if err := json.Unmarshal(decoded, &cur); err != nil || cur.Skip < 0 || (cur.Token == "" && cur.Skip == 0) {
 		return "", 0, fmt.Errorf("%w: invalid cursor payload", state.ErrInvalidPageToken)
 	}
 	return cur.Token, cur.Skip, nil
@@ -199,7 +199,7 @@ func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
 	endpoint := fmt.Sprintf("%s/%s/sessions?sessionId=%s", c.baseURL, c.engineParent(), url.QueryEscape(sess.SessionID))
 	sessionState := map[string]any{}
 	for k, v := range sess.State {
-		if v != nil {
+		if v != nil && !state.IsReservedStateKey(k) {
 			sessionState[k] = v
 		}
 	}
@@ -458,15 +458,10 @@ func sessionFromDTO(sessionID string, dto geapSessionDTO) state.Session {
 
 	extraState := make(map[string]any)
 	for k, v := range dto.SessionState {
-		if v == nil {
+		if v == nil || state.IsReservedStateKey(k) {
 			continue
 		}
-		switch k {
-		case "scope", "owner_subject", "model", "use_registry", "execution_mode", "require_plan_approval", "loaded_skills", "loaded_mcp_servers":
-			continue
-		default:
-			extraState[k] = v
-		}
+		extraState[k] = v
 	}
 	if len(extraState) == 0 {
 		extraState = nil
