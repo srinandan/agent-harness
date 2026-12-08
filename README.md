@@ -24,7 +24,7 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
   |   Go Control Plane Server (:8080)                                             |
   |     - REST/SSE API, Session Coordinator & OTel GenAI Telemetry                |
   |     - Guardrail Seam (zero-leak prompt & response screening)                  |
-  |     - ACP Client (JSON-RPC stdio, --process-per-session, host shell denied)   |
+  |     - ACP Client (JSON-RPC stdio, host shell denied)                          |
   |     - Local Hands MCP Server (bridges tool calls -> sandbox CLI)              |
   |     - Loopback MCP Auth Proxy (per-request ADC / Auth Manager / OBO auth)     |
   |     - Pluggable Providers & State Adapters                                    |
@@ -55,29 +55,28 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 
 | Capability | How it works |
 |---|---|
-| Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface with a declarative Markdown agent profile ([`agents/default.md`](agents/default.md)) that strips host coding tools and sets the domain system prompt, so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
-| Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Skill scripts and Python code run inside ephemeral distroless Python 3 Cloud Run Sandboxes (no `/bin/sh`) holding zero model or cloud-admin credentials. |
-| Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with lazy skill discovery via the hosted Agent Registry MCP server (`stage_skill`) and out-of-band authorized MCP servers resolved through Agent Registry `FetchAvailableBindings`. |
-| Dual-identity MCP auth & OBO proxy | Routes remote MCP servers through an in-process loopback MCP Auth Proxy (`internal/mcpproxy`) backed by a pluggable `OBOTokenProvider` seam (Agent Identity Auth Manager, RFC 8693 STS, or local fake): platform MCPs use Agent Identity (ADC), vaulted API-key/2LO MCPs use Auth Manager, and user-data MCPs resolve per-user OBO credentials with 3LO `auth_required` / A2A `TASK_STATE_AUTH_REQUIRED` consent handoff. |
-| Managed state with local fallback | Persists turns, durable control-plane state (`pending_plan`, `pending_consent`, and recent A2A task records), and long-term memories in GEAP Sessions and Memory Bank on Cloud Run (with owner-scoped `GET /v1/sessions`, workspace file upload/download `PUT`/`GET /v1/sessions/{id}/files/{path...}`, non-blocking async memory generation, and `DELETE /v1/sessions/{id}` cleanup), and switches to an in-memory store for offline development and unit tests. |
-| Dual-layer Model Armor guardrails & turn budgets | Pairs project-wide Model Armor Floor Settings (`AI_PLATFORM` and `GOOGLE_MCP_SERVER`) with a regional Model Armor template backed by Cloud DLP secret inspection, enforcing zero-leak prompt, tool-output (Hands, `stage_skill`, remote MCP), plan-text, and response screening alongside per-turn budgets (`TURN_TIMEOUT`, `MAX_TOOL_CALLS_PER_TURN`, `MAX_TOKENS_PER_TURN`). |
-| A2A v1.0 protocol & Agent Card | Publishes an Agent Registry-compliant A2A v1.0 Agent Card at `GET /.well-known/agent-card.json` (plus `GET /extendedAgentCard`) and an A2A v1.0 JSON-RPC 2.0 endpoint at `POST /a2a` (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`, `GetExtendedAgentCard`) sharing the exact same guardrails, telemetry, and state seams. |
-| Native Cloud Run IAP & 3LO consent | Supports native Cloud Run IAP (`make setup-iap`, `IAP_ENABLED=true`) for per-user browser sign-in and programmatic smoke-test Service Account verification, plus `POST /v1/auth/finalize` and `GET /v1/auth/callback` for 3LO OAuth consent completion. |
+| Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface with a declarative Markdown agent profile ([`agents/default.md`](agents/default.md)), so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
+| Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Skill scripts and Python code run inside ephemeral distroless Python 3 Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
+| Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with dynamic skill and authorized MCP server discovery through Agent Registry. |
+| Dual-identity MCP auth & OBO proxy | Routes remote MCP servers through an in-process loopback Auth Proxy that injects fresh per-request credentials: Agent Identity for platform MCPs, Auth Manager for vaulted API keys, and per-user OBO tokens with 3LO consent handoff for user-data MCPs. |
+| Managed state with local fallback | Persists sessions, turns, durable workflow state, workspace files, and long-term memories in GEAP Sessions and Memory Bank on Cloud Run, with an in-memory fallback for offline development and tests. |
+| Dual-layer Model Armor guardrails & turn budgets | Pairs project-wide Model Armor Floor Settings with a regional Model Armor and Cloud DLP template to screen prompts, tool outputs, plans, and responses, alongside configurable per-turn time, tool-call, and token budgets. |
+| A2A v1.0 protocol & Agent Card | Publishes an A2A v1.0 Agent Card at `/.well-known/agent-card.json` and a JSON-RPC 2.0 endpoint at `/a2a` sharing the same guardrails, telemetry, and state layer as the REST API. |
+| Native Cloud Run IAP & 3LO consent | Supports native Cloud Run IAP for browser sign-in and Service Account callers, plus built-in 3LO OAuth consent completion. |
 | API-first proving sample | Ships a 10-day weather forecast scenario with no web UI, exercising every layer over `curl` and SSE. |
 
 ## Security posture
 
 Agent Harness enforces defense-in-depth across the Brain, Hands, and model I/O boundaries:
 
-- [`agents/default.md`](agents/default.md) sets `tools: []`, removing built-in shell and file-editing tools (`run_command`, `read_file`, `write_file`, `edit_file`) from the model's function-calling schema so prompt injection cannot invoke them. Each active session runs in an isolated `agy` worker (`--process-per-session`) bounded by LRU `session/close` eviction.
-- The Go ACP client denies host shell and filesystem execution requests as a second backstop, and both the Brain (`gcr.io/distroless/base-debian13:nonroot`) and Hands (`gcr.io/distroless/python3-debian13:nonroot`) containers run on digest-pinned Debian 13 distroless images with no shell binary.
-- Untrusted scripts and commands run inside ephemeral Cloud Run Sandboxes mounted only to an isolated per-session `subPath` workspace (rejecting `..` traversal), with zero model API keys, user OBO tokens, or GCP credentials in the sandbox environment.
-- `agy acp` never holds raw OAuth, API-key, or user OBO credentials. All remote MCP traffic routes through the loopback MCP Auth Proxy, which injects fresh per-request credentials (strictly scoped to out-of-band Agent Registry `Bindings` or static config), strips credentials from logs and OTel spans, and enforces `owner_subject` matching on sessions and A2A tasks when JWT verification (`CALLER_VERIFY_JWT_AUDIENCE` / `A2A_VERIFY_JWT_AUDIENCE`) is enabled.
-- Project-wide Model Armor Floor Settings (`AI_PLATFORM`, `GOOGLE_MCP_SERVER`) pair with a regional Model Armor template backed by Cloud DLP inspect templates to screen prompts, untrusted Hands tool outputs (`sandbox_exec` and `sandbox_read_file` for indirect prompt injection), and responses (buffering `text_delta` for zero-leak output blocking and failing closed by default; opt out with `MODEL_ARMOR_ENABLED=false`).
-- Cloud Run deploys with `--functional-type=agent` and `--identity-type=agent-identity` (no static service-account keys), granted only scoped IAM roles (`aiplatform.user`, `agentregistry.viewer`, `mcp.toolUser`, `modelarmor.user`, `logging.logWriter`, `telemetry.writer`, `serviceusage.serviceUsageConsumer`).
-- [`deploy/cloudbuild.yaml`](deploy/cloudbuild.yaml) sets `options.requestedVerifyOption: VERIFIED` so Cloud Build attaches signed SLSA build provenance to both Brain and Hands images, and `make build` exports SPDX SBOMs via Artifact Analysis (`EXPORT_SBOM=true`).
+- [`agents/default.md`](agents/default.md) removes built-in host shell and file tools from the model's function-calling schema so prompt injection cannot invoke them, and each active session runs in an isolated `agy` worker.
+- The Go ACP client denies host shell and filesystem execution requests as a second backstop, and both Brain and Hands run on digest-pinned Debian 13 distroless images with no shell binary.
+- Untrusted scripts and commands run inside ephemeral Cloud Run Sandboxes confined to an isolated per-session workspace with zero model API keys, user OBO tokens, or GCP credentials.
+- `agy acp` never holds raw OAuth, API-key, or user OBO credentials. All remote MCP traffic routes through the loopback Auth Proxy, which injects fresh per-request credentials, strips secrets from logs and traces, and enforces session and task ownership for authenticated callers.
+- Project-wide Model Armor Floor Settings and a regional Model Armor + Cloud DLP template screen prompts, untrusted tool outputs, and responses, buffering final answers for zero-leak output blocking and failing closed by default.
+- Cloud Build attaches signed SLSA build provenance to Brain and Hands images, and SPDX SBOMs are exported.
 
-*Trade-offs*: `--process-per-session` adds a small one-time worker startup delay on the first turn of a cold session (warm follow-up turns reuse the worker and benefit from smaller prompts and cleaner tool selection), and strict zero-leak response screening buffers answer `text_delta` chunks until Model Armor approves the response while `thought` and `tool_call` events stream live.
+*Trade-offs*: Cold sessions incur a small one-time worker startup delay (warm follow-up turns reuse the worker), and strict zero-leak response screening buffers final answer text until Model Armor approves it while thoughts and tool calls stream live.
 
 ## Documentation and repository map
 
@@ -109,7 +108,7 @@ make smoke-test     # Run two-session 10-day weather SSE smoke test
 Use the Makefile targets to provision foundational infrastructure, build images, register the dynamic sample skill, and deploy to Cloud Run:
 
 ```bash
-# 1. Provision APIs, Artifact Registry, GEAP Agent Runtime (AGENT_IDENTITY), Model Armor guardrails, and Agent Identity IAM
+# 1. Provision APIs, Artifact Registry, GEAP Agent Runtime, Model Armor guardrails, and IAM
 make setup-infra
 
 # 2. Build and push Brain & Hands container images via Cloud Build
@@ -118,7 +117,7 @@ make build
 # 3. Register the dynamic open-meteo-forecast skill in Agent Registry
 make register-skills
 
-# 4. Deploy Cloud Run service (--functional-type=agent, --identity-type=agent-identity, 0..1 scale, Cloud Run Sandbox)
+# 4. Deploy Cloud Run service with Cloud Run Sandbox
 make deploy
 
 # 5. (Optional) Provision native Cloud Run IAP + Google Maps MCP via Agent Identity Auth Manager
