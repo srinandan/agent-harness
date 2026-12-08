@@ -46,9 +46,23 @@ var (
 // CallerIdentity identifies the verified end user or calling application for
 // the current request/turn.
 type CallerIdentity struct {
-	Subject   string
-	Email     string
-	Assertion string
+	Subject       string
+	Email         string
+	EmailVerified bool
+	Assertion     string
+}
+
+const googleSubjectPrefix = "accounts.google.com:"
+
+// CanonicalGoogleSubject normalizes a bare Google OIDC subject ID to match
+// Google Cloud IAP's "accounts.google.com:<sub>" format so direct IAP and
+// BFF Google OIDC callers share one session and consent namespace.
+func CanonicalGoogleSubject(sub string) string {
+	s := strings.TrimSpace(sub)
+	if s == "" || strings.Contains(s, ":") {
+		return s
+	}
+	return googleSubjectPrefix + s
 }
 
 // SubjectHash returns a truncated, non-reversible SHA-256 hex fingerprint of

@@ -103,19 +103,21 @@ type jwtHeader struct {
 }
 
 type jwtClaims struct {
-	Iss   string      `json:"iss"`
-	Aud   jwtAudience `json:"aud"`
-	Sub   string      `json:"sub"`
-	Email string      `json:"email"`
-	Exp   *int64      `json:"exp"`
-	Nbf   *int64      `json:"nbf"`
+	Iss           string      `json:"iss"`
+	Aud           jwtAudience `json:"aud"`
+	Sub           string      `json:"sub"`
+	Email         string      `json:"email"`
+	EmailVerified *bool       `json:"email_verified"`
+	Exp           *int64      `json:"exp"`
+	Nbf           *int64      `json:"nbf"`
 }
 
 // VerifiedClaims holds the cryptographically verified caller claims extracted
-// from a Google OIDC RS256 ID token.
+// from a Google OIDC RS256 ID token or Cloud IAP ES256 assertion.
 type VerifiedClaims struct {
-	Subject string
-	Email   string
+	Subject       string
+	Email         string
+	EmailVerified bool
 }
 
 // jwtAudience handles RFC 7519 string or []string `aud` values.
@@ -210,9 +212,11 @@ func (v *GoogleOIDCVerifier) VerifyClaims(ctx context.Context, rawToken string) 
 	if err := rsa.VerifyPKCS1v15(pubKey, crypto.SHA256, digest[:], sigBytes); err != nil {
 		return VerifiedClaims{}, errors.New("jwt signature verification failed")
 	}
+	email := strings.TrimSpace(claims.Email)
 	return VerifiedClaims{
-		Subject: sub,
-		Email:   strings.TrimSpace(claims.Email),
+		Subject:       sub,
+		Email:         email,
+		EmailVerified: email != "" && claims.EmailVerified != nil && *claims.EmailVerified,
 	}, nil
 }
 

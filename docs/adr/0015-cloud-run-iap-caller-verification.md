@@ -37,7 +37,7 @@ We evaluated four options for combining edge protection with cryptographic calle
 ### Positive
 - Operators get defense-in-depth edge authentication (`--iap`) and cryptographic in-container `owner_subject` verification (`X-Goog-IAP-JWT-Assertion`) with zero signature-stripping conflicts.
 - Browser-based UIs hosted behind the same origin/LB (and browser redirects to `GET /v1/auth/callback` for 3LO OAuth) receive verified human `sub` and `email` claims automatically with no frontend login code.
-- BFFs calling an IAP-protected agent authenticate with a Service Account and forward verified end-user assertions via `X-User-Assertion` + `OBO_TRUSTED_ASSERTION_SUBJECTS`.
+- BFFs calling an IAP-protected agent authenticate with a Service Account and forward verified Google OIDC end-user assertions via `X-User-Assertion` with both `OBO_TRUSTED_ASSERTION_SUBJECTS` and `OBO_USER_ASSERTION_JWT_AUDIENCE` configured (startup fails if only one is set; verified Google OIDC subjects are canonicalized to `accounts.google.com:<sub>` to match direct IAP subjects).
 - Default non-IAP quickstarts (`IAP_ENABLED=false`, `OBO_PROVIDER=none`) remain unchanged and lightweight.
 
 ### Negative and Trade-offs

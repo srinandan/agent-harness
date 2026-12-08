@@ -66,7 +66,7 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 	sessID := createTestSession(t, srvA.Handler())
 
 	pauseRec := httptest.NewRecorder()
-	srvA.Handler().ServeHTTP(pauseRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages",
+	srvA.Handler().ServeHTTP(pauseRec, newJSONPost("/v1/sessions/"+sessID+"/messages",
 		strings.NewReader(`{"message":"Analyze Q4 revenue","execution_mode":"plan_execute_review","require_plan_approval":true}`)))
 	if pauseRec.Code != http.StatusOK || !strings.Contains(pauseRec.Body.String(), "event: plan_pending_approval") {
 		t.Fatalf("expected plan_pending_approval from instance A, got %d:\n%s", pauseRec.Code, pauseRec.Body.String())
@@ -91,7 +91,7 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 
 	// Invalid plan_decision rejected with 400.
 	badRec := httptest.NewRecorder()
-	srvB.Handler().ServeHTTP(badRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages",
+	srvB.Handler().ServeHTTP(badRec, newJSONPost("/v1/sessions/"+sessID+"/messages",
 		strings.NewReader(`{"plan_decision":{"decision":"maybe"}}`)))
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid plan_decision status = %d, want 400", badRec.Code)
@@ -99,7 +99,7 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 
 	// Structured revise on instance B re-runs planning with feedback.
 	revRec := httptest.NewRecorder()
-	srvB.Handler().ServeHTTP(revRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages",
+	srvB.Handler().ServeHTTP(revRec, newJSONPost("/v1/sessions/"+sessID+"/messages",
 		strings.NewReader(`{"plan_decision":{"decision":"revise","feedback":"include chart"}}`)))
 	if revRec.Code != http.StatusOK || !strings.Contains(revRec.Body.String(), "Build chart") || !strings.Contains(revRec.Body.String(), "event: plan_pending_approval") {
 		t.Fatalf("expected revised plan_pending_approval on instance B, got %d:\n%s", revRec.Code, revRec.Body.String())
@@ -107,7 +107,7 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 
 	// Structured approve (with empty message!) resumes execution on instance B.
 	appRec := httptest.NewRecorder()
-	srvB.Handler().ServeHTTP(appRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages",
+	srvB.Handler().ServeHTTP(appRec, newJSONPost("/v1/sessions/"+sessID+"/messages",
 		strings.NewReader(`{"plan_decision":{"decision":"approve"}}`)))
 	if appRec.Code != http.StatusOK || !strings.Contains(appRec.Body.String(), "Execution complete with chart.") || !strings.Contains(appRec.Body.String(), "event: done") {
 		t.Fatalf("expected approved execution on instance B, got %d:\n%s", appRec.Code, appRec.Body.String())
@@ -118,13 +118,13 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 
 	// Structured reject clears a paused plan cleanly without executing.
 	pauseRec2 := httptest.NewRecorder()
-	srvB.Handler().ServeHTTP(pauseRec2, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages",
+	srvB.Handler().ServeHTTP(pauseRec2, newJSONPost("/v1/sessions/"+sessID+"/messages",
 		strings.NewReader(`{"message":"Second task","execution_mode":"plan_execute_review","require_plan_approval":true}`)))
 	if !testHasPendingPlan(srvB, sessID) {
 		t.Fatal("expected second pending plan")
 	}
 	rejRec := httptest.NewRecorder()
-	srvB.Handler().ServeHTTP(rejRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessID+"/messages",
+	srvB.Handler().ServeHTTP(rejRec, newJSONPost("/v1/sessions/"+sessID+"/messages",
 		strings.NewReader(`{"plan_decision":{"decision":"reject"}}`)))
 	if rejRec.Code != http.StatusOK || !strings.Contains(rejRec.Body.String(), "Plan canceled") || testHasPendingPlan(srvB, sessID) {
 		t.Fatalf("expected structured reject to cancel plan, got %d %s (hasPending=%v)", rejRec.Code, rejRec.Body.String(), testHasPendingPlan(srvB, sessID))
@@ -161,7 +161,7 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 	// 1. Alice runs an A2A turn with auto-generated task ID and a custom task ID.
 	sendA2A := func(h http.Handler, jwt string, body string) map[string]any {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(body))
+		req := newJSONPost("/a2a", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+jwt)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)

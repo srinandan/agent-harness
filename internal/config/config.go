@@ -17,6 +17,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -74,6 +75,7 @@ type Config struct {
 	EvalJudgeThinkingLevel        string
 	EvalJudgeBaseURL              string
 	PublicBaseURL                 string
+	AllowedOrigins                []string
 	CallerVerifyJWTAudience       string
 	A2AJWKSURL                    string
 	IAPVerifyJWTAudience          string
@@ -246,6 +248,20 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required when OBO_PROVIDER=%s (set OBO_ALLOW_UNVERIFIED_CALLER=true for local dev only)", oboProvider)
 	}
 
+	userAssertionAud := strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWT_AUDIENCE"))
+	trustedAssertionSubjects := parseCSVEnv(getenv("OBO_TRUSTED_ASSERTION_SUBJECTS"))
+	if (len(trustedAssertionSubjects) > 0) != (userAssertionAud != "") {
+		return Config{}, fmt.Errorf("OBO_TRUSTED_ASSERTION_SUBJECTS and OBO_USER_ASSERTION_JWT_AUDIENCE must either both be set or both be empty")
+	}
+	if len(trustedAssertionSubjects) > 0 && callerAud == "" && iapAud == "" {
+		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required when OBO_TRUSTED_ASSERTION_SUBJECTS and OBO_USER_ASSERTION_JWT_AUDIENCE are set")
+	}
+
+	allowedOrigins, err := parseAllowedOrigins(getenv("ALLOWED_ORIGINS"))
+	if err != nil {
+		return Config{}, err
+	}
+
 	turnTimeout, err := parsePositiveDuration(envOrDefault(getenv, "TURN_TIMEOUT", "240s"), "TURN_TIMEOUT")
 	if err != nil {
 		return Config{}, err
@@ -309,6 +325,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		EvalJudgeThinkingLevel:        evalJudgeThinkingLevel,
 		EvalJudgeBaseURL:              evalJudgeBaseURL,
 		PublicBaseURL:                 strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
+		AllowedOrigins:                allowedOrigins,
 		CallerVerifyJWTAudience:       callerAud,
 		A2AJWKSURL:                    strings.TrimSpace(getenv("A2A_JWKS_URL")),
 		IAPVerifyJWTAudience:          iapAud,
@@ -326,9 +343,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OBOSTSClientSecret:            getenv("OBO_STS_CLIENT_SECRET"),
 		OBOSTSSubjectTokenType:        strings.TrimSpace(getenv("OBO_STS_SUBJECT_TOKEN_TYPE")),
 		OBOUserAssertionHeader:        envOrDefault(getenv, "OBO_USER_ASSERTION_HEADER", "X-User-Assertion"),
-		OBOUserAssertionJWTAudience:   strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWT_AUDIENCE")),
+		OBOUserAssertionJWTAudience:   userAssertionAud,
 		OBOUserAssertionJWKSURL:       strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWKS_URL")),
-		OBOTrustedAssertionSubjects:   parseCSVEnv(getenv("OBO_TRUSTED_ASSERTION_SUBJECTS")),
+		OBOTrustedAssertionSubjects:   trustedAssertionSubjects,
 		TurnTimeout:                   turnTimeout,
 		MaxToolCallsPerTurn:           maxToolCallsPerTurn,
 		MaxTokensPerTurn:              maxTokensPerTurn,
@@ -393,6 +410,23 @@ func parseCSVEnv(raw string) []string {
 		}
 	}
 	return out
+}
+
+func parseAllowedOrigins(raw string) ([]string, error) {
+	items := parseCSVEnv(raw)
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimRight(item, "/")
+		u, err := url.Parse(trimmed)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("invalid ALLOWED_ORIGINS entry %q: must be scheme://host", item)
+		}
+		out = append(out, strings.ToLower(u.Scheme)+"://"+strings.ToLower(u.Host))
+	}
+	return out, nil
 }
 
 func resolveEvalLocation(getenv func(string) string) string {

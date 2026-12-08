@@ -86,7 +86,7 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 	handler := srv.Handler()
 
 	createAndRun := func(tok string) string {
-		cReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"default"}`))
+		cReq := newJSONPost("/v1/sessions", strings.NewReader(`{"scope":"default"}`))
 		cReq.Header.Set("Authorization", "Bearer "+tok)
 		cRec := httptest.NewRecorder()
 		handler.ServeHTTP(cRec, cReq)
@@ -98,7 +98,7 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 		}
 		_ = json.Unmarshal(cRec.Body.Bytes(), &out)
 
-		mReq := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+out.SessionID+"/messages", strings.NewReader(`{"message":"my secret"}`))
+		mReq := newJSONPost("/v1/sessions/"+out.SessionID+"/messages", strings.NewReader(`{"message":"my secret"}`))
 		mReq.Header.Set("Authorization", "Bearer "+tok)
 		mRec := httptest.NewRecorder()
 		handler.ServeHTTP(mRec, mReq)
@@ -129,7 +129,7 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 	// Bob using "shared-task-1" runs in Bob's own namespace and cannot overwrite
 	// or read Alice's task, while Alice's GetTask still returns Alice's task.
 	aliceA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","taskId":"shared-task-1","parts":[{"text":"alice-hi"}]}}}`
-	reqA := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(aliceA2A))
+	reqA := newJSONPost("/a2a", strings.NewReader(aliceA2A))
 	reqA.Header.Set("Authorization", "Bearer alice-tok")
 	recA := httptest.NewRecorder()
 	handler.ServeHTTP(recA, reqA)
@@ -138,7 +138,7 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 	}
 
 	bobA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","taskId":"shared-task-1","parts":[{"text":"bob-hi"}]}}}`
-	reqB := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(bobA2A))
+	reqB := newJSONPost("/a2a", strings.NewReader(bobA2A))
 	reqB.Header.Set("Authorization", "Bearer bob-tok")
 	recB := httptest.NewRecorder()
 	handler.ServeHTTP(recB, reqB)
@@ -146,7 +146,7 @@ func TestMemoryBankTenantScopingAndA2ATaskIDProtection(t *testing.T) {
 		t.Fatalf("bob task in own namespace failed: %s", recB.Body.String())
 	}
 
-	getA := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"shared-task-1"}}`))
+	getA := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"shared-task-1"}}`))
 	getA.Header.Set("Authorization", "Bearer alice-tok")
 	recGetA := httptest.NewRecorder()
 	handler.ServeHTTP(recGetA, getA)
@@ -166,42 +166,54 @@ func TestUserAssertionHardeningAndUnverifiedIgnore(t *testing.T) {
 		Hands:    exec,
 		Harness:  brain.StubHarness{},
 	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
+	req := newJSONPost("/v1/sessions", nil)
 	req.Header.Set("X-User-Assertion", "forged-jwt")
 	caller, authed, err := unverifiedSrv.authenticateCaller(req)
 	if err != nil || authed || caller.Assertion != "" || caller.Subject != "" {
 		t.Fatalf("unverified authenticateCaller = (%+v, %v, %v), want empty", caller, authed, err)
 	}
 
-	// 2. When TrustedAssertionCallers is set, untrusted callers cannot inject X-User-Assertion.
+	// 2. When TrustedAssertionCallers + UserAssertionVerifier are both set,
+	// untrusted callers sending X-User-Assertion are rejected (403) and trusted
+	// callers with verified email rebind Subject/Email to the verified end user.
 	trustedSrv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
 		Harness:  brain.StubHarness{},
 		A2ATokenVerifier: mapTokenVerifier{
-			"gw-tok":    {Subject: "sub-gateway", Email: "gw@example.com"},
-			"other-tok": {Subject: "sub-random", Email: "random@example.com"},
+			"gw-tok":         {Subject: "sub-gateway", Email: "gw@example.com", EmailVerified: true},
+			"gw-unverif-tok": {Subject: "sub-unverif", Email: "gw@example.com", EmailVerified: false},
+			"other-tok":      {Subject: "sub-random", Email: "random@example.com", EmailVerified: true},
+		},
+		UserAssertionVerifier: mapTokenVerifier{
+			"delegated-user-tok": {Subject: "accounts.google.com:enduser", Email: "enduser@example.com", EmailVerified: true},
 		},
 		TrustedAssertionCallers: []string{"gw@example.com"},
 	})
-	reqUntrusted := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
+	reqUntrusted := newJSONPost("/v1/sessions", nil)
 	reqUntrusted.Header.Set("Authorization", "Bearer other-tok")
 	reqUntrusted.Header.Set("X-User-Assertion", "spoofed-assertion")
-	c1, ok1, err1 := trustedSrv.authenticateCaller(reqUntrusted)
-	if err1 != nil || !ok1 || c1.Assertion != "other-tok" {
-		t.Fatalf("untrusted caller assertion = (%+v, %v, %v), want Assertion=other-tok", c1, ok1, err1)
+	if _, ok1, err1 := trustedSrv.authenticateCaller(reqUntrusted); ok1 || !errors.Is(err1, errUntrustedAssertionCaller) {
+		t.Fatalf("untrusted caller assertion = (ok=%v, err=%v), want errUntrustedAssertionCaller", ok1, err1)
 	}
-	reqTrusted := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
+	// S-21: Unverified email must NOT match email entry in TrustedAssertionCallers.
+	reqUnverifEmail := newJSONPost("/v1/sessions", nil)
+	reqUnverifEmail.Header.Set("Authorization", "Bearer gw-unverif-tok")
+	reqUnverifEmail.Header.Set("X-User-Assertion", "delegated-user-tok")
+	if _, okU, errU := trustedSrv.authenticateCaller(reqUnverifEmail); okU || !errors.Is(errU, errUntrustedAssertionCaller) {
+		t.Fatalf("unverified email caller assertion = (ok=%v, err=%v), want errUntrustedAssertionCaller", okU, errU)
+	}
+	reqTrusted := newJSONPost("/v1/sessions", nil)
 	reqTrusted.Header.Set("Authorization", "Bearer gw-tok")
 	reqTrusted.Header.Set("X-User-Assertion", "delegated-user-tok")
 	c2, ok2, err2 := trustedSrv.authenticateCaller(reqTrusted)
-	if err2 != nil || !ok2 || c2.Assertion != "delegated-user-tok" {
-		t.Fatalf("trusted caller assertion = (%+v, %v, %v), want Assertion=delegated-user-tok", c2, ok2, err2)
+	if err2 != nil || !ok2 || c2.Subject != "accounts.google.com:enduser" || c2.Assertion != "delegated-user-tok" {
+		t.Fatalf("trusted caller assertion = (%+v, %v, %v), want rebinding to accounts.google.com:enduser", c2, ok2, err2)
 	}
 
-	// 3. When UserAssertionVerifier is set, X-User-Assertion is verified and rebinds Subject/Email.
-	verifiedAssertionSrv := newServerForTest(testServerConfig{
+	// 3. I-2: UserAssertionVerifier without TrustedAssertionCallers must reject X-User-Assertion.
+	noAllowlistSrv := newServerForTest(testServerConfig{
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
@@ -210,20 +222,21 @@ func TestUserAssertionHardeningAndUnverifiedIgnore(t *testing.T) {
 			"gw-tok": {Subject: "sub-gateway"},
 		},
 		UserAssertionVerifier: mapTokenVerifier{
-			"valid-end-user": {Subject: "sub-enduser", Email: "enduser@example.com"},
+			"valid-end-user": {Subject: "sub-enduser", Email: "enduser@example.com", EmailVerified: true},
 		},
 	})
-	reqValid := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
-	reqValid.Header.Set("Authorization", "Bearer gw-tok")
-	reqValid.Header.Set("X-User-Assertion", "valid-end-user")
-	c3, ok3, err3 := verifiedAssertionSrv.authenticateCaller(reqValid)
-	if err3 != nil || !ok3 || c3.Subject != "sub-enduser" || c3.Assertion != "valid-end-user" {
-		t.Fatalf("verified assertion = (%+v, %v, %v), want sub-enduser", c3, ok3, err3)
+	reqNoAllow := newJSONPost("/v1/sessions", nil)
+	reqNoAllow.Header.Set("Authorization", "Bearer gw-tok")
+	reqNoAllow.Header.Set("X-User-Assertion", "valid-end-user")
+	if _, okNA, errNA := noAllowlistSrv.authenticateCaller(reqNoAllow); okNA || !errors.Is(errNA, errUntrustedAssertionCaller) {
+		t.Fatalf("UserAssertionVerifier with empty allowlist = (ok=%v, err=%v), want errUntrustedAssertionCaller", okNA, errNA)
 	}
-	reqBad := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
+
+	// 4. Invalid X-User-Assertion from a trusted caller fails verification.
+	reqBad := newJSONPost("/v1/sessions", nil)
 	reqBad.Header.Set("Authorization", "Bearer gw-tok")
 	reqBad.Header.Set("X-User-Assertion", "bogus-end-user")
-	if _, ok4, err4 := verifiedAssertionSrv.authenticateCaller(reqBad); err4 == nil || ok4 {
+	if _, ok4, err4 := trustedSrv.authenticateCaller(reqBad); err4 == nil || ok4 || errors.Is(err4, errUntrustedAssertionCaller) {
 		t.Fatalf("expected invalid X-User-Assertion to fail verification, got ok=%v err=%v", ok4, err4)
 	}
 }
@@ -237,16 +250,19 @@ func TestIAPCallerVerificationAndIsolation(t *testing.T) {
 		Hands:    exec,
 		Harness:  brain.StubHarness{},
 		IAPTokenVerifier: mapTokenVerifier{
-			"iap-alice": {Subject: "accounts.google.com:alice", Email: "alice@example.com"},
-			"iap-bob":   {Subject: "accounts.google.com:bob", Email: "bob@example.com"},
-			"iap-bff":   {Subject: "accounts.google.com:bff-sa", Email: "bff@demo.iam.gserviceaccount.com"},
+			"iap-alice": {Subject: "accounts.google.com:alice", Email: "alice@example.com", EmailVerified: true},
+			"iap-bob":   {Subject: "accounts.google.com:bob", Email: "bob@example.com", EmailVerified: true},
+			"iap-bff":   {Subject: "accounts.google.com:bff-sa", Email: "bff@demo.iam.gserviceaccount.com", EmailVerified: true},
+		},
+		UserAssertionVerifier: mapTokenVerifier{
+			"delegated-end-user-jwt": {Subject: "accounts.google.com:enduser", Email: "enduser@example.com", EmailVerified: true},
 		},
 		TrustedAssertionCallers: []string{"bff@demo.iam.gserviceaccount.com"},
 	})
 	h := srv.Handler()
 
 	// 1. Missing X-Goog-IAP-JWT-Assertion fails closed even if stripped Authorization is present.
-	noIAP := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"s1"}`))
+	noIAP := newJSONPost("/v1/sessions", strings.NewReader(`{"scope":"s1"}`))
 	noIAP.Header.Set("Authorization", "Bearer hdr.pay.SIGNATURE_REMOVED_BY_GOOGLE")
 	noIAPRec := httptest.NewRecorder()
 	h.ServeHTTP(noIAPRec, noIAP)
@@ -255,7 +271,7 @@ func TestIAPCallerVerificationAndIsolation(t *testing.T) {
 	}
 
 	// 2. Invalid X-Goog-IAP-JWT-Assertion returns 401 invalid_token.
-	badIAP := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"s1"}`))
+	badIAP := newJSONPost("/v1/sessions", strings.NewReader(`{"scope":"s1"}`))
 	badIAP.Header.Set("X-Goog-IAP-JWT-Assertion", "forged-iap")
 	badIAPRec := httptest.NewRecorder()
 	h.ServeHTTP(badIAPRec, badIAP)
@@ -265,7 +281,7 @@ func TestIAPCallerVerificationAndIsolation(t *testing.T) {
 
 	// 3. Valid X-Goog-IAP-JWT-Assertion (even with stripped Authorization or no Authorization,
 	//    matching browser IAP sessions) creates an owner-bound session.
-	createReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"iap-scope"}`))
+	createReq := newJSONPost("/v1/sessions", strings.NewReader(`{"scope":"iap-scope"}`))
 	createReq.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-alice")
 	createReq.Header.Set("Authorization", "Bearer hdr.pay.SIGNATURE_REMOVED_BY_GOOGLE")
 	createRec := httptest.NewRecorder()
@@ -302,13 +318,13 @@ func TestIAPCallerVerificationAndIsolation(t *testing.T) {
 		t.Fatalf("GET /extendedAgentCard with IAP status = %d body=%s, want 200", extRec.Code, extRec.Body.String())
 	}
 
-	// 6. Trusted BFF calling through IAP can forward X-User-Assertion.
-	bffReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
+	// 6. Trusted BFF calling through IAP can forward verified X-User-Assertion.
+	bffReq := newJSONPost("/v1/sessions", nil)
 	bffReq.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-bff")
 	bffReq.Header.Set("X-User-Assertion", "delegated-end-user-jwt")
 	bffCaller, ok, err := srv.authenticateCaller(bffReq)
-	if err != nil || !ok || bffCaller.Assertion != "delegated-end-user-jwt" {
-		t.Fatalf("trusted IAP BFF caller = (%+v, %v, %v), want delegated-end-user-jwt", bffCaller, ok, err)
+	if err != nil || !ok || bffCaller.Subject != "accounts.google.com:enduser" || bffCaller.Assertion != "delegated-end-user-jwt" {
+		t.Fatalf("trusted IAP BFF caller = (%+v, %v, %v), want accounts.google.com:enduser", bffCaller, ok, err)
 	}
 }
 
@@ -406,7 +422,7 @@ func TestDeleteSessionSerializesWithInFlightTurn(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages", strings.NewReader(`{"message":"hello"}`)))
+		handler.ServeHTTP(rec, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages", strings.NewReader(`{"message":"hello"}`)))
 	}()
 
 	<-turnStarted
@@ -457,7 +473,7 @@ func TestSessionCreationEdgeCasesAndUppercaseExecutionMode(t *testing.T) {
 	handler := srv.Handler()
 
 	// 1. Empty chunked body (ContentLength == -1) on POST /v1/sessions returns 201, not 400.
-	chunkedReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", io.NopCloser(bytes.NewReader(nil)))
+	chunkedReq := newJSONPost("/v1/sessions", io.NopCloser(bytes.NewReader(nil)))
 	chunkedReq.ContentLength = -1
 	chunkedRec := httptest.NewRecorder()
 	handler.ServeHTTP(chunkedRec, chunkedReq)
@@ -467,7 +483,7 @@ func TestSessionCreationEdgeCasesAndUppercaseExecutionMode(t *testing.T) {
 
 	// 2. Requesting a non-existent skill does not falsely echo it in loaded_skills.
 	missRec := httptest.NewRecorder()
-	handler.ServeHTTP(missRec, httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"skills":["nonexistent-skill"]}`)))
+	handler.ServeHTTP(missRec, newJSONPost("/v1/sessions", strings.NewReader(`{"skills":["nonexistent-skill"]}`)))
 	if missRec.Code != http.StatusCreated {
 		t.Fatalf("POST /v1/sessions missing skill = %d", missRec.Code)
 	}
@@ -482,7 +498,7 @@ func TestSessionCreationEdgeCasesAndUppercaseExecutionMode(t *testing.T) {
 
 	// 3. Uppercase execution_mode "PLAN_EXECUTE_REVIEW" activates plan mode instead of silently falling back to direct.
 	msgRec := httptest.NewRecorder()
-	handler.ServeHTTP(msgRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+missResp.SessionID+"/messages",
+	handler.ServeHTTP(msgRec, newJSONPost("/v1/sessions/"+missResp.SessionID+"/messages",
 		strings.NewReader(`{"message":"run plan","execution_mode":"PLAN_EXECUTE_REVIEW"}`)))
 	if msgRec.Code != http.StatusOK || !planPromptSeen.Load() {
 		t.Fatalf("uppercase PLAN_EXECUTE_REVIEW did not run planning phase (status=%d, body=%s)", msgRec.Code, msgRec.Body.String())
@@ -539,7 +555,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 
 		// 1. Initial plan pauses for approval.
 		r1 := httptest.NewRecorder()
-		handler.ServeHTTP(r1, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
+		handler.ServeHTTP(r1, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"Build Q4 report","model":"gemini-custom-plan","require_plan_approval":true}`)))
 		if !strings.Contains(r1.Body.String(), "event: plan_pending_approval\n") {
 			t.Fatalf("expected plan_pending_approval, got %s", r1.Body.String())
@@ -547,7 +563,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 
 		// 2. Caller sends revised feedback -> must re-run Phase 1 (Plan) and pause again with updated plan.
 		r2 := httptest.NewRecorder()
-		handler.ServeHTTP(r2, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
+		handler.ServeHTTP(r2, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"please include charts"}`)))
 		if !strings.Contains(r2.Body.String(), "event: plan_pending_approval\n") || !strings.Contains(r2.Body.String(), "Add charts") {
 			t.Fatalf("expected revised feedback to re-plan and pause for approval, got %s", r2.Body.String())
@@ -555,7 +571,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 
 		// 3. First approval hits transient error -> pendingPlan must NOT be lost!
 		r3 := httptest.NewRecorder()
-		handler.ServeHTTP(r3, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
+		handler.ServeHTTP(r3, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"approve"}`)))
 		if !strings.Contains(r3.Body.String(), "event: error\n") {
 			t.Fatalf("expected transient error on first approve, got %s", r3.Body.String())
@@ -566,7 +582,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 
 		// 4. Retry approval succeeds using resumed.Model and persists original goal (not "approve").
 		r4 := httptest.NewRecorder()
-		handler.ServeHTTP(r4, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
+		handler.ServeHTTP(r4, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"approve"}`)))
 		if !strings.Contains(r4.Body.String(), "event: done\n") || !strings.Contains(r4.Body.String(), "Final report with charts.") {
 			t.Fatalf("expected completed turn on retry approve, got %s", r4.Body.String())
@@ -620,7 +636,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 		})
 		sess := testCreateSession(t, srv, "sess_heur_recov", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
 		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
+		srv.Handler().ServeHTTP(rec, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"compute 42","max_iterations":2}`)))
 		sse := rec.Body.String()
 		if !strings.Contains(sse, `"verdict":"pass"`) || !strings.Contains(sse, `"iterations":2`) {

@@ -111,7 +111,7 @@ func TestPlanExecuteReviewReviseThenPassAndSpans(t *testing.T) {
 
 	// Create session in plan_execute_review mode.
 	createBody := `{"scope":"travel","execution_mode":"plan_execute_review"}`
-	createReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(createBody))
+	createReq := newJSONPost("/v1/sessions", strings.NewReader(createBody))
 	createRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(createRec, createReq)
 	if createRec.Code != http.StatusCreated {
@@ -125,7 +125,7 @@ func TestPlanExecuteReviewReviseThenPassAndSpans(t *testing.T) {
 	}
 
 	// Send message and inspect SSE stream.
-	msgReq := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sessionID+"/messages", strings.NewReader(`{"message":"10-day forecast for Tokyo","max_iterations":3}`))
+	msgReq := newJSONPost("/v1/sessions/"+sessionID+"/messages", strings.NewReader(`{"message":"10-day forecast for Tokyo","max_iterations":3}`))
 	msgRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(msgRec, msgReq)
 	if msgRec.Code != http.StatusOK {
@@ -208,7 +208,7 @@ func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 	}
 	b1, _ := json.Marshal(send1)
 	rec1 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(b1)))
+	srv.Handler().ServeHTTP(rec1, newJSONPost("/a2a", bytes.NewReader(b1)))
 	if !strings.Contains(rec1.Body.String(), `"state":"TASK_STATE_INPUT_REQUIRED"`) {
 		t.Fatalf("expected A2A TASK_STATE_INPUT_REQUIRED state on pending plan, got %s", rec1.Body.String())
 	}
@@ -227,7 +227,7 @@ func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 	}
 	b2, _ := json.Marshal(send2)
 	rec2 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(b2)))
+	srv.Handler().ServeHTTP(rec2, newJSONPost("/a2a", bytes.NewReader(b2)))
 	if !strings.Contains(rec2.Body.String(), `"state":"TASK_STATE_COMPLETED"`) || !strings.Contains(rec2.Body.String(), "Executed approved plan.") {
 		t.Fatalf("expected TASK_STATE_COMPLETED A2A task after approval, got %s", rec2.Body.String())
 	}
@@ -236,13 +236,13 @@ func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 	calls.Store(0)
 	sess := testCreateSession(t, srv, "sess-rest-cancel", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
 	pauseRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(pauseRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
+	srv.Handler().ServeHTTP(pauseRec, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 		strings.NewReader(`{"message":"Do risky work","require_plan_approval":true}`)))
 	if !strings.Contains(pauseRec.Body.String(), "event: plan_pending_approval\n") {
 		t.Fatalf("expected plan_pending_approval SSE event, got %s", pauseRec.Body.String())
 	}
 	cancelRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(cancelRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
+	srv.Handler().ServeHTTP(cancelRec, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 		strings.NewReader(`{"message":"cancel"}`)))
 	if !strings.Contains(cancelRec.Body.String(), "Plan canceled") {
 		t.Fatalf("expected plan cancellation confirmation, got %s", cancelRec.Body.String())
@@ -285,7 +285,7 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 		})
 		sess := testCreateSession(t, srv, "sess-cap-guard", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
 		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages",
+		srv.Handler().ServeHTTP(rec, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"test cap","max_iterations":99}`)))
 		if execCalls.Load() != coordinator.MaxPlanIterations {
 			t.Fatalf("exec iterations = %d, want hard cap %d", execCalls.Load(), coordinator.MaxPlanIterations)
@@ -307,20 +307,20 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 			}},
 		})
 		badSess := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(badSess, httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"execution_mode":"bogus"}`)))
+		srv.Handler().ServeHTTP(badSess, newJSONPost("/v1/sessions", strings.NewReader(`{"execution_mode":"bogus"}`)))
 		if badSess.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for invalid execution_mode, got %d", badSess.Code)
 		}
 
 		badA2A := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(badA2A, httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]},"metadata":{"execution_mode":"bogus"}}}`)))
+		srv.Handler().ServeHTTP(badA2A, newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]},"metadata":{"execution_mode":"bogus"}}}`)))
 		if !strings.Contains(badA2A.Body.String(), `-32602`) {
 			t.Fatalf("expected -32602 for invalid A2A execution_mode, got %s", badA2A.Body.String())
 		}
 
 		sess := testCreateSession(t, srv, "sess-rev-err", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
 		okRec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(okRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sess.SessionID+"/messages", strings.NewReader(`{"message":"hello"}`)))
+		srv.Handler().ServeHTTP(okRec, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages", strings.NewReader(`{"message":"hello"}`)))
 		if !strings.Contains(okRec.Body.String(), "event: done\n") {
 			t.Fatalf("expected graceful fallback done event when reviewer errors, got %s", okRec.Body.String())
 		}

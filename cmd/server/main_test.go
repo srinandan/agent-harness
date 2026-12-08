@@ -73,7 +73,8 @@ func TestBuildServerStubWiringAndHealthExtendedCardParity(t *testing.T) {
 
 	handler := built.apiServer.Handler()
 
-	// 1. /v1/health reports wired runtime state.
+	// 1. /v1/health redacts control settings for unauthenticated callers when
+	// verifiers are configured (S-21), returning minimal {"status":"ok"}.
 	hRec := httptest.NewRecorder()
 	handler.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
 	if hRec.Code != http.StatusOK {
@@ -83,8 +84,8 @@ func TestBuildServerStubWiringAndHealthExtendedCardParity(t *testing.T) {
 	if err := json.Unmarshal(hRec.Body.Bytes(), &health); err != nil {
 		t.Fatalf("decode health: %v", err)
 	}
-	if health["harness"] != "stub" || health["hands_mode"] != "local" || health["state_mode"] != "memory" || health["obo_provider"] != "sts" || health["eval_enabled"] != true {
-		t.Fatalf("unexpected health payload: %+v", health)
+	if health["status"] != "ok" || len(health) != 1 {
+		t.Fatalf("expected minimal unauthenticated health payload, got: %+v", health)
 	}
 
 	// 2. /.well-known/agent-card.json is served.
@@ -109,9 +110,18 @@ func TestBuildServerUnverifiedSessionAndTurnFlow(t *testing.T) {
 
 	handler := built.apiServer.Handler()
 
+	// Unverified local dev reports full /v1/health metadata.
+	hRec := httptest.NewRecorder()
+	handler.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	if hRec.Code != http.StatusOK || !strings.Contains(hRec.Body.String(), `"harness":"stub"`) {
+		t.Fatalf("GET /v1/health = %d %s", hRec.Code, hRec.Body.String())
+	}
+
 	// Create session and run a stub turn end to end.
 	createRec := httptest.NewRecorder()
-	handler.ServeHTTP(createRec, httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`)))
+	createReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	createReq.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(createRec, createReq)
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("POST /v1/sessions = %d %s", createRec.Code, createRec.Body.String())
 	}
@@ -123,7 +133,9 @@ func TestBuildServerUnverifiedSessionAndTurnFlow(t *testing.T) {
 	}
 
 	msgRec := httptest.NewRecorder()
-	handler.ServeHTTP(msgRec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"hello main"}`)))
+	msgReq := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"hello main"}`))
+	msgReq.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(msgRec, msgReq)
 	if msgRec.Code != http.StatusOK || !strings.Contains(msgRec.Body.String(), "hello main") || !strings.Contains(msgRec.Body.String(), "event: done") {
 		t.Fatalf("POST messages = %d:\n%s", msgRec.Code, msgRec.Body.String())
 	}

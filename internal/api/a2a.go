@@ -141,12 +141,11 @@ func validateA2AVersion(r *http.Request) bool {
 }
 
 func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
-	if rawCT := strings.TrimSpace(r.Header.Get("Content-Type")); rawCT != "" {
-		mediaType, _, err := mime.ParseMediaType(rawCT)
-		if err != nil || (!strings.EqualFold(mediaType, "application/json") && !strings.EqualFold(mediaType, "application/a2a+json") && !strings.EqualFold(mediaType, "application/json-rpc")) {
-			writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json or application/a2a+json")
-			return
-		}
+	rawCT := strings.TrimSpace(r.Header.Get("Content-Type"))
+	mediaType, _, ctErr := mime.ParseMediaType(rawCT)
+	if rawCT == "" || ctErr != nil || (!strings.EqualFold(mediaType, "application/json") && !strings.EqualFold(mediaType, "application/a2a+json") && !strings.EqualFold(mediaType, "application/json-rpc")) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json or application/a2a+json")
+		return
 	}
 
 	if !validateA2AVersion(r) {
@@ -161,9 +160,16 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 		authenticated  bool
 	)
 	if s.hasCallerVerifier() {
-		var ok bool
-		authSchemeKey, authHTTPScheme, caller, ok, _ = s.authenticateA2A(r)
+		var (
+			ok      bool
+			authErr error
+		)
+		authSchemeKey, authHTTPScheme, caller, ok, authErr = s.authenticateA2A(r)
 		if !ok {
+			if errors.Is(authErr, errUntrustedAssertionCaller) {
+				writeA2AError(w, nil, a2aErrForbidden, "caller is not authorized to supply delegated user assertions")
+				return
+			}
 			writeA2AError(w, nil, a2aErrUnauthenticated, "valid Bearer JWT authentication required")
 			return
 		}

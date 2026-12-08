@@ -218,12 +218,12 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 
 		// 4. JSON-RPC GetExtendedAgentCard requires Authorization; deprecated v0.3 alias is rejected (-32601).
 		rpcUnauth := httptest.NewRecorder()
-		handler.ServeHTTP(rpcUnauth, httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e1","method":"GetExtendedAgentCard"}`)))
+		handler.ServeHTTP(rpcUnauth, newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e1","method":"GetExtendedAgentCard"}`)))
 		if !strings.Contains(rpcUnauth.Body.String(), `-32010`) {
 			t.Fatalf("unauth GetExtendedAgentCard = %s, want -32010", rpcUnauth.Body.String())
 		}
 
-		rpcAuthReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e2","method":"GetExtendedAgentCard"}`))
+		rpcAuthReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e2","method":"GetExtendedAgentCard"}`))
 		rpcAuthReq.Header.Set("Authorization", "Bearer "+secretToken)
 		rpcAuth := httptest.NewRecorder()
 		handler.ServeHTTP(rpcAuth, rpcAuthReq)
@@ -232,7 +232,7 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 			t.Fatalf("auth GetExtendedAgentCard = %s, want bearerAuth + self capabilities without external registry dump", rpcBody)
 		}
 
-		v03Req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e3","method":"agent/getAuthenticatedExtendedCard"}`))
+		v03Req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e3","method":"agent/getAuthenticatedExtendedCard"}`))
 		v03Req.Header.Set("Authorization", "Bearer "+secretToken)
 		v03Rec := httptest.NewRecorder()
 		handler.ServeHTTP(v03Rec, v03Req)
@@ -263,7 +263,7 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 	postA2A := func(t *testing.T, handler http.Handler, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(body))
+		req := newJSONPost("/a2a", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		handler.ServeHTTP(rec, req)
 		return rec
@@ -347,7 +347,7 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 		}
 
 		// A2A-Version negotiation: 1.0 accepted, 0.3 rejected with -32009.
-		v03Req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"v1","method":"GetTask","params":{"id":"`+resp.Result.Task.ID+`"}}`))
+		v03Req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"v1","method":"GetTask","params":{"id":"`+resp.Result.Task.ID+`"}}`))
 		v03Req.Header.Set("Content-Type", "application/a2a+json")
 		v03Req.Header.Set("A2A-Version", "0.3")
 		v03Rec := httptest.NewRecorder()
@@ -356,7 +356,7 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 			t.Fatalf("A2A-Version: 0.3 = %s, want -32009", v03Rec.Body.String())
 		}
 
-		v10Req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"v2","method":"GetTask","params":{"id":"`+resp.Result.Task.ID+`"}}`))
+		v10Req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"v2","method":"GetTask","params":{"id":"`+resp.Result.Task.ID+`"}}`))
 		v10Req.Header.Set("Content-Type", "application/a2a+json")
 		v10Req.Header.Set("A2A-Version", "1.0")
 		v10Rec := httptest.NewRecorder()
@@ -553,7 +553,7 @@ func TestA2AJWTVerification(t *testing.T) {
 
 	// 4. POST /a2a rejects missing or forged Bearer tokens with -32010 and allows valid tokens.
 	sendBody := `{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]}}}`
-	req = httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(sendBody))
+	req = newJSONPost("/a2a", strings.NewReader(sendBody))
 	req.Header.Set("Authorization", "Bearer bad.jwt")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -561,7 +561,7 @@ func TestA2AJWTVerification(t *testing.T) {
 		t.Fatalf("forged /a2a SendMessage = %s, want -32010", rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(sendBody))
+	req = newJSONPost("/a2a", strings.NewReader(sendBody))
 	req.Header.Set("Authorization", "Bearer good.jwt.token")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)

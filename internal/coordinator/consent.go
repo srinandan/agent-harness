@@ -86,17 +86,27 @@ func (c *Coordinator) savePendingConsent(ctx context.Context, sessionID string, 
 	}
 }
 
-// FinalizeConsent completes a 3-legged OAuth handshake with the active
-// OBOTokenProvider (e.g., Agent Identity Auth Manager credentials:finalize).
-// When SessionID or UID is provided, session ownership is verified and pending
-// consent metadata (auth_provider_id, consent_nonce) is resolved and checked
-// against persisted session state.
-func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInput) (string, error) {
+// ResolvedPendingConsent holds validated consent parameters ready for
+// confirmation or finalization without mutating provider or session state.
+type ResolvedPendingConsent struct {
+	SessionID             string
+	ServerName            string
+	UID                   string
+	AuthProviderID        string
+	ConsentNonce          string
+	UserIDValidationState string
+}
+
+// ResolvePendingConsent validates caller identity, session ownership, and
+// pending consent metadata without finalizing credentials or mutating state.
+// Used by read-only GET /v1/auth/callback confirmation rendering as well as
+// FinalizeConsent.
+func (c *Coordinator) ResolvePendingConsent(ctx context.Context, in FinalizeConsentInput) (ResolvedPendingConsent, error) {
 	if !c.hasMCPProxy() {
-		return "", &Error{Code: "not_implemented", Kind: KindNotImplemented, Message: "OBO consent finalization is not enabled"}
+		return ResolvedPendingConsent{}, &Error{Code: "not_implemented", Kind: KindNotImplemented, Message: "OBO consent finalization is not enabled"}
 	}
 	if strings.TrimSpace(in.Caller.Subject) == "" {
-		return "", &Error{Code: "unauthenticated", Kind: KindUnauthorized, Message: "verified caller identity is required to finalize 3LO consent"}
+		return ResolvedPendingConsent{}, &Error{Code: "unauthenticated", Kind: KindUnauthorized, Message: "verified caller identity is required to finalize 3LO consent"}
 	}
 
 	sessionID := strings.TrimSpace(in.SessionID)
@@ -114,7 +124,7 @@ func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInp
 	if sessionID != "" {
 		sess, err := c.GetSession(ctx, sessionID, in.Caller)
 		if err != nil {
-			return "", err
+			return ResolvedPendingConsent{}, err
 		}
 		pending, hasPending = PendingConsentFromSession(sess)
 	} else if uid != "" {
@@ -128,17 +138,17 @@ func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInp
 	if hasPending {
 		if pending.AuthProviderID != "" {
 			if requestedProvider != "" && !authProviderMatches(requestedProvider, pending.AuthProviderID) {
-				return "", &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "auth_provider_id does not match session pending consent"}
+				return ResolvedPendingConsent{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "auth_provider_id does not match session pending consent"}
 			}
 			authProviderID = pending.AuthProviderID
 		}
 		if pending.ConsentNonce != "" {
 			if requestedNonce != "" {
 				if subtle.ConstantTimeCompare([]byte(requestedNonce), []byte(pending.ConsentNonce)) != 1 {
-					return "", &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "consent_nonce does not match session pending consent"}
+					return ResolvedPendingConsent{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "consent_nonce does not match session pending consent"}
 				}
 			} else if in.RequireConsentNonce {
-				return "", &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "consent_nonce is required"}
+				return ResolvedPendingConsent{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "consent_nonce is required"}
 			} else {
 				consentNonce = pending.ConsentNonce
 			}
@@ -146,17 +156,40 @@ func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInp
 	}
 
 	if validationState == "" {
-		return "", &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "user_id_validation_state is required"}
+		return ResolvedPendingConsent{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "user_id_validation_state is required"}
 	}
 	if consentNonce == "" {
-		return "", &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "consent_nonce is required"}
+		return ResolvedPendingConsent{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "consent_nonce is required"}
 	}
 
-	err := c.deps.MCPProxy.FinalizeConsent(ctx, auth.FinalizeConsentRequest{
+	return ResolvedPendingConsent{
+		SessionID:             sessionID,
+		ServerName:            pending.ServerName,
+		UID:                   uid,
+		AuthProviderID:        authProviderID,
+		ConsentNonce:          consentNonce,
+		UserIDValidationState: validationState,
+	}, nil
+}
+
+// FinalizeConsent completes a 3-legged OAuth handshake with the active
+// OBOTokenProvider (e.g., Agent Identity Auth Manager credentials:finalize).
+// When SessionID or UID is provided, session ownership is verified and pending
+// consent metadata (auth_provider_id, consent_nonce) is resolved and checked
+// against persisted session state.
+func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInput) (string, error) {
+	resolved, err := c.ResolvePendingConsent(ctx, in)
+	if err != nil {
+		return "", err
+	}
+	sessionID := resolved.SessionID
+	authProviderID := resolved.AuthProviderID
+
+	err = c.deps.MCPProxy.FinalizeConsent(ctx, auth.FinalizeConsentRequest{
 		Caller:                in.Caller,
 		AuthProviderID:        authProviderID,
-		UserIDValidationState: validationState,
-		ConsentNonce:          consentNonce,
+		UserIDValidationState: resolved.UserIDValidationState,
+		ConsentNonce:          resolved.ConsentNonce,
 	})
 	if err != nil {
 		switch {

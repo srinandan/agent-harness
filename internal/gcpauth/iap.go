@@ -176,9 +176,11 @@ func (v *IAPVerifier) VerifyClaims(ctx context.Context, rawToken string) (Verifi
 	if !ecdsa.Verify(pubKey, digest[:], r, s) {
 		return VerifiedClaims{}, errors.New("iap jwt signature verification failed")
 	}
+	email := strings.TrimSpace(claims.Email)
 	return VerifiedClaims{
-		Subject: sub,
-		Email:   strings.TrimSpace(claims.Email),
+		Subject:       sub,
+		Email:         email,
+		EmailVerified: email != "" && (claims.EmailVerified == nil || *claims.EmailVerified),
 	}, nil
 }
 

@@ -6,9 +6,12 @@ This document specifies the HTTP and SSE wire formats, Go seam interfaces, and l
 
 The API listens on `http://localhost:8080` locally or the Cloud Run service URL in GCP. All JSON payloads use `application/json` with snake_case field names.
 
+- **Cross-origin protection:** In every mode (verified and unverified), mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) that carry an `Origin` header are rejected with `403 cross_origin_denied` unless the origin matches the service's own origin (`PUBLIC_BASE_URL` or request host; in unverified local dev, loopback hosts only) or an entry in `ALLOWED_ORIGINS`.
+- **Content-Type enforcement:** JSON endpoints require `application/json` (and `POST /a2a` requires `application/json`, `application/a2a+json`, or `application/json-rpc`), returning `415 unsupported_media_type` when the header is missing or unsupported (except `POST /v1/sessions` with an empty body and `POST /v1/auth/finalize` when submitting the `application/x-www-form-urlencoded` confirmation form).
+
 ### `GET /v1/health` (and `GET /healthz` locally)
 
-Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/health` on Cloud Run since Google Frontend reserves `/healthz`.
+Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/health` on Cloud Run since Google Frontend reserves `/healthz`. When a caller JWT or IAP verifier is configured, unauthenticated requests (such as Cloud Run startup probes) receive minimal `{"status": "ok"}`, while authenticated callers receive the full runtime status below.
 
 ```json
 {
@@ -57,7 +60,7 @@ Response (`201 Created`):
 
 ### `GET /v1/sessions`
 
-Lists sessions owned by the authenticated caller (or all sessions when JWT caller verification is disabled). Supports optional query parameters: `scope`, `limit` (default `20`, max `100`), and `page_token`.
+Lists sessions owned by the authenticated caller. Requires JWT or IAP caller verification (`403 caller_verification_required` when verification is disabled). Supports optional query parameters: `scope`, `limit` (default `20`, max `100`), and `page_token`.
 
 Response (`200 OK`):
 ```json
@@ -107,7 +110,7 @@ Uploads raw file bytes (max 10 MiB per file) into the session's confined workspa
 
 ### `GET /v1/sessions/{session_id}/files/{path...}`
 
-Downloads a file (max 10 MiB) from the session's confined workspace via `Hands.ReadFile`, setting `Content-Type`, `Content-Disposition: attachment`, and `X-Content-Type-Options: nosniff`.
+Downloads a file (max 10 MiB) from the session's confined workspace via `Hands.ReadFile`, setting `Content-Type`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
 
 - Returns `200 OK` with raw file bytes.
 - Returns `400 Bad Request` on invalid path/traversal, `403 Forbidden` on cross-owner access, `404 Not Found` when the session or file does not exist, and `413 Request Entity Too Large` if the file exceeds 10 MiB.
@@ -161,9 +164,9 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 
 ### `POST /v1/auth/finalize`
 
-Completes a 3-legged OAuth (3LO) consent flow with Agent Identity Auth Manager (`credentials:finalize`) after the end user is redirected back from the provider consent page.
+Completes a 3-legged OAuth (3LO) consent flow with Agent Identity Auth Manager (`credentials:finalize`) after the end user is redirected back from the provider consent page. Accepts `application/json` for programmatic callers and `application/x-www-form-urlencoded` (with double-submit `csrf_token` cookie validation) from the `GET /v1/auth/callback` confirmation page.
 
-Request:
+Request (`application/json`):
 ```json
 {
   "auth_provider_id": "projects/<project>/locations/<region>/authProviders/bigquery-mcp-3lo",
@@ -173,14 +176,14 @@ Request:
 }
 ```
 
-- When `session_id` or `uid` is supplied, `auth_provider_id` is validated against (or resolved from) the session's persisted pending consent metadata after verifying session ownership. `POST /v1/auth/finalize` requires `consent_nonce` and verifies it matches the stored pending consent nonce.
+- When `session_id` or `uid` is supplied, `auth_provider_id` is validated against (or resolved from) the session's persisted pending consent metadata after verifying session ownership. `POST /v1/auth/finalize` always requires `consent_nonce` and verifies it matches the stored pending consent nonce.
 - Caller `userId` is taken strictly from the verified caller identity (`IAP` or `OIDC` JWT `sub` claim); unauthenticated `user_id` body/query overrides are never honored.
-- Returns `200 OK` with `{"status": "finalized", "auth_provider_id": "..."}` once credentials are vaulted and any cached per-user OBO token entry is evicted so the next turn retry succeeds immediately.
-- Returns `400 Bad Request` on missing/mismatched fields, `401 Unauthorized` when unauthenticated, `403 Forbidden` if `session_id` belongs to another caller, `501 Not Implemented` if the active `OBO_PROVIDER` does not support finalization, or `502 Bad Gateway` if Auth Manager rejects finalization.
+- Returns `200 OK` with `{"status": "finalized", "auth_provider_id": "..."}` (or static confirmation HTML for form submissions) once credentials are vaulted and any cached per-user OBO token entry is evicted so the next turn retry succeeds immediately.
+- Returns `400 Bad Request` on missing/mismatched fields, `401 Unauthorized` when unauthenticated, `403 Forbidden` if `session_id` belongs to another caller or the CSRF token fails, `415 Unsupported Media Type` on unsupported `Content-Type`, `501 Not Implemented` if the active `OBO_PROVIDER` does not support finalization, or `502 Bad Gateway` if Auth Manager rejects finalization.
 
 ### `GET /v1/auth/callback`
 
-Optional browser redirect target for IAP-fronted deployments (`IAP_ENABLED=true`) where `continue_uri` points directly to the harness. Accepts Auth Manager's redirect query parameters (`user_id_validation_state`, `auth_provider_name`, `uuid`, plus camelCase aliases and optional `session_id` / `consent_nonce`), authenticates the signed-in caller via IAP/JWT, resolves the pending consent by `session_id` or owner-scoped `uuid`, calls `credentials:finalize`, and returns a static HTML confirmation page (or JSON when `Accept: application/json` is sent).
+Read-only browser redirect target for IAP-fronted deployments (`IAP_ENABLED=true`) where `continue_uri` points directly to the harness. Accepts Auth Manager's redirect query parameters (`user_id_validation_state`, `auth_provider_name`, `uuid`, plus camelCase aliases and optional `session_id` / `consent_nonce`), authenticates the signed-in caller via IAP/JWT, validates session ownership and pending consent metadata without mutating state, sets an `HttpOnly` `SameSite=Lax` CSRF cookie scoped to `/v1/auth/finalize`, and renders a one-click HTML confirmation page (`Cache-Control: no-store`, `X-Frame-Options: DENY`) that submits `POST /v1/auth/finalize`.
 
 ### `GET /.well-known/agent-card.json`
 
@@ -244,7 +247,8 @@ Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an `Authorization`
 Caller token verification behaves as follows (see [ADR-0015](../adr/0015-cloud-run-iap-caller-verification.md)):
 
 - **IAP verification (`IAP_VERIFY_JWT_AUDIENCE`):** The server verifies incoming `X-Goog-IAP-JWT-Assertion` ES256 tokens against Google's IAP JWKS (`https://www.gstatic.com/iap/verify/public_key-jwk`), validating the ECDSA P-256 signature, the Google Cloud IAP issuer (`https://cloud.google.com/iap`), audience, expiry, not-before time, and non-empty subject.
-- **OIDC verification (`CALLER_VERIFY_JWT_AUDIENCE` or `A2A_VERIFY_JWT_AUDIENCE`):** The server verifies incoming `Authorization: Bearer <jwt>` RS256 ID tokens against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`), validating the RSA signature, issuer, audience, expiry, and not-before time.
+- **OIDC verification (`CALLER_VERIFY_JWT_AUDIENCE` or `A2A_VERIFY_JWT_AUDIENCE`):** The server verifies incoming `Authorization: Bearer <jwt>` RS256 ID tokens against Google's JWKS (`https://www.googleapis.com/oauth2/v3/certs`), validating the RSA signature, issuer, audience, expiry, and not-before time. Verified Google OIDC subjects are canonicalized to `accounts.google.com:<sub>` so direct IAP and BFF OIDC callers share one identity namespace.
+- **BFF delegated user assertions (`OBO_TRUSTED_ASSERTION_SUBJECTS` + `OBO_USER_ASSERTION_JWT_AUDIENCE`):** Both variables must be set together (and paired with a primary IAP or OIDC caller verifier); startup fails if only one is set. Only allowlisted callers (matching verified `sub` or `email` with `email_verified: true`) may send `X-User-Assertion`; any other caller sending the header receives `403 Forbidden` on REST or `-32011` on A2A. Only Google OIDC ID tokens are supported for delegated assertions.
 - **Route enforcement:** When either verifier is active, it applies across `GET /.well-known/agent-card.json`, `GET /extendedAgentCard`, `POST /a2a`, `/v1/sessions*`, and `/v1/auth/*`. The server extracts `CallerIdentity` (`sub`, `email`, and optional delegated `X-User-Assertion`) and enforces `owner_subject` matching on existing sessions (`403 Forbidden` on REST, JSON-RPC `-32011` on A2A).
 - **Default Cloud Run IAM:** When neither verifier is set, Cloud Run IAM (`--no-allow-unauthenticated`) handles transport authentication at the edge.
 

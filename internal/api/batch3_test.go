@@ -57,7 +57,7 @@ func TestBatch3PlanDecisionWithoutPendingPlanAndTaskLookupErrorPropagation(t *te
 	handler := srv.Handler()
 
 	// Create session as Alice.
-	cReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	cReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
 	cReq.Header.Set("Authorization", "Bearer alice-tok")
 	cRec := httptest.NewRecorder()
 	handler.ServeHTTP(cRec, cReq)
@@ -68,7 +68,7 @@ func TestBatch3PlanDecisionWithoutPendingPlanAndTaskLookupErrorPropagation(t *te
 	}
 
 	// A-5: REST plan_decision with no pending plan returns 409 Conflict.
-	mReq := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sid+"/messages", strings.NewReader(`{"plan_decision":{"decision":"approve"}}`))
+	mReq := newJSONPost("/v1/sessions/"+sid+"/messages", strings.NewReader(`{"plan_decision":{"decision":"approve"}}`))
 	mReq.Header.Set("Authorization", "Bearer alice-tok")
 	mRec := httptest.NewRecorder()
 	handler.ServeHTTP(mRec, mReq)
@@ -77,7 +77,7 @@ func TestBatch3PlanDecisionWithoutPendingPlanAndTaskLookupErrorPropagation(t *te
 	}
 
 	// A-5: A2A plan_decision with no pending plan returns JSON-RPC -32602.
-	a2aReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"`+sid+`","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`))
+	a2aReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"`+sid+`","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`))
 	a2aReq.Header.Set("Authorization", "Bearer alice-tok")
 	a2aRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aRec, a2aReq)
@@ -86,7 +86,7 @@ func TestBatch3PlanDecisionWithoutPendingPlanAndTaskLookupErrorPropagation(t *te
 	}
 
 	// D-8: Backend ListSessions error on GetTask returns -32603 (not -32001 task not found).
-	getReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"custom-missing-task"}}`))
+	getReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"custom-missing-task"}}`))
 	getReq.Header.Set("Authorization", "Bearer alice-tok")
 	getRec := httptest.NewRecorder()
 	handler.ServeHTTP(getRec, getReq)

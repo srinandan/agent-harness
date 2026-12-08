@@ -213,14 +213,38 @@ func TestGoogleOIDCVerifier(t *testing.T) {
 	rotatedTok := signTestJWT(t, key2,
 		map[string]any{"alg": "RS256", "kid": "kid-2"},
 		map[string]any{
-			"iss": "https://accounts.google.com",
-			"aud": "https://agent-harness.example.run.app",
-			"sub": "sub-rotated",
-			"exp": now.Add(10 * time.Minute).Unix(),
+			"iss":            "https://accounts.google.com",
+			"aud":            "https://agent-harness.example.run.app",
+			"sub":            "sub-rotated",
+			"email":          "alice@example.com",
+			"email_verified": true,
+			"exp":            now.Add(10 * time.Minute).Unix(),
 		},
 	)
-	if err := verifier.Verify(ctx, rotatedTok); err != nil {
+	rotClaims, err := verifier.VerifyClaims(ctx, rotatedTok)
+	if err != nil {
 		t.Fatalf("rotated key token failed: %v", err)
+	}
+	if !rotClaims.EmailVerified || rotClaims.Email != "alice@example.com" {
+		t.Fatalf("expected EmailVerified=true, got %+v", rotClaims)
+	}
+	unverifTok := signTestJWT(t, key2,
+		map[string]any{"alg": "RS256", "kid": "kid-2"},
+		map[string]any{
+			"iss":            "https://accounts.google.com",
+			"aud":            "https://agent-harness.example.run.app",
+			"sub":            "sub-unverif",
+			"email":          "unverif@example.com",
+			"email_verified": false,
+			"exp":            now.Add(10 * time.Minute).Unix(),
+		},
+	)
+	unverifClaims, err := verifier.VerifyClaims(ctx, unverifTok)
+	if err != nil {
+		t.Fatalf("unverified email token failed: %v", err)
+	}
+	if unverifClaims.EmailVerified {
+		t.Fatalf("expected EmailVerified=false when email_verified=false, got %+v", unverifClaims)
 	}
 	if fetches.Load() != 2 {
 		t.Fatalf("expected 2 JWKS fetches after key rotation, got %d", fetches.Load())

@@ -69,13 +69,13 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 
 	// 1. Unauthenticated REST session create rejected with 401.
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`)))
+	handler.ServeHTTP(rec, newJSONPost("/v1/sessions", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated POST /v1/sessions = %d, want 401", rec.Code)
 	}
 
 	// 2. Alice creates a session -> owner_subject persisted.
-	createReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"finance"}`))
+	createReq := newJSONPost("/v1/sessions", strings.NewReader(`{"scope":"finance"}`))
 	createReq.Header.Set("Authorization", "Bearer alice-jwt")
 	createRec := httptest.NewRecorder()
 	handler.ServeHTTP(createRec, createReq)
@@ -104,6 +104,9 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 		{http.MethodDelete, "/v1/sessions/" + created.SessionID, ""},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		if tc.method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		req.Header.Set("Authorization", "Bearer bob-jwt")
 		r := httptest.NewRecorder()
 		handler.ServeHTTP(r, req)
@@ -114,7 +117,7 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 
 	// 4. Bob also cannot hijack Alice's session via A2A SendMessage (-32011).
 	a2aBody := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"` + created.SessionID + `","parts":[{"text":"hi"}]}}}`
-	a2aBobReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(a2aBody))
+	a2aBobReq := newJSONPost("/a2a", strings.NewReader(a2aBody))
 	a2aBobReq.Header.Set("Authorization", "Bearer bob-jwt")
 	a2aBobRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aBobRec, a2aBobReq)
@@ -123,7 +126,7 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 	}
 
 	// 5. Alice can invoke A2A SendMessage on her own session, and Bob cannot read her task via GetTask.
-	a2aAliceReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(a2aBody))
+	a2aAliceReq := newJSONPost("/a2a", strings.NewReader(a2aBody))
 	a2aAliceReq.Header.Set("Authorization", "Bearer alice-jwt")
 	a2aAliceRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aAliceRec, a2aAliceReq)
@@ -135,7 +138,7 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 	}
 
 	getTaskBody := `{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"` + a2aResp.Result.Task.ID + `"}}`
-	bobTaskReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(getTaskBody))
+	bobTaskReq := newJSONPost("/a2a", strings.NewReader(getTaskBody))
 	bobTaskReq.Header.Set("Authorization", "Bearer bob-jwt")
 	bobTaskRec := httptest.NewRecorder()
 	handler.ServeHTTP(bobTaskRec, bobTaskReq)
@@ -250,21 +253,32 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 			AuthProviderID: "bq-auth",
 		}}},
 		A2ATokenVerifier: mapTokenVerifier{
-			"cloud-run-transport-id-tok": {Subject: "sub-alice", Email: "alice@example.com"},
+			"cloud-run-transport-id-tok": {Subject: "sub-alice", Email: "alice@example.com", EmailVerified: true},
+		},
+		UserAssertionVerifier: mapTokenVerifier{
+			"delegated-user-assertion-jwt": {Subject: "sub-alice", Email: "alice@example.com", EmailVerified: true},
 		},
 		TrustedAssertionCallers: []string{"alice@example.com"},
 	})
 	handler := srv.Handler()
 
-	// Health endpoint surfaces mcp_proxy_enabled + obo_provider.
+	// Health endpoint returns minimal status unauthenticated and full runtime
+	// metadata (including mcp_proxy_enabled + obo_provider) when authenticated.
+	hUnauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(hUnauthRec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	if hUnauthRec.Code != http.StatusOK || strings.Contains(hUnauthRec.Body.String(), "obo_provider") {
+		t.Fatalf("unauthenticated /v1/health leaked settings: %d %s", hUnauthRec.Code, hUnauthRec.Body.String())
+	}
+	hReq := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	hReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	hRec := httptest.NewRecorder()
-	handler.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	handler.ServeHTTP(hRec, hReq)
 	if !strings.Contains(hRec.Body.String(), `"mcp_proxy_enabled":true`) || !strings.Contains(hRec.Body.String(), `"obo_provider":"fake"`) {
 		t.Fatalf("unexpected /v1/health response: %s", hRec.Body.String())
 	}
 
 	// Create session as Alice.
-	cReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	cReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
 	cReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	cRec := httptest.NewRecorder()
 	handler.ServeHTTP(cRec, cReq)
@@ -274,7 +288,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	_ = json.Unmarshal(cRec.Body.Bytes(), &created)
 
 	// Turn 1 (SSE): 3LO consent required -> emits `auth_required` SSE event with ConsentURL, skips persistence.
-	msgReq1 := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages",
+	msgReq1 := newJSONPost("/v1/sessions/"+created.SessionID+"/messages",
 		strings.NewReader(`{"message":"Run BQ query"}`))
 	msgReq1.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	msgReq1.Header.Set("X-User-Assertion", "Bearer delegated-user-assertion-jwt")
@@ -322,7 +336,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 			},
 		},
 	})
-	a2aReq := httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(a2aBody))
+	a2aReq := newJSONPost("/a2a", bytes.NewReader(a2aBody))
 	a2aReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	a2aRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aRec, a2aReq)
@@ -344,14 +358,14 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 
 	// Unauthenticated finalize rejected with 401.
 	unauthFin := httptest.NewRecorder()
-	handler.ServeHTTP(unauthFin, httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
+	handler.ServeHTTP(unauthFin, newJSONPost("/v1/auth/finalize",
 		strings.NewReader(`{"session_id":"`+created.SessionID+`","user_id_validation_state":"enc-state-1"}`)))
 	if unauthFin.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated POST /v1/auth/finalize = %d, want 401", unauthFin.Code)
 	}
 
 	// Alice finalizes using session_id + user_id_validation_state + consent_nonce (provider resolved from persisted session state).
-	finReq := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
+	finReq := newJSONPost("/v1/auth/finalize",
 		strings.NewReader(`{"session_id":"`+created.SessionID+`","user_id_validation_state":"enc-state-1","consent_nonce":"nonce-alice-123"}`))
 	finReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	finRec := httptest.NewRecorder()
@@ -366,17 +380,29 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		t.Fatalf("unexpected FinalizeConsentRequest: %+v", finalizedReq)
 	}
 
-	// Optional GET /v1/auth/callback also finalizes and returns safe HTML (or JSON with Accept).
+	// Optional GET /v1/auth/callback renders a read-only confirmation page with
+	// a CSRF cookie; clicking confirm POSTs to /v1/auth/finalize and completes.
 	cbReq := httptest.NewRequest(http.MethodGet, "/v1/auth/callback?userIdValidationState=enc-state-2&consentNonce=nonce-alice-123&authProviderId=bq-auth", nil)
 	cbReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	cbRec := httptest.NewRecorder()
 	handler.ServeHTTP(cbRec, cbReq)
-	if cbRec.Code != http.StatusOK || !strings.Contains(cbRec.Body.String(), "Authorization complete") {
+	if cbRec.Code != http.StatusOK || !strings.Contains(cbRec.Body.String(), "Confirm authorization") {
 		t.Fatalf("GET /v1/auth/callback = %d %s", cbRec.Code, cbRec.Body.String())
+	}
+	csrfCookie := findCookie(t, cbRec.Result().Cookies(), authConsentCSRFCookie)
+	formReq := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
+		strings.NewReader("csrf_token="+csrfCookie.Value+"&user_id_validation_state=enc-state-2&consent_nonce=nonce-alice-123&auth_provider_id=bq-auth"))
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	formReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	formReq.AddCookie(csrfCookie)
+	formRec := httptest.NewRecorder()
+	handler.ServeHTTP(formRec, formReq)
+	if formRec.Code != http.StatusOK || !strings.Contains(formRec.Body.String(), "Authorization complete") {
+		t.Fatalf("confirmed POST /v1/auth/finalize = %d %s", formRec.Code, formRec.Body.String())
 	}
 
 	// Turn 2 succeeds immediately after finalize and injects Alice's OBO token upstream!
-	msgReq2 := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+created.SessionID+"/messages",
+	msgReq2 := newJSONPost("/v1/sessions/"+created.SessionID+"/messages",
 		strings.NewReader(`{"message":"Retry BQ query"}`))
 	msgReq2.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	msgReq2.Header.Set("X-User-Assertion", "delegated-user-assertion-jwt")
