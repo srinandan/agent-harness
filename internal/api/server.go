@@ -15,7 +15,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,6 +65,7 @@ type Dependencies struct {
 	AgentName               string
 	AgentDescription        string
 	PublicBaseURL           string
+	AllowedOrigins          []string
 }
 
 type taskCacheKey struct {
@@ -149,11 +152,13 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 			reqID = coordinator.NewPrefixedID("req_")
 		}
 		w.Header().Set("X-Request-ID", reqID)
-		// In unverified/local-dev mode, block cross-origin browser mutation
-		// requests (CSRF / DNS-rebinding drive-by POSTs carrying Origin).
-		if !s.hasCallerVerifier() && isMutatingMethod(r.Method) && strings.TrimSpace(r.Header.Get("Origin")) != "" {
-			writeError(w, http.StatusForbidden, "cross_origin_denied", "cross-origin requests are denied when caller verification is disabled")
-			return
+		// Block cross-origin browser mutation requests in every mode unless
+		// the Origin matches this service's own origin or ALLOWED_ORIGINS.
+		if isMutatingMethod(r.Method) {
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !s.isAllowedOrigin(r, origin) {
+				writeError(w, http.StatusForbidden, "cross_origin_denied", "cross-origin mutating requests are denied")
+				return
+			}
 		}
 		start := time.Now()
 		next.ServeHTTP(w, r)
@@ -175,7 +180,13 @@ func isMutatingMethod(method string) bool {
 	}
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if s.hasCallerVerifier() {
+		if _, authenticated, _ := s.authenticateCaller(r); !authenticated {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, s.coord.Health())
 }
 
@@ -190,6 +201,9 @@ type createSessionRequest struct {
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.requireRESTCaller(w, r)
 	if !ok {
+		return
+	}
+	if !requireJSONContentType(w, r, true) {
 		return
 	}
 	var req createSessionRequest
@@ -390,6 +404,7 @@ func (s *Server) handleGetSessionFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, baseName))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
@@ -408,6 +423,9 @@ type postMessageRequest struct {
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.requireRESTCaller(w, r)
 	if !ok {
+		return
+	}
+	if !requireJSONContentType(w, r, false) {
 		return
 	}
 	sessionID := r.PathValue("session_id")
@@ -583,9 +601,56 @@ func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req authFinalizeRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+	rawCT := strings.TrimSpace(r.Header.Get("Content-Type"))
+	mediaType, _, ctErr := mime.ParseMediaType(rawCT)
+	if rawCT == "" || ctErr != nil {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json or application/x-www-form-urlencoded")
+		return
+	}
+
+	var (
+		req    authFinalizeRequest
+		isForm bool
+	)
+	switch strings.ToLower(mediaType) {
+	case "application/json":
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+			return
+		}
+	case "application/x-www-form-urlencoded":
+		isForm = true
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if err := r.ParseForm(); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid form request body")
+			return
+		}
+		csrfCookie, err := r.Cookie(authConsentCSRFCookie)
+		formCSRF := strings.TrimSpace(r.PostFormValue("csrf_token"))
+		if err != nil || csrfCookie.Value == "" || formCSRF == "" || subtle.ConstantTimeCompare([]byte(csrfCookie.Value), []byte(formCSRF)) != 1 {
+			writeError(w, http.StatusForbidden, "csrf_failed", "invalid or missing confirmation CSRF token")
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     authConsentCSRFCookie,
+			Value:    "",
+			Path:     "/v1/auth/finalize",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   isHTTPSRequest(r),
+			SameSite: http.SameSiteLaxMode,
+		})
+		req = authFinalizeRequest{
+			SessionID:             r.PostFormValue("session_id"),
+			UID:                   r.PostFormValue("uid"),
+			UUID:                  r.PostFormValue("uuid"),
+			AuthProviderID:        r.PostFormValue("auth_provider_id"),
+			AuthProviderName:      r.PostFormValue("auth_provider_name"),
+			UserIDValidationState: r.PostFormValue("user_id_validation_state"),
+			ConsentNonce:          r.PostFormValue("consent_nonce"),
+		}
+	default:
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json or application/x-www-form-urlencoded")
 		return
 	}
 
@@ -600,6 +665,13 @@ func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		s.writeCoordError(r, w, err)
+		return
+	}
+	if isForm && !strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, authCallbackSuccessHTML)
 		return
 	}
 	resp := map[string]any{"status": "finalized"}
@@ -630,7 +702,8 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	uid := firstNonEmpty(q.Get("uuid"), q.Get("uid"))
 	sessionID := strings.TrimSpace(q.Get("session_id"))
 
-	resolvedProvider, err := s.coord.FinalizeConsent(r.Context(), coordinator.FinalizeConsentInput{
+	// Read-only validation: never mutate provider or session state on GET (O-3).
+	resolved, err := s.coord.ResolvePendingConsent(r.Context(), coordinator.FinalizeConsentInput{
 		SessionID:             sessionID,
 		UID:                   uid,
 		AuthProviderID:        authProviderID,
@@ -643,18 +716,42 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		s.writeCoordError(r, w, err)
 		return
 	}
-	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") {
-		resp := map[string]any{"status": "finalized"}
-		if resolvedProvider != "" {
-			resp["auth_provider_id"] = resolvedProvider
-		}
-		writeJSON(w, http.StatusOK, resp)
+
+	csrfToken, err := generateCSRFToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to generate confirmation token")
 		return
 	}
+	targetLabel := firstNonEmpty(resolved.ServerName, path.Base(resolved.AuthProviderID), "this service")
+	var buf bytes.Buffer
+	if err := authCallbackConfirmTemplate.Execute(&buf, authCallbackConfirmData{
+		TargetLabel:           targetLabel,
+		CSRFToken:             csrfToken,
+		SessionID:             resolved.SessionID,
+		UID:                   resolved.UID,
+		AuthProviderID:        resolved.AuthProviderID,
+		UserIDValidationState: resolved.UserIDValidationState,
+		ConsentNonce:          resolved.ConsentNonce,
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to render confirmation page")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     authConsentCSRFCookie,
+		Value:    csrfToken,
+		Path:     "/v1/auth/finalize",
+		MaxAge:   600,
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, authCallbackSuccessHTML)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -678,6 +775,10 @@ func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth
 		return caller, true
 	}
 	if !authenticated {
+		if errors.Is(authErr, errUntrustedAssertionCaller) {
+			writeError(w, http.StatusForbidden, "untrusted_assertion_caller", "caller is not authorized to supply delegated user assertions")
+			return auth.CallerIdentity{}, false
+		}
 		if authErr != nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness", error="invalid_token"`)
 			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid caller authentication token")
@@ -743,20 +844,21 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 	}
 	delegatedAssertion := stripBearerScheme(r.Header.Get(assertionHeader))
 	if delegatedAssertion != "" {
-		if s.deps.UserAssertionVerifier != nil {
-			if len(s.deps.TrustedAssertionCallers) == 0 || isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
-				delegatedCaller, verifyErr := s.deps.UserAssertionVerifier.Verify(r.Context(), delegatedAssertion)
-				if verifyErr != nil {
-					s.deps.Logger.WarnContext(r.Context(), "delegated user assertion verification failed", "error", verifyErr)
-					return auth.CallerIdentity{}, false, verifyErr
-				}
-				caller.Subject = delegatedCaller.Subject
-				caller.Email = delegatedCaller.Email
-				caller.Assertion = delegatedAssertion
-			}
-		} else if len(s.deps.TrustedAssertionCallers) > 0 && isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
-			caller.Assertion = delegatedAssertion
+		if s.deps.UserAssertionVerifier == nil || len(s.deps.TrustedAssertionCallers) == 0 || !isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
+			s.deps.Logger.WarnContext(r.Context(), "untrusted caller attempted delegated user assertion",
+				"caller_subject_hash", auth.SubjectHash(caller.Subject),
+			)
+			return auth.CallerIdentity{}, false, errUntrustedAssertionCaller
 		}
+		delegatedCaller, verifyErr := s.deps.UserAssertionVerifier.Verify(r.Context(), delegatedAssertion)
+		if verifyErr != nil {
+			s.deps.Logger.WarnContext(r.Context(), "delegated user assertion verification failed", "error", verifyErr)
+			return auth.CallerIdentity{}, false, verifyErr
+		}
+		caller.Subject = delegatedCaller.Subject
+		caller.Email = delegatedCaller.Email
+		caller.EmailVerified = delegatedCaller.EmailVerified
+		caller.Assertion = delegatedAssertion
 	}
 	if caller.Assertion == "" {
 		caller.Assertion = rawToken
@@ -765,12 +867,16 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 }
 
 func isTrustedAssertionCaller(caller auth.CallerIdentity, allowlist []string) bool {
+	callerCanonSub := auth.CanonicalGoogleSubject(caller.Subject)
 	for _, entry := range allowlist {
 		e := strings.TrimSpace(entry)
 		if e == "" {
 			continue
 		}
-		if e == caller.Subject || (caller.Email != "" && strings.EqualFold(e, caller.Email)) {
+		if e == caller.Subject || (callerCanonSub != "" && auth.CanonicalGoogleSubject(e) == callerCanonSub) {
+			return true
+		}
+		if caller.EmailVerified && caller.Email != "" && strings.EqualFold(e, caller.Email) {
 			return true
 		}
 	}

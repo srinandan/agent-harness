@@ -139,6 +139,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 			SourceAgentURN:    cfg.AgentRegistrySourceAgentURN,
 			SourceServiceName: cfg.OTelServiceName,
 			MCPURL:            cfg.AgentRegistryMCPURL,
+			Logger:            logger,
 		})
 		if err != nil {
 			rollback()
@@ -436,6 +437,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		AgentName:               agentName,
 		AgentDescription:        agentDescription,
 		PublicBaseURL:           cfg.PublicBaseURL,
+		AllowedOrigins:          cfg.AllowedOrigins,
 	})
 
 	return &builtServer{

@@ -56,7 +56,7 @@ func TestSessionWorkspaceFileUploadDownloadAndBoundaries(t *testing.T) {
 	handler := srv.Handler()
 
 	// Create session as Alice.
-	cReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	cReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
 	cReq.Header.Set("Authorization", "Bearer alice-jwt")
 	cRec := httptest.NewRecorder()
 	handler.ServeHTTP(cRec, cReq)
@@ -204,7 +204,7 @@ func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(payload)))
+	handler.ServeHTTP(rec, newJSONPost("/a2a", bytes.NewReader(payload)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("A2A SendMessage status = %d %s", rec.Code, rec.Body.String())
 	}
@@ -246,7 +246,7 @@ func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 		},
 	})
 	urlRec := httptest.NewRecorder()
-	handler.ServeHTTP(urlRec, httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(remoteURLPayload)))
+	handler.ServeHTTP(urlRec, newJSONPost("/a2a", bytes.NewReader(remoteURLPayload)))
 	if !strings.Contains(urlRec.Body.String(), `-32602`) || !strings.Contains(urlRec.Body.String(), "remote URLs") {
 		t.Fatalf("expected -32602 for remote URL Part, got %s", urlRec.Body.String())
 	}
@@ -267,7 +267,7 @@ func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 		},
 	})
 	overRec := httptest.NewRecorder()
-	handler.ServeHTTP(overRec, httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(oversized)))
+	handler.ServeHTTP(overRec, newJSONPost("/a2a", bytes.NewReader(oversized)))
 	if !strings.Contains(overRec.Body.String(), `-32602`) || !strings.Contains(overRec.Body.String(), "maximum size") {
 		t.Fatalf("expected -32602 for oversized binary Part, got %s", overRec.Body.String())
 	}
@@ -293,7 +293,7 @@ func TestPerTurnGuardrailBudgets(t *testing.T) {
 		})
 		sid := createTestSession(t, srv.Handler())
 		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sid+"/messages", strings.NewReader(`{"message":"slow"}`)))
+		srv.Handler().ServeHTTP(rec, newJSONPost("/v1/sessions/"+sid+"/messages", strings.NewReader(`{"message":"slow"}`)))
 		if !strings.Contains(rec.Body.String(), `"code":"budget_exceeded"`) || !strings.Contains(rec.Body.String(), "turn_timeout") {
 			t.Fatalf("expected budget_exceeded on timeout, got:\n%s", rec.Body.String())
 		}
@@ -323,7 +323,7 @@ func TestPerTurnGuardrailBudgets(t *testing.T) {
 		})
 		sid := createTestSession(t, srv.Handler())
 		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sessions/"+sid+"/messages", strings.NewReader(`{"message":"loop"}`)))
+		srv.Handler().ServeHTTP(rec, newJSONPost("/v1/sessions/"+sid+"/messages", strings.NewReader(`{"message":"loop"}`)))
 		if !strings.Contains(rec.Body.String(), `"code":"budget_exceeded"`) || !strings.Contains(rec.Body.String(), "max_tool_calls_per_turn") {
 			t.Fatalf("expected budget_exceeded on tool call cap, got:\n%s", rec.Body.String())
 		}
@@ -354,7 +354,7 @@ func TestPerTurnGuardrailBudgets(t *testing.T) {
 			}},
 		})
 		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/a2a",
+		srv.Handler().ServeHTTP(rec, newJSONPost("/a2a",
 			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"expensive"}]}}}`)))
 		if !strings.Contains(rec.Body.String(), `"state":"TASK_STATE_FAILED"`) || !strings.Contains(rec.Body.String(), `"error_code":"budget_exceeded"`) {
 			t.Fatalf("expected A2A failed with budget_exceeded, got: %s", rec.Body.String())

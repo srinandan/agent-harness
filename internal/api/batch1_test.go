@@ -127,7 +127,7 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 	h := srv.Handler()
 
 	// Create session and write a 1 MiB output file into its workspace.
-	cReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{"scope":"d1-refs"}`))
+	cReq := newJSONPost("/v1/sessions", strings.NewReader(`{"scope":"d1-refs"}`))
 	cReq.Header.Set("Authorization", "Bearer alice-jwt")
 	cRec := httptest.NewRecorder()
 	h.ServeHTTP(cRec, cReq)
@@ -162,7 +162,7 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 		},
 	}
 	rawRPC, _ := json.Marshal(rpcBody)
-	sendReq := httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(rawRPC))
+	sendReq := newJSONPost("/a2a", bytes.NewReader(rawRPC))
 	sendReq.Header.Set("Authorization", "Bearer alice-jwt")
 	sendRec := httptest.NewRecorder()
 	h.ServeHTTP(sendRec, sendReq)
@@ -220,7 +220,7 @@ func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
 		"method":  "GetTask",
 		"params":  map[string]any{"id": taskID},
 	})
-	getReq := httptest.NewRequest(http.MethodPost, "/a2a", bytes.NewReader(getBody))
+	getReq := newJSONPost("/a2a", bytes.NewReader(getBody))
 	getReq.Header.Set("Authorization", "Bearer alice-jwt")
 	getRec := httptest.NewRecorder()
 	h.ServeHTTP(getRec, getReq)

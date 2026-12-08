@@ -86,19 +86,20 @@ func TestBatch2IdentityAndIsolation(t *testing.T) {
 		t.Fatalf("verified caller reading unowned legacy session = %d, want 403", getLegacyRec.Code)
 	}
 
-	spoofReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
+	spoofReq := newJSONPost("/v1/sessions", nil)
 	spoofReq.Header.Set("Authorization", "Bearer alice-tok")
 	spoofReq.Header.Set("X-User-Assertion", "victim-token")
-	caller, ok, err := verified.authenticateCaller(spoofReq)
-	if err != nil || !ok {
-		t.Fatalf("authenticateCaller failed: ok=%v err=%v", ok, err)
+	if _, ok, err := verified.authenticateCaller(spoofReq); ok || !errors.Is(err, errUntrustedAssertionCaller) {
+		t.Fatalf("unlisted caller X-User-Assertion = (ok=%v, err=%v), want errUntrustedAssertionCaller", ok, err)
 	}
-	if caller.Assertion != "alice-tok" {
-		t.Fatalf("unlisted caller X-User-Assertion was honored: got %q, want alice-tok", caller.Assertion)
+	spoofRec := httptest.NewRecorder()
+	verified.Handler().ServeHTTP(spoofRec, spoofReq)
+	if spoofRec.Code != http.StatusForbidden {
+		t.Fatalf("unlisted caller X-User-Assertion HTTP status = %d %s, want 403", spoofRec.Code, spoofRec.Body.String())
 	}
 
 	// H-3: Unverified mode rejects Origin on mutations; /a2a rejects text/plain Content-Type.
-	csrfReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	csrfReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
 	csrfReq.Header.Set("Origin", "https://evil.example")
 	csrfRec := httptest.NewRecorder()
 	unverified.Handler().ServeHTTP(csrfRec, csrfReq)
@@ -106,7 +107,7 @@ func TestBatch2IdentityAndIsolation(t *testing.T) {
 		t.Fatalf("cross-origin unverified POST = %d, want 403", csrfRec.Code)
 	}
 
-	plainReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage"}`))
+	plainReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage"}`))
 	plainReq.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	plainRec := httptest.NewRecorder()
 	unverified.Handler().ServeHTTP(plainRec, plainReq)
@@ -175,7 +176,7 @@ func TestBatch2InFlightA2ATaskIDIsolation(t *testing.T) {
 	bobDoneRec := httptest.NewRecorder()
 	go func() {
 		defer wg.Done()
-		req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","taskId":"dup-1","parts":[{"text":"alice-slow"}]}}}`))
+		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"user","taskId":"dup-1","parts":[{"text":"alice-slow"}]}}}`))
 		req.Header.Set("Authorization", "Bearer alice-tok")
 		handler.ServeHTTP(aliceDoneRec, req)
 	}()
@@ -183,14 +184,14 @@ func TestBatch2InFlightA2ATaskIDIsolation(t *testing.T) {
 
 	go func() {
 		defer wg.Done()
-		req := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"user","taskId":"dup-1","parts":[{"text":"bob-slow"}]}}}`))
+		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"user","taskId":"dup-1","parts":[{"text":"bob-slow"}]}}}`))
 		req.Header.Set("Authorization", "Bearer bob-tok")
 		handler.ServeHTTP(bobDoneRec, req)
 	}()
 	<-bobStarted
 
 	// Alice cancels her own in-flight "dup-1"; Bob's must NOT be canceled.
-	cancelReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"CancelTask","params":{"id":"dup-1"}}`))
+	cancelReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"CancelTask","params":{"id":"dup-1"}}`))
 	cancelReq.Header.Set("Authorization", "Bearer alice-tok")
 	cancelRec := httptest.NewRecorder()
 	handler.ServeHTTP(cancelRec, cancelReq)
@@ -284,7 +285,7 @@ func TestBatch2ConsentFinalizeSecurityAndVendorParams(t *testing.T) {
 	handler := srv.Handler()
 
 	// Trigger 3LO consent via A2A so both pending_consent and a2a_tasks are persisted.
-	a2aReq := httptest.NewRequest(http.MethodPost, "/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"run bq"}]}}}`))
+	a2aReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"run bq"}]}}}`))
 	a2aReq.Header.Set("Authorization", "Bearer alice-tok")
 	a2aRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aRec, a2aReq)
@@ -309,7 +310,7 @@ func TestBatch2ConsentFinalizeSecurityAndVendorParams(t *testing.T) {
 	}
 
 	// O-3: POST /v1/auth/finalize rejects missing or mismatched consent_nonce (400).
-	badNonce := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
+	badNonce := newJSONPost("/v1/auth/finalize",
 		strings.NewReader(`{"session_id":"`+sessID+`","user_id_validation_state":"enc-1","consent_nonce":"wrong"}`))
 	badNonce.Header.Set("Authorization", "Bearer alice-tok")
 	badNonceRec := httptest.NewRecorder()
@@ -319,7 +320,7 @@ func TestBatch2ConsentFinalizeSecurityAndVendorParams(t *testing.T) {
 	}
 
 	// O-1: POST /v1/auth/finalize rejects auth_provider_id that disagrees with session pending consent.
-	badProv := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
+	badProv := newJSONPost("/v1/auth/finalize",
 		strings.NewReader(`{"session_id":"`+sessID+`","user_id_validation_state":"enc-1","consent_nonce":"nonce-secret-999","auth_provider_id":"projects/other/locations/us-central1/authProviders/evil"}`))
 	badProv.Header.Set("Authorization", "Bearer alice-tok")
 	badProvRec := httptest.NewRecorder()
@@ -328,16 +329,39 @@ func TestBatch2ConsentFinalizeSecurityAndVendorParams(t *testing.T) {
 		t.Fatalf("mismatched auth_provider_id = %d %s, want 400", badProvRec.Code, badProvRec.Body.String())
 	}
 
-	// O-2: GET /v1/auth/callback accepts real Auth Manager redirect params
-	// (user_id_validation_state, auth_provider_name, uuid) without consent_nonce in URL.
+	// O-2 & O-3: GET /v1/auth/callback accepts real Auth Manager redirect params
+	// without mutating state on GET, renders a confirmation form + CSRF cookie,
+	// and finalizes only on confirmed POST /v1/auth/finalize.
 	cbReq := httptest.NewRequest(http.MethodGet,
 		"/v1/auth/callback?user_id_validation_state=enc-real-1&auth_provider_name=projects/demo-proj/locations/us-central1/authProviders/bq-auth&uuid=uuid-alice-777",
 		nil)
 	cbReq.Header.Set("Authorization", "Bearer alice-tok")
 	cbRec := httptest.NewRecorder()
 	handler.ServeHTTP(cbRec, cbReq)
-	if cbRec.Code != http.StatusOK || !strings.Contains(cbRec.Body.String(), "Authorization complete") {
-		t.Fatalf("vendor Auth Manager callback = %d %s, want 200", cbRec.Code, cbRec.Body.String())
+	if cbRec.Code != http.StatusOK || !strings.Contains(cbRec.Body.String(), "Confirm authorization") {
+		t.Fatalf("vendor Auth Manager callback = %d %s, want 200 confirmation form", cbRec.Code, cbRec.Body.String())
+	}
+	mu.Lock()
+	afterGet := finalizedReq
+	mu.Unlock()
+	if afterGet.UserIDValidationState != "" {
+		t.Fatalf("GET /v1/auth/callback mutated state before confirmation: %+v", afterGet)
+	}
+	csrfCookie := findCookie(t, cbRec.Result().Cookies(), authConsentCSRFCookie)
+	formVals := "csrf_token=" + csrfCookie.Value +
+		"&session_id=" + sessID +
+		"&uid=uuid-alice-777" +
+		"&auth_provider_id=projects/demo-proj/locations/us-central1/authProviders/bq-auth" +
+		"&user_id_validation_state=enc-real-1" +
+		"&consent_nonce=nonce-secret-999"
+	confirmReq := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize", strings.NewReader(formVals))
+	confirmReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	confirmReq.Header.Set("Authorization", "Bearer alice-tok")
+	confirmReq.AddCookie(csrfCookie)
+	confirmRec := httptest.NewRecorder()
+	handler.ServeHTTP(confirmRec, confirmReq)
+	if confirmRec.Code != http.StatusOK || !strings.Contains(confirmRec.Body.String(), "Authorization complete") {
+		t.Fatalf("confirmed POST /v1/auth/finalize = %d %s, want 200", confirmRec.Code, confirmRec.Body.String())
 	}
 	mu.Lock()
 	got := finalizedReq
@@ -355,7 +379,7 @@ func TestBatch2ConsentFinalizeSecurityAndVendorParams(t *testing.T) {
 		MCPProxy: proxy,
 		Harness:  brain.StubHarness{},
 	})
-	unauthFin := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
+	unauthFin := newJSONPost("/v1/auth/finalize",
 		strings.NewReader(`{"user_id":"spoofed-alice","user_id_validation_state":"enc","consent_nonce":"n","auth_provider_id":"bq-auth"}`))
 	unauthFinRec := httptest.NewRecorder()
 	unverifiedSrv.Handler().ServeHTTP(unauthFinRec, unauthFin)

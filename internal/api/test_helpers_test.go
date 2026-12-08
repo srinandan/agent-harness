@@ -16,7 +16,10 @@ package api
 
 import (
 	"context"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -45,6 +48,7 @@ type testServerConfig struct {
 	AgentName               string
 	AgentDescription        string
 	PublicBaseURL           string
+	AllowedOrigins          []string
 
 	Sessions              state.SessionStore
 	Memories              state.MemoryStore
@@ -114,7 +118,25 @@ func newServerForTest(cfg testServerConfig) *Server {
 		AgentName:               cfg.AgentName,
 		AgentDescription:        cfg.AgentDescription,
 		PublicBaseURL:           cfg.PublicBaseURL,
+		AllowedOrigins:          cfg.AllowedOrigins,
 	})
+}
+
+func newJSONPost(target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, target, body)
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+func findCookie(t *testing.T, cookies []*http.Cookie, name string) *http.Cookie {
+	t.Helper()
+	for _, c := range cookies {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("cookie %q not found in %+v", name, cookies)
+	return nil
 }
 
 func testCreateSession(t *testing.T, srv *Server, sessionID, scope, ownerSubject string, skills []string, model string, useRegistry bool, execMode string) state.Session {

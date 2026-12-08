@@ -28,16 +28,18 @@ type claimsVerifier interface {
 // GoogleOIDCCallerVerifier adapts gcpauth token verifiers (GoogleOIDCVerifier
 // and IAPVerifier) to return a structured CallerIdentity.
 type GoogleOIDCCallerVerifier struct {
-	verifier claimsVerifier
+	verifier              claimsVerifier
+	canonicalizeGoogleSub bool
 }
 
 // NewGoogleOIDCCallerVerifier wraps a GoogleOIDCVerifier for caller identity
-// extraction.
+// extraction and canonicalizes bare Google OIDC subjects to
+// "accounts.google.com:<sub>" to match Cloud IAP subjects.
 func NewGoogleOIDCCallerVerifier(v *gcpauth.GoogleOIDCVerifier) *GoogleOIDCCallerVerifier {
 	if v == nil {
 		return &GoogleOIDCCallerVerifier{}
 	}
-	return &GoogleOIDCCallerVerifier{verifier: v}
+	return &GoogleOIDCCallerVerifier{verifier: v, canonicalizeGoogleSub: true}
 }
 
 // NewIAPCallerVerifier wraps an IAPVerifier for Google Cloud IAP
@@ -58,8 +60,13 @@ func (v *GoogleOIDCCallerVerifier) Verify(ctx context.Context, rawToken string) 
 	if err != nil {
 		return CallerIdentity{}, err
 	}
+	sub := claims.Subject
+	if v.canonicalizeGoogleSub {
+		sub = CanonicalGoogleSubject(sub)
+	}
 	return CallerIdentity{
-		Subject: claims.Subject,
-		Email:   claims.Email,
+		Subject:       sub,
+		Email:         claims.Email,
+		EmailVerified: claims.EmailVerified,
 	}, nil
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -449,6 +450,7 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	var logBuf bytes.Buffer
 	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
 	p, err := NewAgentRegistryProvider(AgentRegistryConfig{
 		ProjectID:         "demo-proj",
@@ -461,6 +463,7 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 		Now:               func() time.Time { return now },
 		HTTPClient:        srv.Client(),
 		Tokens:            gcpauth.StaticTokenProvider("adc-tok"),
+		Logger:            slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -476,6 +479,9 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 	if specs[0].Name != "google_maps" || specs[0].URL != "https://mapstools.googleapis.com/mcp" ||
 		specs[0].AuthMode != "auth_manager" || specs[0].AuthProviderID != "projects/demo-proj/locations/us-central1/authProviders/google-maps" {
 		t.Fatalf("unexpected google_maps bound spec: %+v", specs[0])
+	}
+	if !strings.Contains(logBuf.String(), "no scopes or continue_uri") || !strings.Contains(logBuf.String(), "google_maps") {
+		t.Fatalf("expected O-4 warning log for binding without scopes/continue_uri, got %q", logBuf.String())
 	}
 	if specs[1].Name != "bigquery_data" || specs[1].AuthMode != "obo" ||
 		len(specs[1].Scopes) != 1 || specs[1].ContinueURI != "https://app.example/callback" {

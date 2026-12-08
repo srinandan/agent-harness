@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
@@ -67,6 +68,7 @@ type AgentRegistryConfig struct {
 	Now                func() time.Time
 	HTTPClient         *http.Client
 	Tokens             gcpauth.TokenProvider
+	Logger             *slog.Logger
 }
 
 // AgentRegistryProvider dynamically discovers skills and bound MCP servers from
@@ -85,6 +87,7 @@ type AgentRegistryProvider struct {
 	nowFn              func() time.Time
 	httpClient         *http.Client
 	tokens             gcpauth.TokenProvider
+	logger             *slog.Logger
 
 	sourceURNMu sync.RWMutex
 	sourceURN   string
@@ -148,6 +151,10 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &AgentRegistryProvider{
 		projectID:          cfg.ProjectID,
 		location:           loc,
@@ -162,6 +169,7 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 		nowFn:              nowFn,
 		httpClient:         client,
 		tokens:             tokens,
+		logger:             logger,
 		cache:              make(map[string]map[string][]byte),
 	}, nil
 }
@@ -460,6 +468,10 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 				spec.AuthMode = "obo"
 			} else {
 				spec.AuthMode = "auth_manager"
+				p.logger.WarnContext(ctx, "agent registry binding has no scopes or continue_uri; classified as agent-scoped auth_manager (pass --auth-provider-binding-scopes for per-user 3LO OBO)",
+					"server_name", spec.Name,
+					"auth_provider_id", spec.AuthProviderID,
+				)
 			}
 		}
 		out = append(out, spec)
