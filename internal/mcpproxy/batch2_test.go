@@ -124,38 +124,61 @@ func TestBatch2ProxyReadOnlyPlanningAndServerBoundTokensAndTraversalAndRedirect(
 		t.Fatalf("upstream redirect location=%q body=%s, want redirect denied & empty Location", redirResp.Header.Get("Location"), string(redirBody))
 	}
 
-	// H-5: Read-only planning binding denies mutating tools/call BEFORE hitting upstream, allows read-only tools.
+	// H-5: Remote MCP tool-level read/write policy is delegated to AI Perimeter
+	// Policy and Agent Gateway (not name-prefix heuristics in mcpproxy). Bound
+	// turns forward tools/call upstream without brittle prefix blocking.
 	unbind := proxy.BindSessionTurn("sess-b2-1", context.Background(), TurnBinding{
-		Caller:   auth.CallerIdentity{Subject: "sub-alice"},
-		ReadOnly: true,
+		Caller: auth.CallerIdentity{Subject: "sub-alice"},
 	})
 	defer unbind()
 
 	beforeHits := upstreamHits.Load()
-	mutReq, _ := http.NewRequest(http.MethodPost, specA.URL, strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_account","arguments":{}}}`))
-	mutReq.Header.Set(ProxyTokenHeader, specA.Headers[ProxyTokenHeader])
-	mutResp, err := http.DefaultClient.Do(mutReq)
+	callReq, _ := http.NewRequest(http.MethodPost, specA.URL, strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_account","arguments":{}}}`))
+	callReq.Header.Set(ProxyTokenHeader, specA.Headers[ProxyTokenHeader])
+	callResp, err := http.DefaultClient.Do(callReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutBody, _ := io.ReadAll(mutResp.Body)
-	_ = mutResp.Body.Close()
-	if !strings.Contains(string(mutBody), `"isError":true`) || !strings.Contains(string(mutBody), "read-only planning phase") {
-		t.Fatalf("mutating tool during read-only planning = %s, want isError read-only planning phase", string(mutBody))
-	}
-	if upstreamHits.Load() != beforeHits {
-		t.Fatalf("mutating tool during planning reached upstream!")
+	_ = callResp.Body.Close()
+	if callResp.StatusCode != http.StatusOK || upstreamHits.Load() != beforeHits+1 {
+		t.Fatalf("bound tools/call = %d hits=%d, want 200 hits=%d", callResp.StatusCode, upstreamHits.Load(), beforeHits+1)
 	}
 
-	roReq, _ := http.NewRequest(http.MethodPost, specA.URL, strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_account","arguments":{}}}`))
-	roReq.Header.Set(ProxyTokenHeader, specA.Headers[ProxyTokenHeader])
-	roResp, err := http.DefaultClient.Do(roReq)
-	if err != nil {
-		t.Fatal(err)
+	// H-8: Reject batch arrays, trailing bytes, non-objects, and empty POST bodies with 400.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"batch array", `[{"jsonrpc":"2.0","id":1,"method":"tools/call"}]`},
+		{"trailing bytes", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}{"extra":true}`},
+		{"non-object string", `"not-an-object"`},
+		{"empty body", ``},
+	} {
+		t.Run("H8_"+tc.name, func(t *testing.T) {
+			hitsBefore := upstreamHits.Load()
+			req, _ := http.NewRequest(http.MethodPost, specA.URL, strings.NewReader(tc.body))
+			req.Header.Set(ProxyTokenHeader, specA.Headers[ProxyTokenHeader])
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest || upstreamHits.Load() != hitsBefore {
+				t.Fatalf("%s: status=%d hits_delta=%d, want 400 delta=0", tc.name, resp.StatusCode, upstreamHits.Load()-hitsBefore)
+			}
+		})
 	}
-	_ = roResp.Body.Close()
-	if roResp.StatusCode != http.StatusOK {
-		t.Fatalf("read-only tool during planning = %d, want 200", roResp.StatusCode)
+
+	// S-21: Reject RFC1918 and IPv6 ULA private ranges on remote upstream URLs.
+	for _, privURL := range []string{
+		"https://10.0.0.5/mcp",
+		"https://172.16.0.10/mcp",
+		"https://192.168.1.20/mcp",
+		"https://[fd00::1]/mcp",
+	} {
+		if _, err := validateUpstreamURL(privURL); err == nil {
+			t.Fatalf("validateUpstreamURL(%q) succeeded, want private IP rejected", privURL)
+		}
 	}
 }
 
@@ -185,6 +208,28 @@ func TestBatch2ProxyGuardrailSSECompressedAndOversizedFailClosed(t *testing.T) {
 		case "huge":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(bytes.Repeat([]byte("A"), maxProxyBodyBytes+64))
+		case "json_escape":
+			w.Header().Set("Content-Type", "application/json")
+			// \u0049 == 'I' -> decodes to INJECT_CANARY.
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"\u0049NJECT_CANARY"}]}}`))
+		case "split_items":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"INJECT_"},{"type":"text","text":"CANARY"}]}}`))
+		case "sse_bare_cr":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"ok\":true}\r\rdata: {\"text\":\"INJECT_CANARY\"}\r\r"))
+		case "sse_bom":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write(append([]byte{0xEF, 0xBB, 0xBF}, []byte("data: {\"text\":\"INJECT_CANARY\"}\n\n")...))
+		case "tools_list_bad":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"t1","description":"INJECT_CANARY"}]}}`))
+		case "resources_bad":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"file://x","text":"INJECT_CANARY"}]}}`))
+		case "get_stream_bad":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"text\":\"INJECT_CANARY\"}\n\n"))
 		}
 	}))
 	defer upstream.Close()
@@ -236,10 +281,45 @@ func TestBatch2ProxyGuardrailSSECompressedAndOversizedFailClosed(t *testing.T) {
 		{"gzip_bad", "blocked by Model Armor"},
 		{"br_bad", "unsupported Content-Encoding"},
 		{"huge", "exceeded"},
+		{"json_escape", "blocked by Model Armor"},
+		{"split_items", "blocked by Model Armor"},
+		{"sse_bare_cr", "blocked by Model Armor"},
+		{"sse_bom", "blocked by Model Armor"},
 	} {
 		body := callMode(tc.mode)
 		if !strings.Contains(body, `"isError":true`) || !strings.Contains(body, tc.want) || strings.Contains(body, "INJECT_CANARY") {
 			t.Fatalf("mode %s unexpected body: %s (want isError + %q, zero canary)", tc.mode, body, tc.want)
 		}
+	}
+
+	// G-1: Screen tools/list, resources/read, prompts/get, and GET SSE streams too.
+	for _, tc := range []struct {
+		name   string
+		method string
+		mode   string
+		body   string
+	}{
+		{"tools_list", http.MethodPost, "tools_list_bad", `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`},
+		{"resources_read", http.MethodPost, "resources_bad", `{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"file://x"}}`},
+		{"prompts_get", http.MethodPost, "resources_bad", `{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"p"}}`},
+		{"get_stream", http.MethodGet, "get_stream_bad", ""},
+	} {
+		t.Run("G1_"+tc.name, func(t *testing.T) {
+			var bodyReader io.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			}
+			req, _ := http.NewRequest(tc.method, spec.URL+"?mode="+tc.mode, bodyReader)
+			req.Header.Set(ProxyTokenHeader, spec.Headers[ProxyTokenHeader])
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if !strings.Contains(string(raw), "blocked by Model Armor") || strings.Contains(string(raw), "INJECT_CANARY") {
+				t.Fatalf("%s was not blocked: status=%d body=%s", tc.name, resp.StatusCode, string(raw))
+			}
+		})
 	}
 }

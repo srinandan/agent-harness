@@ -58,6 +58,7 @@ type AdapterOptions struct {
 
 type activeSession struct {
 	acpID     string
+	cwd       string
 	model     string
 	createdAt time.Time
 	inFlight  int
@@ -73,7 +74,6 @@ type Adapter struct {
 	mu           sync.Mutex
 	stateCh      chan struct{}
 	client       *Client
-	isolatedCWD  string
 	sessions     map[string]*activeSession
 	sessionOrder []string
 }
@@ -192,14 +192,20 @@ func (a *Adapter) CloseSession(ctx context.Context, sessionID string) error {
 	a.mu.Lock()
 	client := a.client
 	entry, ok := a.sessions[sessionID]
-	var acpID string
+	var (
+		acpID string
+		cwd   string
+	)
 	if ok {
 		acpID = entry.acpID
+		cwd = entry.cwd
+		entry.cwd = ""
 		delete(a.sessions, sessionID)
 		a.removeOrderLocked(sessionID)
 		a.notifyLocked()
 	}
 	a.mu.Unlock()
+	removeIsolatedCWD(cwd)
 
 	if !ok || acpID == "" || client == nil || !client.Alive() {
 		return nil
@@ -212,16 +218,12 @@ func (a *Adapter) Close() error {
 	a.mu.Lock()
 	client := a.client
 	a.client = nil
-	isolatedCWD := a.isolatedCWD
-	a.isolatedCWD = ""
-	clear(a.sessions)
-	a.sessionOrder = nil
+	cwds := a.collectAndClearSessionsLocked()
 	a.notifyLocked()
 	a.mu.Unlock()
 
-	if isolatedCWD != "" {
-		_ = os.Chmod(isolatedCWD, 0o700)
-		_ = os.RemoveAll(isolatedCWD)
+	for _, dir := range cwds {
+		removeIsolatedCWD(dir)
 	}
 	if client != nil {
 		return client.Close()
@@ -229,20 +231,40 @@ func (a *Adapter) Close() error {
 	return nil
 }
 
-func (a *Adapter) ensureIsolatedCWDLocked() (string, error) {
+func (a *Adapter) createIsolatedSessionCWD() (string, error) {
 	if strings.TrimSpace(a.opts.SessionCWD) != "" {
 		return a.opts.SessionCWD, nil
-	}
-	if a.isolatedCWD != "" {
-		return a.isolatedCWD, nil
 	}
 	dir, err := os.MkdirTemp("", "agent-harness-acp-cwd-")
 	if err != nil {
 		return "", fmt.Errorf("create isolated acp cwd: %w", err)
 	}
-	_ = os.Chmod(dir, 0o500)
-	a.isolatedCWD = dir
+	if err := os.Chmod(dir, 0o500); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("lock isolated acp cwd read-only: %w", err)
+	}
 	return dir, nil
+}
+
+func removeIsolatedCWD(dir string) {
+	if dir == "" {
+		return
+	}
+	_ = os.Chmod(dir, 0o700)
+	_ = os.RemoveAll(dir)
+}
+
+func (a *Adapter) collectAndClearSessionsLocked() []string {
+	var cwds []string
+	for _, entry := range a.sessions {
+		if entry != nil && entry.cwd != "" {
+			cwds = append(cwds, entry.cwd)
+			entry.cwd = ""
+		}
+	}
+	clear(a.sessions)
+	a.sessionOrder = nil
+	return cwds
 }
 
 func (a *Adapter) now() time.Time {
@@ -290,16 +312,22 @@ func (a *Adapter) releaseSession(sessionID string, entry *activeSession) {
 }
 
 func (a *Adapter) dropReservation(sessionID string, entry *activeSession) {
+	var cwd string
 	a.mu.Lock()
 	if a.sessions[sessionID] == entry {
 		delete(a.sessions, sessionID)
 		a.removeOrderLocked(sessionID)
 	}
-	if entry != nil && entry.inFlight > 0 {
-		entry.inFlight--
+	if entry != nil {
+		if entry.inFlight > 0 {
+			entry.inFlight--
+		}
+		cwd = entry.cwd
+		entry.cwd = ""
 	}
 	a.notifyLocked()
 	a.mu.Unlock()
+	removeIsolatedCWD(cwd)
 }
 
 func (a *Adapter) effectiveSlotAcquireTimeout() time.Duration {
@@ -346,10 +374,13 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 					)
 				}
 				oldACPID := entry.acpID
+				oldCWD := entry.cwd
+				entry.cwd = ""
 				delete(a.sessions, req.SessionID)
 				a.removeOrderLocked(req.SessionID)
 				a.notifyLocked()
 				a.mu.Unlock()
+				removeIsolatedCWD(oldCWD)
 				if oldACPID != "" {
 					a.closeSessionBestEffort(ctx, client, oldACPID, req.SessionID)
 				}
@@ -372,7 +403,7 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 
 		limit := a.effectiveMaxSessions()
 		if limit > 0 && len(a.sessions) >= limit {
-			evictLogical, evictACPID, found := a.popOldestIdleLocked()
+			evictLogical, evictACPID, evictCWD, found := a.popOldestIdleLocked()
 			if !found {
 				waitCh := a.stateCh
 				a.mu.Unlock()
@@ -387,19 +418,24 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 			}
 			a.notifyLocked()
 			a.mu.Unlock()
+			removeIsolatedCWD(evictCWD)
 			if evictACPID != "" {
 				a.closeSessionBestEffort(ctx, client, evictACPID, evictLogical)
 			}
 			continue
 		}
 
-		sessionCWD, cwdErr := a.ensureIsolatedCWDLocked()
+		sessionCWD, cwdErr := a.createIsolatedSessionCWD()
 		if cwdErr != nil {
 			a.mu.Unlock()
 			return nil, nil, "", false, cwdErr
 		}
+		ownedCWD := ""
+		if strings.TrimSpace(a.opts.SessionCWD) == "" {
+			ownedCWD = sessionCWD
+		}
 
-		entry := &activeSession{inFlight: 1, createdAt: a.now()}
+		entry := &activeSession{inFlight: 1, cwd: ownedCWD, createdAt: a.now()}
 		a.sessions[req.SessionID] = entry
 		a.touchOrderLocked(req.SessionID)
 		a.mu.Unlock()
@@ -459,7 +495,7 @@ func (a *Adapter) ensureModel(ctx context.Context, client *Client, entry *active
 	return activeModel, nil
 }
 
-func (a *Adapter) popOldestIdleLocked() (string, string, bool) {
+func (a *Adapter) popOldestIdleLocked() (string, string, string, bool) {
 	for i, logical := range a.sessionOrder {
 		entry, ok := a.sessions[logical]
 		if !ok || entry.inFlight > 0 {
@@ -467,9 +503,11 @@ func (a *Adapter) popOldestIdleLocked() (string, string, bool) {
 		}
 		a.sessionOrder = append(a.sessionOrder[:i], a.sessionOrder[i+1:]...)
 		delete(a.sessions, logical)
-		return logical, entry.acpID, true
+		cwd := entry.cwd
+		entry.cwd = ""
+		return logical, entry.acpID, cwd, true
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 func (a *Adapter) closeSessionBestEffort(ctx context.Context, client *Client, acpSessionID, logicalSessionID string) {
@@ -500,8 +538,9 @@ func (a *Adapter) ensureClientLocked(ctx context.Context) (*Client, error) {
 	if a.client != nil && a.client.Alive() {
 		return a.client, nil
 	}
-	clear(a.sessions)
-	a.sessionOrder = nil
+	for _, dir := range a.collectAndClearSessionsLocked() {
+		removeIsolatedCWD(dir)
+	}
 
 	if a.opts.BeforeStart != nil {
 		if err := a.opts.BeforeStart(ctx); err != nil {
@@ -539,14 +578,17 @@ func (a *Adapter) ensureClientLocked(ctx context.Context) (*Client, error) {
 
 func (a *Adapter) invalidateClient(failed *Client) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.client != failed {
+		a.mu.Unlock()
 		return
 	}
 	a.client = nil
-	clear(a.sessions)
-	a.sessionOrder = nil
+	cwds := a.collectAndClearSessionsLocked()
 	a.notifyLocked()
+	a.mu.Unlock()
+	for _, dir := range cwds {
+		removeIsolatedCWD(dir)
+	}
 }
 
 func supportsAuthMethod(methods []AuthMethod, target string) bool {
