@@ -28,27 +28,31 @@ COPY internal/ ./internal/
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server \
     && chmod 0755 /out/server
 
-# Stage read-only static assets with deterministic 0755/0644 permissions so the
+# Stage read-only base assets with deterministic 0755/0644 permissions so the
 # nonroot runtime user (65532) can read them even when built from hosts with
 # restrictive umasks (e.g. 0027).
-COPY agents/ /out/assets/agents/
-COPY deploy/mcp-maps.json /out/assets/deploy/mcp-maps.json
-COPY deploy/mcp-api-key-headers.json /out/assets/deploy/mcp-api-key-headers.json
-COPY skills/weather-briefing/ /out/assets/skills/weather-briefing/
-RUN chmod -R u=rwX,go=rX /out/assets
+RUN mkdir -p /out/base-assets/agents /out/base-assets/skills /out/base-assets/deploy
+COPY deploy/mcp-api-key-headers.json /out/base-assets/deploy/mcp-api-key-headers.json
+RUN chmod -R u=rwX,go=rX /out/base-assets
 
-# Stage 3: Minimal distroless Brain container (glibc for agy + Go static binary, zero shell)
-FROM gcr.io/distroless/base-debian13:nonroot@sha256:b829eafe301110cc1d4e506c54a34d3bec972934911e26c10cbd2900f85ab252
+# Stage 2b: Stage demo-only assets separately so `--target base` stays hermetic
+# and cache-stable when sample profiles or skills change.
+FROM builder-deps AS demo-assets
+COPY agents/ /out/demo-assets/agents/
+COPY deploy/mcp-maps.json /out/demo-assets/deploy/mcp-maps.json
+COPY skills/weather-briefing/ /out/demo-assets/skills/weather-briefing/
+RUN chmod -R u=rwX,go=rX /out/demo-assets
+
+# Stage 3: Clean reusable distroless Brain base container (zero demo assets)
+FROM gcr.io/distroless/base-debian13:nonroot@sha256:b829eafe301110cc1d4e506c54a34d3bec972934911e26c10cbd2900f85ab252 AS base
 WORKDIR /app
 
 COPY --from=builder-deps /out/bin/ /usr/local/bin/
 COPY --from=builder-deps --chown=65532:65532 /out/workspaces /workspaces
-# Bake only predetermined static skills and read-only config into the Brain image
-# owned by root:root (0755/0644) so the nonroot runtime user (65532) can read
-# them without being able to tamper with them.
-# Dynamic skills (such as open-meteo-forecast) are discovered lazily via Agent
-# Registry MCP and materialized on demand with `stage_skill`.
-COPY --from=builder /out/assets/ /app/
+# Stage empty read-only /app/agents and /app/skills directories plus default
+# API-key header mappings owned by root:root (0755/0644) so the nonroot runtime
+# user (65532) can read them without being able to tamper with them.
+COPY --from=builder /out/base-assets/ /app/
 COPY --from=builder /out/server /app/server
 
 USER nonroot:nonroot
@@ -57,8 +61,8 @@ EXPOSE 8080
 ENV PORT=8080 \
     HOME=/tmp \
     PATH=/usr/local/bin:/usr/bin:/bin \
-    HARNESS_AGENT_FILE=/app/agents/default.md \
     STATIC_SKILLS_DIR=/app/skills \
+    MCP_API_KEY_HEADERS_CONFIG=/app/deploy/mcp-api-key-headers.json \
     HANDS_MODE=cloudrun \
     SANDBOX_TEMPLATE=hands-python \
     SANDBOX_WORKSPACE_ROOT=/workspaces \
@@ -67,3 +71,13 @@ ENV PORT=8080 \
     STATE_STORE_MODE=geap
 
 ENTRYPOINT ["/app/server"]
+
+# Stage 4: Default demo target layering the weather-briefing proving sample on base
+FROM base AS demo
+# Bake predetermined demo assets owned by root:root (0755/0644) so the nonroot
+# runtime user (65532) can read them without being able to tamper with them.
+# Dynamic skills (such as open-meteo-forecast) are discovered lazily via Agent
+# Registry MCP and materialized on demand with `stage_skill`.
+COPY --from=demo-assets /out/demo-assets/ /app/
+
+ENV HARNESS_AGENT_FILE=/app/agents/default.md

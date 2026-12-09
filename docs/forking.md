@@ -1,6 +1,47 @@
-# Forking Agent Harness into a Custom Agent
+# Building a Custom Agent on Agent Harness
 
-Agent Harness is designed as a reusable Cloud Run foundation. To turn a fork into a dedicated domain agent (such as a financial analyst, IT operations assistant, or claims triage service) without modifying the Go control plane, work through this checklist.
+Agent Harness is designed as a reusable Cloud Run foundation. Choose between two adoption paths depending on whether you need to customize Go code:
+
+- **Option A (recommended, zero Go code forked):** Build a thin `Dockerfile` `FROM` the prebuilt `agent-harness-brain-base` image (or mount your agent profile at runtime on Cloud Run) and reuse `agent-harness-hands`.
+- **Option B (full repository fork):** Fork this repository when you need custom Go control-plane extensions, custom Hands packages, or customized infra scripts.
+
+## Option A: Consume the prebuilt `agent-harness-brain-base` image
+
+[`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) publishes two distroless runtime targets via `make build` ([`deploy/cloudbuild.yaml`](../deploy/cloudbuild.yaml) and [`scripts/build.sh`](../scripts/build.sh), both with verified SLSA build provenance and exported SPDX SBOMs):
+
+| Target / Image | Contents | Intended consumer |
+|---|---|---|
+| `base` (`<region>-docker.pkg.dev/<project>/<repo>/agent-harness-brain-base:<tag>`) | `/app/server`, `/usr/local/bin/agy`, writable `/workspaces`, empty read-only `/app/agents/` and `/app/skills/`, and default `/app/deploy/mcp-api-key-headers.json`. Sets `STATIC_SKILLS_DIR=/app/skills`. Zero demo profiles, zero demo skills, zero sample MCP configs. | Downstream domain apps building thin images without forking the Go control plane. |
+| `demo` (`<region>-docker.pkg.dev/<project>/<repo>/agent-harness-brain:<tag>`, default target) | `FROM base` plus `agents/default.md`, `skills/weather-briefing/`, and `deploy/mcp-maps.json`, with `HARNESS_AGENT_FILE=/app/agents/default.md`. | `agent-harness` quickstart demos and smoke tests. |
+
+### Thin downstream Dockerfile (zero Go code forked)
+
+Layer only your own Markdown agent profile (and any optional static skills) onto `agent-harness-brain-base`:
+
+```dockerfile
+FROM us-central1-docker.pkg.dev/<project>/<repo>/agent-harness-brain-base:<tag>
+
+# Use --chmod=0644 (files) / --chmod=0755 (dirs) so the distroless nonroot user
+# (UID 65532) can read root-owned assets even when built from restrictive umasks.
+COPY --chmod=0644 agents/copilot.md /app/agents/copilot.md
+# Optional static skills (omit if all skills are discovered dynamically via Agent Registry):
+# COPY --chmod=0755 skills/my-skill/ /app/skills/my-skill/
+
+ENV HARNESS_AGENT_FILE=/app/agents/copilot.md
+```
+
+Tips for `agent-harness-brain-base` consumers:
+
+- **Default profile lookup:** If you copy your profile to `/app/agents/default.md`, the server auto-discovers `./agents/default.md` even without setting `HARNESS_AGENT_FILE`. Otherwise set `HARNESS_AGENT_FILE` in your `Dockerfile` or Cloud Run service env vars.
+- **No-build runtime mounting:** You can also deploy `agent-harness-brain-base:<tag>` directly on Cloud Run and mount your `agents/*.md` file via a Cloud Run Secret Manager or GCS volume mount, pointing `HARNESS_AGENT_FILE` at the mounted path.
+- **Empty static skills:** `STATIC_SKILLS_DIR=/app/skills` starts empty cleanly so dynamic skill discovery through Agent Registry works without exposing `weather-briefing`.
+- **Hands sandbox image:** Reuse the matching `<region>-docker.pkg.dev/<project>/<repo>/agent-harness-hands:<tag>` image for Python 3.13 stdlib scripts, or extend it per [section 6](#6-customize-the-hands-sandbox-image) if your skills need third-party Python packages.
+
+---
+
+## Option B: Fork the full repository
+
+To turn a full fork into a dedicated domain agent (such as a financial analyst, IT operations assistant, or claims triage service), work through this checklist.
 
 ## 1. Rename deployment and GCP resource identifiers
 
@@ -185,12 +226,12 @@ You are a headless Retail Data Analyst running inside Agent Harness on Cloud Run
 - Cite the BigQuery dataset/table names and date window in every final answer, and keep executive summaries concise with a Markdown comparison table.
 ```
 
-[`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) already stages the entire `agents/` directory into `/out/assets/agents/` (copied to `/app/agents/` with `0755/0644` permissions), so adding `agents/analyst.md` includes it automatically. Point `HARNESS_AGENT_FILE=/app/agents/analyst.md` at deployment time.
+[`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) already stages the entire `agents/` directory into `/out/demo-assets/agents/` for the default `demo` target (copied to `/app/agents/` with `0755/0644` permissions), so adding `agents/analyst.md` includes it automatically. Point `HARNESS_AGENT_FILE=/app/agents/analyst.md` at deployment time.
 
 ### Step 2: Add a domain skill and lock down Hands egress
 
 1. Create `skills/store-variance/SKILL.md` (and optional `skills/store-variance/scripts/rank_stores.py`) describing your organization's YoY variance formula and output table format.
-2. In [`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) (builder stage), replace `COPY skills/weather-briefing/ /out/assets/skills/weather-briefing/` with `COPY skills/store-variance/ /out/assets/skills/store-variance/` so `chmod -R u=rwX,go=rX /out/assets` and `COPY --from=builder /out/assets/ /app/` stage it at `/app/skills/store-variance/` (or register the skill in Agent Registry via `scripts/register_skills.sh`).
+2. In [`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) (builder stage), replace `COPY skills/weather-briefing/ /out/demo-assets/skills/weather-briefing/` with `COPY skills/store-variance/ /out/demo-assets/skills/store-variance/` so `chmod -R u=rwX,go=rX /out/demo-assets` and `COPY --from=builder /out/demo-assets/ /app/` stage it at `/app/skills/store-variance/` (or register the skill in Agent Registry via `scripts/register_skills.sh`).
 3. Because BigQuery and Google Maps are called through the Brain's loopback MCP Auth Proxy rather than directly from sandbox scripts, disable outbound internet egress in Hands by setting `SANDBOX_ALLOW_EGRESS=false`.
 
 ### Step 3: Provision AuthProviders and Agent Registry Bindings
@@ -301,7 +342,7 @@ make setup-maps-mcp GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="
 
 #### Alternative: static MCP catalog (`deploy/mcp-analyst.json`)
 
-If you prefer explicit static MCP configuration over Agent Registry Bindings (or want to test locally before creating Bindings), add `deploy/mcp-analyst.json`, add `COPY deploy/mcp-analyst.json /out/assets/deploy/mcp-analyst.json` to the builder stage in `deploy/Dockerfile.brain`, and set `STATIC_MCP_CONFIG=/app/deploy/mcp-analyst.json`:
+If you prefer explicit static MCP configuration over Agent Registry Bindings (or want to test locally before creating Bindings), add `deploy/mcp-analyst.json`, add `COPY deploy/mcp-analyst.json /out/demo-assets/deploy/mcp-analyst.json` to the builder stage in `deploy/Dockerfile.brain`, and set `STATIC_MCP_CONFIG=/app/deploy/mcp-analyst.json`:
 
 ```json
 [
