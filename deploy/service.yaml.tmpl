@@ -51,6 +51,10 @@ spec:
               value: "${MAX_TOOL_CALLS_PER_TURN}"
             - name: MAX_TOKENS_PER_TURN
               value: "${MAX_TOKENS_PER_TURN}"
+            - name: MAX_WORKSPACE_BYTES_PER_SESSION
+              value: "${MAX_WORKSPACE_BYTES_PER_SESSION}"
+            - name: MAX_SESSIONS_PER_OWNER
+              value: "${MAX_SESSIONS_PER_OWNER}"
             - name: AGY_ADC_AUTH
               value: "true"
             - name: OTEL_MODE
@@ -75,6 +79,8 @@ spec:
               value: "${MCP_API_KEY_HEADERS_CONFIG}"
             - name: PUBLIC_BASE_URL
               value: "${PUBLIC_BASE_URL}"
+            - name: ALLOWED_ORIGINS
+              value: "${ALLOWED_ORIGINS}"
             - name: CALLER_VERIFY_JWT_AUDIENCE
               value: "${CALLER_VERIFY_JWT_AUDIENCE}"
             - name: IAP_VERIFY_JWT_AUDIENCE

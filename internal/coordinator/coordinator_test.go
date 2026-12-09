@@ -17,8 +17,10 @@ package coordinator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
@@ -123,5 +125,40 @@ func TestCoordinatorTransportAgnosticLifecycleAndBindingsInvalidation(t *testing
 	}
 	if got := coord.getSessionSkills(sess.SessionID); len(got) != 0 {
 		t.Fatalf("expected sessionSkills cleared on delete, got %+v", got)
+	}
+}
+
+func TestCoordinatorMaxSessionsPerOwnerAbove200(t *testing.T) {
+	ctx := context.Background()
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	coord := New(Dependencies{
+		Sessions:            store,
+		Memories:            store,
+		Hands:               exec,
+		Harness:             brain.StubHarness{},
+		MaxSessionsPerOwner: 250,
+	})
+
+	owner := "accounts.google.com:alice"
+	baseTime := time.Now().UTC().Add(-time.Hour)
+	for i := range 250 {
+		if err := store.CreateSession(ctx, state.Session{
+			SessionID:    fmt.Sprintf("sess-%06d", i),
+			Scope:        "default",
+			OwnerSubject: owner,
+			CreatedAt:    baseTime.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("seed session %d: %v", i, err)
+		}
+	}
+
+	_, err := coord.CreateSession(ctx, CreateSessionRequest{
+		Scope:        "default",
+		OwnerSubject: owner,
+	})
+	var coordErr *Error
+	if !errors.As(err, &coordErr) || coordErr.Kind != KindTooManyRequests || coordErr.Code != "session_quota_exceeded" {
+		t.Fatalf("CreateSession at 250/250 err = %v, want KindTooManyRequests (session_quota_exceeded)", err)
 	}
 }

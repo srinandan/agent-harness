@@ -446,19 +446,21 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 }
 
 func (c *Coordinator) countOwnerSessions(ctx context.Context, owner string, capLimit int) (int, error) {
+	const pageSize = 100
+	maxPages := max((capLimit+19)/20+2, 10)
 	count := 0
 	pageToken := ""
-	for range 10 {
+	for range maxPages {
 		res, err := c.deps.Sessions.ListSessions(ctx, state.ListSessionsOptions{
 			OwnerSubject: owner,
-			Limit:        20,
+			Limit:        pageSize,
 			PageToken:    pageToken,
 		})
 		if err != nil {
 			return 0, err
 		}
 		count += len(res.Sessions)
-		if count >= capLimit || res.NextPageToken == "" {
+		if count >= capLimit || res.NextPageToken == "" || res.NextPageToken == pageToken {
 			return count, nil
 		}
 		pageToken = res.NextPageToken
