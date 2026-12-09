@@ -20,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/srinandan/agent-harness/internal/version"
 	"go.opentelemetry.io/contrib/bridges/otelslog"
@@ -169,16 +170,33 @@ func HTTPMiddleware(tracer trace.Tracer, next http.Handler) http.Handler {
 }
 
 func canonicalRoute(method, path string) string {
-	switch {
-	case path == "/healthz", path == "/v1/health", path == "/v1/sessions":
+	switch path {
+	case "/healthz", "/v1/health", "/.well-known/agent-card.json", "/extendedAgentCard", "/a2a", "/v1/sessions", "/v1/auth/finalize", "/v1/auth/callback":
 		return path
-	case len(path) > len("/v1/sessions/") && path[:len("/v1/sessions/")] == "/v1/sessions/":
-		if method == http.MethodPost && len(path) > len("/messages") && path[len(path)-len("/messages"):] == "/messages" {
-			return "/v1/sessions/{session_id}/messages"
-		}
+	}
+	const prefix = "/v1/sessions/"
+	if !strings.HasPrefix(path, prefix) {
+		return "/*"
+	}
+	rest := path[len(prefix):]
+	if rest == "" {
+		return "/*"
+	}
+	slash := strings.IndexByte(rest, '/')
+	if slash < 0 {
 		return "/v1/sessions/{session_id}"
+	}
+	if slash == 0 {
+		return "/*"
+	}
+	tail := rest[slash+1:]
+	switch {
+	case method == http.MethodPost && tail == "messages":
+		return "/v1/sessions/{session_id}/messages"
+	case strings.HasPrefix(tail, "files/") && len(tail) > len("files/"):
+		return "/v1/sessions/{session_id}/files/{path}"
 	default:
-		return path
+		return "/*"
 	}
 }
 
