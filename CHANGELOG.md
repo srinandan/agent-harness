@@ -2,6 +2,18 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.8.1] - 2026-12-09
+
+### Added
+- **Clean `agent-harness-brain-base` runtime target (#104, #105):** Split `deploy/Dockerfile.brain` into a clean reusable `base` target (`agent-harness-brain-base`, zero demo profiles/skills/MCP configs, empty `/app/agents/` and `/app/skills/`, `STATIC_SKILLS_DIR=/app/skills`) and default `demo` target (`agent-harness-brain`, layering the weather-briefing proving sample), updated `deploy/cloudbuild.yaml` and `scripts/build.sh` to build, push, and export SLSA provenance + SPDX SBOMs for both images, added startup verification for empty `STATIC_SKILLS_DIR` + downstream `HARNESS_AGENT_FILE` in `cmd/server/main_test.go`, and documented thin `FROM agent-harness-brain-base` consumption in `docs/forking.md`.
+
+### Changed
+- **Simplified `README.md` (#102):** Tightened the Capabilities table, Security posture bullets, architecture diagram, and Quickstart comments to focus on high-level behavior and remove stale/low-level details.
+- Bumped `internal/version.Version` to `0.8.1`.
+
+### Fixed
+- **Deploy env knobs, OTel route cardinality, and owner session quota paging (#103):** Wired `ALLOWED_ORIGINS`, `MAX_WORKSPACE_BYTES_PER_SESSION`, and `MAX_SESSIONS_PER_OWNER` through `Makefile`, `scripts/deploy.sh`, and `deploy/service.yaml.tmpl`; explicitly matched registered routes and mapped unrecognized/404 paths to `"/*"` in `internal/telemetry/slog.go`; and updated `Coordinator.countOwnerSessions` to page at `Limit: 100` with a `capLimit`-scaled page budget so `MAX_SESSIONS_PER_OWNER > 200` is enforced.
+
 ## [v0.8.0] - 2026-12-08
 
 ### Added
