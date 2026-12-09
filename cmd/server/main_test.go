@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -461,4 +462,105 @@ func TestBuildServerHTTPWiringVerifiersHandsGuardrailAndBudgets(t *testing.T) {
 			t.Fatal("canceling baseCtx did not cancel httpServer.BaseContext (P-4)")
 		}
 	})
+}
+
+func TestBuildServerCleanBaseEmptySkillsAndDownstreamAgentProfile(t *testing.T) {
+	ctx := context.Background()
+
+	// Simulates agent-harness-brain-base: STATIC_SKILLS_DIR explicitly points at
+	// an empty directory while a downstream image supplies HARNESS_AGENT_FILE.
+	emptySkillsDir := t.TempDir()
+	agentDir := t.TempDir()
+	agentFile := filepath.Join(agentDir, "copilot.md")
+	const profileMD = "---\nname: portfolio-copilot\ndescription: \"Portfolio analysis copilot.\"\ntools: []\ninheritMcp: true\n---\n\n# Role & Identity\n\nYou analyze portfolios.\n"
+	if err := os.WriteFile(agentFile, []byte(profileMD), 0o600); err != nil {
+		t.Fatalf("write downstream agent profile: %v", err)
+	}
+
+	// Minimal fake ACP binary that completes the JSON-RPC initialize handshake.
+	fakeACP := filepath.Join(t.TempDir(), "fake-acp.sh")
+	const acpScript = `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeACP, []byte(acpScript), 0o700); err != nil {
+		t.Fatalf("write fake acp script: %v", err)
+	}
+
+	cfg := baseStubConfig(t)
+	cfg.HarnessBin = fakeACP
+	cfg.HarnessAgentFile = agentFile
+	cfg.StaticSkillsDir = emptySkillsDir
+	cfg.StaticSkillsDirExplicit = true
+	cfg.MCPAPIKeyHeadersConfig = filepath.Join("..", "..", "deploy", "mcp-api-key-headers.json")
+
+	built, err := buildServer(ctx, cfg)
+	if err != nil {
+		t.Fatalf("buildServer with empty STATIC_SKILLS_DIR + downstream HARNESS_AGENT_FILE failed: %v", err)
+	}
+	defer func() {
+		_ = built.apiServer.Close(ctx)
+		built.Close(ctx)
+	}()
+
+	handler := built.apiServer.Handler()
+
+	// 1. /v1/health reports the downstream agent profile name.
+	hRec := httptest.NewRecorder()
+	handler.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	if hRec.Code != http.StatusOK || !strings.Contains(hRec.Body.String(), `"agent":"portfolio-copilot"`) {
+		t.Fatalf("GET /v1/health = %d %s, want agent=portfolio-copilot", hRec.Code, hRec.Body.String())
+	}
+
+	// 2. Agent Card publishes the downstream agent with zero weather-briefing artifacts.
+	cardRec := httptest.NewRecorder()
+	handler.ServeHTTP(cardRec, httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil))
+	if cardRec.Code != http.StatusOK {
+		t.Fatalf("GET agent-card = %d %s", cardRec.Code, cardRec.Body.String())
+	}
+	var card struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Skills      []struct {
+			ID string `json:"id"`
+		} `json:"skills"`
+	}
+	if err := json.Unmarshal(cardRec.Body.Bytes(), &card); err != nil {
+		t.Fatalf("decode agent-card: %v", err)
+	}
+	if card.Name != "portfolio-copilot" || card.Description != "Portfolio analysis copilot." {
+		t.Fatalf("agent-card metadata = %+v, want portfolio-copilot", card)
+	}
+	if len(card.Skills) == 0 {
+		t.Fatalf("expected non-empty fallback skills in agent-card, got %+v", card)
+	}
+	for _, sk := range card.Skills {
+		if sk.ID == "weather-briefing" {
+			t.Fatalf("demo skill weather-briefing leaked into clean base agent-card: %+v", card.Skills)
+		}
+	}
+
+	// 3. Session creation succeeds cleanly with loaded_skills=[] when STATIC_SKILLS_DIR is empty.
+	cReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	cReq.Header.Set("Content-Type", "application/json")
+	cRec := httptest.NewRecorder()
+	handler.ServeHTTP(cRec, cReq)
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/sessions = %d %s, want 201", cRec.Code, cRec.Body.String())
+	}
+	var created struct {
+		SessionID    string   `json:"session_id"`
+		LoadedSkills []string `json:"loaded_skills"`
+	}
+	if err := json.Unmarshal(cRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	if len(created.LoadedSkills) != 0 {
+		t.Fatalf("loaded_skills = %v, want empty slice", created.LoadedSkills)
+	}
 }

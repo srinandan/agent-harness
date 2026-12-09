@@ -14,6 +14,7 @@
 
 substitutions:
   _BRAIN_REPO: ""
+  _BRAIN_BASE_REPO: ""
   _HANDS_REPO: ""
   _TAG: "dev"
 
@@ -27,6 +28,7 @@ steps:
       - -c
       - |
         (docker pull "${_BRAIN_REPO}:builder" || true) &
+        (docker pull "${_BRAIN_BASE_REPO}:latest" || true) &
         (docker pull "${_BRAIN_REPO}:latest" || true) &
         wait
 
@@ -60,7 +62,7 @@ steps:
       - .
 
   - name: gcr.io/cloud-builders/docker
-    id: build-brain
+    id: build-brain-base
     waitFor: ['build-brain-deps']
     env:
       - DOCKER_BUILDKIT=1
@@ -68,10 +70,37 @@ steps:
       - build
       - -f
       - deploy/Dockerfile.brain
+      - --target
+      - base
       - --build-arg
       - BUILDKIT_INLINE_CACHE=1
       - --cache-from
       - ${_BRAIN_REPO}:builder
+      - --cache-from
+      - ${_BRAIN_BASE_REPO}:latest
+      - -t
+      - ${_BRAIN_BASE_REPO}:${_TAG}
+      - -t
+      - ${_BRAIN_BASE_REPO}:latest
+      - .
+
+  - name: gcr.io/cloud-builders/docker
+    id: build-brain
+    waitFor: ['build-brain-base']
+    env:
+      - DOCKER_BUILDKIT=1
+    args:
+      - build
+      - -f
+      - deploy/Dockerfile.brain
+      - --target
+      - demo
+      - --build-arg
+      - BUILDKIT_INLINE_CACHE=1
+      - --cache-from
+      - ${_BRAIN_REPO}:builder
+      - --cache-from
+      - ${_BRAIN_BASE_REPO}:latest
       - --cache-from
       - ${_BRAIN_REPO}:latest
       - -t
@@ -101,6 +130,8 @@ steps:
       - .
 
 images:
+  - ${_BRAIN_BASE_REPO}:${_TAG}
+  - ${_BRAIN_BASE_REPO}:latest
   - ${_BRAIN_REPO}:${_TAG}
   - ${_BRAIN_REPO}:latest
   - ${_BRAIN_REPO}:builder

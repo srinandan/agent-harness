@@ -34,26 +34,29 @@ if [[ -z "${PROJECT_ID}" ]]; then
   exit 1
 fi
 
+BRAIN_BASE_REPO_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-brain-base"
 BRAIN_REPO_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-brain"
 HANDS_REPO_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-hands"
+BRAIN_BASE_IMAGE="${BRAIN_BASE_REPO_IMAGE}:${TAG}"
 BRAIN_IMAGE="${BRAIN_REPO_IMAGE}:${TAG}"
 HANDS_IMAGE="${HANDS_REPO_IMAGE}:${TAG}"
 
-echo "==> Building and pushing Brain and Hands images via Cloud Build (SLSA provenance VERIFIED, layer-cached)"
-echo "    Brain: ${BRAIN_IMAGE} (+ :latest, :builder cache)"
-echo "    Hands: ${HANDS_IMAGE} (+ :latest)"
+echo "==> Building and pushing Brain (base + demo) and Hands images via Cloud Build (SLSA provenance VERIFIED, layer-cached)"
+echo "    Brain Base: ${BRAIN_BASE_IMAGE} (+ :latest)"
+echo "    Brain Demo: ${BRAIN_IMAGE} (+ :latest, :builder cache)"
+echo "    Hands:      ${HANDS_IMAGE} (+ :latest)"
 
 gcloud builds submit \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
   --config=deploy/cloudbuild.yaml \
-  --substitutions="_BRAIN_REPO=${BRAIN_REPO_IMAGE},_HANDS_REPO=${HANDS_REPO_IMAGE},_TAG=${TAG}" \
+  --substitutions="_BRAIN_BASE_REPO=${BRAIN_BASE_REPO_IMAGE},_BRAIN_REPO=${BRAIN_REPO_IMAGE},_HANDS_REPO=${HANDS_REPO_IMAGE},_TAG=${TAG}" \
   .
 
 if [[ "${EXPORT_SBOM}" == "true" ]]; then
   echo ""
   echo "==> Exporting SPDX SBOMs via Artifact Analysis"
-  for pair in "brain:${BRAIN_REPO_IMAGE}:${BRAIN_IMAGE}" "hands:${HANDS_REPO_IMAGE}:${HANDS_IMAGE}"; do
+  for pair in "brain-base:${BRAIN_BASE_REPO_IMAGE}:${BRAIN_BASE_IMAGE}" "brain:${BRAIN_REPO_IMAGE}:${BRAIN_IMAGE}" "hands:${HANDS_REPO_IMAGE}:${HANDS_IMAGE}"; do
     label="${pair%%:*}"
     rest="${pair#*:}"
     repo_img="${rest%%:*}"
@@ -81,7 +84,9 @@ fi
 
 echo ""
 echo "Supply-chain verification commands:"
+echo "  gcloud artifacts docker images describe ${BRAIN_BASE_IMAGE} --project=${PROJECT_ID} --show-provenance"
 echo "  gcloud artifacts docker images describe ${BRAIN_IMAGE} --project=${PROJECT_ID} --show-provenance"
 echo "  gcloud artifacts docker images describe ${HANDS_IMAGE} --project=${PROJECT_ID} --show-provenance"
+echo "  gcloud artifacts sbom list --resource=${BRAIN_BASE_IMAGE} --project=${PROJECT_ID}"
 echo "  gcloud artifacts sbom list --resource=${BRAIN_IMAGE} --project=${PROJECT_ID}"
 echo "  gcloud artifacts sbom list --resource=${HANDS_IMAGE} --project=${PROJECT_ID}"
