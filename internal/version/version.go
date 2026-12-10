@@ -16,4 +16,4 @@ package version
 
 // Version is the semantic version of Agent Harness, overridable at build time
 // via -ldflags "-X github.com/srinandan/agent-harness/internal/version.Version=...".
-var Version = "0.8.1"
+var Version = "0.8.2"

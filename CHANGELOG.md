@@ -2,6 +2,15 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.8.2] - 2026-12-10
+
+### Added
+- **Private Cloud Run IAM (`X-Serverless-Authorization`) & IAP (`google_id_token`) MCP auth (#107, #110):** Added `gcpauth.IDTokenProvider` / `MetadataIDTokenProvider` (zero new dependencies, JWT `exp`-aware caching), `auth.ModeGoogleIDToken` for IAP-fronted MCP servers, orthogonal `CloudRunIAM` / `CloudRunAudience` fields on `MCPServerConfig` and `mcpproxy.UpstreamSpec`, automatic `CloudRunIAM: true` detection for Agent Registry-bound `*.run.app` MCP servers (so GFE validates `X-Serverless-Authorization` while forwarding `Authorization: Bearer <OBO/Auth Manager token>` intact), inbound/static `X-Serverless-Authorization` stripping, active-turn enforcement, and single-retry 401/403 ID-token refresh.
+
+### Changed
+- **Forking docs (`docs/forking.md`) (#108, #109, #110):** Updated Step 3c to use the built-in global OneMCP BigQuery URN instead of creating a duplicate `bigquery-mcp` Service, clarified `--mcp-server-spec-type=tool-spec` for custom Cloud Run MCP servers, and documented the private Cloud Run dual-header (`X-Serverless-Authorization` + Auth Manager OBO) and IAP (`google_id_token`) MCP auth patterns.
+- Bumped `internal/version.Version` to `0.8.2`.
+
 ## [v0.8.1] - 2026-12-09
 
 ### Added
