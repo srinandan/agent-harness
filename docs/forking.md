@@ -81,6 +81,15 @@ All remote MCP servers route through the Go control plane's loopback MCP Auth Pr
 3. Deploy with `OBO_PROVIDER=auth_manager` (and `AGENT_REGISTRY_BINDINGS_LOCATION` set to the region holding your Bindings, already wired to `${REGION}` in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl)). At runtime, the harness queries `FetchAvailableBindings` (`bindings:fetchAvailable`) and attaches only the MCP servers explicitly granted to its agent identity, never unbound catalog entries.
 4. Use [`scripts/setup_maps_mcp.sh`](../scripts/setup_maps_mcp.sh) (`make setup-maps-mcp`) as a template for your own domain MCP provisioning script.
 
+### Private Cloud Run and IAP MCP servers
+
+When your agent calls a private first-party Cloud Run MCP server deployed with `--no-allow-unauthenticated`, use Cloud Run's native dual-header pattern (`X-Serverless-Authorization` + `Authorization`):
+
+- **Transport layer (`X-Serverless-Authorization`):** The loopback MCP Auth Proxy mints and caches a Google OIDC ID token from the metadata server (`aud` defaults to the MCP server's `scheme://host` origin, or `cloud_run_audience` if set) and attaches `X-Serverless-Authorization: Bearer <agent-id-token>`. Google Front End (GFE) validates this header against Cloud Run IAM (`roles/run.invoker` granted to the agent's identity) and strips it before forwarding.
+- **Application / user layer (`Authorization`):** Orthogonal to `cloud_run_iam`. When paired with an Agent Registry `AuthProviderBinding` (`auth_mode: "obo"` or `"auth_manager"`), the proxy attaches the Auth Manager 3LO OBO or STS user token in `Authorization: Bearer <user-token>`, which GFE forwards intact (without `SIGNATURE_REMOVED_BY_GOOGLE`) so the MCP server can cryptographically verify the end user.
+- **Automatic detection for bound Cloud Run MCPs:** Any Agent Registry-bound MCP server whose URL host ends in `.run.app` automatically enables `cloud_run_iam: true`, whether or not an `AuthProviderBinding` is attached.
+- **Custom domains or IAP-fronted MCP servers:** In `STATIC_MCP_CONFIG`, set `"cloud_run_iam": true` (and optional `"cloud_run_audience"`) for custom domains mapped to Cloud Run IAM, or set `"auth_mode": "google_id_token"` with `"audience": "<iap-oauth-client-id>"` when targeting an IAP-protected MCP server (`roles/iap.httpsResourceAccessor`).
+
 ### Caller authentication: IAP vs. Cloud Run IAM vs. container-only OIDC
 
 When `OBO_PROVIDER` is enabled (`auth_manager` or `sts`), the control plane requires cryptographic caller verification (`IAP_VERIFY_JWT_AUDIENCE` or `CALLER_VERIFY_JWT_AUDIENCE`) so every `state.Session`, Memory Bank namespace, and 3LO consent record binds to a verified `owner_subject` (`OBO_ALLOW_UNVERIFIED_CALLER=true` is for local development only).

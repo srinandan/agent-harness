@@ -28,10 +28,11 @@ import (
 // AuthMode values controlling how the loopback MCP Auth Proxy authenticates
 // outbound requests to an upstream MCP server.
 const (
-	ModeNone        = "none"
-	ModePlatformADC = "platform_adc"
-	ModeAuthManager = "auth_manager"
-	ModeOBO         = "obo"
+	ModeNone          = "none"
+	ModePlatformADC   = "platform_adc"
+	ModeGoogleIDToken = "google_id_token"
+	ModeAuthManager   = "auth_manager"
+	ModeOBO           = "obo"
 )
 
 // Sentinel errors returned by OBOTokenProvider implementations.
@@ -85,12 +86,14 @@ func NormalizeMode(raw string) (string, error) {
 		return ModeNone, nil
 	case ModePlatformADC:
 		return ModePlatformADC, nil
+	case ModeGoogleIDToken:
+		return ModeGoogleIDToken, nil
 	case ModeAuthManager:
 		return ModeAuthManager, nil
 	case ModeOBO:
 		return ModeOBO, nil
 	default:
-		return "", fmt.Errorf("invalid mcp auth_mode %q: must be %q, %q, %q, or %q", raw, ModeNone, ModePlatformADC, ModeAuthManager, ModeOBO)
+		return "", fmt.Errorf("invalid mcp auth_mode %q: must be %q, %q, %q, %q, or %q", raw, ModeNone, ModePlatformADC, ModeGoogleIDToken, ModeAuthManager, ModeOBO)
 	}
 }
 
