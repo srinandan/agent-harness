@@ -76,7 +76,8 @@ All remote MCP servers route through the Go control plane's loopback MCP Auth Pr
 ### Out-of-band Agent Registry Bindings (recommended)
 
 1. Create an Agent Identity Auth Manager `AuthProvider` for each external MCP server (API key, 2LO, or 3LO OAuth) and grant `roles/agentidentity.user` on that `AuthProvider` to your forked Cloud Run service's SPIFFE Agent Identity.
-2. Register the target MCP server in Agent Registry (`gcloud agent-registry services create`) and create an Agent Registry `Binding` (`gcloud agent-registry bindings create`) linking your deployed agent's `urn:agent:...` (`--source-identifier`), the target MCP server's `urn:mcp:...` (`--target-identifier`), and `--auth-provider-binding`.
+2. Register the target MCP server in Agent Registry (`gcloud agent-registry services create`) — or look up its built-in OneMCP `mcpServerId` URN under `--location=global` if it is a Google Cloud OneMCP server such as BigQuery — and create an Agent Registry `Binding` (`gcloud agent-registry bindings create`) linking your deployed agent's `urn:agent:...` (`--source-identifier`), the target MCP server's `urn:mcp:...` (`--target-identifier`), and `--auth-provider-binding`.
+   - **Custom Cloud Run MCP servers:** Prefer explicit registration via `gcloud agent-registry services create --mcp-server-spec-type=tool-spec` over Cloud Run's `--functional-type=MCP_SERVER` auto-ingestion when you need tool schemas populated in Agent Registry.
 3. Deploy with `OBO_PROVIDER=auth_manager` (and `AGENT_REGISTRY_BINDINGS_LOCATION` set to the region holding your Bindings, already wired to `${REGION}` in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl)). At runtime, the harness queries `FetchAvailableBindings` (`bindings:fetchAvailable`) and attaches only the MCP servers explicitly granted to its agent identity, never unbound catalog entries.
 4. Use [`scripts/setup_maps_mcp.sh`](../scripts/setup_maps_mcp.sh) (`make setup-maps-mcp`) as a template for your own domain MCP provisioning script.
 
@@ -308,21 +309,13 @@ gcloud agent-identity auth-providers add-iam-policy-binding bigquery-mcp-3lo \
   --role="roles/agentidentity.user"
 ```
 
-#### 3c. Register BigQuery MCP and bind both MCP servers in Agent Registry
+#### 3c. Bind BigQuery (OneMCP) and Google Maps MCP in Agent Registry
 
-1. Deploy the forked service first (Step 5 below) so Cloud Run auto-registers `retail-analyst` in Agent Registry, then register `bigquery-mcp` and bind it to `retail-analyst` with the 3LO AuthProvider and BigQuery scope (`--auth-provider-binding-scopes` is required so the harness classifies the binding as per-user `obo`):
+1. Deploy the forked service first (Step 5 below) so Cloud Run auto-registers `retail-analyst` in Agent Registry. Because BigQuery is exposed via Google Cloud OneMCP (`https://bigquery.googleapis.com/mcp`), the BigQuery MCP server is already registered in Agent Registry under `--location=global` (`displayName="bigquery.googleapis.com"`). You do not need to run `gcloud agent-registry services create` for it — look up its existing `mcpServerId` URN directly and create the `Binding` with the 3LO AuthProvider and BigQuery scope (`--auth-provider-binding-scopes` is required so the harness classifies the binding as per-user `obo`):
 
 ```bash
-gcloud agent-registry services create bigquery-mcp \
-  --project="${PROJECT_ID}" \
-  --location="${REGION}" \
-  --display-name="BigQuery MCP" \
-  --description="Google Cloud BigQuery remote MCP server" \
-  --mcp-server-spec-type=no-spec \
-  --interfaces="protocolBinding=jsonrpc,url=https://bigquery.googleapis.com/mcp"
-
 SOURCE_AGENT_URN="$(gcloud agent-registry agents list --project="${PROJECT_ID}" --location="${REGION}" --filter="displayName=${SERVICE_NAME}" --format="value(agentId)" --limit=1)"
-BQ_MCP_URN="$(gcloud agent-registry mcp-servers list --project="${PROJECT_ID}" --location="${REGION}" --filter="displayName=\"BigQuery MCP\"" --format="value(mcpServerId)" --limit=1)"
+BQ_MCP_URN="$(gcloud agent-registry mcp-servers list --project="${PROJECT_ID}" --location=global --filter='displayName="bigquery.googleapis.com"' --format="value(mcpServerId)" --limit=1)"
 
 gcloud agent-registry bindings create "${SERVICE_NAME}-bigquery" \
   --project="${PROJECT_ID}" \
@@ -333,6 +326,8 @@ gcloud agent-registry bindings create "${SERVICE_NAME}-bigquery" \
   --auth-provider-binding="projects/${PROJECT_ID}/locations/${REGION}/authProviders/bigquery-mcp-3lo" \
   --auth-provider-binding-scopes="https://www.googleapis.com/auth/bigquery"
 ```
+
+> **Custom Cloud Run MCP servers:** Unlike built-in Google Cloud OneMCP servers, custom Cloud Run MCP servers do need registration in Agent Registry. Prefer explicit registration with `gcloud agent-registry services create --mcp-server-spec-type=tool-spec` over `--functional-type=MCP_SERVER` auto-ingestion when tool schemas need to be populated in Agent Registry.
 
 2. Provision and bind the second MCP server (**Google Maps Grounding Lite MCP**, vaulted API key) using the shipped helper script:
 
@@ -392,7 +387,7 @@ make deploy GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION
   AR_REPO="${AR_REPO}" HARNESS_AGENT_FILE=/app/agents/analyst.md \
   SANDBOX_ALLOW_EGRESS=false
 
-# 4. Run Step 3c above to bind bigquery-mcp + google-maps, provision IAP + smoke SA,
+# 4. Run Step 3c above to bind BigQuery (OneMCP) + google-maps, provision IAP + smoke SA,
 #    then enable native Cloud Run IAP + Auth Manager OBO
 make setup-iap GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}"
 make deploy GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
