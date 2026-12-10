@@ -65,6 +65,7 @@ var serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 // Options configures the loopback MCP Auth Proxy (ADR-0014).
 type Options struct {
 	PlatformTokens    gcpauth.TokenProvider
+	IDTokens          gcpauth.IDTokenProvider
 	OBOProvider       auth.OBOTokenProvider
 	Guardrail         guardrails.Guardrail
 	GuardrailFailOpen bool
@@ -78,16 +79,18 @@ type Options struct {
 // UpstreamSpec describes an upstream MCP server registered with the loopback
 // proxy, including its dual-identity OBO/Auth Manager auth parameters.
 type UpstreamSpec struct {
-	Name           string
-	URL            string
-	Headers        map[string]string
-	AuthMode       string
-	AuthProviderID string
-	HeaderName     string
-	Audience       string
-	Scopes         []string
-	ContinueURI    string
-	QuotaProject   string
+	Name             string
+	URL              string
+	Headers          map[string]string
+	AuthMode         string
+	AuthProviderID   string
+	HeaderName       string
+	Audience         string
+	Scopes           []string
+	ContinueURI      string
+	QuotaProject     string
+	CloudRunIAM      bool
+	CloudRunAudience string
 }
 
 // TurnBinding associates the active turn's verified CallerIdentity and optional
@@ -99,16 +102,18 @@ type TurnBinding struct {
 }
 
 type upstreamTarget struct {
-	Name           string
-	TargetURL      *url.URL
-	AuthMode       string
-	AuthProviderID string
-	HeaderName     string
-	Audience       string
-	Scopes         []string
-	ContinueURI    string
-	QuotaProject   string
-	StaticHeaders  map[string]string
+	Name             string
+	TargetURL        *url.URL
+	AuthMode         string
+	AuthProviderID   string
+	HeaderName       string
+	Audience         string
+	Scopes           []string
+	ContinueURI      string
+	QuotaProject     string
+	CloudRunIAM      bool
+	CloudRunAudience string
+	StaticHeaders    map[string]string
 }
 
 type activeTurn struct {
@@ -142,6 +147,7 @@ type cachedToken struct {
 // plane without leaking tokens or consent URLs into logs or traces.
 type Proxy struct {
 	platformTokens    gcpauth.TokenProvider
+	idTokens          gcpauth.IDTokenProvider
 	oboProvider       auth.OBOTokenProvider
 	guardrail         guardrails.Guardrail
 	guardrailFailOpen bool
@@ -182,6 +188,10 @@ func StartProxy(opts Options) (*Proxy, error) {
 	if platformTokens == nil {
 		platformTokens = gcpauth.NewADCTokenProvider()
 	}
+	idTokens := opts.IDTokens
+	if idTokens == nil {
+		idTokens = gcpauth.NewMetadataIDTokenProvider()
+	}
 	oboProvider := opts.OBOProvider
 	if oboProvider == nil {
 		oboProvider = auth.DisabledProvider{}
@@ -205,6 +215,7 @@ func StartProxy(opts Options) (*Proxy, error) {
 
 	p := &Proxy{
 		platformTokens:    platformTokens,
+		idTokens:          idTokens,
 		oboProvider:       oboProvider,
 		guardrail:         guardrail,
 		guardrailFailOpen: opts.GuardrailFailOpen,
@@ -310,10 +321,10 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 	staticHeaders := make(map[string]string, len(spec.Headers))
 	for k, v := range spec.Headers {
 		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "" || lk == strings.ToLower(ProxyTokenHeader) || lk == "x-user-assertion" {
+		if lk == "" || lk == strings.ToLower(ProxyTokenHeader) || lk == "x-user-assertion" || lk == "x-serverless-authorization" {
 			continue
 		}
-		if (mode == auth.ModePlatformADC || mode == auth.ModeAuthManager || mode == auth.ModeOBO) &&
+		if (mode == auth.ModePlatformADC || mode == auth.ModeGoogleIDToken || mode == auth.ModeAuthManager || mode == auth.ModeOBO) &&
 			(lk == "authorization" || lk == "proxy-authorization" || lk == "x-goog-api-key") {
 			continue
 		}
@@ -321,16 +332,18 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 	}
 
 	target := upstreamTarget{
-		Name:           name,
-		TargetURL:      parsedURL,
-		AuthMode:       mode,
-		AuthProviderID: strings.TrimSpace(spec.AuthProviderID),
-		HeaderName:     strings.TrimSpace(spec.HeaderName),
-		Audience:       strings.TrimSpace(spec.Audience),
-		Scopes:         append([]string(nil), spec.Scopes...),
-		ContinueURI:    strings.TrimSpace(spec.ContinueURI),
-		QuotaProject:   strings.TrimSpace(spec.QuotaProject),
-		StaticHeaders:  staticHeaders,
+		Name:             name,
+		TargetURL:        parsedURL,
+		AuthMode:         mode,
+		AuthProviderID:   strings.TrimSpace(spec.AuthProviderID),
+		HeaderName:       strings.TrimSpace(spec.HeaderName),
+		Audience:         strings.TrimSpace(spec.Audience),
+		Scopes:           append([]string(nil), spec.Scopes...),
+		ContinueURI:      strings.TrimSpace(spec.ContinueURI),
+		QuotaProject:     strings.TrimSpace(spec.QuotaProject),
+		CloudRunIAM:      spec.CloudRunIAM,
+		CloudRunAudience: strings.TrimSpace(spec.CloudRunAudience),
+		StaticHeaders:    staticHeaders,
 	}
 
 	p.upstreamMu.Lock()
@@ -521,7 +534,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, false, rpcReq, http.StatusForbidden, "MCP stream denied: no active turn bound for session")
 		return
 	}
-	if target.AuthMode != auth.ModeNone && target.AuthMode != "" && (!hasTurn || turnCanceled) {
+	if ((target.AuthMode != auth.ModeNone && target.AuthMode != "") || target.CloudRunIAM) && (!hasTurn || turnCanceled) {
 		writeProxyError(w, isJSONRPC, rpcReq, http.StatusForbidden, "authenticated MCP request denied: no active turn bound for session")
 		return
 	}
@@ -565,16 +578,27 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If a cached OBO or Auth Manager token was rejected upstream with 401/403,
-	// evict the cache entry and retry once with ForceRefreshToken.
+	// If a cached OBO, Auth Manager, or ID token was rejected upstream with 401/403,
+	// evict the cache entry and retry once with a fresh token.
 	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
-		(target.AuthMode == auth.ModeOBO || target.AuthMode == auth.ModeAuthManager) && fromCache && buffered {
+		(target.AuthMode == auth.ModeOBO || target.AuthMode == auth.ModeAuthManager || target.AuthMode == auth.ModeGoogleIDToken || target.CloudRunIAM) &&
+		fromCache && buffered {
 		_ = resp.Body.Close()
 		if cacheKey, ok := buildTokenCacheKey(target, turn.caller); ok {
 			p.evictCachedToken(cacheKey)
 		}
+		if target.AuthMode == auth.ModeGoogleIDToken {
+			p.evictCachedToken(buildIDTokenCacheKey(target.Name, effectiveIDTokenAudience(target.Audience, target.TargetURL)))
+		}
+		if target.CloudRunIAM {
+			p.evictCachedToken(buildIDTokenCacheKey(target.Name, effectiveIDTokenAudience(target.CloudRunAudience, target.TargetURL)))
+		}
 
-		refreshed, _, refreshErr := p.resolveAuth(spanCtx, sessionID, target, turn.caller, authRes.AccessToken)
+		forceTok := authRes.AccessToken
+		if forceTok == "" {
+			forceTok = "__force_refresh__"
+		}
+		refreshed, _, refreshErr := p.resolveAuth(spanCtx, sessionID, target, turn.caller, forceTok)
 		if refreshErr != nil {
 			p.handleAuthError(spanCtx, w, sessionID, target, oboProviderName, subjectHash, turn, isJSONRPC, rpcReq, refreshErr, start, endSpan)
 			return
@@ -677,13 +701,18 @@ func (p *Proxy) resolveAuth(
 	caller auth.CallerIdentity,
 	forceRefreshToken string,
 ) (auth.TokenResult, bool, error) {
+	var (
+		res       auth.TokenResult
+		fromCache bool
+		err       error
+	)
 	switch target.AuthMode {
 	case auth.ModeNone, "":
-		return auth.TokenResult{}, false, nil
+		// App-level auth is none; CloudRunIAM below may still attach X-Serverless-Authorization.
 	case auth.ModePlatformADC:
-		tok, err := p.platformTokens.AccessToken(ctx)
-		if err != nil {
-			return auth.TokenResult{}, false, fmt.Errorf("platform ADC token: %w", err)
+		tok, tokErr := p.platformTokens.AccessToken(ctx)
+		if tokErr != nil {
+			return auth.TokenResult{}, false, fmt.Errorf("platform ADC token: %w", tokErr)
 		}
 		qp := target.QuotaProject
 		if qp == "" {
@@ -693,50 +722,128 @@ func (p *Proxy) resolveAuth(
 		if qp != "" {
 			extra["x-goog-user-project"] = qp
 		}
-		return auth.TokenResult{
+		res = auth.TokenResult{
 			AccessToken:  tok,
 			TokenType:    "Bearer",
 			HeaderName:   "Authorization",
 			ExtraHeaders: extra,
-		}, false, nil
+		}
+	case auth.ModeGoogleIDToken:
+		aud := effectiveIDTokenAudience(target.Audience, target.TargetURL)
+		tok, cached, tokErr := p.resolveIDToken(ctx, target.Name, aud, forceRefreshToken != "")
+		if tokErr != nil {
+			return auth.TokenResult{}, false, fmt.Errorf("google ID token: %w", tokErr)
+		}
+		res = auth.TokenResult{
+			AccessToken: tok,
+			TokenType:   "Bearer",
+			HeaderName:  "Authorization",
+		}
+		fromCache = cached
 	case auth.ModeOBO, auth.ModeAuthManager:
 		cacheKey, canCache := buildTokenCacheKey(target, caller)
 		if forceRefreshToken == "" && canCache {
 			if cached, ok := p.getCachedToken(cacheKey); ok {
-				return cached, true, nil
+				res = cached
+				fromCache = true
 			}
 		}
-		res, err := p.oboProvider.Resolve(ctx, auth.OBOContext{
-			Caller:                 caller,
-			SessionID:              sessionID,
-			ServerName:             target.Name,
-			TargetURL:              target.TargetURL.String(),
-			AuthProviderID:         target.AuthProviderID,
-			HeaderName:             target.HeaderName,
-			Audience:               target.Audience,
-			Scopes:                 target.Scopes,
-			ContinueURI:            target.ContinueURI,
-			ForceRefreshToken:      forceRefreshToken,
-			AllowAgentUserFallback: target.AuthMode == auth.ModeAuthManager,
-		})
-		if err != nil {
-			return auth.TokenResult{}, false, err
-		}
-		if target.QuotaProject != "" {
-			if res.ExtraHeaders == nil {
-				res.ExtraHeaders = map[string]string{}
+		if !fromCache {
+			res, err = p.oboProvider.Resolve(ctx, auth.OBOContext{
+				Caller:                 caller,
+				SessionID:              sessionID,
+				ServerName:             target.Name,
+				TargetURL:              target.TargetURL.String(),
+				AuthProviderID:         target.AuthProviderID,
+				HeaderName:             target.HeaderName,
+				Audience:               target.Audience,
+				Scopes:                 target.Scopes,
+				ContinueURI:            target.ContinueURI,
+				ForceRefreshToken:      forceRefreshToken,
+				AllowAgentUserFallback: target.AuthMode == auth.ModeAuthManager,
+			})
+			if err != nil {
+				return auth.TokenResult{}, false, err
 			}
-			if _, exists := res.ExtraHeaders["x-goog-user-project"]; !exists {
-				res.ExtraHeaders["x-goog-user-project"] = target.QuotaProject
+			if target.QuotaProject != "" {
+				res.ExtraHeaders = cloneStringMap(res.ExtraHeaders)
+				if _, exists := res.ExtraHeaders["x-goog-user-project"]; !exists {
+					res.ExtraHeaders["x-goog-user-project"] = target.QuotaProject
+				}
+			}
+			if canCache && p.isCacheable(res) {
+				p.putCachedToken(cacheKey, res)
 			}
 		}
-		if canCache && p.isCacheable(res) {
-			p.putCachedToken(cacheKey, res)
-		}
-		return res, false, nil
 	default:
 		return auth.TokenResult{}, false, fmt.Errorf("unsupported auth mode %q", target.AuthMode)
 	}
+
+	if target.CloudRunIAM {
+		aud := effectiveIDTokenAudience(target.CloudRunAudience, target.TargetURL)
+		idTok, idCached, idErr := p.resolveIDToken(ctx, target.Name, aud, forceRefreshToken != "")
+		if idErr != nil {
+			return auth.TokenResult{}, false, fmt.Errorf("cloud run IAM ID token: %w", idErr)
+		}
+		res.ExtraHeaders = cloneStringMap(res.ExtraHeaders)
+		res.ExtraHeaders["X-Serverless-Authorization"] = "Bearer " + idTok
+		if idCached {
+			fromCache = true
+		}
+	}
+	return res, fromCache, nil
+}
+
+func (p *Proxy) resolveIDToken(ctx context.Context, serverName, audience string, forceRefresh bool) (string, bool, error) {
+	if p.idTokens == nil {
+		return "", false, fmt.Errorf("ID token provider is not configured")
+	}
+	key := buildIDTokenCacheKey(serverName, audience)
+	if !forceRefresh {
+		if cached, ok := p.getCachedToken(key); ok {
+			return cached.AccessToken, true, nil
+		}
+	}
+	tok, exp, err := p.idTokens.IDToken(ctx, audience)
+	if err != nil {
+		return "", false, err
+	}
+	entry := auth.TokenResult{
+		AccessToken: tok,
+		TokenType:   "Bearer",
+		ExpiresAt:   exp,
+	}
+	if p.isCacheable(entry) {
+		p.putCachedToken(key, entry)
+	}
+	return tok, false, nil
+}
+
+func buildIDTokenCacheKey(serverName, audience string) tokenCacheKey {
+	return tokenCacheKey{
+		subject:    "__agent__",
+		serverName: serverName,
+		authMode:   auth.ModeGoogleIDToken,
+		audience:   audience,
+	}
+}
+
+func effectiveIDTokenAudience(explicit string, targetURL *url.URL) string {
+	if aud := strings.TrimSpace(explicit); aud != "" {
+		return aud
+	}
+	if targetURL == nil {
+		return ""
+	}
+	return targetURL.Scheme + "://" + targetURL.Host
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src)+1)
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 func (p *Proxy) handleAuthError(
@@ -830,6 +937,7 @@ func (p *Proxy) roundTrip(
 	outReq.Header.Del("Accept-Encoding")
 	outReq.Header.Del(ProxyTokenHeader)
 	outReq.Header.Del("Authorization")
+	outReq.Header.Del("X-Serverless-Authorization")
 	outReq.Header.Del("Proxy-Authorization")
 	outReq.Header.Del("X-User-Assertion")
 	outReq.Header.Del("X-Goog-IAP-JWT-Assertion")

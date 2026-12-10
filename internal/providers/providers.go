@@ -34,16 +34,18 @@ import (
 // Only Name, URL, and Headers are forwarded to Brain ACP harnesses via
 // ToBrainSpec().
 type MCPServerConfig struct {
-	Name           string            `json:"name"`
-	URL            string            `json:"url"`
-	Headers        map[string]string `json:"headers,omitempty"`
-	AuthMode       string            `json:"auth_mode,omitempty"`
-	AuthProviderID string            `json:"auth_provider_id,omitempty"`
-	HeaderName     string            `json:"header_name,omitempty"`
-	Audience       string            `json:"audience,omitempty"`
-	Scopes         []string          `json:"scopes,omitempty"`
-	ContinueURI    string            `json:"continue_uri,omitempty"`
-	QuotaProject   string            `json:"quota_project,omitempty"`
+	Name             string            `json:"name"`
+	URL              string            `json:"url"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	AuthMode         string            `json:"auth_mode,omitempty"`
+	AuthProviderID   string            `json:"auth_provider_id,omitempty"`
+	HeaderName       string            `json:"header_name,omitempty"`
+	Audience         string            `json:"audience,omitempty"`
+	Scopes           []string          `json:"scopes,omitempty"`
+	ContinueURI      string            `json:"continue_uri,omitempty"`
+	QuotaProject     string            `json:"quota_project,omitempty"`
+	CloudRunIAM      bool              `json:"cloud_run_iam,omitempty"`
+	CloudRunAudience string            `json:"cloud_run_audience,omitempty"`
 }
 
 // ToBrainSpec projects MCPServerConfig down to the minimal transport-only

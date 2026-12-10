@@ -457,8 +457,9 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 			continue
 		}
 		spec := MCPServerConfig{
-			Name: boundMCPServerName(srv),
-			URL:  httpURL,
+			Name:        boundMCPServerName(srv),
+			URL:         httpURL,
+			CloudRunIAM: isCloudRunHost(httpURL),
 		}
 		if b.AuthProviderBinding != nil && strings.TrimSpace(b.AuthProviderBinding.AuthProvider) != "" {
 			spec.AuthProviderID = strings.TrimSpace(b.AuthProviderBinding.AuthProvider)
@@ -848,6 +849,15 @@ func firstHTTPURL(ifaces []arInterface) string {
 		}
 	}
 	return ""
+}
+
+func isCloudRunHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return strings.HasSuffix(host, ".run.app") && len(host) > len(".run.app")
 }
 
 func cloneFileMap(src map[string][]byte) map[string][]byte {
