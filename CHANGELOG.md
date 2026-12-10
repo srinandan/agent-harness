@@ -2,6 +2,14 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.8.3] - 2026-12-10
+
+### Fixed
+- **Auth Manager `"Authorization: Bearer"` header parsing (#113, #114):** Parsed `"<HeaderName>: <Scheme>"` values returned in Auth Manager `success.header` into separate `HeaderName` and `TokenType` fields in `AuthManagerProvider` (with defense-in-depth in `TokenResult.Apply`), fixing immediate HTTP 502 failures from Go's `http.DefaultTransport` rejecting invalid header field names on 2LO/3LO OAuth MCP calls, and logged sanitized transport errors (`sanitizeErrorMessage(err)`) on `mcpproxy.roundTrip` failures.
+
+### Changed
+- Bumped `internal/version.Version` to `0.8.3`.
+
 ## [v0.8.2] - 2026-12-10
 
 ### Added
