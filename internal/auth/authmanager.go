@@ -198,10 +198,10 @@ func (p *AuthManagerProvider) Resolve(ctx context.Context, req OBOContext) (Toke
 					expiresAt = parsed
 				}
 			}
-			header := p.resolveCredentialHeader(req.HeaderName, resp.Success.Header, req.ServerName, req.TargetURL)
+			header, tokenType := p.resolveCredentialHeader(req.HeaderName, resp.Success.Header, req.ServerName, req.TargetURL)
 			return TokenResult{
 				AccessToken: resp.Success.Token,
-				TokenType:   "Bearer",
+				TokenType:   tokenType,
 				HeaderName:  header,
 				ExpiresAt:   expiresAt,
 			}, nil
@@ -371,22 +371,41 @@ func (p *AuthManagerProvider) retrieveOnce(ctx context.Context, endpoint string,
 	return out, nil
 }
 
-func (p *AuthManagerProvider) resolveCredentialHeader(explicitHeader, providerHeader, serverName, targetURL string) string {
-	if h := strings.TrimSpace(explicitHeader); h != "" {
-		return h
+func parseCredentialHeader(raw string) (headerName, tokenType string) {
+	s := strings.TrimSpace(raw)
+	if before, after, ok := strings.Cut(s, ":"); ok {
+		return strings.TrimSpace(before), strings.TrimSpace(after)
 	}
-	h := strings.TrimSpace(providerHeader)
+	return s, ""
+}
+
+func (p *AuthManagerProvider) resolveCredentialHeader(explicitHeader, providerHeader, serverName, targetURL string) (string, string) {
+	if raw := strings.TrimSpace(explicitHeader); raw != "" {
+		h, scheme := parseCredentialHeader(raw)
+		if h == "" {
+			h = "Authorization"
+		}
+		if scheme == "" {
+			scheme = "Bearer"
+		}
+		return h, scheme
+	}
+	h, scheme := parseCredentialHeader(providerHeader)
 	if h == "" {
-		return "Authorization"
+		h = "Authorization"
+	}
+	if scheme == "" {
+		scheme = "Bearer"
 	}
 	// OAuth (2LO/3LO) credentials always use the Authorization header returned
-	// by Auth Manager. Only API-key credentials (which Auth Manager's API-key
-	// connector emits as generic "X-API-Key") consult the declarative
+	// by Auth Manager (which emits "<HeaderName>: <Scheme>", e.g.
+	// "Authorization: Bearer"). Only API-key credentials (which Auth Manager's
+	// API-key connector emits as generic "X-API-Key") consult the declarative
 	// APIKeyHeaders mapping.
 	if strings.EqualFold(h, "X-API-Key") {
 		if mapped := p.apiKeyHeaders.Resolve(serverName, targetURL); mapped != "" {
-			return mapped
+			return mapped, scheme
 		}
 	}
-	return h
+	return h, scheme
 }

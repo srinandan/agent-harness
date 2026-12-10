@@ -562,7 +562,8 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	upstreamURL := buildUpstreamURL(target.TargetURL, r.PathValue("rest"), r.URL.RawQuery)
 	resp, err := p.roundTrip(spanCtx, r, upstreamURL, bodyBytes, buffered, target, authRes)
 	if err != nil {
-		endSpan(http.StatusBadGateway, false, err)
+		sanitized := sanitizeErrorMessage(err)
+		endSpan(http.StatusBadGateway, false, errors.New(sanitized))
 		p.logger.WarnContext(spanCtx, "mcp_proxy_call",
 			"session_id", sessionID,
 			"server_name", target.Name,
@@ -572,7 +573,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			"status_code", http.StatusBadGateway,
 			"consent_required", false,
 			"duration_ms", time.Since(start).Milliseconds(),
-			"error", "upstream request failed",
+			"error", sanitized,
 		)
 		writeProxyError(w, isJSONRPC, rpcReq, http.StatusBadGateway, "upstream MCP server unavailable")
 		return

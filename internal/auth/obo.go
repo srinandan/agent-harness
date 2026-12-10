@@ -139,11 +139,17 @@ func (r TokenResult) Apply(req *http.Request) {
 		return
 	}
 	header := strings.TrimSpace(r.HeaderName)
+	typ := strings.TrimSpace(r.TokenType)
+	if before, after, ok := strings.Cut(header, ":"); ok {
+		header = strings.TrimSpace(before)
+		if typ == "" {
+			typ = strings.TrimSpace(after)
+		}
+	}
 	if header == "" {
 		header = "Authorization"
 	}
 	if strings.EqualFold(header, "Authorization") && !hasAuthSchemePrefix(tok) {
-		typ := strings.TrimSpace(r.TokenType)
 		if typ == "" {
 			typ = "Bearer"
 		}
