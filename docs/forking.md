@@ -37,6 +37,46 @@ Tips for `agent-harness-brain-base` consumers:
 - **Empty static skills:** `STATIC_SKILLS_DIR=/app/skills` starts empty cleanly so dynamic skill discovery through Agent Registry works without exposing `weather-briefing`.
 - **Hands sandbox image:** Reuse the matching `<region>-docker.pkg.dev/<project>/<repo>/agent-harness-hands:<tag>` image for Python 3.13 stdlib scripts, or extend it per [section 6](#6-customize-the-hands-sandbox-image) if your skills need third-party Python packages.
 
+### Dedicated GEAP ReasoningEngine (Sessions & Memory Bank)
+
+`agent-harness-brain-base` bakes in `STATE_STORE_MODE=geap` without a default `GEAP_AGENT_ENGINE_ID`. Every downstream app deployed in the same GCP project **must** set `GEAP_AGENT_ENGINE_ID` (and `GEAP_LOCATION`) at deploy time to its own dedicated GEAP `ReasoningEngine` (for example `<app>-state` or `<app>-agent`). Never reuse `agent-harness-state` across apps, or sessions and Memory Bank entries will mix across agents.
+
+1. **Create a passive ReasoningEngine** (if your app does not already have one):
+
+```bash
+TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)"
+curl -fsSL -X POST \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "x-goog-user-project: ${PROJECT_ID}" \
+  -H "Content-Type: application/json" \
+  "https://${REGION}-aiplatform.googleapis.com/v1beta1/projects/${PROJECT_ID}/locations/${REGION}/reasoningEngines" \
+  -d "{
+    \"displayName\": \"${SERVICE_NAME}-state\",
+    \"description\": \"Passive GEAP Agent Runtime backing Sessions and Memory Bank for ${SERVICE_NAME}\",
+    \"spec\": { \"identityType\": \"AGENT_IDENTITY\" }
+  }"
+```
+
+2. **Grant `roles/aiplatform.agentContextEditor`** to the downstream Cloud Run service's Agent Identity so it can read and write Sessions and Memory Bank on that ReasoningEngine:
+
+```bash
+AGENT_PRINCIPAL="principal://agents.global.org-${ORG_ID}.system.id.goog/resources/run/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+  --member="${AGENT_PRINCIPAL}" \
+  --role="roles/aiplatform.agentContextEditor" \
+  --condition="expression=resource.name.startsWith('projects/${PROJECT_NUMBER}/locations/${REGION}/reasoningEngines/${GEAP_AGENT_ENGINE_ID}'),title=${SERVICE_NAME}-geap-state"
+```
+
+3. **Tune memory and session ownership per role:**
+   - Set `ASYNC_MEMORY_GENERATION=true` (default) for primary conversational agents that should build long-term user memories, and `ASYNC_MEMORY_GENERATION=false` for stateless reviewer, critic, or batch worker agents.
+   - In BFF topologies, sessions and memories bind to the calling Service Account's subject unless delegated end-user identity is enabled via `X-User-Assertion` (`OBO_TRUSTED_ASSERTION_SUBJECTS` + `OBO_USER_ASSERTION_JWT_AUDIENCE`).
+
+### Option A production checklist (BFF, OAuth scopes, and skill discovery)
+
+- **BFF 3LO OAuth callback proxy:** When the agent sits behind private Cloud Run IAP and a separate BFF calls it as a Service Account, set the Auth Manager provider's `--three-legged-oauth-default-continue-uri` to the BFF (for example `https://<bff-host>/auth/callback`). Have the BFF validate CSRF state and `POST` to the agent's `/v1/auth/finalize` under the BFF's IAP Service Account identity, preserving pending prompt context in a short-lived `HttpOnly` cookie when Cloud Run URL aliases differ.
+- **Canonical Google OAuth scopes in Agent Registry Bindings:** Pass canonical scope URIs (for example `openid,https://www.googleapis.com/auth/userinfo.email`) rather than shorthand aliases like `email` in `--auth-provider-binding-scopes` so Auth Manager's granted-scope check matches Google OAuth's token response without looping consent.
+- **Skill discovery hygiene in `agents/*.md`:** Instruct downstream agents to call `search_skills` only (never `list_skills`) and grant per-skill `roles/agentregistry.viewer` via `gcloud agent-registry skills add-iam-policy-binding`. This prevents dumping hundreds of unrelated project or 1P skills into prompt context.
+
 ---
 
 ## Option B: Fork the full repository
