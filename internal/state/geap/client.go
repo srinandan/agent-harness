@@ -41,6 +41,7 @@ const (
 	maxResponseBytes      = 8 << 20  // 8 MiB default response cap
 	maxSingleSessionBytes = 16 << 20 // 16 MiB cap for single GetSession so oversized legacy sessions remain readable/deletable (D-1)
 	maxGEAPListPageSize   = 20       // keep ListSessions pages safely under 8 MiB (D-1)
+	maxGEAPEventsPageSize = 10       // keep /events pages bounded even with large :appendEvent stateDelta snapshots
 	lroPollInterval       = 200 * time.Millisecond
 	lroMaxPolls           = 25
 )
@@ -279,8 +280,9 @@ type geapPartDTO struct {
 	Text string `json:"text,omitempty"`
 }
 
-// GetSession retrieves session metadata and all chronological events from GEAP.
-func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Session, error) {
+// GetSessionMetadata retrieves session metadata and durable sessionState from
+// GEAP without fetching the session's /events log.
+func (c *Client) GetSessionMetadata(ctx context.Context, sessionID string) (state.Session, error) {
 	sessURL := fmt.Sprintf("%s/%s/sessions/%s", c.baseURL, c.engineParent(), url.PathEscape(sessionID))
 	raw, err := c.doJSONWithLimit(ctx, http.MethodGet, sessURL, nil, maxSingleSessionBytes)
 	if err != nil {
@@ -295,12 +297,21 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Sessio
 		return state.Session{}, fmt.Errorf("decode geap session %q: %w", sessionID, err)
 	}
 
+	return sessionFromDTO(sessionID, dto), nil
+}
+
+// GetSession retrieves session metadata and all chronological events from GEAP.
+func (c *Client) GetSession(ctx context.Context, sessionID string) (state.Session, error) {
+	sess, err := c.GetSessionMetadata(ctx, sessionID)
+	if err != nil {
+		return state.Session{}, err
+	}
+
 	events, err := c.listEvents(ctx, sessionID)
 	if err != nil {
 		return state.Session{}, err
 	}
 
-	sess := sessionFromDTO(sessionID, dto)
 	sess.Events = events
 	return sess, nil
 }
@@ -488,11 +499,13 @@ func (c *Client) listEvents(ctx context.Context, sessionID string) ([]state.Turn
 	pageToken := ""
 
 	for {
-		endpoint := base
+		q := url.Values{}
+		q.Set("pageSize", strconv.Itoa(maxGEAPEventsPageSize))
 		if pageToken != "" {
-			endpoint += "?pageToken=" + url.QueryEscape(pageToken)
+			q.Set("pageToken", pageToken)
 		}
-		raw, err := c.doJSON(ctx, http.MethodGet, endpoint, nil)
+		endpoint := base + "?" + q.Encode()
+		raw, err := c.doJSONWithLimit(ctx, http.MethodGet, endpoint, nil, maxSingleSessionBytes)
 		if err != nil {
 			return nil, fmt.Errorf("geap list events %q: %w", sessionID, err)
 		}

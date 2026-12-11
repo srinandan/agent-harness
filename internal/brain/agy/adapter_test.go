@@ -87,8 +87,8 @@ func TestNewAdapterDefaultsAndFlags(t *testing.T) {
 	if a.Name() != "agy" {
 		t.Fatalf("Name() = %q, want agy", a.Name())
 	}
-	if len(a.opts.Args) < 2 || a.opts.Args[0] != "acp" {
-		t.Fatalf("unexpected default agy args: %v", a.opts.Args)
+	if len(a.opts.Args) < 2 || a.opts.Args[0] != "acp" || !slices.Contains(a.opts.Args, "--process-per-session") {
+		t.Fatalf("expected --process-per-session even without agent profile, got %v", a.opts.Args)
 	}
 
 	profile := &brain.AgentProfile{Name: "weather-advisor", Raw: []byte("---\nname: weather-advisor\n---\n# Role\nHi\n")}

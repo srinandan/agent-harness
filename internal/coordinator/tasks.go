@@ -48,7 +48,7 @@ func (c *Coordinator) CancelSessionTask(
 	}
 	defer releaseTurn()
 
-	sess, err := c.GetSession(ctx, sessionID, caller)
+	sess, err := c.GetSessionMetadata(ctx, sessionID, caller)
 	if err != nil {
 		return err
 	}

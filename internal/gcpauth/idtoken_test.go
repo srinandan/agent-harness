@@ -126,4 +126,50 @@ func TestMetadataIDTokenProviderFallbackTTLAndErrors(t *testing.T) {
 			t.Fatal("expected empty token error")
 		}
 	})
+
+	t.Run("oversized body rejected", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(strings.Repeat("a", maxMetadataIDTokenBytes+16)))
+		}))
+		defer srv.Close()
+		p := &MetadataIDTokenProvider{endpoint: srv.URL, httpClient: srv.Client()}
+		if _, _, err := p.IDToken(context.Background(), "https://mcp.run.app"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("expected oversized error, got %v", err)
+		}
+	})
+
+	t.Run("malformed JWT payload falls back to default TTL", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		for _, tok := range []string{
+			"hdr.!!!bad-base64!!!.sig",
+			"hdr." + base64.RawURLEncoding.EncodeToString([]byte(`{not-json`)) + ".sig",
+			"hdr." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":0}`)) + ".sig",
+		} {
+			if got := parseJWTExpiry(tok); !got.IsZero() {
+				t.Fatalf("parseJWTExpiry(%q) = %v, want zero time", tok, got)
+			}
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("hdr." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":-5}`)) + ".sig"))
+		}))
+		defer srv.Close()
+		p := &MetadataIDTokenProvider{endpoint: srv.URL, httpClient: srv.Client(), nowFn: func() time.Time { return now }}
+		_, exp, err := p.IDToken(context.Background(), "https://mcp.run.app")
+		if err != nil || !exp.Equal(now.Add(defaultIDTokenFallbackTTL)) {
+			t.Fatalf("IDToken fallback exp = (%v, %v), want %v", exp, err, now.Add(defaultIDTokenFallbackTTL))
+		}
+	})
+
+	t.Run("canceled context returns error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("tok"))
+		}))
+		defer srv.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		p := &MetadataIDTokenProvider{endpoint: srv.URL, httpClient: srv.Client()}
+		if _, _, err := p.IDToken(ctx, "https://mcp.run.app"); err == nil {
+			t.Fatal("expected canceled context error")
+		}
+	})
 }

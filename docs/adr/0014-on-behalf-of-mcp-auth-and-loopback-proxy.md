@@ -13,7 +13,7 @@ However, relying solely on Agent Identity breaks down as soon as the agent calls
 1. **Confused deputy risk**: Calling data-plane MCP servers with the Brain's Agent Identity grants every caller the union of the agent's data permissions rather than scoping access to the invoking end user.
 2. **Missing end-user attribution**: Downstream audit logs record only the agent principal, losing traceability to the human user who initiated the request.
 3. **Stale tokens frozen in ACP sessions**: Today `internal/providers/agentregistry.go` attaches static OAuth2 `Authorization` headers to `brain.MCPServerSpec`, which `internal/brain/agy/adapter.go` passes once during ACP `session/new` (forcing a 45-minute `HARNESS_SESSION_MAX_AGE` refresh workaround and placing bearer tokens inside the ACP subprocess).
-4. **Hands sandbox security boundary**: Cloud Run Sandbox containers (`hands-python`) execute untrusted skill scripts and shell commands. Injecting user OBO tokens into Hands would allow a prompt injection or malicious script to exfiltrate end-user credentials.
+4. **Hands sandbox security boundary**: Cloud Run Sandbox containers (`hands-python`) execute untrusted Python skill scripts and code in a distroless runtime (no `/bin/sh`). Injecting user OBO tokens into Hands would allow a prompt injection or malicious script to exfiltrate end-user credentials.
 5. **Agent Gateway SWP readiness gap (#39)**: While Agent Gateway is the preferred long-term enterprise egress control plane, Cloud Run's self-managed Secure Web Proxy (SWP) Agent Gateway path is currently Gated Preview, requires VPC + CA Service + TLS Inspection Policy + SWP + custom root CA injection in distroless containers, breaks outbound mTLS (`*.mtls.googleapis.com` / `*.mtls.run.app`), and does not yet provide turnkey end-user OBO token brokering on Cloud Run. Meanwhile, **Agent Identity Auth Manager** (`agentidentitycredentials.googleapis.com`) already works directly from Cloud Run with `--identity-type=agent-identity` and requires no SWP or VPC setup.
 
 ## Decision
@@ -39,9 +39,12 @@ flowchart LR
     Broker -.->|"Future (#39)"| AGW["Agent Gateway<br/>(assertion passthrough)"]
 ```
 
-### 1. Dual-identity split (Platform vs. OBO)
+### 1. Dual-identity split (Platform, Vaulted, ID Token, Cloud Run IAM, and OBO)
 
 - Platform dependencies (`platform_adc`), including GEAP, Model Armor, Cloud Trace/Logging, and the hosted Agent Registry MCP server, continue using the Brain's Agent Identity (ADC).
+- Agent-scoped vaulted credentials (`auth_manager`) fetch API keys or 2LO tokens from Agent Identity Auth Manager without exposing secrets to `agy acp` or Hands.
+- Audience-scoped Google OIDC ID tokens (`google_id_token`, via `gcpauth.IDTokenProvider`) authenticate IAP-protected MCP servers using `Authorization: Bearer <id-token>`.
+- Orthogonal Cloud Run IAM transport (`cloud_run_iam: true`, auto-enabled for Agent Registry-bound `*.run.app` MCP servers) attaches `X-Serverless-Authorization: Bearer <id-token>` via `gcpauth.IDTokenProvider` while keeping `Authorization` free for per-user OBO or Auth Manager credentials.
 - Data-plane MCP servers (`obo`) authenticate per turn on behalf of the invoking caller via `OBOTokenProvider`.
 - Hands remains 100% credential-free: user OBO tokens are never passed into Cloud Run Sandbox containers (`hands-python`) or their environment variables. When a workflow needs authenticated external data processed in a sandbox script, the Brain invokes the MCP tool through the loopback proxy and writes only the non-secret tool result into `/workspaces/<session_id>`.
 
@@ -64,25 +67,34 @@ type OBOContext struct {
     SessionID      string
     ServerName     string
     TargetURL      string
+    AuthMode       string // "obo" or "auth_manager"
     AuthProviderID string // e.g., Auth Manager provider resource name
+    HeaderName     string // optional override (e.g., "X-Goog-Api-Key")
+    ContinueURI    string // optional 3LO callback redirect URI
     Scopes         []string
+    ForceRefresh   bool
 }
 
 type TokenResult struct {
     AccessToken  string
-    TokenType    string            // defaults to "Bearer"
+    TokenType    string            // defaults to "Bearer" when HeaderName is Authorization
+    HeaderName   string            // defaults to "Authorization"
     ExpiresAt    time.Time
     ExtraHeaders map[string]string
 }
 
-// ErrConsentRequired wraps a ConsentURL when 3-legged OAuth user consent is needed.
+// ConsentRequiredError wraps a ConsentURL and finalization metadata when 3LO user consent is needed.
 type ConsentRequiredError struct {
-    ServerName string
-    ConsentURL string
-    Message    string
+    ServerName     string
+    AuthProviderID string
+    ConsentURL     string
+    ConsentNonce   string
+    UID            string
+    Message        string
 }
 
 type OBOTokenProvider interface {
+    Name() string
     Resolve(ctx context.Context, req OBOContext) (TokenResult, error)
 }
 ```
@@ -100,9 +112,9 @@ Adapters behind this seam:
 - Register remote MCP servers with `agy acp` using loopback URLs (`http://127.0.0.1:<port>/mcp/{session_id}/{server_name}`) and **zero** sensitive headers in ACP `session/new`.
 - On every outbound MCP request:
   1. Look up the active turn's `CallerIdentity` and OTel `trace.SpanContext` by `session_id` (safe because turns are serialized per session).
-  2. Resolve the server's auth mode (`platform_adc` vs `obo`).
-  3. Fetch a fresh credential (with short in-memory expiry-aware caching keyed by `(caller.Subject, server_name)` and never shared across users) and inject `Authorization` (plus `x-goog-user-project` for Google APIs).
-  4. Stream HTTP and SSE responses without buffering (`FlushInterval: -1`) so Streamable HTTP MCP servers work identically to direct connections.
+  2. Resolve the server's auth mode (`platform_adc`, `auth_manager`, `obo`, `google_id_token`, or `none`) plus optional orthogonal Cloud Run IAM (`cloud_run_iam`).
+  3. Fetch fresh credentials (with short in-memory expiry-aware caching keyed by `(caller.Subject, server_name)` for OBO and never shared across users) and inject the target credential header (`Authorization` or custom `HeaderName`, plus `X-Serverless-Authorization` when `cloud_run_iam` is set and `x-goog-user-project` for Google APIs).
+  4. Buffer and screen MCP responses through Model Armor (`ScreenToolOutput`) when guardrails are enabled (decompressing `gzip`, rejecting stacked/unsupported `Content-Encoding` fail-closed, and screening decoded JSON strings and object keys) and inline local JSON Schema `$defs`/`$ref` pointers on `tools/list` responses; otherwise stream HTTP and SSE responses directly.
   5. Never forward the raw inbound Cloud Run transport ID token (`aud = <cloud-run-service-url>`) to third-party MCP servers.
   6. Strip all `Authorization` and credential headers from logs, error messages, and OTel spans.
 
@@ -117,7 +129,7 @@ Adapters behind this seam:
 
 - Nest an `mcp.proxy.call` child span under `invoke_agent` (correlated via `BindSessionTurn`) recording only non-secret attributes:
   - `harness.mcp.server`
-  - `harness.mcp.auth_mode` (`"platform_adc"`, `"obo"`, or `"none"`)
+  - `harness.mcp.auth_mode` (`"platform_adc"`, `"auth_manager"`, `"obo"`, `"google_id_token"`, or `"none"`)
   - `harness.mcp.obo_provider` (`"auth_manager"`, `"sts"`, `"gateway_passthrough"`, `"fake"`)
   - `harness.caller.subject_hash` (salted/truncated SHA-256 hash, never raw PII or tokens)
   - `harness.mcp.consent_required` (boolean)

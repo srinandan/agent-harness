@@ -25,15 +25,15 @@ Empirical testing against `agy v1.5.25` confirmed how `agy acp` handles custom p
 Introduce a declarative, forkable agent profile mechanism wired behind the existing `brain.Harness` seam:
 
 1. **Repo-level agent profile (`agents/default.md`)**:
-   - Ship a default non-coding Markdown profile at `agents/default.md` tailored to the weather-briefing proving scenario (`name: agent-harness-default`, `tools: []`, `inheritMcp: true`, `inheritCustomizations: true` so workspace-staged `.agents/skills/*/SKILL.md` bundles remain discoverable while `$HOME` stays clean in distroless).
-   - Bake `agents/` into `/app/agents/` in `deploy/Dockerfile.brain`. Forking Agent Harness to a new domain requires editing `agents/default.md` (or adding another profile under `agents/` and setting `HARNESS_AGENT_FILE`) without changing Go code.
+   - Ship a default non-coding Markdown profile at `agents/default.md` tailored to the weather-briefing proving scenario (`name: agent-harness-default`, `tools: []`, `inheritMcp: true`, `inheritCustomizations: false` so untrusted workspace `.agents/` files cannot inject host customizations while the Go control plane explicitly stages and exposes skills through Hands).
+   - Split `deploy/Dockerfile.brain` into a clean reusable `base` target (`agent-harness-brain-base`, with an empty `/app/agents/` and `/app/skills/` for downstream `FROM` consumers) and a default `demo` target that bakes `agents/`, `skills/weather-briefing/`, and `deploy/mcp-maps.json` via the `demo-assets` stage. Forking Agent Harness to a new domain requires extending the `base` image with a custom `/app/agents/*.md` profile (or editing `agents/default.md` in a full fork and setting `HARNESS_AGENT_FILE`) without changing Go code.
 2. **Configuration (`internal/config`)**:
    - Add `HARNESS_AGENT_FILE` (path to the Markdown agent profile; defaults to `./agents/default.md` if present, or `/app/agents/default.md` in the Brain container; setting it to `none` or empty reverts to the default `agy` agent).
    - Add `HARNESS_MAX_ACTIVE_SESSIONS` (integer, default `2` when `--process-per-session` is active) to bound concurrent ACP worker processes inside the container.
    - Surface the active profile name as `"agent"` in `GET /v1/health` (and log it at startup).
 3. **Native `agy` profile staging & bounded worker lifecycle (`internal/brain/agy`, `internal/brain/acp`)**:
    - Parse the profile's YAML frontmatter (`name`, `description`) and Markdown body in `internal/brain/profile.go` (pure stdlib parser, zero new dependencies).
-   - On `agy.Adapter.Start`, stage the profile into `$HOME/.gemini/config/agents/<name>.md` and ensure `HARNESS_ARGS` includes `--process-per-session` and `--agent <name>`.
+   - On `agy.Adapter.Start`, stage the profile into `$HOME/.gemini/config/agents/<name>.md` and ensure `HARNESS_ARGS` always includes `--process-per-session` (even when `HARNESS_AGENT_FILE=none`, logging a warning if no profile is loaded) plus `--agent <name>` when a profile is configured.
    - Add `Client.CloseSession(ctx, sessionID)` (`session/close`) to `internal/brain/acp`.
    - Maintain a bounded LRU of active logical sessions in `agy.Adapter`: before opening a new ACP session beyond `MaxActiveSessions` (or on `RefreshSession`), close the oldest ACP session via `session/close`. Because `SessionStore` persists turn history and `BuildHydratedPrompt` re-hydrates cold-start sessions, worker eviction is transparent to callers.
    - Keep the existing ACP permission gate (ADR-0002) active as defense-in-depth even though built-in host coding tools are stripped from the model schema.

@@ -41,11 +41,17 @@ Tips for `agent-harness-brain-base` consumers:
 
 `agent-harness-brain-base` bakes in `STATE_STORE_MODE=geap` without a default `GEAP_AGENT_ENGINE_ID`. Every downstream app deployed in the same GCP project **must** set `GEAP_AGENT_ENGINE_ID` (and `GEAP_LOCATION`) at deploy time to its own dedicated GEAP `ReasoningEngine` (for example `<app>-state` or `<app>-agent`). Never reuse `agent-harness-state` across apps, or sessions and Memory Bank entries will mix across agents.
 
-1. **Create a passive ReasoningEngine** (if your app does not already have one):
+1. **Create a passive ReasoningEngine** (if your app does not already have one) and resolve your project/org identifiers:
 
 ```bash
+export PROJECT_ID="your-gcp-project"
+export REGION="us-central1"
+export SERVICE_NAME="your-service-name"
+PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
+ORG_ID="$(gcloud projects get-ancestors "${PROJECT_ID}" --format='json' | jq -r '.[] | select(.type=="organization") | .id')"
+
 TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)"
-curl -fsSL -X POST \
+OP_JSON="$(curl -fsSL -X POST \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "x-goog-user-project: ${PROJECT_ID}" \
   -H "Content-Type: application/json" \
@@ -54,7 +60,16 @@ curl -fsSL -X POST \
     \"displayName\": \"${SERVICE_NAME}-state\",
     \"description\": \"Passive GEAP Agent Runtime backing Sessions and Memory Bank for ${SERVICE_NAME}\",
     \"spec\": { \"identityType\": \"AGENT_IDENTITY\" }
-  }"
+  }")"
+# Extract the ReasoningEngine ID once the creation LRO finishes (or look up by displayName):
+GEAP_AGENT_ENGINE_ID="$(echo "${OP_JSON}" | jq -r '.name // empty' | sed -n 's|.*/reasoningEngines/\([^/]*\)/operations/.*|\1|p')"
+if [[ -z "${GEAP_AGENT_ENGINE_ID}" ]]; then
+  GEAP_AGENT_ENGINE_ID="$(curl -fsSL \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "x-goog-user-project: ${PROJECT_ID}" \
+    "https://${REGION}-aiplatform.googleapis.com/v1beta1/projects/${PROJECT_ID}/locations/${REGION}/reasoningEngines" \
+    | jq -r --arg name "${SERVICE_NAME}-state" '.reasoningEngines[]? | select(.displayName==$name) | .name' | head -n1 | awk -F/ '{print $NF}')"
+fi
 ```
 
 2. **Grant `roles/aiplatform.agentContextEditor`** to the downstream Cloud Run service's Agent Identity so it can read and write Sessions and Memory Bank on that ReasoningEngine:
@@ -87,7 +102,7 @@ To turn a full fork into a dedicated domain agent (such as a financial analyst, 
 
 Pick a distinct service name, Artifact Registry repository, and GEAP Agent Runtime display name so your fork deploys alongside other agents in the same GCP project:
 
-- Set `SERVICE_NAME`, `AR_REPO`, and `GEAP_ENGINE_DISPLAY_NAME` via environment variables or defaults in [`Makefile`](../Makefile), [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), [`scripts/build.sh`](../scripts/build.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh).
+- Set `SERVICE_NAME`, `AR_REPO`, and `GEAP_ENGINE_DISPLAY_NAME` via environment variables (or update defaults in [`Makefile`](../Makefile) for `SERVICE_NAME`, and in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), [`scripts/build.sh`](../scripts/build.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh) for `AR_REPO` and `GEAP_ENGINE_DISPLAY_NAME`).
 - Update the Go module path in [`go.mod`](../go.mod) and import paths if you plan to import packages from this repo externally (optional for standalone deployments).
 
 ## 2. Replace the agent profile and system prompt
@@ -187,7 +202,7 @@ Model Armor runs in two layers (see [ADR-0008](adr/0008-model-armor-dual-layer-g
 
 To customize Model Armor for your domain (recommended):
 
-- Set a fork-specific `MODEL_ARMOR_TEMPLATE_ID` and `DLP_INSPECT_TEMPLATE_ID` in [`Makefile`](../Makefile), [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh).
+- Set a fork-specific `MODEL_ARMOR_TEMPLATE_ID` (via [`Makefile`](../Makefile), [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh)) and `DLP_INSPECT_TEMPLATE_ID` (via [`scripts/setup_infra.sh`](../scripts/setup_infra.sh)).
 - Edit the Cloud DLP `infoTypes` and `customInfoTypes` in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh) to match the secrets, customer identifiers, or compliance patterns relevant to your domain.
 - Set `MODEL_ARMOR_FLOOR_MODE=inspect_only` if you want project-wide Layer 1 Floor Settings to audit without blocking, or keep the default `inspect_and_block`.
 - Optionally add `MODEL_ARMOR_RESPONSE_TEMPLATE` in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) if response screening should use a stricter template than prompt screening.
@@ -203,7 +218,7 @@ If your skill scripts require extra Python libraries or CLI tools inside the iso
 
 - Add Python packages to [`deploy/Dockerfile.hands`](../deploy/Dockerfile.hands) using a multi-stage build: install dependencies in a `python:3.13-slim` builder stage (for example, `pip install --target=/opt/pydeps ...`), copy `/opt/pydeps` into the `gcr.io/distroless/python3-debian13:nonroot` runtime stage, and set `ENV PYTHONPATH=/opt/pydeps`.
 - Keep the container running as UID/GID `65532` (matching the distroless Brain container so `/workspace` file permissions align), keep `ENTRYPOINT []` so Cloud Run Sandbox commands invoke `python3` directly, and never bake model API keys or GCP credentials into the Hands image.
-- If your domain scripts do not need outbound internet access, set `SANDBOX_ALLOW_EGRESS=false` in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) to block all egress from Cloud Run Sandboxes.
+- If your domain scripts do not need outbound internet access, pass `SANDBOX_ALLOW_EGRESS=false` to `make deploy` (or change the default in [`Makefile`](../Makefile) and [`scripts/deploy.sh`](../scripts/deploy.sh)) to block all egress from Cloud Run Sandboxes.
 
 ## 7. Tune model and observability
 
@@ -267,12 +282,12 @@ You are a headless Retail Data Analyst running inside Agent Harness on Cloud Run
 
 # Execution Rules
 
-- Operate exclusively through attached MCP tools (`bigquery_mcp`, `google_maps`, `hands`, and `agentregistry` when enabled). Never attempt host shell commands or local repository edits.
+- Operate exclusively through attached MCP tools (`bigquery_googleapis_com`, `google_maps`, `hands`, and `agentregistry` when enabled; rename `bigquery_googleapis_com` to `bigquery_mcp` if using the static JSON fallback below). Never attempt host shell commands or local repository edits.
 - For BigQuery questions, always discover schemas first (`list_dataset_ids`, `list_table_ids`, `get_table_info`) before writing SQL.
 - Always use `execute_sql_readonly` with explicit partition/date filters and a `LIMIT` clause (at most 500 rows). Never run DDL, DML, or unfiltered `SELECT *` scans.
 - For location context around store addresses or coordinates returned by BigQuery, call `google_maps` MCP tools to inspect nearby transit and competitors.
 - When multi-step variance calculations or summary formatting are needed, run Python scripts inside the credential-free `hands` sandbox (`sandbox_exec` with `["python3", ...]` / `sandbox_write_file`; the default Hands image has no shell).
-- Never ask users to paste OAuth tokens, API keys, or service-account JSON. If `bigquery_mcp` returns an authorization requirement, pause cleanly so the control plane can prompt for 3LO consent.
+- Never ask users to paste OAuth tokens, API keys, or service-account JSON. If `bigquery_googleapis_com` (or `bigquery_mcp`) returns an authorization requirement, pause cleanly so the control plane can prompt for 3LO consent.
 - Cite the BigQuery dataset/table names and date window in every final answer, and keep executive summaries concise with a Markdown comparison table.
 ```
 
@@ -281,7 +296,7 @@ You are a headless Retail Data Analyst running inside Agent Harness on Cloud Run
 ### Step 2: Add a domain skill and lock down Hands egress
 
 1. Create `skills/store-variance/SKILL.md` (and optional `skills/store-variance/scripts/rank_stores.py`) describing your organization's YoY variance formula and output table format.
-2. In [`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) (builder stage), replace `COPY skills/weather-briefing/ /out/demo-assets/skills/weather-briefing/` with `COPY skills/store-variance/ /out/demo-assets/skills/store-variance/` so `chmod -R u=rwX,go=rX /out/demo-assets` and `COPY --from=builder /out/demo-assets/ /app/` stage it at `/app/skills/store-variance/` (or register the skill in Agent Registry via `scripts/register_skills.sh`).
+2. In [`deploy/Dockerfile.brain`](../deploy/Dockerfile.brain) (`demo-assets` stage, Stage 2b), replace `COPY skills/weather-briefing/ /out/demo-assets/skills/weather-briefing/` with `COPY skills/store-variance/ /out/demo-assets/skills/store-variance/` so `chmod -R u=rwX,go=rX /out/demo-assets` and `COPY --from=demo-assets /out/demo-assets/ /app/` stage it at `/app/skills/store-variance/` (or register the skill in Agent Registry via `scripts/register_skills.sh`).
 3. Because BigQuery and Google Maps are called through the Brain's loopback MCP Auth Proxy rather than directly from sandbox scripts, disable outbound internet egress in Hands by setting `SANDBOX_ALLOW_EGRESS=false`.
 
 ### Step 3: Provision AuthProviders and Agent Registry Bindings
@@ -386,7 +401,7 @@ make setup-maps-mcp GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="
 
 #### Alternative: static MCP catalog (`deploy/mcp-analyst.json`)
 
-If you prefer explicit static MCP configuration over Agent Registry Bindings (or want to test locally before creating Bindings), add `deploy/mcp-analyst.json`, add `COPY deploy/mcp-analyst.json /out/demo-assets/deploy/mcp-analyst.json` to the builder stage in `deploy/Dockerfile.brain`, and set `STATIC_MCP_CONFIG=/app/deploy/mcp-analyst.json`:
+If you prefer explicit static MCP configuration over Agent Registry Bindings (or want to test locally before creating Bindings), add `deploy/mcp-analyst.json`, add `COPY deploy/mcp-analyst.json /out/demo-assets/deploy/mcp-analyst.json` to the `demo-assets` stage (Stage 2b) in `deploy/Dockerfile.brain`, and set `STATIC_MCP_CONFIG=/app/deploy/mcp-analyst.json`:
 
 ```json
 [
@@ -471,7 +486,7 @@ curl -N -X POST "${SERVICE_URL}/v1/sessions/${SID}/messages" \
   -d '{"message":"Which West Coast stores dropped >10% YoY in Q4 in retail_ops.store_revenue, and what transit is near the bottom 3?"}'
 # Emits:
 #   event: auth_required
-#   data: {"session_id":"...","server_name":"bigquery_mcp","auth_provider_id":"projects/.../authProviders/bigquery-mcp-3lo","consent_url":"https://accounts.google.com/o/oauth2/v2/auth?...","consent_nonce":"...","uid":"..."}
+#   data: {"session_id":"...","server_name":"bigquery_googleapis_com","auth_provider_id":"projects/.../authProviders/bigquery-mcp-3lo","consent_url":"https://accounts.google.com/o/oauth2/v2/auth?...","consent_nonce":"...","uid":"..."}
 
 # 3. After completing consent in the browser, finalize with user_id_validation_state
 #    and the original consent_nonce:

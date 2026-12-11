@@ -28,6 +28,7 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/coordinator"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/providers"
@@ -380,9 +381,29 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		t.Fatalf("unexpected FinalizeConsentRequest: %+v", finalizedReq)
 	}
 
-	// Optional GET /v1/auth/callback renders a read-only confirmation page with
-	// a CSRF cookie; clicking confirm POSTs to /v1/auth/finalize and completes.
-	cbReq := httptest.NewRequest(http.MethodGet, "/v1/auth/callback?userIdValidationState=enc-state-2&consentNonce=nonce-alice-123&authProviderId=bq-auth", nil)
+	// Unsolicited GET /v1/auth/callback without a matching pending_consent must
+	// be rejected (409 Conflict) rather than rendering arbitrary authProviderId.
+	unsolicitedReq := httptest.NewRequest(http.MethodGet, "/v1/auth/callback?userIdValidationState=enc-state-2&consentNonce=nonce-alice-123&authProviderId=evil-provider", nil)
+	unsolicitedReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	unsolicitedRec := httptest.NewRecorder()
+	handler.ServeHTTP(unsolicitedRec, unsolicitedReq)
+	if unsolicitedRec.Code != http.StatusConflict {
+		t.Fatalf("unsolicited GET /v1/auth/callback = %d %s, want 409", unsolicitedRec.Code, unsolicitedRec.Body.String())
+	}
+
+	// Re-seed pending_consent and verify GET /v1/auth/callback renders a read-only
+	// confirmation page with a CSRF cookie; clicking confirm POSTs to /v1/auth/finalize.
+	if err := store.UpdateSessionState(context.Background(), created.SessionID, map[string]any{
+		"pending_consent": coordinator.PendingConsent{
+			ServerName:     "bq",
+			AuthProviderID: "projects/demo-proj/locations/us-central1/authProviders/bq-auth",
+			ConsentNonce:   "nonce-alice-123",
+			UID:            "uid-alice-456",
+		},
+	}); err != nil {
+		t.Fatalf("re-seed pending_consent: %v", err)
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, "/v1/auth/callback?userIdValidationState=enc-state-2&uid=uid-alice-456&authProviderId=bq-auth", nil)
 	cbReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	cbRec := httptest.NewRecorder()
 	handler.ServeHTTP(cbRec, cbReq)
@@ -391,7 +412,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	}
 	csrfCookie := findCookie(t, cbRec.Result().Cookies(), authConsentCSRFCookie)
 	formReq := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
-		strings.NewReader("csrf_token="+csrfCookie.Value+"&user_id_validation_state=enc-state-2&consent_nonce=nonce-alice-123&auth_provider_id=bq-auth"))
+		strings.NewReader("csrf_token="+csrfCookie.Value+"&session_id="+created.SessionID+"&user_id_validation_state=enc-state-2&consent_nonce=nonce-alice-123&auth_provider_id=bq-auth"))
 	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	formReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
 	formReq.AddCookie(csrfCookie)

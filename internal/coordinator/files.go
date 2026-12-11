@@ -46,7 +46,7 @@ func (c *Coordinator) WriteSessionFile(ctx context.Context, sessionID, relPath s
 // confined workspace for callers that already hold AcquireSessionTurn (e.g.,
 // A2A inline FilePart staging).
 func (c *Coordinator) WriteSessionFileLocked(ctx context.Context, sessionID, relPath string, data []byte, caller auth.CallerIdentity) (string, error) {
-	if _, err := c.GetSession(ctx, sessionID, caller); err != nil {
+	if _, err := c.GetSessionMetadata(ctx, sessionID, caller); err != nil {
 		return "", err
 	}
 	if len(data) > MaxWorkspaceFileBytes {
@@ -87,7 +87,7 @@ func (c *Coordinator) WriteSessionFileLocked(ctx context.Context, sessionID, rel
 // ReadSessionFile reads raw bytes (up to MaxWorkspaceFileBytes) from relPath
 // inside sessionID's confined workspace after verifying ownership.
 func (c *Coordinator) ReadSessionFile(ctx context.Context, sessionID, relPath string, caller auth.CallerIdentity) ([]byte, string, error) {
-	if _, err := c.GetSession(ctx, sessionID, caller); err != nil {
+	if _, err := c.GetSessionMetadata(ctx, sessionID, caller); err != nil {
 		return nil, "", err
 	}
 	cleanRel, err := sanitizeWorkspaceRelPath(relPath, false)

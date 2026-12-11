@@ -199,7 +199,7 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 {
   "name": "agent-harness-default",
   "description": "Headless Cloud Run agent harness...",
-  "version": "0.8.0",
+  "version": "0.8.3",
   "supportedInterfaces": [
     {
       "url": "https://<service-url>/a2a",
@@ -259,7 +259,7 @@ Caller token verification behaves as follows (see [ADR-0015](../adr/0015-cloud-r
 
 A2A v1.0.1 JSON-RPC 2.0 endpoint sharing the control plane's session coordinator, Model Armor zero-leak guardrails, and OTel GenAI telemetry (request body capped at 36 MiB to accommodate up to 5 inline 5 MiB base64 binary `Part` attachments plus JSON overhead). Uses A2A v1.0 ProtoJSON wire shapes (no `kind` discriminators, `ROLE_USER`/`ROLE_AGENT` roles, `TASK_STATE_*` enums, and unified `Part` objects with `text`/`raw`/`url`/`data`, `filename`, and `mediaType`). Deprecated v0.3 method names (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`, `agent/getAuthenticatedExtendedCard`) return `-32601 Method not found`.
 
-JSON-RPC error responses always include `"id"` (`null` on parse or pre-decode authentication errors; the request's `"id"` once decoded, including version mismatch). Server authentication/authorization error codes sit outside the JSON-RPC and A2A reserved `-32768..-32000` range (`-31001` unauthenticated, `-31003` forbidden).
+JSON-RPC error responses always include `"id"` (`null` on parse or pre-decode authentication errors; the request's `"id"` once decoded, including version mismatch). Server authentication, authorization, and quota error codes sit outside the JSON-RPC and A2A reserved `-32768..-32000` range (`-31001` unauthenticated, `-31003` forbidden, `-31029` rate/quota exceeded).
 
 Documented intentional relaxations relative to A2A v1.0.1:
 - **Default `A2A-Version` (§3.6.2):** Omitting `A2A-Version` defaults to `1.0` for ergonomics with simple `curl` and SDK callers; an explicit `A2A-Version` header or query parameter with a major.minor other than `1.0` returns `-32009` (`VersionNotSupportedError`).
@@ -333,6 +333,9 @@ type SkillProvider interface {
 type ToolProvider interface {
     ListMCPServers(ctx context.Context) ([]MCPServerConfig, error)
 }
+// MCPServerConfig supports auth_mode ("none", "platform_adc", "auth_manager",
+// "obo", "google_id_token"), optional audience, and orthogonal cloud_run_iam /
+// cloud_run_audience (X-Serverless-Authorization).
 
 // internal/state
 type SessionStore interface {
@@ -342,6 +345,17 @@ type SessionStore interface {
     UpdateSessionState(ctx context.Context, sessionID string, patch map[string]any) error
     AppendEvent(ctx context.Context, sessionID string, event TurnEvent) error
     DeleteSession(ctx context.Context, sessionID string) error
+}
+
+// Optional interface implemented by stores (GEAP, InMemoryStore) that can load
+// session metadata and sessionState without fetching conversation event history.
+type SessionMetadataStore interface {
+    GetSessionMetadata(ctx context.Context, sessionID string) (Session, error)
+}
+
+// internal/gcpauth
+type IDTokenProvider interface {
+    IDToken(ctx context.Context, audience string) (token string, expiresAt time.Time, err error)
 }
 
 type MemoryStore interface {
