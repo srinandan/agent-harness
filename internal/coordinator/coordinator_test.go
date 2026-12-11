@@ -25,6 +25,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 )
@@ -160,5 +161,75 @@ func TestCoordinatorMaxSessionsPerOwnerAbove200(t *testing.T) {
 	var coordErr *Error
 	if !errors.As(err, &coordErr) || coordErr.Kind != KindTooManyRequests || coordErr.Code != "session_quota_exceeded" {
 		t.Fatalf("CreateSession at 250/250 err = %v, want KindTooManyRequests (session_quota_exceeded)", err)
+	}
+}
+
+type capturingMCPProxyBridge struct {
+	specs []mcpproxy.UpstreamSpec
+}
+
+func (b *capturingMCPProxyBridge) OBOProviderName() string { return "none" }
+func (b *capturingMCPProxyBridge) EndpointForSession(_ string, spec mcpproxy.UpstreamSpec) (brain.MCPServerSpec, error) {
+	b.specs = append(b.specs, spec)
+	return brain.MCPServerSpec{Name: spec.Name, URL: "http://127.0.0.1:9999/mcp"}, nil
+}
+func (b *capturingMCPProxyBridge) BindSessionTurn(string, context.Context, mcpproxy.TurnBinding) func() {
+	return func() {}
+}
+func (b *capturingMCPProxyBridge) RemoveSession(string) {}
+func (b *capturingMCPProxyBridge) FinalizeConsent(context.Context, auth.FinalizeConsentRequest) error {
+	return nil
+}
+
+type eventsFailingStore struct {
+	*state.InMemoryStore
+}
+
+func (s eventsFailingStore) GetSession(context.Context, string) (state.Session, error) {
+	return state.Session{}, errors.New("events endpoint 8 MiB overflow")
+}
+
+func TestCoordinatorForwardsCloudRunIAMAndDeletesViaMetadata(t *testing.T) {
+	ctx := context.Background()
+	mem := state.NewInMemoryStore()
+	store := eventsFailingStore{InMemoryStore: mem}
+	exec := hands.NewLocalExecutor(t.TempDir())
+	proxyBridge := &capturingMCPProxyBridge{}
+	boundTools := &cacheableBoundToolProvider{
+		specs: []providers.MCPServerConfig{{
+			Name:             "cr_mcp",
+			URL:              "https://svc.run.app/mcp",
+			AuthMode:         auth.ModeGoogleIDToken,
+			Audience:         "iap-client",
+			CloudRunIAM:      true,
+			CloudRunAudience: "https://svc.run.app",
+		}},
+	}
+
+	coord := New(Dependencies{
+		Sessions:   store,
+		Memories:   mem,
+		Hands:      exec,
+		Harness:    brain.StubHarness{},
+		MCPProxy:   proxyBridge,
+		BoundTools: boundTools,
+	})
+
+	alice := auth.CallerIdentity{Subject: "accounts.google.com:alice"}
+	sess, err := coord.CreateSession(ctx, CreateSessionRequest{
+		Scope:        "default",
+		OwnerSubject: alice.Subject,
+		UseRegistry:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if len(proxyBridge.specs) != 1 || !proxyBridge.specs[0].CloudRunIAM || proxyBridge.specs[0].CloudRunAudience != "https://svc.run.app" || proxyBridge.specs[0].AuthMode != auth.ModeGoogleIDToken {
+		t.Fatalf("expected CloudRunIAM + CloudRunAudience + AuthMode forwarded, got %+v", proxyBridge.specs)
+	}
+
+	// DeleteSession must succeed via GetSessionMetadata even when GetSession (/events) fails.
+	if err := coord.DeleteSession(ctx, sess.SessionID, alice); err != nil {
+		t.Fatalf("DeleteSession should use GetSessionMetadata and succeed, got %v", err)
 	}
 }

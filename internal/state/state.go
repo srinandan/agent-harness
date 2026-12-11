@@ -97,6 +97,12 @@ type SessionStore interface {
 	DeleteSession(ctx context.Context, sessionID string) error
 }
 
+// SessionMetadataStore is an optional SessionStore extension that loads session
+// metadata and durable State without fetching chronological turn events.
+type SessionMetadataStore interface {
+	GetSessionMetadata(ctx context.Context, sessionID string) (Session, error)
+}
+
 // MemoryStore retrieves and generates long-term cross-session memories.
 type MemoryStore interface {
 	RetrieveMemories(ctx context.Context, scope string, query string, limit int) ([]Memory, error)

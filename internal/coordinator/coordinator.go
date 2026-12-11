@@ -386,7 +386,7 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 	}
 
 	if strings.TrimSpace(req.SessionID) != "" {
-		if _, getErr := c.deps.Sessions.GetSession(ctx, sessionID); getErr == nil {
+		if _, getErr := c.loadSessionMetadata(ctx, sessionID); getErr == nil {
 			return state.Session{}, &Error{Code: "session_exists", Kind: KindConflict, Message: "session already exists"}
 		} else if !errors.Is(getErr, state.ErrNotFound) {
 			c.deps.Logger.ErrorContext(ctx, "verify pre-existing session failed", "session_id", sessionID, "error", getErr)
@@ -468,6 +468,32 @@ func (c *Coordinator) countOwnerSessions(ctx context.Context, owner string, capL
 	return count, nil
 }
 
+func (c *Coordinator) loadSessionMetadata(ctx context.Context, sessionID string) (state.Session, error) {
+	if ms, ok := c.deps.Sessions.(state.SessionMetadataStore); ok {
+		return ms.GetSessionMetadata(ctx, sessionID)
+	}
+	return c.deps.Sessions.GetSession(ctx, sessionID)
+}
+
+// GetSessionMetadata retrieves session metadata and durable State (skipping
+// turn event history when supported by the store) and enforces owner matching.
+func (c *Coordinator) GetSessionMetadata(ctx context.Context, sessionID string, caller auth.CallerIdentity) (state.Session, error) {
+	if err := hands.ValidateSessionID(sessionID); err != nil {
+		return state.Session{}, &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: err}
+	}
+	sess, err := c.loadSessionMetadata(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			return state.Session{}, &Error{Code: "not_found", Kind: KindNotFound, Message: "session not found", Err: err}
+		}
+		return state.Session{}, &Error{Code: "state_error", Kind: KindInternal, Message: "failed to load session", Err: err}
+	}
+	if !IsSessionOwner(sess, caller) {
+		return state.Session{}, &Error{Code: "forbidden", Kind: KindForbidden, Message: "session belongs to a different caller"}
+	}
+	return sess, nil
+}
+
 // GetSession retrieves a session and enforces owner matching.
 func (c *Coordinator) GetSession(ctx context.Context, sessionID string, caller auth.CallerIdentity) (state.Session, error) {
 	if err := hands.ValidateSessionID(sessionID); err != nil {
@@ -530,7 +556,7 @@ func (c *Coordinator) DeleteSession(ctx context.Context, sessionID string, calle
 	}
 	defer releaseTurn()
 
-	sess, err := c.deps.Sessions.GetSession(ctx, sessionID)
+	sess, err := c.loadSessionMetadata(ctx, sessionID)
 	if err != nil {
 		if errors.Is(err, state.ErrNotFound) {
 			return &Error{Code: "not_found", Kind: KindNotFound, Message: "session not found", Err: err}

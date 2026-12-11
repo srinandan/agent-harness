@@ -358,7 +358,7 @@ func (s *Server) handlePutSessionFile(w http.ResponseWriter, r *http.Request) {
 	}
 	// C-4: Verify session existence and ownership BEFORE reading the upload
 	// body so cross-owner callers cannot force the server to buffer 10 MiB.
-	if _, err := s.coord.GetSession(r.Context(), sessionID, caller); err != nil {
+	if _, err := s.coord.GetSessionMetadata(r.Context(), sessionID, caller); err != nil {
 		s.writeCoordError(r, w, err)
 		return
 	}
@@ -720,7 +720,8 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	uid := firstNonEmpty(q.Get("uuid"), q.Get("uid"))
 	sessionID := strings.TrimSpace(q.Get("session_id"))
 
-	// Read-only validation: never mutate provider or session state on GET (O-3).
+	// Read-only validation: never mutate provider or session state on GET (O-3),
+	// and require a matching pending_consent record owned by the caller.
 	resolved, err := s.coord.ResolvePendingConsent(r.Context(), coordinator.FinalizeConsentInput{
 		SessionID:             sessionID,
 		UID:                   uid,
@@ -728,6 +729,7 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		UserIDValidationState: validationState,
 		ConsentNonce:          consentNonce,
 		RequireConsentNonce:   false,
+		RequirePendingConsent: true,
 		Caller:                caller,
 	})
 	if err != nil {

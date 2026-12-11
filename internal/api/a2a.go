@@ -55,6 +55,7 @@ const (
 	a2aErrVersionNotSupported  = -32009
 	a2aErrUnauthenticated      = -31001
 	a2aErrForbidden            = -31003
+	a2aErrRateLimited          = -31029
 )
 
 // A2A JSON-RPC 2.0 wire types.
@@ -122,8 +123,21 @@ func a2aErrorCodeForCoordErr(err error) int {
 		return a2aErrForbidden
 	case coordinator.KindNotFound:
 		return a2aErrTaskNotFound
+	case coordinator.KindTooManyRequests:
+		return a2aErrRateLimited
 	default:
 		return -32603
+	}
+}
+
+func (s *Server) a2aUnauthenticatedMessage() string {
+	switch {
+	case s.deps.IAPTokenVerifier != nil && s.deps.A2ATokenVerifier != nil:
+		return "valid Bearer or IAP JWT authentication required"
+	case s.deps.IAPTokenVerifier != nil:
+		return "valid IAP JWT authentication required"
+	default:
+		return "valid Bearer JWT authentication required"
 	}
 }
 
@@ -167,7 +181,7 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 				writeA2AError(w, nil, a2aErrForbidden, "caller is not authorized to supply delegated user assertions")
 				return
 			}
-			writeA2AError(w, nil, a2aErrUnauthenticated, "valid Bearer JWT authentication required")
+			writeA2AError(w, nil, a2aErrUnauthenticated, s.a2aUnauthenticatedMessage())
 			return
 		}
 		authenticated = true
@@ -298,11 +312,28 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		sessionID = existingTask.ContextID
 		taskID = existingTask.ID
 	} else {
+		if planDecision != nil && requestedContextID == "" {
+			writeA2AError(w, req.ID, -32602, "plan_decision requires taskId or contextId")
+			return
+		}
 		sessionID = requestedContextID
 		if sessionID == "" {
 			sessionID = coordinator.NewPrefixedID("sess-")
 		}
-		taskID = newA2ATaskID(sessionID)
+		if planDecision != nil && requestedContextID != "" {
+			if sess, metaErr := s.coord.GetSessionMetadata(r.Context(), requestedContextID, caller); metaErr == nil {
+				tasks := tasksFromSession(sess)
+				for i := len(tasks) - 1; i >= 0; i-- {
+					if tasks[i].Status.State == a2aStateInputRequired {
+						taskID = tasks[i].ID
+						break
+					}
+				}
+			}
+		}
+		if taskID == "" {
+			taskID = newA2ATaskID(sessionID)
+		}
 	}
 
 	scope := "default"
@@ -692,7 +723,7 @@ func (s *Server) resolveA2ATask(ctx context.Context, taskID string, caller auth.
 
 	// 2. O(1) direct durable session lookup for harness-generated task IDs.
 	if sessionID, ok := sessionIDFromTaskID(taskID); ok {
-		sess, err := s.coord.GetSession(ctx, sessionID, caller)
+		sess, err := s.coord.GetSessionMetadata(ctx, sessionID, caller)
 		if err != nil {
 			var ce *coordinator.Error
 			if errors.As(err, &ce) {
@@ -791,7 +822,7 @@ func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2a
 	// Re-read the session fresh so merging this task does not overwrite
 	// tasks persisted concurrently since the turn began.
 	freshSess := sess
-	if loaded, err := s.coord.GetSession(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
+	if loaded, err := s.coord.GetSessionMetadata(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
 		freshSess = loaded
 	}
 	updated := mergeA2ATaskList(tasksFromSession(freshSess), stored)
@@ -810,7 +841,7 @@ func (s *Server) removeA2ATask(ctx context.Context, sess state.Session, taskID s
 	s.taskMu.Unlock()
 
 	freshSess := sess
-	if loaded, err := s.coord.GetSession(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
+	if loaded, err := s.coord.GetSessionMetadata(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
 		freshSess = loaded
 	}
 	existing := tasksFromSession(freshSess)

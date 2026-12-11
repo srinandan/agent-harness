@@ -119,6 +119,27 @@ func (s *InMemoryStore) GetSession(ctx context.Context, sessionID string) (Sessi
 	return cloneSession(sess), nil
 }
 
+// GetSessionMetadata retrieves session metadata and durable State without
+// cloning the chronological turn event log.
+func (s *InMemoryStore) GetSessionMetadata(ctx context.Context, sessionID string) (Session, error) {
+	if err := ctx.Err(); err != nil {
+		return Session{}, fmt.Errorf("get session %q: %w", sessionID, err)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	sess, ok := s.sessions[sessionID]
+	if !ok {
+		return Session{}, fmt.Errorf("get session %q: %w", sessionID, ErrNotFound)
+	}
+	cp := sess
+	cp.LoadedSkills = append([]string(nil), sess.LoadedSkills...)
+	cp.LoadedMCPServers = append([]string(nil), sess.LoadedMCPServers...)
+	cp.Events = nil
+	cp.State = cloneStateMap(sess.State)
+	return cp, nil
+}
+
 // ListSessions returns paginated session summaries filtered by owner and scope.
 // Uses a stable (created_at, session_id) keyset cursor so concurrent inserts
 // between pages never duplicate rows (S-21).

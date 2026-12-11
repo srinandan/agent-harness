@@ -74,6 +74,8 @@ func NewAdapter(opts Options) *Adapter {
 			logger.InfoContext(ctx, "staged agy agent profile", "agent", profile.Name, "path", stagedPath)
 			return nil
 		}
+	} else {
+		logger.Warn("agy adapter starting without agent profile; built-in host tools may be advertised unless HARNESS_AGENT_FILE is configured")
 	}
 
 	base := acp.NewAdapter(acp.AdapterOptions{
@@ -98,11 +100,11 @@ func resolveAgyArgs(baseArgs []string, profile *brain.AgentProfile) []string {
 	if len(args) == 0 {
 		args = []string{"acp", "--disable-telemetry", "--sandbox"}
 	}
-	if profile == nil {
-		return args
-	}
 	if !slices.Contains(args, "--process-per-session") {
 		args = append(args, "--process-per-session")
+	}
+	if profile == nil {
+		return args
 	}
 	if !hasAgentFlag(args) {
 		args = append(args, "--agent", profile.Name)

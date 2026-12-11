@@ -43,6 +43,7 @@ type FinalizeConsentInput struct {
 	UserIDValidationState string
 	ConsentNonce          string
 	RequireConsentNonce   bool // true for programmatic POST /v1/auth/finalize; false for browser redirect callback with uid
+	RequirePendingConsent bool // true for GET /v1/auth/callback so unsolicited callbacks cannot render arbitrary providers
 	Caller                auth.CallerIdentity
 }
 
@@ -122,7 +123,7 @@ func (c *Coordinator) ResolvePendingConsent(ctx context.Context, in FinalizeCons
 		hasPending bool
 	)
 	if sessionID != "" {
-		sess, err := c.GetSession(ctx, sessionID, in.Caller)
+		sess, err := c.GetSessionMetadata(ctx, sessionID, in.Caller)
 		if err != nil {
 			return ResolvedPendingConsent{}, err
 		}
@@ -153,6 +154,8 @@ func (c *Coordinator) ResolvePendingConsent(ctx context.Context, in FinalizeCons
 				consentNonce = pending.ConsentNonce
 			}
 		}
+	} else if in.RequirePendingConsent {
+		return ResolvedPendingConsent{}, &Error{Code: "no_pending_consent", Kind: KindConflict, Message: "no pending consent found for this session or user"}
 	}
 
 	if validationState == "" {

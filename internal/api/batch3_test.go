@@ -38,6 +38,13 @@ func (s failingListStore) GetSession(ctx context.Context, sessionID string) (sta
 	return s.InMemoryStore.GetSession(ctx, sessionID)
 }
 
+func (s failingListStore) GetSessionMetadata(ctx context.Context, sessionID string) (state.Session, error) {
+	if sessionID == "sess-backenderr01" {
+		return state.Session{}, errors.New("geap 503 backend unavailable")
+	}
+	return s.InMemoryStore.GetSessionMetadata(ctx, sessionID)
+}
+
 func (s failingListStore) ListSessions(context.Context, state.ListSessionsOptions) (state.ListSessionsResult, error) {
 	return state.ListSessionsResult{}, errors.New("geap 403 list denied")
 }

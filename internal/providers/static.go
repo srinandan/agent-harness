@@ -25,6 +25,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/srinandan/agent-harness/internal/auth"
 )
 
 // StaticSkillProvider loads predetermined skills from a local directory where
@@ -177,12 +179,14 @@ func (p *StaticToolProvider) ListMCPServers(_ context.Context) ([]MCPServerConfi
 		if strings.TrimSpace(s.Name) == "" || strings.TrimSpace(s.URL) == "" {
 			return nil, fmt.Errorf("static MCP config %q has entry missing name or url", p.configPath)
 		}
-		mode := strings.ToLower(strings.TrimSpace(s.AuthMode))
-		switch mode {
-		case "", "none", "platform_adc", "auth_manager", "obo":
-			specs[i].AuthMode = mode
-		default:
-			return nil, fmt.Errorf("static MCP config %q entry %q has invalid auth_mode %q", p.configPath, s.Name, s.AuthMode)
+		if strings.TrimSpace(s.AuthMode) == "" {
+			specs[i].AuthMode = ""
+		} else {
+			norm, err := auth.NormalizeMode(s.AuthMode)
+			if err != nil {
+				return nil, fmt.Errorf("static MCP config %q entry %q: %w", p.configPath, s.Name, err)
+			}
+			specs[i].AuthMode = norm
 		}
 	}
 	return specs, nil

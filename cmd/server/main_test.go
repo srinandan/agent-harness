@@ -564,3 +564,32 @@ done
 		t.Fatalf("loaded_skills = %v, want empty slice", created.LoadedSkills)
 	}
 }
+
+func TestBuildServerStaticMCPConfigGoogleIDTokenAndCloudRunIAM(t *testing.T) {
+	ctx := context.Background()
+	mcpCfgPath := filepath.Join(t.TempDir(), "mcp-static.json")
+	const raw = `[
+		{
+			"name": "iap_mcp",
+			"url": "https://iap-svc.run.app/mcp",
+			"auth_mode": "google_id_token",
+			"audience": "123456.apps.googleusercontent.com",
+			"cloud_run_iam": true
+		}
+	]`
+	if err := os.WriteFile(mcpCfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write static mcp config: %v", err)
+	}
+
+	cfg := baseStubConfig(t)
+	cfg.StaticMCPConfig = mcpCfgPath
+
+	built, err := buildServer(ctx, cfg)
+	if err != nil {
+		t.Fatalf("buildServer with STATIC_MCP_CONFIG google_id_token failed: %v", err)
+	}
+	defer func() {
+		_ = built.apiServer.Close(ctx)
+		built.Close(ctx)
+	}()
+}

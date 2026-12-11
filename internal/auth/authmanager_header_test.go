@@ -150,4 +150,62 @@ func TestTokenResultApplyDefenseInDepthHeaderWithScheme(t *testing.T) {
 	if _, exists := req.Header["Authorization: Basic"]; exists {
 		t.Fatalf("invalid header key must not be set")
 	}
+
+	// Explicit TokenType takes precedence over an embedded scheme in HeaderName.
+	req2, _ := http.NewRequest(http.MethodPost, "https://example.com/mcp", nil)
+	(TokenResult{
+		HeaderName:  "Authorization: Basic",
+		TokenType:   "Bearer",
+		AccessToken: "abc123",
+	}).Apply(req2)
+	if got := req2.Header.Get("Authorization"); got != "Bearer abc123" {
+		t.Fatalf("Authorization with explicit TokenType = %q, want Bearer abc123", got)
+	}
+}
+
+func TestAuthManagerExplicitHeaderOverrideAndEmptyProviderHeader(t *testing.T) {
+	amSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": map[string]any{
+				"header": "",
+				"token":  "secret-val",
+			},
+		})
+	}))
+	defer amSrv.Close()
+
+	p, err := NewAuthManagerProvider(AuthManagerConfig{
+		ProjectID:  "demo-proj",
+		Location:   "us-central1",
+		BaseURL:    amSrv.URL,
+		HTTPClient: amSrv.Client(),
+		Tokens:     staticADC{},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthManagerProvider: %v", err)
+	}
+
+	// Empty providerHeader with no explicit override falls back to Authorization + Bearer.
+	defRes, err := p.Resolve(context.Background(), OBOContext{
+		Caller:         CallerIdentity{Subject: "accounts.google.com:user-1"},
+		ServerName:     "svc",
+		TargetURL:      "https://example.com/mcp",
+		AuthProviderID: "prov-1",
+	})
+	if err != nil || defRes.HeaderName != "Authorization" || defRes.TokenType != "Bearer" {
+		t.Fatalf("empty providerHeader = (%+v, %v), want Authorization/Bearer", defRes, err)
+	}
+
+	// Explicit req.HeaderName overrides empty/API-key provider header.
+	ovRes, err := p.Resolve(context.Background(), OBOContext{
+		Caller:         CallerIdentity{Subject: "accounts.google.com:user-1"},
+		ServerName:     "svc",
+		TargetURL:      "https://example.com/mcp",
+		AuthProviderID: "prov-1",
+		HeaderName:     "X-Custom-Key",
+	})
+	if err != nil || ovRes.HeaderName != "X-Custom-Key" {
+		t.Fatalf("explicit HeaderName override = (%+v, %v), want X-Custom-Key", ovRes, err)
+	}
 }

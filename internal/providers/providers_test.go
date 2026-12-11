@@ -626,3 +626,28 @@ func TestShortRevisionIDAndStaticDigestProvenance(t *testing.T) {
 		t.Fatalf("staged provenance lost: %+v", staged[0])
 	}
 }
+
+func TestStaticToolProviderAcceptsGoogleIDTokenAndCloudRunIAM(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "mcp.json")
+	const raw = `[
+		{
+			"name": "iap_mcp",
+			"url": "https://iap-svc.example.com/mcp",
+			"auth_mode": "google_id_token",
+			"audience": "123456.apps.googleusercontent.com",
+			"cloud_run_iam": true,
+			"cloud_run_audience": "https://iap-svc.run.app"
+		}
+	]`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	specs, err := NewStaticToolProvider(cfgPath).ListMCPServers(context.Background())
+	if err != nil {
+		t.Fatalf("ListMCPServers(google_id_token) failed: %v", err)
+	}
+	if len(specs) != 1 || specs[0].AuthMode != "google_id_token" || !specs[0].CloudRunIAM || specs[0].CloudRunAudience != "https://iap-svc.run.app" || specs[0].Audience != "123456.apps.googleusercontent.com" {
+		t.Fatalf("unexpected specs: %+v", specs)
+	}
+}

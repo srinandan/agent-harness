@@ -739,3 +739,85 @@ func TestGEAPCreateAndListUseOwnerSubjectServerSideFilter(t *testing.T) {
 		t.Fatalf("expected deduplicated [sess-dup-1, sess-dup-2], got %+v (D-11)", res.Sessions)
 	}
 }
+
+func TestGEAPGetSessionMetadataSkipsEventsAndBoundedListEvents(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	var eventsCalls atomic.Int32
+	var gotEventsPageSize string
+	bigStateDelta := strings.Repeat("z", (9 << 20)) // >8 MiB, <16 MiB single-session cap
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-meta-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":   base + "/sessions/sess-meta-1",
+				"userId": "accounts.google.com:alice",
+				"sessionState": map[string]any{
+					"scope":         "default",
+					"owner_subject": "accounts.google.com:alice",
+					"a2a_tasks":     []map[string]any{{"id": "task_1"}},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-meta-1/events":
+			eventsCalls.Add(1)
+			gotEventsPageSize = r.URL.Query().Get("pageSize")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sessionEvents": []map[string]any{
+					{
+						"author": "system",
+						"actions": map[string]any{
+							"stateDelta": map[string]any{"blob": bigStateDelta},
+						},
+					},
+					{
+						"author": "user",
+						"content": map[string]any{
+							"role":  "user",
+							"parts": []map[string]any{{"text": "hi"}},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// GetSessionMetadata loads sessionState without touching /events.
+	meta, err := client.GetSessionMetadata(context.Background(), "sess-meta-1")
+	if err != nil {
+		t.Fatalf("GetSessionMetadata: %v", err)
+	}
+	if eventsCalls.Load() != 0 {
+		t.Fatalf("GetSessionMetadata called /events %d times, want 0", eventsCalls.Load())
+	}
+	if meta.OwnerSubject != "accounts.google.com:alice" || meta.State["a2a_tasks"] == nil {
+		t.Fatalf("unexpected metadata: %+v", meta)
+	}
+
+	// Full GetSession sends bounded pageSize=10 and allows >8 MiB (up to 16 MiB) /events pages.
+	full, err := client.GetSession(context.Background(), "sess-meta-1")
+	if err != nil {
+		t.Fatalf("GetSession with 9 MiB stateDelta event failed: %v", err)
+	}
+	if gotEventsPageSize != "10" {
+		t.Fatalf("events pageSize = %q, want 10", gotEventsPageSize)
+	}
+	if len(full.Events) != 1 || full.Events[0].Text != "hi" {
+		t.Fatalf("GetSession Events = %+v, want only user event", full.Events)
+	}
+}

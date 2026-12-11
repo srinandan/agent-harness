@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/coordinator"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/state"
 )
@@ -142,6 +143,62 @@ func TestA2Av101SpecCompliance(t *testing.T) {
 		}
 		if inferResp.Result.Task.ContextID != pausedCtx || inferResp.Result.Task.ID != pausedID || inferResp.Result.Task.Status.State != a2aStateCompleted {
 			t.Fatalf("inferred resume mismatch: got %+v, want id=%s ctx=%s completed", inferResp.Result.Task, pausedID, pausedCtx)
+		}
+	})
+
+	t.Run("plan_decision with contextId and no taskId resumes paused task and rejects missing both", func(t *testing.T) {
+		// Neither taskId nor contextId -> -32602 without creating a session.
+		rMissing := send(`{"jsonrpc":"2.0","id":"p-none","method":"SendMessage","params":{"message":{"messageId":"m0","role":"ROLE_USER","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`, nil)
+		if !strings.Contains(rMissing.Body.String(), `"code":-32602`) {
+			t.Fatalf("plan_decision without taskId/contextId = %s, want -32602", rMissing.Body.String())
+		}
+
+		// Pause a plan, then approve passing only contextId (omitting taskId):
+		// must transition the existing paused task instead of creating an orphan.
+		rPlan := send(`{"jsonrpc":"2.0","id":"p-ctx1","method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"draft plan"}]},"metadata":{"execution_mode":"plan_execute_review","require_plan_approval":true}}}`, nil)
+		var planResp struct {
+			Result struct {
+				Task a2aTask `json:"task"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rPlan.Body.Bytes(), &planResp); err != nil || planResp.Result.Task.Status.State != a2aStateInputRequired {
+			t.Fatalf("expected paused TASK_STATE_INPUT_REQUIRED, got: %s", rPlan.Body.String())
+		}
+		pausedID := planResp.Result.Task.ID
+		pausedCtx := planResp.Result.Task.ContextID
+
+		rApprove := send(`{"jsonrpc":"2.0","id":"p-ctx2","method":"SendMessage","params":{"message":{"messageId":"m2","contextId":"`+pausedCtx+`","role":"ROLE_USER","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`, nil)
+		var approveResp struct {
+			Result struct {
+				Task a2aTask `json:"task"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rApprove.Body.Bytes(), &approveResp); err != nil {
+			t.Fatalf("decode context-only resume: %v %s", err, rApprove.Body.String())
+		}
+		if approveResp.Result.Task.ID != pausedID || approveResp.Result.Task.Status.State != a2aStateCompleted {
+			t.Fatalf("context-only resume = %+v, want reused id=%s completed", approveResp.Result.Task, pausedID)
+		}
+	})
+
+	t.Run("KindTooManyRequests maps to -31029 and IAP auth error text reflects verifier", func(t *testing.T) {
+		if got := a2aErrorCodeForCoordErr(&coordinator.Error{Kind: coordinator.KindTooManyRequests, Message: "quota"}); got != a2aErrRateLimited {
+			t.Fatalf("a2aErrorCodeForCoordErr(KindTooManyRequests) = %d, want %d", got, a2aErrRateLimited)
+		}
+		iapSrv := newServerForTest(testServerConfig{
+			Sessions:         store,
+			Memories:         store,
+			Hands:            exec,
+			Harness:          fakeHarness{},
+			IAPTokenVerifier: mapTokenVerifier{},
+		})
+		if msg := iapSrv.a2aUnauthenticatedMessage(); !strings.Contains(msg, "IAP JWT") || strings.Contains(msg, "Bearer") {
+			t.Fatalf("IAP-only unauthenticated message = %q, want IAP JWT without Bearer", msg)
+		}
+		rec := httptest.NewRecorder()
+		iapSrv.Handler().ServeHTTP(rec, newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{}}`)))
+		if !strings.Contains(rec.Body.String(), "IAP JWT") || strings.Contains(rec.Body.String(), "Bearer") {
+			t.Fatalf("IAP-only /a2a unauthenticated response = %s, want IAP JWT", rec.Body.String())
 		}
 	})
 

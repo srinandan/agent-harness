@@ -629,9 +629,10 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	copySafeHeaders(w.Header(), resp.Header)
 	w.Header().Del("Location")
 	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	respEnc, respEncOK := normalizeContentEncoding(resp.Header.Values("Content-Encoding"))
 	isJSONResp := resp.StatusCode == http.StatusOK &&
 		strings.HasPrefix(ct, "application/json") &&
-		resp.Header.Get("Content-Encoding") == ""
+		respEncOK && respEnc == ""
 
 	guardrailActive := p.guardrail != nil && p.guardrail.Enabled()
 	if guardrailActive && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusAccepted {
@@ -643,7 +644,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			endSpan(http.StatusForbidden, false, nil)
 			return
 		}
-		if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		if respEncOK && respEnc == "gzip" {
 			w.Header().Del("Content-Encoding")
 			w.Header().Del("Content-Length")
 		}
@@ -1040,12 +1041,35 @@ func (p *Proxy) removeCacheOrderLocked(key tokenCacheKey) {
 	}
 }
 
+// normalizeContentEncoding inspects every Content-Encoding header value
+// (including comma-separated tokens across multiple header lines) and returns
+// "", "gzip", or ("", false) when an unsupported or stacked encoding is present.
+func normalizeContentEncoding(values []string) (string, bool) {
+	var encodings []string
+	for _, raw := range values {
+		for _, part := range strings.Split(raw, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok == "" || tok == "identity" {
+				continue
+			}
+			encodings = append(encodings, tok)
+		}
+	}
+	if len(encodings) == 0 {
+		return "", true
+	}
+	if len(encodings) == 1 && encodings[0] == "gzip" {
+		return "gzip", true
+	}
+	return strings.Join(encodings, ","), false
+}
+
 func (p *Proxy) readAndScreenToolCallResponse(ctx context.Context, sessionID, serverName string, resp *http.Response) ([]byte, bool, string) {
 	var bodyReader io.Reader = resp.Body
-	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	switch enc {
-	case "", "identity":
-	case "gzip":
+	enc, encOK := normalizeContentEncoding(resp.Header.Values("Content-Encoding"))
+	switch {
+	case encOK && enc == "":
+	case encOK && enc == "gzip":
 		gr, err := gzip.NewReader(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
 		if err != nil {
 			return nil, false, fmt.Sprintf("Response from MCP server %q blocked: invalid gzip payload.", serverName)
@@ -1212,6 +1236,9 @@ func collectJSONStrings(v any, out *[]string) {
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
+			if strings.TrimSpace(k) != "" {
+				*out = append(*out, k)
+			}
 			collectJSONStrings(val[k], out)
 		}
 	}
