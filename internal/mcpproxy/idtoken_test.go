@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -629,4 +630,191 @@ func TestProxyModelArmorMultiContentEncodingAndJSONObjectKeys(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestProxySecurityHardeningHeaders202AndSSRF(t *testing.T) {
+	t.Run("#8 rejects protected/malformed HeaderName and sanitizes all auth schemes", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Metadata-Flavor") != "" {
+				t.Errorf("Metadata-Flavor leaked upstream: %q", r.Header.Get("Metadata-Flavor"))
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
+		}))
+		defer upstream.Close()
+
+		proxy, err := StartProxy(Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = proxy.Close(context.Background()) }()
+
+		for _, badHdr := range []string{"X-Serverless-Authorization", "Host", "Bad\r\nHeader", "Authorization: Bad Scheme"} {
+			if _, err := proxy.EndpointForSession("sess-hdr", UpstreamSpec{
+				Name:       "bad_hdr",
+				URL:        upstream.URL + "/mcp",
+				HeaderName: badHdr,
+			}); err == nil {
+				t.Fatalf("EndpointForSession accepted invalid HeaderName %q", badHdr)
+			}
+		}
+
+		// Metadata-Flavor stripped from both static headers and inbound requests.
+		ep, err := proxy.EndpointForSession("sess-hdr", UpstreamSpec{
+			Name:    "meta_strip",
+			URL:     upstream.URL + "/mcp",
+			Headers: map[string]string{"Metadata-Flavor": "Google", "Host": "evil.example"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		unbind := proxy.BindSessionTurn("sess-hdr", context.Background(), TurnBinding{})
+		defer unbind()
+		req, _ := http.NewRequest(http.MethodPost, ep.URL, bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Metadata-Flavor", "Google")
+		req.Header.Set(ProxyTokenHeader, ep.Headers[ProxyTokenHeader])
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+
+		for _, raw := range []string{
+			"upstream failed: Bearer top-secret-jwt",
+			"upstream failed: Basic dXNlcjpwYXNz",
+			"upstream failed: Token ghp_secret123",
+			"upstream failed: ApiKey sk-secret-999",
+			"upstream failed: DPoP proof.jwt.sig",
+		} {
+			got := sanitizeErrorMessage(errors.New(raw))
+			if !strings.Contains(got, "[REDACTED]") || strings.Contains(got, "secret") || strings.Contains(got, "dXNlcj") || strings.Contains(got, "proof.jwt") {
+				t.Fatalf("sanitizeErrorMessage(%q) = %q, secret not redacted", raw, got)
+			}
+		}
+	})
+
+	t.Run("#9 HTTP 202 with body is screened while empty 202 skips guardrail RPCs", func(t *testing.T) {
+		var calls atomic.Int32
+		countingGuard := &countingBlockingGuardrail{keyword: "POISON_202", calls: &calls}
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/empty") {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"POISON_202"}]}}`))
+		}))
+		defer upstream.Close()
+
+		proxy, err := StartProxy(Options{Guardrail: countingGuard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = proxy.Close(context.Background()) }()
+
+		unbind := proxy.BindSessionTurn("sess-202", context.Background(), TurnBinding{})
+		defer unbind()
+
+		// Empty 202 notification ack -> allowed with 0 guardrail RPCs.
+		epEmpty, err := proxy.EndpointForSession("sess-202", UpstreamSpec{Name: "ack_202", URL: upstream.URL + "/empty"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqEmpty, _ := http.NewRequest(http.MethodPost, epEmpty.URL, bytes.NewBufferString(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+		reqEmpty.Header.Set("Content-Type", "application/json")
+		reqEmpty.Header.Set(ProxyTokenHeader, epEmpty.Headers[ProxyTokenHeader])
+		respEmpty, err := http.DefaultClient.Do(reqEmpty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respEmpty.Body.Close()
+		if respEmpty.StatusCode != http.StatusAccepted || calls.Load() != 0 {
+			t.Fatalf("empty 202 status=%d guardrail_calls=%d, want 202 and 0", respEmpty.StatusCode, calls.Load())
+		}
+
+		// 202 with malicious body -> blocked by Model Armor.
+		epPoison, err := proxy.EndpointForSession("sess-202", UpstreamSpec{Name: "poison_202", URL: upstream.URL + "/poison"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqPoison, _ := http.NewRequest(http.MethodPost, epPoison.URL, bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`))
+		reqPoison.Header.Set("Content-Type", "application/json")
+		reqPoison.Header.Set(ProxyTokenHeader, epPoison.Headers[ProxyTokenHeader])
+		respPoison, err := http.DefaultClient.Do(reqPoison)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(respPoison.Body)
+		_ = respPoison.Body.Close()
+		if !strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), "Model Armor") || strings.Contains(string(body), "POISON_202") {
+			t.Fatalf("202 with poison body was not blocked: status=%d body=%s", respPoison.StatusCode, string(body))
+		}
+	})
+
+	t.Run("#10 validateUpstreamURL and dial-time SSRF protections", func(t *testing.T) {
+		for _, badURL := range []string{
+			"https://metadata.google.internal./computeMetadata/v1/",
+			"https://metadata.goog./",
+			"https://metadata./",
+			"https://100.64.0.1/mcp",
+			"https://[::ffff:169.254.169.254]/mcp",
+			"https://169.254.169.254/mcp",
+			"https://10.0.0.1/mcp",
+		} {
+			if _, err := validateUpstreamURL(badURL); err == nil {
+				t.Fatalf("validateUpstreamURL(%q) = nil, want error", badURL)
+			}
+		}
+
+		// Dial-time resolved IP checks block DNS names resolving to private,
+		// link-local, CGNAT, or loopback IPs.
+		for _, tc := range []struct {
+			host string
+			ip   string
+		}{
+			{"rebind-private.example.com", "10.0.0.5"},
+			{"rebind-metadata.example.com", "169.254.169.254"},
+			{"rebind-cgnat.example.com", "100.64.1.2"},
+			{"rebind-loopback.example.com", "127.0.0.1"},
+			{"rebind-v4mapped.example.com", "::ffff:169.254.169.254"},
+		} {
+			tr := newSafeProxyTransport(func(_ context.Context, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr(tc.ip)}, nil
+			})
+			if _, err := tr.DialContext(context.Background(), "tcp", tc.host+":443"); err == nil || !strings.Contains(err.Error(), "denied") {
+				t.Fatalf("DialContext(%s -> %s) = %v, want denied", tc.host, tc.ip, err)
+			}
+		}
+
+		// On Cloud Run (K_SERVICE set), loopback http:// and https:// are rejected.
+		t.Setenv("K_SERVICE", "agent-harness")
+		for _, loopbackURL := range []string{"http://localhost:8080/mcp", "http://127.0.0.1:8080/mcp", "https://127.0.0.1/mcp"} {
+			if _, err := validateUpstreamURL(loopbackURL); err == nil {
+				t.Fatalf("validateUpstreamURL(%q) under K_SERVICE = nil, want error", loopbackURL)
+			}
+		}
+	})
+}
+
+type countingBlockingGuardrail struct {
+	keyword string
+	calls   *atomic.Int32
+}
+
+func (g *countingBlockingGuardrail) Enabled() bool { return true }
+func (g *countingBlockingGuardrail) ScreenUserPrompt(context.Context, string) (guardrails.Decision, error) {
+	return guardrails.Decision{Allowed: true}, nil
+}
+func (g *countingBlockingGuardrail) ScreenModelResponse(context.Context, string, string) (guardrails.Decision, error) {
+	return guardrails.Decision{Allowed: true}, nil
+}
+func (g *countingBlockingGuardrail) ScreenToolOutput(_ context.Context, _, output string) (guardrails.Decision, error) {
+	g.calls.Add(1)
+	if strings.Contains(output, g.keyword) {
+		return guardrails.Decision{Allowed: false, Reason: "blocked keyword"}, nil
+	}
+	return guardrails.Decision{Allowed: true}, nil
 }
