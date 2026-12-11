@@ -30,7 +30,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -202,7 +204,7 @@ func StartProxy(opts Options) (*Proxy, error) {
 	}
 	transport := opts.Transport
 	if transport == nil {
-		transport = http.DefaultTransport
+		transport = newSafeProxyTransport(nil)
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -317,18 +319,30 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 	if err != nil {
 		return brain.MCPServerSpec{}, err
 	}
+	if rawHdr := strings.TrimSpace(spec.HeaderName); rawHdr != "" {
+		hdrName, scheme := auth.ParseCredentialHeader(rawHdr)
+		if hdrName != "" {
+			if err := auth.ValidateCredentialHeaderName(hdrName); err != nil {
+				return brain.MCPServerSpec{}, fmt.Errorf("mcp proxy: invalid header_name for %q: %w", name, err)
+			}
+		}
+		if scheme != "" && !auth.IsValidHTTPToken(scheme) {
+			return brain.MCPServerSpec{}, fmt.Errorf("mcp proxy: invalid auth scheme in header_name for %q", name)
+		}
+	}
 
 	staticHeaders := make(map[string]string, len(spec.Headers))
 	for k, v := range spec.Headers {
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "" || lk == strings.ToLower(ProxyTokenHeader) || lk == "x-user-assertion" || lk == "x-serverless-authorization" {
+		trimmed := strings.TrimSpace(k)
+		if auth.ValidateCredentialHeaderName(trimmed) != nil {
 			continue
 		}
+		lk := strings.ToLower(trimmed)
 		if (mode == auth.ModePlatformADC || mode == auth.ModeGoogleIDToken || mode == auth.ModeAuthManager || mode == auth.ModeOBO) &&
 			(lk == "authorization" || lk == "proxy-authorization" || lk == "x-goog-api-key") {
 			continue
 		}
-		staticHeaders[k] = v
+		staticHeaders[trimmed] = v
 	}
 
 	target := upstreamTarget{
@@ -635,7 +649,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		respEncOK && respEnc == ""
 
 	guardrailActive := p.guardrail != nil && p.guardrail.Enabled()
-	if guardrailActive && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusAccepted {
+	if guardrailActive && resp.StatusCode != http.StatusNoContent {
 		rawResp, ok, blockMsg := p.readAndScreenToolCallResponse(spanCtx, sessionID, target.Name, resp)
 		if !ok {
 			w.Header().Del("Content-Length")
@@ -946,6 +960,7 @@ func (p *Proxy) roundTrip(
 	outReq.Header.Del("X-Goog-Authenticated-User-Email")
 	outReq.Header.Del("X-Goog-Authenticated-User-Id")
 	outReq.Header.Del("X-Goog-Api-Key")
+	outReq.Header.Del("Metadata-Flavor")
 
 	for k, v := range target.StaticHeaders {
 		outReq.Header.Set(k, v)
@@ -1304,30 +1319,131 @@ func (p *Proxy) screenToolResponse(ctx context.Context, sessionID, serverName, o
 	return true, ""
 }
 
+var (
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+func isCloudRunRuntime() bool {
+	return strings.TrimSpace(os.Getenv("K_SERVICE")) != ""
+}
+
+func isDisallowedUpstreamIP(addr netip.Addr, allowLoopback bool) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	a := addr.Unmap()
+	if a.IsLoopback() {
+		return !allowLoopback
+	}
+	if a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsPrivate() {
+		return true
+	}
+	if cgnatPrefix.Contains(a) || benchmarkPrefix.Contains(a) {
+		return true
+	}
+	return false
+}
+
+func isExplicitLoopbackHost(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+type ipLookupFunc func(ctx context.Context, host string) ([]netip.Addr, error)
+
+func newSafeProxyTransport(lookup ipLookupFunc) *http.Transport {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	if lookup == nil {
+		lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("invalid upstream address %q: %w", address, err)
+		}
+		normHost := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+		if normHost == "metadata.google.internal" || normHost == "metadata.goog" || normHost == "metadata" {
+			return nil, errors.New("metadata host denied")
+		}
+		allowLoopback := !isCloudRunRuntime() && isExplicitLoopbackHost(normHost)
+
+		var addrs []netip.Addr
+		if literal, parseErr := netip.ParseAddr(normHost); parseErr == nil {
+			addrs = []netip.Addr{literal}
+		} else {
+			resolved, lookupErr := lookup(ctx, normHost)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if len(resolved) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for %q", normHost)
+			}
+			addrs = resolved
+		}
+
+		// Reject if any resolved IP falls into a disallowed range, then dial
+		// the validated IP literal directly to prevent DNS-rebinding TOCTOU.
+		for _, a := range addrs {
+			if isDisallowedUpstreamIP(a, allowLoopback) {
+				return nil, fmt.Errorf("upstream IP %s denied", a.Unmap().String())
+			}
+		}
+		var lastErr error
+		for _, a := range addrs {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(a.Unmap().String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+	return tr
+}
+
 func validateUpstreamURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return nil, errors.New("malformed url")
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {
 		return nil, errors.New("missing host")
 	}
 	if host == "metadata.google.internal" || host == "metadata.goog" || host == "metadata" {
 		return nil, errors.New("metadata host denied")
 	}
-	ip := net.ParseIP(host)
-	isLoopback := host == "localhost" || (ip != nil && ip.IsLoopback())
-	if ip != nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || (!isLoopback && ip.IsPrivate()) {
+	isLoopback := isExplicitLoopbackHost(host)
+	allowLoopback := !isCloudRunRuntime() && isLoopback
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if isDisallowedUpstreamIP(addr, allowLoopback) {
 			return nil, errors.New("disallowed target IP")
 		}
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
+		if isLoopback && isCloudRunRuntime() {
+			return nil, errors.New("loopback upstream denied on Cloud Run")
+		}
 		return u, nil
 	case "http":
-		if !isLoopback {
+		if !allowLoopback {
 			return nil, errors.New("remote MCP upstream must use https")
 		}
 		return u, nil
@@ -1419,14 +1535,23 @@ func writeProxyError(w http.ResponseWriter, isJSONRPC bool, rpcReq jsonRPCHeader
 	})
 }
 
-// sanitizeErrorMessage strips any accidental bearer token text before logging.
+// sanitizeErrorMessage strips any accidental credential scheme values before logging.
 func sanitizeErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
 	msg := err.Error()
-	if idx := strings.Index(strings.ToLower(msg), "bearer "); idx >= 0 {
-		return msg[:idx] + "Bearer [REDACTED]"
+	lower := strings.ToLower(msg)
+	earliest := -1
+	matchedScheme := ""
+	for _, scheme := range []string{"bearer ", "basic ", "token ", "apikey ", "dpop "} {
+		if idx := strings.Index(lower, scheme); idx >= 0 && (earliest < 0 || idx < earliest) {
+			earliest = idx
+			matchedScheme = strings.TrimSpace(msg[idx : idx+len(scheme)])
+		}
+	}
+	if earliest >= 0 {
+		return msg[:earliest] + matchedScheme + " [REDACTED]"
 	}
 	return msg
 }

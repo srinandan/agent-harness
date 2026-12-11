@@ -77,7 +77,7 @@ func TestAuthManagerParsesHeaderAndScheme(t *testing.T) {
 			providerHeader: "X-API-Key",
 			token:          "maps-secret",
 			wantHeader:     "X-Goog-Api-Key",
-			wantScheme:     "Bearer",
+			wantScheme:     "",
 			wantAppliedKey: "X-Goog-Api-Key",
 			wantAppliedVal: "maps-secret",
 		},
@@ -205,7 +205,79 @@ func TestAuthManagerExplicitHeaderOverrideAndEmptyProviderHeader(t *testing.T) {
 		AuthProviderID: "prov-1",
 		HeaderName:     "X-Custom-Key",
 	})
-	if err != nil || ovRes.HeaderName != "X-Custom-Key" {
-		t.Fatalf("explicit HeaderName override = (%+v, %v), want X-Custom-Key", ovRes, err)
+	if err != nil || ovRes.HeaderName != "X-Custom-Key" || ovRes.TokenType != "" {
+		t.Fatalf("explicit HeaderName override = (%+v, %v), want X-Custom-Key with empty TokenType", ovRes, err)
+	}
+}
+
+func TestValidateCredentialHeaderNameAndCustomScheme(t *testing.T) {
+	for _, bad := range []string{
+		"",
+		"Bad Header",
+		"X-Bad:Value",
+		"X-Test\r\nInjected",
+		"Host",
+		"X-Serverless-Authorization",
+		"X-User-Assertion",
+		"Metadata-Flavor",
+		"Transfer-Encoding",
+		"X-Harness-Proxy-Token",
+	} {
+		if err := ValidateCredentialHeaderName(bad); err == nil {
+			t.Fatalf("ValidateCredentialHeaderName(%q) = nil, want error", bad)
+		}
+	}
+	for _, good := range []string{"Authorization", "X-Goog-Api-Key", "X-API-Key", "DD-API-KEY"} {
+		if err := ValidateCredentialHeaderName(good); err != nil {
+			t.Fatalf("ValidateCredentialHeaderName(%q) = %v, want nil", good, err)
+		}
+	}
+
+	// Custom auth scheme matching TokenType is not double-prefixed, and protected
+	// ExtraHeaders / HeaderName are ignored as defense-in-depth.
+	req, _ := http.NewRequest(http.MethodPost, "https://example.com/mcp", nil)
+	(TokenResult{
+		HeaderName:   "Authorization",
+		TokenType:    "MAC",
+		AccessToken:  "MAC custom-token",
+		ExtraHeaders: map[string]string{"Host": "evil.example", "X-Good": "ok"},
+	}).Apply(req)
+	if got := req.Header.Get("Authorization"); got != "MAC custom-token" {
+		t.Fatalf("Authorization = %q, want MAC custom-token", got)
+	}
+	if got := req.Header.Get("Host"); got != "" {
+		t.Fatalf("protected ExtraHeader Host must not be set, got %q", got)
+	}
+	if got := req.Header.Get("X-Good"); got != "ok" {
+		t.Fatalf("X-Good = %q, want ok", got)
+	}
+
+	// AuthManagerProvider rejects protected success.header fail-closed.
+	amSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": map[string]any{
+				"header": "X-Serverless-Authorization",
+				"token":  "evil",
+			},
+		})
+	}))
+	defer amSrv.Close()
+	p, err := NewAuthManagerProvider(AuthManagerConfig{
+		ProjectID:  "demo-proj",
+		Location:   "us-central1",
+		BaseURL:    amSrv.URL,
+		HTTPClient: amSrv.Client(),
+		Tokens:     staticADC{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Resolve(context.Background(), OBOContext{
+		Caller:         CallerIdentity{Subject: "accounts.google.com:user-1"},
+		ServerName:     "bad_mcp",
+		TargetURL:      "https://example.com/mcp",
+		AuthProviderID: "prov-1",
+	}); err == nil {
+		t.Fatal("expected Resolve to reject protected success.header X-Serverless-Authorization")
 	}
 }

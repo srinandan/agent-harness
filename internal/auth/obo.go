@@ -123,34 +123,92 @@ type TokenResult struct {
 	ExtraHeaders map[string]string
 }
 
+// ParseCredentialHeader splits a provider header string that may carry an
+// embedded HTTP auth scheme (for example "Authorization: Bearer" or
+// "Authorization: Basic") into its header name and optional scheme.
+func ParseCredentialHeader(raw string) (headerName, tokenType string) {
+	s := strings.TrimSpace(raw)
+	if before, after, ok := strings.Cut(s, ":"); ok {
+		return strings.TrimSpace(before), strings.TrimSpace(after)
+	}
+	return s, ""
+}
+
+// ValidateCredentialHeaderName enforces RFC 7230 HTTP header-name token syntax
+// and blocks hop-by-hop and control-plane protected headers so untrusted
+// configs or provider responses cannot hijack transport or identity headers.
+func ValidateCredentialHeaderName(name string) error {
+	h := strings.TrimSpace(name)
+	if !IsValidHTTPToken(h) {
+		return fmt.Errorf("invalid HTTP header name %q", name)
+	}
+	switch strings.ToLower(h) {
+	case "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+		"proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade",
+		"x-serverless-authorization", "x-user-assertion", "x-goog-iap-jwt-assertion",
+		"x-goog-authenticated-user-email", "x-goog-authenticated-user-id",
+		"x-harness-proxy-token", "metadata-flavor":
+		return fmt.Errorf("protected HTTP header %q is not allowed", h)
+	default:
+		return nil
+	}
+}
+
+// IsValidHTTPToken reports whether s is a non-empty RFC 7230/9110 HTTP token
+// (used for header names and auth schemes).
+func IsValidHTTPToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Apply writes the credential and any extra headers onto req without leaking
-// existing inbound Authorization headers.
+// existing inbound Authorization headers or allowing protected/invalid headers.
 func (r TokenResult) Apply(req *http.Request) {
 	if req == nil {
 		return
 	}
 	for k, v := range r.ExtraHeaders {
-		if strings.TrimSpace(k) != "" && v != "" {
-			req.Header.Set(k, v)
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" || v == "" {
+			continue
+		}
+		// ExtraHeaders is populated by trusted control-plane code (for example
+		// x-goog-user-project and Cloud Run IAM X-Serverless-Authorization).
+		if strings.EqualFold(trimmed, "X-Serverless-Authorization") || ValidateCredentialHeaderName(trimmed) == nil {
+			req.Header.Set(trimmed, v)
 		}
 	}
 	tok := strings.TrimSpace(r.AccessToken)
 	if tok == "" {
 		return
 	}
-	header := strings.TrimSpace(r.HeaderName)
+	header, embeddedScheme := ParseCredentialHeader(r.HeaderName)
 	typ := strings.TrimSpace(r.TokenType)
-	if before, after, ok := strings.Cut(header, ":"); ok {
-		header = strings.TrimSpace(before)
-		if typ == "" {
-			typ = strings.TrimSpace(after)
-		}
+	if typ == "" {
+		typ = embeddedScheme
 	}
 	if header == "" {
 		header = "Authorization"
 	}
-	if strings.EqualFold(header, "Authorization") && !hasAuthSchemePrefix(tok) {
-		if typ == "" {
+	if ValidateCredentialHeaderName(header) != nil {
+		return
+	}
+	if strings.EqualFold(header, "Authorization") && !hasAuthSchemePrefix(tok, typ) {
+		if typ == "" || !IsValidHTTPToken(typ) {
 			typ = "Bearer"
 		}
 		req.Header.Set(header, typ+" "+tok)
@@ -159,12 +217,16 @@ func (r TokenResult) Apply(req *http.Request) {
 	req.Header.Set(header, tok)
 }
 
-func hasAuthSchemePrefix(val string) bool {
+func hasAuthSchemePrefix(val, expectedScheme string) bool {
 	scheme, rest, ok := strings.Cut(val, " ")
 	if !ok || strings.TrimSpace(rest) == "" {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	trimmed := strings.TrimSpace(scheme)
+	if expected := strings.TrimSpace(expectedScheme); expected != "" && strings.EqualFold(trimmed, expected) {
+		return true
+	}
+	switch strings.ToLower(trimmed) {
 	case "bearer", "basic", "token", "apikey", "dpop":
 		return true
 	default:

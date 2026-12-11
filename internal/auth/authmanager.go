@@ -198,7 +198,10 @@ func (p *AuthManagerProvider) Resolve(ctx context.Context, req OBOContext) (Toke
 					expiresAt = parsed
 				}
 			}
-			header, tokenType := p.resolveCredentialHeader(req.HeaderName, resp.Success.Header, req.ServerName, req.TargetURL)
+			header, tokenType, hdrErr := p.resolveCredentialHeader(req.HeaderName, resp.Success.Header, req.ServerName, req.TargetURL)
+			if hdrErr != nil {
+				return TokenResult{}, fmt.Errorf("auth manager retrieve for %q: %w", req.ServerName, hdrErr)
+			}
 			return TokenResult{
 				AccessToken: resp.Success.Token,
 				TokenType:   tokenType,
@@ -371,41 +374,34 @@ func (p *AuthManagerProvider) retrieveOnce(ctx context.Context, endpoint string,
 	return out, nil
 }
 
-func parseCredentialHeader(raw string) (headerName, tokenType string) {
-	s := strings.TrimSpace(raw)
-	if before, after, ok := strings.Cut(s, ":"); ok {
-		return strings.TrimSpace(before), strings.TrimSpace(after)
-	}
-	return s, ""
-}
-
-func (p *AuthManagerProvider) resolveCredentialHeader(explicitHeader, providerHeader, serverName, targetURL string) (string, string) {
+func (p *AuthManagerProvider) resolveCredentialHeader(explicitHeader, providerHeader, serverName, targetURL string) (string, string, error) {
+	var h, scheme string
 	if raw := strings.TrimSpace(explicitHeader); raw != "" {
-		h, scheme := parseCredentialHeader(raw)
-		if h == "" {
-			h = "Authorization"
+		h, scheme = ParseCredentialHeader(raw)
+	} else {
+		h, scheme = ParseCredentialHeader(providerHeader)
+		// OAuth (2LO/3LO) credentials always use the Authorization header returned
+		// by Auth Manager (which emits "<HeaderName>: <Scheme>", e.g.
+		// "Authorization: Bearer"). Only API-key credentials (which Auth Manager's
+		// API-key connector emits as generic "X-API-Key") consult the declarative
+		// APIKeyHeaders mapping.
+		if strings.EqualFold(h, "X-API-Key") {
+			if mapped := p.apiKeyHeaders.Resolve(serverName, targetURL); mapped != "" {
+				h = mapped
+			}
 		}
-		if scheme == "" {
-			scheme = "Bearer"
-		}
-		return h, scheme
 	}
-	h, scheme := parseCredentialHeader(providerHeader)
 	if h == "" {
 		h = "Authorization"
 	}
-	if scheme == "" {
+	if err := ValidateCredentialHeaderName(h); err != nil {
+		return "", "", err
+	}
+	if scheme != "" && !IsValidHTTPToken(scheme) {
+		return "", "", fmt.Errorf("invalid auth scheme %q", scheme)
+	}
+	if strings.EqualFold(h, "Authorization") && scheme == "" {
 		scheme = "Bearer"
 	}
-	// OAuth (2LO/3LO) credentials always use the Authorization header returned
-	// by Auth Manager (which emits "<HeaderName>: <Scheme>", e.g.
-	// "Authorization: Bearer"). Only API-key credentials (which Auth Manager's
-	// API-key connector emits as generic "X-API-Key") consult the declarative
-	// APIKeyHeaders mapping.
-	if strings.EqualFold(h, "X-API-Key") {
-		if mapped := p.apiKeyHeaders.Resolve(serverName, targetURL); mapped != "" {
-			return mapped, scheme
-		}
-	}
-	return h, scheme
+	return h, scheme, nil
 }
