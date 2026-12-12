@@ -130,7 +130,7 @@ func (s *Server) buildAgentCardWithAuth(r *http.Request, extended bool, schemeKe
 			ExtendedAgentCard: authenticated,
 		},
 		DefaultInputModes:  []string{"text/plain", "application/octet-stream"},
-		DefaultOutputModes: []string{"text/plain", "application/octet-stream"},
+		DefaultOutputModes: s.defaultOutputModes(),
 		Skills:             skills,
 	}
 	if authenticated {
@@ -146,6 +146,17 @@ func (s *Server) buildAgentCardWithAuth(r *http.Request, extended bool, schemeKe
 		}
 	}
 	return card
+}
+
+func (s *Server) defaultOutputModes() []string {
+	spec := s.coord.OutputSchemaSpec()
+	if spec == nil {
+		return []string{"text/plain", "application/octet-stream"}
+	}
+	if spec.Required() {
+		return []string{"application/json", "text/plain", "application/octet-stream"}
+	}
+	return []string{"text/plain", "application/json", "application/octet-stream"}
 }
 
 // authenticateA2A checks caller credentials and, when an IAP or Bearer token

@@ -25,6 +25,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
@@ -347,11 +348,13 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 	}
 
 	var (
-		finalText             string
-		bufferedTextDeltas    []brain.Event
-		lastVerdict           eval.ReviewVerdict
-		iterationsRun         int
-		hasCompletedCandidate bool
+		finalText              string
+		bufferedTextDeltas     []brain.Event
+		structuredOutput       *outputschema.Result
+		outputValidationErrors int
+		lastVerdict            eval.ReviewVerdict
+		iterationsRun          int
+		hasCompletedCandidate  bool
 	)
 
 	if hasPending && approved {
@@ -425,12 +428,14 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 			resolvedModel = phase.result.Model
 		}
 		totalUsage = addTokenUsage(totalUsage, phase.result.Usage)
+		outputValidationErrors += phase.outputSchemaErrors
 		iterationsRun = iter
 		finalText = phase.result.FinalText
 		if finalText == "" && len(phase.deltas) > 0 {
 			finalText = joinTextDeltas(phase.deltas)
 		}
 		bufferedTextDeltas = phase.deltas
+		structuredOutput = phase.structuredOutput
 		hasCompletedCandidate = true
 
 		reviewCtx, endReviewSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "review", iter, maxIter)
@@ -485,17 +490,45 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 	}
 
+	outCheck := c.ensureRequiredStructuredOutput(ctx, parentCtx, requiredOutputCheckParams{
+		genAI:          genAI,
+		turnSpan:       turnSpan,
+		recorder:       recorder,
+		sess:           sess,
+		workDir:        workDir,
+		resolvedModel:  resolvedModel,
+		loadedSkills:   loadedSkills,
+		mcpSpecs:       mcpSpecs,
+		memories:       memories,
+		caller:         opts.Caller,
+		cb:             cb,
+		budget:         budget,
+		usage:          totalUsage,
+		finalText:      finalText,
+		bufferedDeltas: bufferedTextDeltas,
+		captured:       structuredOutput,
+		validationErrs: outputValidationErrors,
+	})
+	if outCheck.failed {
+		return outCheck.failOutcome
+	}
+	if c.deps.OutputSchema != nil {
+		recorder.recordOutputSchema(c.outputSchemaMode(), outCheck.captured != nil, outCheck.validationErrs, outCheck.repairAttempts)
+		turnSpan.RecordStructuredOutput(c.outputSchemaMode(), outCheck.captured != nil, outCheck.validationErrs, outCheck.repairAttempts)
+	}
+
 	return c.finishTurn(ctx, finishTurnParams{
 		genAI:              genAI,
 		turnSpan:           turnSpan,
 		recorder:           recorder,
 		sess:               sess,
-		resolvedModel:      resolvedModel,
+		resolvedModel:      outCheck.resolvedModel,
 		promptForScreening: goal,
 		userEvent:          userEvent,
-		finalText:          finalText,
-		usage:              totalUsage,
-		bufferedTextDeltas: bufferedTextDeltas,
+		finalText:          outCheck.finalText,
+		structuredOutput:   outCheck.captured,
+		usage:              outCheck.usage,
+		bufferedTextDeltas: outCheck.bufferedDeltas,
 		clearPendingPlan:   hasPending,
 		reviewSummary: &ReviewSummary{
 			ExecutionMode: ExecutionModePlanExecuteReview,

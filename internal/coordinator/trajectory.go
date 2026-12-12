@@ -126,6 +126,15 @@ func (r *trajectoryRecorder) recordGuardrailBlock(stage guardrails.Stage, reason
 	})
 }
 
+func (r *trajectoryRecorder) recordOutputSchema(mode string, emitted bool, validationErrors, repairAttempts int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.traj.OutputSchemaMode = mode
+	r.traj.OutputEmitted = emitted
+	r.traj.OutputValidationErrors = validationErrors
+	r.traj.OutputRepairAttempts = repairAttempts
+}
+
 func (r *trajectoryRecorder) stepCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

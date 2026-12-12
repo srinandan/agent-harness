@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/srinandan/agent-harness/internal/outputschema"
 )
 
 // Config holds validated runtime settings for the control plane.
@@ -34,6 +36,12 @@ type Config struct {
 	HarnessAuthMethod             string
 	HarnessModel                  string
 	HarnessAgentFile              string
+	HarnessOutputSchemaFile       string
+	HarnessOutputSchemaMode       string
+	HarnessOutputArtifactName     string
+	HarnessOutputToolName         string
+	HarnessOutputMaxRetries       int
+	HarnessOutputMaxBytes         int
 	HarnessMaxActiveSessions      int
 	HarnessSessionMaxAge          time.Duration
 	HandsMode                     string
@@ -229,6 +237,41 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	}
 	agentFile := resolveAgentFile(getenv)
 
+	outputSchemaFile := strings.TrimSpace(getenv("HARNESS_OUTPUT_SCHEMA_FILE"))
+	rawOutputSchemaMode := strings.ToLower(strings.TrimSpace(getenv("HARNESS_OUTPUT_SCHEMA_MODE")))
+	if rawOutputSchemaMode != "" && outputSchemaFile == "" {
+		return Config{}, fmt.Errorf("HARNESS_OUTPUT_SCHEMA_FILE is required when HARNESS_OUTPUT_SCHEMA_MODE is set")
+	}
+	outputSchemaMode := rawOutputSchemaMode
+	if outputSchemaFile != "" && outputSchemaMode == "" {
+		outputSchemaMode = string(outputschema.ModeOptional)
+	}
+	if outputSchemaMode != "" && outputSchemaMode != string(outputschema.ModeOptional) && outputSchemaMode != string(outputschema.ModeRequired) {
+		return Config{}, fmt.Errorf("invalid HARNESS_OUTPUT_SCHEMA_MODE %q: must be %q or %q", outputSchemaMode, outputschema.ModeOptional, outputschema.ModeRequired)
+	}
+	outputArtifactName := envOrDefault(getenv, "HARNESS_OUTPUT_ARTIFACT_NAME", outputschema.DefaultArtifactName)
+	if err := outputschema.ValidateArtifactName(outputArtifactName); err != nil {
+		return Config{}, fmt.Errorf("invalid HARNESS_OUTPUT_ARTIFACT_NAME: %w", err)
+	}
+	outputToolName := envOrDefault(getenv, "HARNESS_OUTPUT_TOOL_NAME", outputschema.DefaultToolName)
+	if err := outputschema.ValidateToolName(outputToolName); err != nil {
+		return Config{}, fmt.Errorf("invalid HARNESS_OUTPUT_TOOL_NAME: %w", err)
+	}
+	outputMaxRetries, err := parseNonNegativeInt(envOrDefault(getenv, "HARNESS_OUTPUT_MAX_RETRIES", strconv.Itoa(outputschema.DefaultMaxRetries)), "HARNESS_OUTPUT_MAX_RETRIES")
+	if err != nil {
+		return Config{}, err
+	}
+	if outputMaxRetries > outputschema.MaxAllowedRetries {
+		return Config{}, fmt.Errorf("invalid HARNESS_OUTPUT_MAX_RETRIES %d: must be between 0 and %d", outputMaxRetries, outputschema.MaxAllowedRetries)
+	}
+	outputMaxBytes, err := parsePositiveInt(envOrDefault(getenv, "HARNESS_OUTPUT_MAX_BYTES", strconv.Itoa(outputschema.DefaultMaxBytes)), "HARNESS_OUTPUT_MAX_BYTES")
+	if err != nil {
+		return Config{}, err
+	}
+	if outputMaxBytes < outputschema.MinMaxBytes || outputMaxBytes > outputschema.MaxAllowedBytes {
+		return Config{}, fmt.Errorf("invalid HARNESS_OUTPUT_MAX_BYTES %d: must be between %d and %d", outputMaxBytes, outputschema.MinMaxBytes, outputschema.MaxAllowedBytes)
+	}
+
 	oboProvider := strings.ToLower(envOrDefault(getenv, "OBO_PROVIDER", "none"))
 	if oboProvider != "none" && oboProvider != "auth_manager" && oboProvider != "sts" {
 		return Config{}, fmt.Errorf("invalid OBO_PROVIDER %q: must be \"none\", \"auth_manager\", or \"sts\"", oboProvider)
@@ -296,6 +339,12 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		HarnessAuthMethod:             detectAuthMethod(getenv),
 		HarnessModel:                  envOrDefault(getenv, "HARNESS_MODEL", "auto"),
 		HarnessAgentFile:              agentFile,
+		HarnessOutputSchemaFile:       outputSchemaFile,
+		HarnessOutputSchemaMode:       outputSchemaMode,
+		HarnessOutputArtifactName:     outputArtifactName,
+		HarnessOutputToolName:         outputToolName,
+		HarnessOutputMaxRetries:       outputMaxRetries,
+		HarnessOutputMaxBytes:         outputMaxBytes,
 		HarnessMaxActiveSessions:      maxActiveSessions,
 		HarnessSessionMaxAge:          sessionMaxAge,
 		HandsMode:                     handsMode,

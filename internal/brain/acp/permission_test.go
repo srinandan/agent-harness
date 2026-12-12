@@ -314,3 +314,44 @@ func TestPermissionPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestPermissionPolicyStructuredOutputToolAllowlist(t *testing.T) {
+	cfg := DefaultPermissionPolicyConfig()
+	cfg.HandsAllowedTools = append(cfg.HandsAllowedTools, "emit_structured_output")
+	policy := NewPermissionPolicyWithConfig([]string{"hands"}, cfg)
+
+	opts := []PermissionOption{
+		{OptionID: "allow-1", Kind: "allow_once"},
+		{OptionID: "reject-1", Kind: "reject_once"},
+	}
+
+	dec := policy.Evaluate(PermissionRequestParams{
+		SessionID: "acp_sess_1",
+		ToolCall:  PermissionToolCall{Title: "mcp_hands_emit_structured_output", Kind: "other"},
+		Options:   opts,
+	})
+	if !dec.Allowed {
+		t.Fatalf("expected emit_structured_output allowed, got %+v", dec)
+	}
+
+	for _, kind := range []string{"execute", "edit", "delete"} {
+		dec := policy.Evaluate(PermissionRequestParams{
+			SessionID: "acp_sess_1",
+			ToolCall:  PermissionToolCall{Title: "mcp_hands_emit_structured_output", Kind: kind},
+			Options:   opts,
+		})
+		if dec.Allowed {
+			t.Fatalf("expected emit_structured_output with kind=%s denied, got %+v", kind, dec)
+		}
+	}
+
+	defaultPolicy := NewPermissionPolicy([]string{"hands"})
+	decDefault := defaultPolicy.Evaluate(PermissionRequestParams{
+		SessionID: "acp_sess_1",
+		ToolCall:  PermissionToolCall{Title: "mcp_hands_emit_structured_output", Kind: "other"},
+		Options:   opts,
+	})
+	if decDefault.Allowed {
+		t.Fatalf("expected emit_structured_output denied on default policy, got %+v", decDefault)
+	}
+}

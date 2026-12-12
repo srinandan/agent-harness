@@ -92,6 +92,29 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 - **Canonical Google OAuth scopes in Agent Registry Bindings:** Pass canonical scope URIs (for example `openid,https://www.googleapis.com/auth/userinfo.email`) rather than shorthand aliases like `email` in `--auth-provider-binding-scopes` so Auth Manager's granted-scope check matches Google OAuth's token response without looping consent.
 - **Skill discovery hygiene in `agents/*.md`:** Instruct downstream agents to call `search_skills` only (never `list_skills`) and grant per-skill `roles/agentregistry.viewer` via `gcloud agent-registry skills add-iam-policy-binding`. This prevents dumping hundreds of unrelated project or 1P skills into prompt context.
 
+### Configurable structured output schemas (optional mixed-mode & required mode)
+
+By default (`HARNESS_OUTPUT_SCHEMA_FILE` unset), Agent Harness returns free-flowing Markdown text. When your downstream agent needs schema-validated JSON delivered as an A2A v1.0 `DataPart` (`application/json`) without prompt-engineering fenced code blocks or writing regex extractors in your BFF, bake a Draft 2020-12 JSON Schema (root `"type": "object"`, local `#/$defs/...` references only) into your thin image and configure it via environment variables (see [ADR-0020](adr/0020-configurable-structured-output-schemas.md)):
+
+```dockerfile
+FROM us-central1-docker.pkg.dev/<project>/<repo>/agent-harness-brain-base:<tag>
+
+COPY --chmod=0644 agents/copilot.md /app/agents/copilot.md
+COPY --chmod=0644 schemas/proposed-action.schema.json /app/schemas/proposed-action.schema.json
+
+ENV HARNESS_AGENT_FILE=/app/agents/copilot.md
+ENV HARNESS_OUTPUT_SCHEMA_FILE=/app/schemas/proposed-action.schema.json
+ENV HARNESS_OUTPUT_SCHEMA_MODE=optional
+ENV HARNESS_OUTPUT_ARTIFACT_NAME=hitl_proposal
+```
+
+Choose the mode that matches your agent role:
+
+- **`HARNESS_OUTPUT_SCHEMA_MODE=optional` (mixed-mode conversational agent):** General Q&A turns ("Hi, what can you do?", "Should I buy AAPL?" analysis-only) stream normal Markdown and emit only the `"response"` `TextPart` artifact. When a turn warrants a structured payload (such as a drafted trade proposal), the agent calls the harness-provided `emit_structured_output` tool on `hands`, which validates the JSON synchronously and emits a separate named A2A `DataPart` artifact (`name: "hitl_proposal"`, `mediaType: "application/json"`) alongside the streamed `"response"` prose.
+- **`HARNESS_OUTPUT_SCHEMA_MODE=required` (deterministic machine-to-machine agent, such as a compliance reviewer):** Every completed turn must emit a valid JSON payload matching the schema. If the model forgets to call `emit_structured_output`, the harness runs up to `HARNESS_OUTPUT_MAX_RETRIES` (default `1`, max `2`) bounded repair turns and fails closed (`TASK_STATE_FAILED`, `metadata.error_code: "output_schema_violation"`) if still unsatisfied.
+- **Additional knobs:** `HARNESS_OUTPUT_TOOL_NAME` (default `emit_structured_output`), `HARNESS_OUTPUT_MAX_RETRIES` (`0..2`, default `1`), and `HARNESS_OUTPUT_MAX_BYTES` (`1024..49152`, default `32768`).
+- **Guardrails & trust boundary:** The harness automatically screens serialized structured outputs through Model Armor (`StageModelResponse`) and advertises `application/json` on `/.well-known/agent-card.json`. Your BFF reads `task.artifacts` (or SSE `artifactUpdate` / REST `structured_output`) by artifact name and `parts[0].data`, while retaining ownership of domain-level trust-boundary invariants (server-minted IDs, live valuation checks, tenant ownership).
+
 ---
 
 ## Option B: Fork the full repository

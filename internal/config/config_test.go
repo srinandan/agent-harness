@@ -422,6 +422,88 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 			wantErr: "GOOGLE_CLOUD_PROJECT is required when EVAL_ENABLED=true and EVAL_SAMPLE_RATE > 0",
 		},
+		{
+			name: "output schema optional default when file set",
+			env: map[string]string{
+				"HARNESS_OUTPUT_SCHEMA_FILE":   "/app/schemas/proposal.schema.json",
+				"HARNESS_OUTPUT_ARTIFACT_NAME": "hitl_proposal",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessOutputSchemaFile != "/app/schemas/proposal.schema.json" ||
+					cfg.HarnessOutputSchemaMode != "optional" ||
+					cfg.HarnessOutputArtifactName != "hitl_proposal" ||
+					cfg.HarnessOutputToolName != "emit_structured_output" ||
+					cfg.HarnessOutputMaxRetries != 1 ||
+					cfg.HarnessOutputMaxBytes != 32768 {
+					t.Fatalf("unexpected output schema config: %+v", cfg)
+				}
+			},
+		},
+		{
+			name: "output schema required with overrides",
+			env: map[string]string{
+				"HARNESS_OUTPUT_SCHEMA_FILE":   "/app/schemas/verdict.schema.json",
+				"HARNESS_OUTPUT_SCHEMA_MODE":   "required",
+				"HARNESS_OUTPUT_ARTIFACT_NAME": "reviewer_verdict",
+				"HARNESS_OUTPUT_TOOL_NAME":     "emit_verdict",
+				"HARNESS_OUTPUT_MAX_RETRIES":   "2",
+				"HARNESS_OUTPUT_MAX_BYTES":     "16384",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessOutputSchemaMode != "required" ||
+					cfg.HarnessOutputArtifactName != "reviewer_verdict" ||
+					cfg.HarnessOutputToolName != "emit_verdict" ||
+					cfg.HarnessOutputMaxRetries != 2 ||
+					cfg.HarnessOutputMaxBytes != 16384 {
+					t.Fatalf("unexpected output schema overrides: %+v", cfg)
+				}
+			},
+		},
+		{
+			name:    "output schema mode without file rejected",
+			env:     map[string]string{"HARNESS_OUTPUT_SCHEMA_MODE": "required"},
+			wantErr: "HARNESS_OUTPUT_SCHEMA_FILE is required",
+		},
+		{
+			name: "invalid output schema mode",
+			env: map[string]string{
+				"HARNESS_OUTPUT_SCHEMA_FILE": "/app/schemas/verdict.schema.json",
+				"HARNESS_OUTPUT_SCHEMA_MODE": "strict",
+			},
+			wantErr: "invalid HARNESS_OUTPUT_SCHEMA_MODE",
+		},
+		{
+			name: "reserved output tool name rejected",
+			env: map[string]string{
+				"HARNESS_OUTPUT_SCHEMA_FILE": "/app/schemas/verdict.schema.json",
+				"HARNESS_OUTPUT_TOOL_NAME":   "sandbox_exec",
+			},
+			wantErr: "invalid HARNESS_OUTPUT_TOOL_NAME",
+		},
+		{
+			name: "invalid output artifact name rejected",
+			env: map[string]string{
+				"HARNESS_OUTPUT_SCHEMA_FILE":   "/app/schemas/verdict.schema.json",
+				"HARNESS_OUTPUT_ARTIFACT_NAME": "Bad Name",
+			},
+			wantErr: "invalid HARNESS_OUTPUT_ARTIFACT_NAME",
+		},
+		{
+			name: "output max retries out of range",
+			env: map[string]string{
+				"HARNESS_OUTPUT_SCHEMA_FILE": "/app/schemas/verdict.schema.json",
+				"HARNESS_OUTPUT_MAX_RETRIES": "3",
+			},
+			wantErr: "invalid HARNESS_OUTPUT_MAX_RETRIES",
+		},
+		{
+			name: "output max bytes out of range",
+			env: map[string]string{
+				"HARNESS_OUTPUT_SCHEMA_FILE": "/app/schemas/verdict.schema.json",
+				"HARNESS_OUTPUT_MAX_BYTES":   "65536",
+			},
+			wantErr: "invalid HARNESS_OUTPUT_MAX_BYTES",
+		},
 	}
 
 	for _, tc := range tests {

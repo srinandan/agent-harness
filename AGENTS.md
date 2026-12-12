@@ -35,6 +35,7 @@ internal/
   guardrails/      Guardrail seam + Model Armor REST client
   hands/           HandsExecutor seam (Cloud Run Sandbox CLI + *os.Root local) + Hands MCP server
   mcpproxy/        Loopback MCP Auth Proxy (dual-identity credential brokering, schema inliner)
+  outputschema/    Configurable Draft 2020-12 JSON Schema structured output validator (ADR-0020)
   providers/       SkillProvider & ToolProvider seams (static/local + Agent Registry)
   state/           SessionStore & MemoryStore seams (GEAP Sessions/Memory Bank + in-memory)
   telemetry/       OpenTelemetry GenAI spans, metrics, and Cloud Logging trace correlation

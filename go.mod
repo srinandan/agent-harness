@@ -3,6 +3,7 @@ module github.com/srinandan/agent-harness
 go 1.27.5
 
 require (
+	github.com/google/jsonschema-go v0.4.4
 	go.opentelemetry.io/contrib/bridges/otelslog v0.21.1
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp v0.24.0

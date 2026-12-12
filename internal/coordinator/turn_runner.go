@@ -26,6 +26,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
+	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
@@ -50,10 +51,12 @@ type harnessPhaseParams struct {
 }
 
 type harnessPhaseOutcome struct {
-	result  brain.TurnResult
-	deltas  []brain.Event
-	consent *auth.ConsentRequiredError
-	err     error
+	result             brain.TurnResult
+	deltas             []brain.Event
+	consent            *auth.ConsentRequiredError
+	structuredOutput   *outputschema.Result
+	outputSchemaErrors int
+	err                error
 }
 
 func (c *Coordinator) prepareSessionProviders(ctx context.Context, sess state.Session, refreshProviders bool) ([]brain.MCPServerSpec, []string) {
@@ -84,6 +87,11 @@ func (c *Coordinator) recordInitialSessionSkills(sessionID string, recorder *tra
 // harness turn (direct, plan, or execute iteration), streams or buffers events
 // through one shared callback, and captures any 3LO consent requirement.
 func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhaseParams) harnessPhaseOutcome {
+	var (
+		outputMu         sync.Mutex
+		capturedOutput   *outputschema.Result
+		outputSchemaErrs int
+	)
 	var unbindHands func()
 	if c.hasHandsMCP() {
 		unbindHands = c.deps.HandsMCP.BindSessionTurnWithOptions(p.sess.SessionID, ctx, hands.TurnBindingOptions{
@@ -92,6 +100,17 @@ func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhasePa
 				prov := brainSkillFromStaged(res, "lazy_stage_skill")
 				p.recorder.recordSkill(prov)
 				p.turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
+			},
+			OnStructuredOutput: func(res outputschema.Result) {
+				outputMu.Lock()
+				cp := res
+				capturedOutput = &cp
+				outputMu.Unlock()
+			},
+			OnOutputSchemaError: func(_ string) {
+				outputMu.Lock()
+				outputSchemaErrs++
+				outputMu.Unlock()
 			},
 			BeforeToolCall: p.budget.allowToolExecution,
 		})
@@ -208,11 +227,18 @@ func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhasePa
 	consent := pendingConsent
 	consentMu.Unlock()
 
+	outputMu.Lock()
+	structuredOut := capturedOutput
+	schemaErrs := outputSchemaErrs
+	outputMu.Unlock()
+
 	return harnessPhaseOutcome{
-		result:  res,
-		deltas:  deltas,
-		consent: consent,
-		err:     err,
+		result:             res,
+		deltas:             deltas,
+		consent:            consent,
+		structuredOutput:   structuredOut,
+		outputSchemaErrors: schemaErrs,
+		err:                err,
 	}
 }
 
@@ -356,6 +382,7 @@ type finishTurnParams struct {
 	promptForScreening string
 	userEvent          state.TurnEvent
 	finalText          string
+	structuredOutput   *outputschema.Result
 	usage              brain.TokenUsage
 	bufferedTextDeltas []brain.Event
 	clearPendingPlan   bool
@@ -369,9 +396,19 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 	// Screen the model response on its own context (timeout >= Model Armor's
 	// 15s client timeout) BEFORE starting the 5-second persistence window so
 	// screening latency never starves persistence or causes false fail-closed
-	// errors (G-2).
+	// errors (G-2). Screen both FinalText and serialized StructuredOutput so
+	// structured DataParts never bypass output guardrails (ADR-0020).
 	screenCtx, cancelScreen := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-	block, blocked := c.screenTurnContent(screenCtx, p.genAI, p.sess.SessionID, guardrails.StageModelResponse, p.promptForScreening, p.finalText)
+	var (
+		block   TurnOutcome
+		blocked bool
+	)
+	if strings.TrimSpace(p.finalText) != "" || p.structuredOutput == nil {
+		block, blocked = c.screenTurnContent(screenCtx, p.genAI, p.sess.SessionID, guardrails.StageModelResponse, p.promptForScreening, p.finalText)
+	}
+	if !blocked && p.structuredOutput != nil && len(p.structuredOutput.RawJSON) > 0 {
+		block, blocked = c.screenTurnContent(screenCtx, p.genAI, p.sess.SessionID, guardrails.StageModelResponse, p.promptForScreening, string(p.structuredOutput.RawJSON))
+	}
 	cancelScreen()
 	if blocked {
 		c.evictWarmHarnessSession(p.sess.SessionID)
@@ -418,7 +455,7 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 		}
 	}
 
-	assistantEvent := state.TurnEvent{Role: "assistant", Text: p.finalText, Timestamp: time.Now().UTC()}
+	assistantEvent := state.TurnEvent{Role: "assistant", Text: assistantHistoryText(p.finalText, p.structuredOutput), Timestamp: time.Now().UTC()}
 	if err := c.deps.Sessions.AppendEvent(persistCtx, p.sess.SessionID, assistantEvent); err != nil {
 		c.evictWarmHarnessSession(p.sess.SessionID)
 		c.deps.Logger.ErrorContext(persistCtx, "failed to persist assistant event", "session_id", p.sess.SessionID, "error", err)
@@ -444,13 +481,14 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 	memUpdated := c.scheduleMemoryGeneration(persistCtx, p.sess.SessionID, MemoryScopeForSession(p.sess), []state.TurnEvent{p.userEvent, assistantEvent})
 
 	return TurnOutcome{
-		SessionID:       p.sess.SessionID,
-		Model:           p.resolvedModel,
-		FinalText:       p.finalText,
-		Usage:           p.usage,
-		MemoriesUpdated: memUpdated,
-		ReviewSummary:   p.reviewSummary,
-		Trajectory:      p.recorder.finish("ok", p.resolvedModel, p.finalText, p.usage, nil),
+		SessionID:        p.sess.SessionID,
+		Model:            p.resolvedModel,
+		FinalText:        p.finalText,
+		StructuredOutput: p.structuredOutput,
+		Usage:            p.usage,
+		MemoriesUpdated:  memUpdated,
+		ReviewSummary:    p.reviewSummary,
+		Trajectory:       p.recorder.finish("ok", p.resolvedModel, p.finalText, p.usage, nil),
 	}
 }
 

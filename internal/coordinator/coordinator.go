@@ -31,6 +31,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
+	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
@@ -85,6 +86,7 @@ type Dependencies struct {
 	AsyncMemoryGeneration       bool
 	Telemetry                   *telemetry.Provider
 	ContextHints                []string
+	OutputSchema                *outputschema.Spec
 	AgentName                   string
 	DefaultModel                string
 	HandsMode                   string
@@ -137,18 +139,20 @@ func (e *Error) Unwrap() error { return e.Err }
 
 // HealthStatus summarizes active runtime configuration for health endpoints.
 type HealthStatus struct {
-	Status            string `json:"status"`
-	Harness           string `json:"harness"`
-	Agent             string `json:"agent"`
-	Model             string `json:"model"`
-	HandsMode         string `json:"hands_mode"`
-	StateMode         string `json:"state_mode"`
-	OTelMode          string `json:"otel_mode"`
-	ModelArmorEnabled bool   `json:"model_armor_enabled"`
-	EvalEnabled       bool   `json:"eval_enabled"`
-	MCPProxyEnabled   bool   `json:"mcp_proxy_enabled"`
-	OBOProvider       string `json:"obo_provider"`
-	DynamicDiscovery  bool   `json:"-"`
+	Status             string `json:"status"`
+	Harness            string `json:"harness"`
+	Agent              string `json:"agent"`
+	Model              string `json:"model"`
+	HandsMode          string `json:"hands_mode"`
+	StateMode          string `json:"state_mode"`
+	OTelMode           string `json:"otel_mode"`
+	ModelArmorEnabled  bool   `json:"model_armor_enabled"`
+	EvalEnabled        bool   `json:"eval_enabled"`
+	MCPProxyEnabled    bool   `json:"mcp_proxy_enabled"`
+	OBOProvider        string `json:"obo_provider"`
+	OutputSchemaMode   string `json:"output_schema_mode,omitempty"`
+	OutputArtifactName string `json:"output_artifact_name,omitempty"`
+	DynamicDiscovery   bool   `json:"-"`
 }
 
 // CreateSessionRequest holds inputs for creating a new session.
@@ -215,6 +219,7 @@ type TurnOutcome struct {
 	SessionID           string
 	Model               string
 	FinalText           string
+	StructuredOutput    *outputschema.Result
 	Usage               brain.TokenUsage
 	MemoriesUpdated     bool
 	PlanPendingApproval bool
@@ -340,18 +345,20 @@ func (c *Coordinator) Health() HealthStatus {
 		oboProvider = c.deps.MCPProxy.OBOProviderName()
 	}
 	return HealthStatus{
-		Status:            "ok",
-		Harness:           c.deps.Harness.Name(),
-		Agent:             agentName,
-		Model:             model,
-		HandsMode:         c.deps.HandsMode,
-		StateMode:         c.deps.StateMode,
-		OTelMode:          otelMode,
-		ModelArmorEnabled: c.deps.Guardrail.Enabled(),
-		EvalEnabled:       c.deps.Evaluator.Enabled(),
-		MCPProxyEnabled:   c.hasMCPProxy(),
-		OBOProvider:       oboProvider,
-		DynamicDiscovery:  c.deps.RegistryMCP != nil,
+		Status:             "ok",
+		Harness:            c.deps.Harness.Name(),
+		Agent:              agentName,
+		Model:              model,
+		HandsMode:          c.deps.HandsMode,
+		StateMode:          c.deps.StateMode,
+		OTelMode:           otelMode,
+		ModelArmorEnabled:  c.deps.Guardrail.Enabled(),
+		EvalEnabled:        c.deps.Evaluator.Enabled(),
+		MCPProxyEnabled:    c.hasMCPProxy(),
+		OBOProvider:        oboProvider,
+		OutputSchemaMode:   c.outputSchemaMode(),
+		OutputArtifactName: c.outputArtifactName(),
+		DynamicDiscovery:   c.deps.RegistryMCP != nil,
 	}
 }
 
@@ -761,7 +768,7 @@ func (c *Coordinator) executeTurn(
 		memories:         memories,
 		refreshSession:   opts.RefreshProviders,
 		caller:           opts.Caller,
-		bufferTextDeltas: c.deps.Guardrail.Enabled(),
+		bufferTextDeltas: c.deps.Guardrail.Enabled() || c.hasRequiredOutputSchema(),
 		cb:               cb,
 		budget:           budget,
 	})
@@ -790,17 +797,45 @@ func (c *Coordinator) executeTurn(
 		finalText = joinTextDeltas(phase.deltas)
 	}
 
+	outCheck := c.ensureRequiredStructuredOutput(ctx, parentCtx, requiredOutputCheckParams{
+		genAI:          genAI,
+		turnSpan:       turnSpan,
+		recorder:       recorder,
+		sess:           sess,
+		workDir:        workDir,
+		resolvedModel:  resolvedModel,
+		loadedSkills:   loadedSkills,
+		mcpSpecs:       mcpSpecs,
+		memories:       memories,
+		caller:         opts.Caller,
+		cb:             cb,
+		budget:         budget,
+		usage:          phase.result.Usage,
+		finalText:      finalText,
+		bufferedDeltas: phase.deltas,
+		captured:       phase.structuredOutput,
+		validationErrs: phase.outputSchemaErrors,
+	})
+	if outCheck.failed {
+		return outCheck.failOutcome
+	}
+	if c.deps.OutputSchema != nil {
+		recorder.recordOutputSchema(c.outputSchemaMode(), outCheck.captured != nil, outCheck.validationErrs, outCheck.repairAttempts)
+		turnSpan.RecordStructuredOutput(c.outputSchemaMode(), outCheck.captured != nil, outCheck.validationErrs, outCheck.repairAttempts)
+	}
+
 	return c.finishTurn(ctx, finishTurnParams{
 		genAI:              genAI,
 		turnSpan:           turnSpan,
 		recorder:           recorder,
 		sess:               sess,
-		resolvedModel:      resolvedModel,
+		resolvedModel:      outCheck.resolvedModel,
 		promptForScreening: message,
 		userEvent:          userEvent,
-		finalText:          finalText,
-		usage:              phase.result.Usage,
-		bufferedTextDeltas: phase.deltas,
+		finalText:          outCheck.finalText,
+		structuredOutput:   outCheck.captured,
+		usage:              outCheck.usage,
+		bufferedTextDeltas: outCheck.bufferedDeltas,
 		cb:                 cb,
 	})
 }

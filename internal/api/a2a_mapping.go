@@ -190,9 +190,43 @@ func sanitizeA2ATaskForStorage(task a2aTask) a2aTask {
 				out.Metadata = map[string]any{"truncated": true}
 				truncateA2ATaskText(&out, 1024)
 			}
+			if encoded, err = json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
+				truncateA2ATaskData(&out)
+			}
 		}
 	}
 	return out
+}
+
+func truncateA2ATaskData(task *a2aTask) {
+	for i := range task.Artifacts {
+		truncated := false
+		for j := range task.Artifacts[i].Parts {
+			if task.Artifacts[i].Parts[j].Data != nil {
+				task.Artifacts[i].Parts[j].Data = nil
+				truncated = true
+			}
+		}
+		if truncated {
+			if task.Artifacts[i].Metadata == nil {
+				task.Artifacts[i].Metadata = map[string]any{}
+			}
+			task.Artifacts[i].Metadata["structured_output_truncated"] = true
+		}
+	}
+	if task.Status.Message != nil {
+		msgCopy := *task.Status.Message
+		msgCopy.Parts = append([]a2aPart(nil), task.Status.Message.Parts...)
+		for i := range msgCopy.Parts {
+			if msgCopy.Parts[i].Data != nil {
+				msgCopy.Parts[i].Data = nil
+				if msgCopy.Parts[i].Text == "" {
+					msgCopy.Parts[i].Text = "[structured output omitted from persisted task state]"
+				}
+			}
+		}
+		task.Status.Message = &msgCopy
+	}
 }
 
 func truncateA2ATaskText(task *a2aTask, maxTextBytes int) {
@@ -478,6 +512,50 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 		}
 	}
 
+	statusParts := []a2aPart{{Text: outcome.FinalText}}
+	var artifacts []a2aArtifact
+	if outcome.StructuredOutput == nil {
+		artifacts = []a2aArtifact{
+			{
+				ArtifactID: coordinator.NewPrefixedID("art-"),
+				Name:       "response",
+				Parts:      []a2aPart{{Text: outcome.FinalText}},
+			},
+		}
+	} else {
+		if strings.TrimSpace(outcome.FinalText) != "" {
+			artifacts = append(artifacts, a2aArtifact{
+				ArtifactID: coordinator.NewPrefixedID("art-"),
+				Name:       "response",
+				Parts:      []a2aPart{{Text: outcome.FinalText}},
+			})
+		} else {
+			statusParts = []a2aPart{{
+				Data:      outcome.StructuredOutput.Data,
+				MediaType: "application/json",
+			}}
+		}
+		artMeta := map[string]any{}
+		if outcome.StructuredOutput.SchemaID != "" {
+			artMeta["schema_id"] = outcome.StructuredOutput.SchemaID
+		}
+		if outcome.StructuredOutput.SchemaSHA256 != "" {
+			artMeta["schema_sha256"] = outcome.StructuredOutput.SchemaSHA256
+		}
+		if len(artMeta) == 0 {
+			artMeta = nil
+		}
+		artifacts = append(artifacts, a2aArtifact{
+			ArtifactID: coordinator.NewPrefixedID("art-"),
+			Name:       outcome.StructuredOutput.ArtifactName,
+			Parts: []a2aPart{{
+				Data:      outcome.StructuredOutput.Data,
+				MediaType: "application/json",
+			}},
+			Metadata: artMeta,
+		})
+	}
+
 	return a2aTask{
 		ID:        taskID,
 		ContextID: outcome.SessionID,
@@ -489,17 +567,11 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 				Role:      a2aRoleAgent,
 				ContextID: outcome.SessionID,
 				TaskID:    taskID,
-				Parts:     []a2aPart{{Text: outcome.FinalText}},
+				Parts:     statusParts,
 			},
 		},
-		Artifacts: []a2aArtifact{
-			{
-				ArtifactID: coordinator.NewPrefixedID("art-"),
-				Name:       "response",
-				Parts:      []a2aPart{{Text: outcome.FinalText}},
-			},
-		},
-		Metadata: meta,
+		Artifacts: artifacts,
+		Metadata:  meta,
 	}
 }
 

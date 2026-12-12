@@ -26,9 +26,12 @@ Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/healt
   "model_armor_enabled": true,
   "eval_enabled": false,
   "mcp_proxy_enabled": true,
-  "obo_provider": "auth_manager"
+  "obo_provider": "auth_manager",
+  "output_schema_mode": "none"
 }
 ```
+
+When `HARNESS_OUTPUT_SCHEMA_FILE` is configured, `output_schema_mode` reports `"optional"` or `"required"` and `output_artifact_name` reports the configured A2A artifact name (ADR-0020).
 
 ### `POST /v1/sessions`
 
@@ -160,10 +163,11 @@ Each event uses the standard SSE envelope (`event: <type>\ndata: <json>\n\n`):
 | `tool_call` | `call_id`, `name`, `args` | Brain invoked a tool (MCP or built-in) |
 | `tool_result` | `call_id`, `name`, `status`, `output` | Tool execution result returned to Brain |
 | `review` | `iteration`, `verdict`, `score`, `critique`, `missing_items` | Independent reviewer verdict (`pass` or `revise`) emitted during `plan_execute_review` mode |
-| `text_delta` | `delta` | Streaming assistant response text (buffered until response screening and any active review loop complete) |
-| `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (or fails closed on screening error) |
-| `done` | `session_id`, `model`, `final_text`, `memories_updated`, `usage` (optional), `review` (optional) | Turn completed (`usage` reports token accounting; `review` reports `execution_mode`, `iterations`, `verdict`, `critique` when run in `plan_execute_review` mode) |
-| `error` | `code`, `message` | Terminal or recoverable turn error (e.g., `harness_error`, `harness_busy`, `state_error`, `budget_exceeded` when `TURN_TIMEOUT`, `MAX_TOOL_CALLS_PER_TURN`, or `MAX_TOKENS_PER_TURN` is exceeded) |
+| `text_delta` | `delta` | Streaming assistant response text (buffered until response screening, required structured-output verification, and any active review loop complete) |
+| `structured_output` | `artifact_name`, `schema_id`, `schema_sha256`, `data` | Validated structured JSON payload captured via `HARNESS_OUTPUT_SCHEMA_FILE` (emitted immediately before `done` when captured) |
+| `guardrail_block` | `stage`, `reason`, `matched_filters`, `message` | Terminal event emitted when Model Armor blocks a `user_prompt` or `model_response` (including structured output payloads) or fails closed on screening error |
+| `done` | `session_id`, `model`, `final_text`, `memories_updated`, `structured_output` (optional), `usage` (optional), `review` (optional) | Turn completed (`structured_output` carries the validated payload when captured; `usage` reports token accounting; `review` reports `execution_mode`, `iterations`, `verdict`, `critique` when run in `plan_execute_review` mode) |
+| `error` | `code`, `message` | Terminal or recoverable turn error (e.g., `harness_error`, `harness_busy`, `state_error`, `output_schema_violation`, `budget_exceeded` when `TURN_TIMEOUT`, `MAX_TOOL_CALLS_PER_TURN`, or `MAX_TOKENS_PER_TURN` is exceeded) |
 
 ### `POST /v1/auth/finalize`
 
@@ -268,7 +272,7 @@ Documented intentional relaxations relative to A2A v1.0.1:
 
 Supported methods:
 
-- `SendMessage`: executes one turn synchronously. New tasks always receive a server-generated `task_<session_id>_<hex>` ID (§3.4.2). When `params.message.taskId` is supplied, it must reference an existing non-terminal task owned by the caller: unknown `taskId` returns `-32001` (`TaskNotFoundError`, §3.4.2), a task in a terminal state (`TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`, `TASK_STATE_CANCELED`, `TASK_STATE_REJECTED`) returns `-32004` (`UnsupportedOperationError`, §3.1.1), a conflicting `contextId` returns `-32602`, and an omitted `contextId` is inferred from the existing task (§3.4.3). Inline base64 binary `Part` attachments (`raw`, up to 5 MiB each) are staged into `uploads/<name>` before the turn. Returns a `SendMessageResponse` (`{"task": <Task>}`) where `task.status.state` is `TASK_STATE_COMPLETED`, `TASK_STATE_INPUT_REQUIRED` (plan approval), `TASK_STATE_AUTH_REQUIRED` (3LO OBO consent with `metadata.auth_required.consent_url`), `TASK_STATE_REJECTED` (guardrail block), `TASK_STATE_CANCELED`, or `TASK_STATE_FAILED` (with `metadata.error_code` on errors such as `budget_exceeded`). Callers may also pass `params.metadata.output_files` (array of relative workspace paths, max 5 MiB each) to attach generated workspace files as binary `Part` (`raw`/`filename`/`mediaType`) artifacts on the completed task.
+- `SendMessage`: executes one turn synchronously. New tasks always receive a server-generated `task_<session_id>_<hex>` ID (§3.4.2). When `params.message.taskId` is supplied, it must reference an existing non-terminal task owned by the caller: unknown `taskId` returns `-32001` (`TaskNotFoundError`, §3.4.2), a task in a terminal state (`TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`, `TASK_STATE_CANCELED`, `TASK_STATE_REJECTED`) returns `-32004` (`UnsupportedOperationError`, §3.1.1), a conflicting `contextId` returns `-32602`, and an omitted `contextId` is inferred from the existing task (§3.4.3). Inline base64 binary `Part` attachments (`raw`, up to 5 MiB each) are staged into `uploads/<name>` before the turn. Returns a `SendMessageResponse` (`{"task": <Task>}`) where `task.status.state` is `TASK_STATE_COMPLETED`, `TASK_STATE_INPUT_REQUIRED` (plan approval), `TASK_STATE_AUTH_REQUIRED` (3LO OBO consent with `metadata.auth_required.consent_url`), `TASK_STATE_REJECTED` (guardrail block), `TASK_STATE_CANCELED`, or `TASK_STATE_FAILED` (with `metadata.error_code` on errors such as `budget_exceeded` or `output_schema_violation`). When `HARNESS_OUTPUT_SCHEMA_FILE` is configured and the agent emits a validated payload, the completed task includes a named `Artifact` carrying a `DataPart` (`data`, `mediaType: "application/json"`, `metadata.schema_id`, `metadata.schema_sha256`) alongside the `"response"` `TextPart` artifact when narrative prose is present (ADR-0020). Callers may also pass `params.metadata.output_files` (array of relative workspace paths, max 5 MiB each) to attach generated workspace files as binary `Part` (`raw`/`filename`/`mediaType`) artifacts on the completed task.
 - `SendStreamingMessage`: streams JSON-RPC 2.0 SSE frames wrapping A2A v1.0 `StreamResponse` objects, beginning with an initial `{"task": <Task>}` frame in `TASK_STATE_WORKING` (§3.1.2) followed by `{"statusUpdate": <TaskStatusUpdateEvent>}` and `{"artifactUpdate": <TaskArtifactUpdateEvent>}` frames (buffering final answer text until Model Armor approves the response).
 - `GetTask`: returns a recorded A2A `Task` by `params.id` across memory cache and durable `SessionStore` state via O(1) direct session lookup for server-generated `task_<session_id>_<hex>` IDs. A compact `TASK_STATE_WORKING` record is persisted before turn execution begins so in-flight tasks are visible to `GetTask`; if a container restart orphans a `TASK_STATE_WORKING` record (no active turn running on the current instance), `GetTask` reports it as `TASK_STATE_FAILED` with `metadata.error_code: "turn_interrupted"`. Returns JSON-RPC `-32001` `TaskNotFoundError` when unknown or `-31003` if owned by another caller.
 - `CancelTask`: cancels an active in-flight or non-terminal (`TASK_STATE_WORKING`, `TASK_STATE_INPUT_REQUIRED`, `TASK_STATE_AUTH_REQUIRED`) A2A `Task` by `params.id`, cancels any active turn context, clears any pending plan on the session, persists `status.state: "TASK_STATE_CANCELED"`, and returns the updated `Task` (returns `-32001` `TaskNotFoundError` if unknown, `-31003` if owned by another caller, or `-32002` `TaskNotCancelableError` if the task is already terminal).
@@ -407,6 +411,7 @@ The Go control plane exposes a loopback Streamable HTTP MCP server (`mcpServers`
 | `sandbox_read_file` | `{"path": "output/forecast.json"}` | Reads a file relative to `/workspace`, rejecting `..` path escapes, and screens file contents through `Guardrail.ScreenToolOutput` when enabled before returning to the Brain. |
 | `sandbox_write_file` | `{"path": "input/data.json", "content": "..."}` | Writes a file relative to `/workspace`, rejecting `..` path escapes. |
 | `stage_skill` | `{"skill_id": "open-meteo-forecast"}` | Fetches the skill in the Go control plane via `SkillProvider`, validates and unzips its bundle into `/workspace/.agents/skills/<skill_id>/`, emits a `skill.stage` span and `skill_staged` structured log with immutable provenance (`uid`, `skill_id`, `revision`, `revision_id`, `source`), and returns `SKILL.md`, provenance metadata, and the staged paths so Hands can run scripts without GCP credentials. |
+| `emit_structured_output` *(only when `HARNESS_OUTPUT_SCHEMA_FILE` is set; name configurable via `HARNESS_OUTPUT_TOOL_NAME`)* | JSON object matching the configured Draft 2020-12 JSON Schema | Validates payload size (`<= HARNESS_OUTPUT_MAX_BYTES`) and JSON Schema synchronously, returning field-level validation errors (`isError: true`) for in-turn self-correction or recording the canonical JSON for Model Armor screening and A2A `DataPart` / REST `structured_output` emission. Denied during Plan-Execute-Review's read-only planning phase (ADR-0020). |
 
 ## 4. Declarative agent profile (`agents/*.md`)
 

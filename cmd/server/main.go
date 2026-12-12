@@ -41,6 +41,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/guardrails/modelarmor"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
+	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/state/geap"
@@ -209,9 +210,27 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		sandboxTemplateLabel = cfg.SandboxTemplate
 	}
 
+	var outputSchema *outputschema.Spec
+	if cfg.HarnessOutputSchemaFile != "" {
+		spec, err := outputschema.Load(outputschema.LoadOptions{
+			Path:         cfg.HarnessOutputSchemaFile,
+			Mode:         outputschema.Mode(cfg.HarnessOutputSchemaMode),
+			ArtifactName: cfg.HarnessOutputArtifactName,
+			ToolName:     cfg.HarnessOutputToolName,
+			MaxBytes:     cfg.HarnessOutputMaxBytes,
+			MaxRetries:   cfg.HarnessOutputMaxRetries,
+		})
+		if err != nil {
+			rollback()
+			return nil, fmt.Errorf("load output schema %q: %w", cfg.HarnessOutputSchemaFile, err)
+		}
+		outputSchema = spec
+	}
+
 	mcpServer, err := hands.StartMCPServer(
 		handsExec,
 		hands.WithSkillStager(skillStager),
+		hands.WithOutputSchema(outputSchema),
 		hands.WithGenAITelemetry(tel.GenAI),
 		hands.WithGuardrail(toolGuardrail, !cfg.ModelArmorFailClosed, logger),
 		hands.WithSandboxTemplate(sandboxTemplateLabel),
@@ -238,6 +257,11 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		}
 	}
 
+	permCfg := acp.DefaultPermissionPolicyConfig()
+	if outputSchema != nil {
+		permCfg.HandsAllowedTools = append(permCfg.HandsAllowedTools, outputSchema.ToolName)
+	}
+
 	var harness brain.Harness
 	switch {
 	case cfg.HarnessBin == "stub":
@@ -251,6 +275,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 			AgentProfile:      agentProfile,
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
 			SessionMaxAge:     cfg.HarnessSessionMaxAge,
+			PermissionConfig:  permCfg,
 			Env:               acp.SanitizedHarnessEnv(os.Environ()),
 			Logger:            logger,
 		})
@@ -267,6 +292,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 			SystemPrompt:      systemPrompt,
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
 			SessionMaxAge:     cfg.HarnessSessionMaxAge,
+			PermissionConfig:  permCfg,
 			Env:               acp.SanitizedHarnessEnv(os.Environ()),
 			Logger:            logger,
 		})
@@ -283,6 +309,9 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 			fmt.Sprintf("When using the agentregistry MCP server to search skills, pass parent=%q.", fmt.Sprintf("projects/%s/locations/%s", cfg.GoogleCloudProject, cfg.AgentRegistryLocation)),
 			"Never run host shell commands. Use `stage_skill` and `sandbox_exec` on the `hands` MCP server.",
 		)
+	}
+	if outputSchema != nil {
+		contextHints = append(contextHints, outputSchema.ContextHint())
 	}
 
 	var oboProvider auth.OBOTokenProvider = auth.DisabledProvider{}
@@ -434,6 +463,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		AsyncMemoryGeneration:       cfg.AsyncMemoryGeneration,
 		Telemetry:                   tel,
 		ContextHints:                contextHints,
+		OutputSchema:                outputSchema,
 		AgentName:                   agentName,
 		DefaultModel:                cfg.HarnessModel,
 		HandsMode:                   cfg.HandsMode,

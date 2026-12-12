@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 	"github.com/srinandan/agent-harness/internal/version"
 	"go.opentelemetry.io/otel/trace"
@@ -96,28 +97,41 @@ func WithSandboxTemplate(template string) MCPServerOption {
 	}
 }
 
+// WithOutputSchema registers a schema-validated structured output tool on the
+// loopback Hands MCP server (ADR-0020).
+func WithOutputSchema(spec *outputschema.Spec) MCPServerOption {
+	return func(s *MCPServer) {
+		s.outputSchema = spec
+	}
+}
+
 // TurnBindingOptions configures per-turn execution constraints on Hands MCP.
 type TurnBindingOptions struct {
-	OnSkill        func(StagedSkillResult)
-	ReadOnly       bool
-	BeforeToolCall func() error // optional pre-execution budget/guard gate (B-3)
+	OnSkill             func(StagedSkillResult)
+	OnStructuredOutput  func(outputschema.Result)
+	OnOutputSchemaError func(string)
+	ReadOnly            bool
+	BeforeToolCall      func() error // optional pre-execution budget/guard gate (B-3)
 }
 
 type activeTurnBinding struct {
-	token          uint64
-	ctx            context.Context
-	spanCtx        trace.SpanContext
-	onSkill        func(StagedSkillResult)
-	readOnly       bool
-	beforeToolCall func() error
+	token               uint64
+	ctx                 context.Context
+	spanCtx             trace.SpanContext
+	onSkill             func(StagedSkillResult)
+	onStructuredOutput  func(outputschema.Result)
+	onOutputSchemaError func(string)
+	readOnly            bool
+	beforeToolCall      func() error
 }
 
 // MCPServer exposes sandbox_exec, sandbox_read_file, sandbox_write_file, and
-// (when configured) stage_skill over loopback Streamable HTTP on 127.0.0.1
-// with an ephemeral bearer token.
+// (when configured) stage_skill and the structured output tool over loopback
+// Streamable HTTP on 127.0.0.1 with an ephemeral bearer token.
 type MCPServer struct {
 	executor          Executor
 	stager            SkillStager
+	outputSchema      *outputschema.Spec
 	genAI             *telemetry.GenAI
 	guardrail         guardrails.Guardrail
 	guardrailFailOpen bool
@@ -212,12 +226,14 @@ func (s *MCPServer) BindSessionTurnWithOptions(sessionID string, ctx context.Con
 	}
 	tok := s.nextBindTok.Add(1)
 	binding := activeTurnBinding{
-		token:          tok,
-		ctx:            ctx,
-		spanCtx:        trace.SpanContextFromContext(ctx),
-		onSkill:        opts.OnSkill,
-		readOnly:       opts.ReadOnly,
-		beforeToolCall: opts.BeforeToolCall,
+		token:               tok,
+		ctx:                 ctx,
+		spanCtx:             trace.SpanContextFromContext(ctx),
+		onSkill:             opts.OnSkill,
+		onStructuredOutput:  opts.OnStructuredOutput,
+		onOutputSchemaError: opts.OnOutputSchemaError,
+		readOnly:            opts.ReadOnly,
+		beforeToolCall:      opts.BeforeToolCall,
 	}
 	s.turnMu.Lock()
 	s.activeTurns[sessionID] = binding
@@ -325,7 +341,7 @@ func (s *MCPServer) dispatch(ctx context.Context, sessionID string, req rpcReque
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": handsToolSchemas(s.stager != nil)},
+			Result:  map[string]any{"tools": handsToolSchemas(s.stager != nil, s.outputSchema)},
 		}
 	case "tools/call":
 		return s.handleToolCall(ctx, sessionID, req.ID, req.Params)
@@ -379,6 +395,9 @@ func (s *MCPServer) handleToolCall(ctx context.Context, sessionID string, id any
 	case "stage_skill":
 		return s.callStageSkill(ctx, sessionID, id, params.Arguments)
 	default:
+		if s.outputSchema != nil && params.Name == s.outputSchema.ToolName {
+			return s.callEmitStructuredOutput(ctx, sessionID, id, params.Arguments)
+		}
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "unknown tool: " + params.Name}}
 	}
 }
@@ -555,6 +574,39 @@ func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any
 	return toolTextResponse(id, string(payload), false)
 }
 
+func (s *MCPServer) callEmitStructuredOutput(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
+	if s.outputSchema == nil {
+		return toolErrorResponse(id, "structured output schema is not configured")
+	}
+	binding, ok := s.lookupTurnBinding(sessionID)
+	if ok && binding.readOnly {
+		return toolErrorResponse(id, fmt.Sprintf("%s is denied during the read-only planning phase", s.outputSchema.ToolName))
+	}
+	res, err := s.outputSchema.Validate(rawArgs)
+	if err != nil {
+		if ok && binding.onOutputSchemaError != nil {
+			binding.onOutputSchemaError(err.Error())
+		}
+		s.logger.WarnContext(ctx, "structured output schema validation failed",
+			"session_id", sessionID,
+			"tool", s.outputSchema.ToolName,
+			"artifact", s.outputSchema.ArtifactName,
+			"error", err.Error(),
+		)
+		return toolErrorResponse(id, "output schema validation failed: "+err.Error())
+	}
+	if ok && binding.onStructuredOutput != nil {
+		binding.onStructuredOutput(res)
+	}
+	s.logger.InfoContext(ctx, "structured_output_captured",
+		"session_id", sessionID,
+		"tool", s.outputSchema.ToolName,
+		"artifact", res.ArtifactName,
+		"size_bytes", res.SizeBytes,
+	)
+	return toolTextResponse(id, fmt.Sprintf("Structured output validated and recorded for artifact %q.", res.ArtifactName), false)
+}
+
 func toolTextResponse(id any, text string, isErr bool) rpcResponse {
 	return rpcResponse{
 		JSONRPC: "2.0",
@@ -583,7 +635,7 @@ func randomKeyBytes(numBytes int) ([]byte, error) {
 	return buf, nil
 }
 
-func handsToolSchemas(includeStageSkill bool) []map[string]any {
+func handsToolSchemas(includeStageSkill bool, outSchema *outputschema.Spec) []map[string]any {
 	tools := []map[string]any{
 		{
 			"name":        "sandbox_exec",
@@ -628,6 +680,13 @@ func handsToolSchemas(includeStageSkill bool) []map[string]any {
 				"required":   []string{"skill_id"},
 				"properties": map[string]any{"skill_id": map[string]any{"type": "string"}},
 			},
+		})
+	}
+	if outSchema != nil {
+		tools = append(tools, map[string]any{
+			"name":        outSchema.ToolName,
+			"description": outSchema.ToolDescription(),
+			"inputSchema": outSchema.RawSchema,
 		})
 	}
 	return tools

@@ -589,11 +589,23 @@ func emitTurnOutcomeSSE(emitSSE func(eventType string, payload any), outcome coo
 		return
 	}
 
+	if outcome.StructuredOutput != nil {
+		emitSSE("structured_output", map[string]any{
+			"artifact_name": outcome.StructuredOutput.ArtifactName,
+			"schema_id":     outcome.StructuredOutput.SchemaID,
+			"schema_sha256": outcome.StructuredOutput.SchemaSHA256,
+			"data":          outcome.StructuredOutput.Data,
+		})
+	}
+
 	donePayload := map[string]any{
 		"session_id":       outcome.SessionID,
 		"model":            outcome.Model,
 		"final_text":       outcome.FinalText,
 		"memories_updated": outcome.MemoriesUpdated,
+	}
+	if outcome.StructuredOutput != nil {
+		donePayload["structured_output"] = outcome.StructuredOutput
 	}
 	if !outcome.Usage.IsZero() {
 		donePayload["usage"] = outcome.Usage

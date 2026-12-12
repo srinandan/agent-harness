@@ -297,6 +297,20 @@ func (s *AgentTurnSpan) RecordUsage(u TokenUsage) {
 	s.usage = u
 }
 
+// RecordStructuredOutput attaches low-cardinality structured output schema
+// telemetry attributes to the active `invoke_agent` span (ADR-0020).
+func (s *AgentTurnSpan) RecordStructuredOutput(mode string, emitted bool, validationErrors, repairAttempts int) {
+	if s == nil || s.span == nil {
+		return
+	}
+	s.span.SetAttributes(
+		attribute.String("harness.output_schema.mode", mode),
+		attribute.Bool("harness.output_schema.emitted", emitted),
+		attribute.Int("harness.output_schema.validation_errors", validationErrors),
+		attribute.Int("harness.output_schema.repair_attempts", repairAttempts),
+	)
+}
+
 // StartAgentTurn opens a GenAI `invoke_agent` span and optionally emits a
 // `gen_ai.user.message` OTel log event when content capture is enabled.
 func (g *GenAI) StartAgentTurn(ctx context.Context, p AgentTurnParams) (context.Context, *AgentTurnSpan) {

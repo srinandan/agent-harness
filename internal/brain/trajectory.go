@@ -45,18 +45,22 @@ type TrajectoryStep struct {
 // combining prompt context, skill revision provenance, ordered execution steps,
 // token usage, and terminal outcome (ADR-0011).
 type Trajectory struct {
-	TraceID          string            `json:"trace_id,omitempty"`
-	SessionID        string            `json:"session_id"`
-	Scope            string            `json:"scope,omitempty"`
-	RequestModel     string            `json:"request_model,omitempty"`
-	ResponseModel    string            `json:"response_model,omitempty"`
-	UserMessage      string            `json:"user_message"`
-	FinalText        string            `json:"final_text,omitempty"`
-	MemoriesInjected int               `json:"memories_injected"`
-	StagedSkills     []SkillProvenance `json:"staged_skills,omitempty"`
-	Steps            []TrajectoryStep  `json:"steps,omitempty"`
-	Usage            TokenUsage        `json:"usage,omitempty"`
-	DurationMs       int64             `json:"duration_ms"`
-	Status           string            `json:"status"`
-	Error            string            `json:"error,omitempty"`
+	TraceID                string            `json:"trace_id,omitempty"`
+	SessionID              string            `json:"session_id"`
+	Scope                  string            `json:"scope,omitempty"`
+	RequestModel           string            `json:"request_model,omitempty"`
+	ResponseModel          string            `json:"response_model,omitempty"`
+	UserMessage            string            `json:"user_message"`
+	FinalText              string            `json:"final_text,omitempty"`
+	MemoriesInjected       int               `json:"memories_injected"`
+	StagedSkills           []SkillProvenance `json:"staged_skills,omitempty"`
+	Steps                  []TrajectoryStep  `json:"steps,omitempty"`
+	Usage                  TokenUsage        `json:"usage,omitempty"`
+	DurationMs             int64             `json:"duration_ms"`
+	Status                 string            `json:"status"`
+	Error                  string            `json:"error,omitempty"`
+	OutputSchemaMode       string            `json:"output_schema_mode,omitempty"`
+	OutputEmitted          bool              `json:"output_emitted,omitempty"`
+	OutputValidationErrors int               `json:"output_validation_errors,omitempty"`
+	OutputRepairAttempts   int               `json:"output_repair_attempts,omitempty"`
 }
