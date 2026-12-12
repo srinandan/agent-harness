@@ -2,6 +2,22 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.8.4] - 2026-12-12
+
+### Added
+- **Metadata-only session lookups (`state.SessionMetadataStore`) (#118):** Added optional `GetSessionMetadata` on `SessionStore` (implemented by `geap.Client` and `InMemoryStore`) so metadata-only callers (`DeleteSession`, `CreateSession` pre-check, `CancelSessionTask`, `ResolvePendingConsent`, file I/O, and A2A task helpers) skip fetching `/events`, and bounded `geap.Client.listEvents` with `pageSize=10` and `maxSingleSessionBytes` (16 MiB).
+
+### Changed
+- **Go toolchain and dependency updates (#119):** Upgraded Go stdlib/toolchain in `go.mod` and `deploy/Dockerfile.brain` to `1.27.5` and `golang.org/x/net` to `v0.64.0`.
+- **Docs, specs, ADRs, and operational defaults (#117, #118):** Documented Option A dedicated GEAP `ReasoningEngine` isolation and BFF/OAuth/skill-discovery checklist in `docs/forking.md`, fixed `demo-assets` Dockerfile stage references and `bigquery_googleapis_com` OneMCP naming, reconciled `docs/spec/01-functional.md`, `02-architecture.md`, `03-contracts.md`, `ADR-0009`, and `ADR-0014`, exported `EVAL_*` variables in `Makefile`, and refreshed `.env.example`.
+- Bumped `internal/version.Version` to `0.8.4`.
+
+### Fixed
+- **`StaticToolProvider` `google_id_token` support (#118):** Delegated `auth_mode` validation in `internal/providers/static.go` to `auth.NormalizeMode` so `STATIC_MCP_CONFIG` accepts `"google_id_token"`.
+- **Model Armor MCP screening hardening (#118, #119):** Inspected all `Content-Encoding` header lines and comma-separated tokens (decoding `identity` + `gzip` and failing closed on stacked/unsupported encodings), included non-empty JSON object keys in `collectJSONStrings`, and removed the `HTTP 202 Accepted` bypass so `202` responses carrying bodies are screened while empty `202` acks continue skipping guardrail RPCs.
+- **MCP auth header validation, redaction, and SSRF hardening (#119):** Consolidated `ParseCredentialHeader` and added RFC 7230 + protected-header denylist validation (`ValidateCredentialHeaderName`) across `TokenResult.Apply`, `AuthManagerProvider`, and `mcpproxy.EndpointForSession`; defaulted `Bearer` only for `Authorization`; extended `sanitizeErrorMessage` to redact `Bearer`, `Basic`, `Token`, `ApiKey`, and `DPoP`; normalized trailing dots on upstream hostnames, blocked CGNAT/benchmark/IPv4-mapped IPv6 ranges and Cloud Run loopback upstreams, stripped `Metadata-Flavor`, and added dial-time resolved IP checks (`newSafeProxyTransport`).
+- **Session isolation, 3LO callback, and A2A edge cases (#118):** Always passed `--process-per-session` in `agy.Adapter` (with a warning when `AgentProfile == nil`); required an active caller-owned `pending_consent` record on `GET /v1/auth/callback` (`409 Conflict` on unsolicited callbacks); reused existing `TASK_STATE_INPUT_REQUIRED` tasks when A2A `plan_decision` supplies `contextId` without `taskId`; mapped `KindTooManyRequests` to JSON-RPC `-31029`; and aligned A2A unauthenticated error messages with the active IAP/Bearer verifier.
+
 ## [v0.8.3] - 2026-12-10
 
 ### Fixed

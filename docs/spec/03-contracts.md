@@ -199,7 +199,7 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 {
   "name": "agent-harness-default",
   "description": "Headless Cloud Run agent harness...",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "supportedInterfaces": [
     {
       "url": "https://<service-url>/a2a",
