@@ -39,7 +39,6 @@ import (
 	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	otellog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
@@ -295,7 +294,7 @@ func newProvider(
 ) (*Provider, error) {
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
-	global.SetLoggerProvider(lp)
+	otel.SetLoggerProvider(lp)
 
 	tracer := tp.Tracer(instrumentationName, trace.WithInstrumentationVersion(version.Version))
 	meter := mp.Meter(instrumentationName, metric.WithInstrumentationVersion(version.Version))

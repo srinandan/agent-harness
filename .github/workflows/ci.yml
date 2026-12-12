@@ -52,10 +52,15 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
+
       - name: Lint and test with coverage
         run: |
           if [ -n "$(find . -name '*.go' -not -path './.git/*')" ]; then
-            make lint
+            SKIP_GOLANGCI_LINT=1 make lint
             make coverage
             make local-build
           else

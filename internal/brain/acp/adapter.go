@@ -256,7 +256,7 @@ func (a *Adapter) createIsolatedSessionCWD() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("create isolated acp cwd: %w", err)
 	}
-	if err := os.Chmod(dir, 0o500); err != nil {
+	if err := os.Chmod(dir, 0o500); err != nil { //nolint:gosec // Read-only directory requires owner traverse bit.
 		_ = os.RemoveAll(dir)
 		return "", fmt.Errorf("lock isolated acp cwd read-only: %w", err)
 	}
@@ -267,7 +267,7 @@ func removeIsolatedCWD(dir string) {
 	if dir == "" {
 		return
 	}
-	_ = os.Chmod(dir, 0o700)
+	_ = os.Chmod(dir, 0o700) //nolint:gosec // Restore owner rwx on directory before RemoveAll.
 	_ = os.RemoveAll(dir)
 }
 

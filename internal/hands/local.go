@@ -66,7 +66,7 @@ func (e *LocalExecutor) Exec(ctx context.Context, sessionID string, req ExecRequ
 	defer cancel()
 
 	start := time.Now()
-	cmd := exec.CommandContext(runCtx, req.Command[0], req.Command[1:]...)
+	cmd := exec.CommandContext(runCtx, req.Command[0], req.Command[1:]...) //nolint:gosec // Local dev HandsExecutor executes explicit argv without a shell in a sanitized env.
 	cmd.Dir = dir
 	cmd.Env = SanitizedEnv(dir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

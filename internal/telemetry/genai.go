@@ -42,11 +42,11 @@ const (
 	AttrGenAIToolCallID               = "gen_ai.tool.call.id"
 	AttrGenAIToolType                 = "gen_ai.tool.type"
 	AttrGenAIToolCallArguments        = "gen_ai.tool.call.arguments"
-	AttrGenAITokenType                = "gen_ai.token.type"
-	AttrGenAIUsageInputTokens         = "gen_ai.usage.input_tokens"
-	AttrGenAIUsageOutputTokens        = "gen_ai.usage.output_tokens"
-	AttrGenAIUsageCacheReadTokens     = "gen_ai.usage.cache_read.input_tokens"
-	AttrGenAIUsageCacheCreationTokens = "gen_ai.usage.cache_creation.input_tokens"
+	AttrGenAITokenType                = "gen_ai.token.type"                        //nolint:gosec // OTel semantic convention attribute name, not a credential.
+	AttrGenAIUsageInputTokens         = "gen_ai.usage.input_tokens"                //nolint:gosec // OTel semantic convention attribute name, not a credential.
+	AttrGenAIUsageOutputTokens        = "gen_ai.usage.output_tokens"               //nolint:gosec // OTel semantic convention attribute name, not a credential.
+	AttrGenAIUsageCacheReadTokens     = "gen_ai.usage.cache_read.input_tokens"     //nolint:gosec // OTel semantic convention attribute name, not a credential.
+	AttrGenAIUsageCacheCreationTokens = "gen_ai.usage.cache_creation.input_tokens" //nolint:gosec // OTel semantic convention attribute name, not a credential.
 	AttrErrorType                     = "error.type"
 
 	AttrHarnessSkillName         = "harness.skill.name"

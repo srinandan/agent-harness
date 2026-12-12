@@ -75,7 +75,7 @@ help:
 	@echo "  make local-clean      - Remove local build artifacts and coverage files"
 	@echo ""
 	@echo "Testing & Linting:"
-	@echo "  make lint             - Run gofmt check and go vet ./..."
+	@echo "  make lint             - Run gofmt check, go vet ./..., and golangci-lint (if installed)"
 	@echo "  make test             - Run Go unit tests with race detector"
 	@echo "  make coverage         - Run tests with coverage profile and summary"
 	@echo "  make check            - Run lint + test (mandatory before git push)"
@@ -146,6 +146,13 @@ lint:
 			echo "Unformatted Go files:"; echo "$$unformatted"; exit 1; \
 		fi; \
 		go vet ./...; \
+		if [ "$${SKIP_GOLANGCI_LINT:-0}" != "1" ]; then \
+			if command -v golangci-lint >/dev/null 2>&1; then \
+				golangci-lint run ./...; \
+			else \
+				echo "golangci-lint not found in PATH; skipping (CI runs golangci-lint v2.16.0)."; \
+			fi; \
+		fi; \
 	fi
 
 test:

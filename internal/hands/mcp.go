@@ -152,7 +152,7 @@ func StartMCPServer(executor Executor, opts ...MCPServerOption) (*MCPServer, err
 	if err != nil {
 		return nil, fmt.Errorf("generate hands MCP loopback key: %w", err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen loopback hands MCP server: %w", err)
 	}

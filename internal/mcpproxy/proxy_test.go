@@ -280,9 +280,9 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 		if sp.Name == "mcp.proxy.call" {
 			attrs := make(map[string]string)
 			for _, a := range sp.Attributes {
-				attrs[string(a.Key)] = a.Value.Emit()
+				attrs[string(a.Key)] = a.Value.String()
 				for _, secret := range []string{"SECRET_ALICE_OBO_TOKEN", "SECRET_BOB_OBO_TOKEN", "SECRET_AGENT_ADC_TOKEN", "alice@example.com"} {
-					if strings.Contains(a.Value.Emit(), secret) {
+					if strings.Contains(a.Value.String(), secret) {
 						t.Fatalf("span attribute %s leaked secret %q", a.Key, secret)
 					}
 				}

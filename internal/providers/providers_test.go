@@ -376,8 +376,8 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 	var fetchCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/v1/projects/demo-proj/locations/us-central1/agents":
+		switch r.URL.Path {
+		case "/v1/projects/demo-proj/locations/us-central1/agents":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"agents": []map[string]any{{
 					"name":        "projects/demo-proj/locations/us-central1/agents/run-agent-1",
@@ -390,7 +390,7 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 					},
 				}},
 			})
-		case r.URL.Path == "/v1/projects/demo-proj/locations/us-central1/bindings:fetchAvailable":
+		case "/v1/projects/demo-proj/locations/us-central1/bindings:fetchAvailable":
 			fetchCalls.Add(1)
 			if got := r.URL.Query().Get("sourceIdentifier"); got != "urn:agent:run:demo-proj:agent-harness" {
 				http.Error(w, "wrong sourceIdentifier: "+got, http.StatusBadRequest)
@@ -426,7 +426,7 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 					},
 				},
 			})
-		case r.URL.Path == "/v1/projects/demo-proj/locations/us-central1/mcpServers":
+		case "/v1/projects/demo-proj/locations/us-central1/mcpServers":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"mcpServers": []map[string]any{
 					{
@@ -442,7 +442,7 @@ func TestAgentRegistryBoundMCPServersDiscovery(t *testing.T) {
 					},
 				},
 			})
-		case r.URL.Path == "/v1/projects/demo-proj/locations/global/mcpServers":
+		case "/v1/projects/demo-proj/locations/global/mcpServers":
 			_ = json.NewEncoder(w).Encode(map[string]any{"mcpServers": []any{}})
 		default:
 			http.NotFound(w, r)

@@ -16,7 +16,6 @@ package gcpauth
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
@@ -301,13 +300,9 @@ func parseP256PublicKey(xStr, yStr string) (*ecdsa.PublicKey, error) {
 	uncompressed[0] = 0x04
 	copy(uncompressed[1+es256CoordBytes-len(xBytes):1+es256CoordBytes], xBytes)
 	copy(uncompressed[1+es256CoordBytes*2-len(yBytes):], yBytes)
-	// Validate curve membership via crypto/ecdh so off-curve or infinity points are rejected.
-	if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+	if err != nil {
 		return nil, fmt.Errorf("invalid P-256 public key: %w", err)
 	}
-	return &ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(uncompressed[1 : 1+es256CoordBytes]),
-		Y:     new(big.Int).SetBytes(uncompressed[1+es256CoordBytes:]),
-	}, nil
+	return pub, nil
 }

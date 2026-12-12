@@ -22,7 +22,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -57,11 +56,15 @@ func signES256JWT(t *testing.T, priv *ecdsa.PrivateKey, header map[string]any, p
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 }
 
-func padP256Coord(v *big.Int) string {
-	buf := make([]byte, es256CoordBytes)
-	b := v.Bytes()
-	copy(buf[es256CoordBytes-len(b):], b)
-	return base64.RawURLEncoding.EncodeToString(buf)
+func encodeP256Coords(t *testing.T, pub *ecdsa.PublicKey) (string, string) {
+	t.Helper()
+	raw, err := pub.Bytes()
+	if err != nil || len(raw) != 1+es256CoordBytes*2 {
+		t.Fatalf("encode P-256 public key: len=%d err=%v", len(raw), err)
+	}
+	x := base64.RawURLEncoding.EncodeToString(raw[1 : 1+es256CoordBytes])
+	y := base64.RawURLEncoding.EncodeToString(raw[1+es256CoordBytes:])
+	return x, y
 }
 
 func TestIAPVerifier_VerifyClaimsAndRejections(t *testing.T) {
@@ -74,6 +77,9 @@ func TestIAPVerifier_VerifyClaimsAndRejections(t *testing.T) {
 		t.Fatalf("generate P-256 key 2: %v", err)
 	}
 
+	x1, y1 := encodeP256Coords(t, &priv1.PublicKey)
+	x2, y2 := encodeP256Coords(t, &priv2.PublicKey)
+
 	var jwksHits atomic.Int32
 	var serveKey2 atomic.Bool
 	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,8 +90,8 @@ func TestIAPVerifier_VerifyClaimsAndRejections(t *testing.T) {
 				Kty: "EC",
 				Crv: "P-256",
 				Kid: "iap-key-1",
-				X:   padP256Coord(priv1.PublicKey.X),
-				Y:   padP256Coord(priv1.PublicKey.Y),
+				X:   x1,
+				Y:   y1,
 			},
 			// Off-curve entry must be silently ignored rather than breaking JWKS parsing.
 			{
@@ -101,8 +107,8 @@ func TestIAPVerifier_VerifyClaimsAndRejections(t *testing.T) {
 				Kty: "EC",
 				Crv: "P-256",
 				Kid: "iap-key-2",
-				X:   padP256Coord(priv2.PublicKey.X),
-				Y:   padP256Coord(priv2.PublicKey.Y),
+				X:   x2,
+				Y:   y2,
 			})
 		}
 		_ = json.NewEncoder(w).Encode(ecJWKSDocument{Keys: keys})

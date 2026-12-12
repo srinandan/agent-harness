@@ -189,7 +189,7 @@ func Start(ctx context.Context, cfg ClientConfig) (*Client, error) {
 		logger = slog.Default()
 	}
 
-	cmd := exec.Command(cfg.Binary, cfg.Args...)
+	cmd := exec.Command(cfg.Binary, cfg.Args...) //nolint:gosec,noctx // Long-lived ACP subprocess lifecycle is owned by Client.Close, not startup ctx; explicit argv without shell.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if len(cfg.Env) > 0 {
 		cmd.Env = cfg.Env

@@ -55,7 +55,7 @@ const (
 	// ProxyTokenHeader carries the ephemeral per-process loopback token used
 	// by the local ACP subprocess to authenticate to the loopback proxy. It is
 	// always stripped before forwarding upstream.
-	ProxyTokenHeader = "X-Harness-Proxy-Token"
+	ProxyTokenHeader = "X-Harness-Proxy-Token" //nolint:gosec // HTTP header name constant, not a credential.
 
 	maxProxyBodyBytes = 2 << 20 // 2 MiB JSON-RPC body buffer limit
 	tokenExpirySkew   = 30 * time.Second
@@ -181,7 +181,7 @@ func StartProxy(opts Options) (*Proxy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate mcp proxy loopback key: %w", err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen loopback mcp auth proxy: %w", err)
 	}
@@ -669,7 +669,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(rawResp)
+		_, _ = w.Write(rawResp) //nolint:gosec // Loopback MCP proxy forwarding Model Armor-screened JSON-RPC response to ACP client.
 	} else if isJSONRPC && rpcReq.Method == "tools/list" && isJSONResp {
 		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
 		if readErr == nil && len(rawResp) <= maxProxyBodyBytes {
@@ -938,7 +938,7 @@ func (p *Proxy) roundTrip(
 	if buffered {
 		body = bytes.NewReader(bodyBytes)
 	}
-	outReq, err := http.NewRequestWithContext(ctx, inReq.Method, upstreamURL, body)
+	outReq, err := http.NewRequestWithContext(ctx, inReq.Method, upstreamURL, body) //nolint:gosec // Upstream MCP URL is resolved from trusted Agent Registry or static config.
 	if err != nil {
 		return nil, err
 	}

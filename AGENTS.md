@@ -54,7 +54,7 @@ docs/{spec,adr}/   Spec-driven design and Architecture Decision Records
 make check
 
 # Linting only
-make lint          # go vet ./... and gofmt check
+make lint          # gofmt check, go vet ./..., and golangci-lint run ./... (.golangci.yaml)
 
 # Tests with race detector and coverage
 make test          # go test -race ./...

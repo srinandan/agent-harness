@@ -398,7 +398,7 @@ func cloneStateMap(src map[string]any) map[string]any {
 func tokenize(text string) map[string]struct{} {
 	tokens := make(map[string]struct{})
 	for _, f := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
 	}) {
 		if len(f) > 1 {
 			tokens[f] = struct{}{}

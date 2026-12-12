@@ -116,7 +116,7 @@ func buildSandboxArgs(template, sessionID string, allowEgress bool, command []st
 func defaultSandboxRunner(template string) CommandRunner {
 	return func(ctx context.Context, name string, args []string, env []string) (ExecResult, error) {
 		start := time.Now()
-		cmd := exec.CommandContext(ctx, name, args...)
+		cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // Invokes fixed Cloud Run Sandbox CLI with validated template and explicit argv.
 		cmd.Env = env
 
 		stdout := &limitedBuffer{limit: maxOutputBytes}

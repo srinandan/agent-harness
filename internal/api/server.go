@@ -416,7 +416,7 @@ func (s *Server) handleGetSessionFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, _ = w.Write(data) //nolint:gosec // Raw artifact download served with Content-Disposition: attachment and X-Content-Type-Options: nosniff.
 }
 
 type postMessageRequest struct {
@@ -661,7 +661,7 @@ func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "csrf_failed", "invalid or missing confirmation CSRF token")
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
+		http.SetCookie(w, &http.Cookie{ //nolint:gosec // Secure tracks request TLS/X-Forwarded-Proto so local HTTP dev continues to work.
 			Name:     authConsentCSRFCookie,
 			Value:    "",
 			Path:     "/v1/auth/finalize",
@@ -769,7 +769,7 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.SetCookie(w, &http.Cookie{
+	http.SetCookie(w, &http.Cookie{ //nolint:gosec // Secure tracks request TLS/X-Forwarded-Proto so local HTTP dev continues to work.
 		Name:     authConsentCSRFCookie,
 		Value:    csrfToken,
 		Path:     "/v1/auth/finalize",
