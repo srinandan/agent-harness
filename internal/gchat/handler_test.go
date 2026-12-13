@@ -374,6 +374,13 @@ func TestHandlerCardRefreshAndButtonAuthz(t *testing.T) {
 	close(release)
 	h.Wait()
 
+	// Verify elapsed-time rendering helper shows seconds when >= 1s.
+	elapsedCard := RenderWorkingCard(cfg.HTTPEndpoint, "Slow Bot", taskID, "", 32*time.Second)
+	if !strings.Contains(elapsedCard.CardsV2[0].Card.Header.Subtitle, "32s elapsed") ||
+		!strings.Contains(elapsedCard.CardsV2[0].Card.Sections[0].Widgets[0].TextParagraph.Text, "32s elapsed") {
+		t.Fatalf("expected 32s elapsed in working card, got %+v", elapsedCard.CardsV2[0])
+	}
+
 	// Alice clicks Check result and receives updateMessageAction with text + DataPart/FilePart card.
 	rec = postEvent(t, routes, Event{
 		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": taskID}},

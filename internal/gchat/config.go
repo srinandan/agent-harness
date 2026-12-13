@@ -33,7 +33,7 @@ const (
 	AsyncModeChatAPI     = "chat_api"
 
 	DefaultChatAPIBaseURL  = "https://chat.googleapis.com/v1"
-	DefaultSyncBudget      = 20 * time.Second
+	DefaultSyncBudget      = 15 * time.Second
 	MaxSyncBudget          = 25 * time.Second
 	DefaultRequestTimeout  = 240 * time.Second
 	DefaultTaskTTL         = 30 * time.Minute

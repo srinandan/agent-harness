@@ -21,6 +21,7 @@ import (
 	"html"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -176,17 +177,27 @@ func RenderStatus(card AgentCard, cfg Config, contextID string, space *Space, th
 	}
 }
 
-// RenderWorkingCard returns a Card v2 status message with a Refresh button
-// when an A2A turn exceeds the synchronous webhook budget in card_refresh mode.
-func RenderWorkingCard(actionURL, cardTitle, localTaskID, threadName string) OutgoingMessage {
+// RenderWorkingCard returns a Card v2 status message with elapsed time and a
+// Check result button when an A2A turn exceeds the synchronous webhook budget
+// in card_refresh mode.
+func RenderWorkingCard(actionURL, cardTitle, localTaskID, threadName string, elapsed time.Duration) OutgoingMessage {
 	title := EscapeCardHTML(cardTitle)
 	if title == "" {
 		title = "Agent Harness"
 	}
+	secs := int(elapsed.Round(time.Second).Seconds())
+	subtitle := "In progress"
+	bodyText := "Still working on your request. Click <b>Check result</b> in a few seconds to load the response."
+	fallback := "Still working on your request. Click Check result to load the response."
+	if secs > 0 {
+		subtitle = fmt.Sprintf("In progress (%ds elapsed)", secs)
+		bodyText = fmt.Sprintf("Still working on your request (<b>%ds elapsed</b>). Click <b>Check result</b> again in a few seconds to load the response.", secs)
+		fallback = fmt.Sprintf("Still working on your request (%ds elapsed). Click Check result to load the response.", secs)
+	}
 	widgets := []Widget{
 		{
 			TextParagraph: &TextParagraph{
-				Text: "Still working on your request. Click <b>Check result</b> in a few seconds to load the response.",
+				Text: bodyText,
 			},
 		},
 	}
@@ -211,7 +222,7 @@ func RenderWorkingCard(actionURL, cardTitle, localTaskID, threadName string) Out
 		})
 	}
 	return OutgoingMessage{
-		FallbackText: "Still working on your request. Click Check result to load the response.",
+		FallbackText: fallback,
 		MarkupSyntax: MarkupSyntaxMarkdown,
 		Thread:       threadRef(threadName),
 		CardsV2: []CardV2{
@@ -220,7 +231,7 @@ func RenderWorkingCard(actionURL, cardTitle, localTaskID, threadName string) Out
 				Card: Card{
 					Header: &CardHeader{
 						Title:    title,
-						Subtitle: "In progress",
+						Subtitle: subtitle,
 					},
 					Sections: []CardSection{{Widgets: widgets}},
 				},

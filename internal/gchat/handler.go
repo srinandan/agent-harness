@@ -313,7 +313,7 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 	switch actionName {
 	case actionRefresh:
 		if !rec.Done {
-			return BuildSyncUpdate(RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, rec.ThreadName)), false
+			return BuildSyncUpdate(RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, rec.ThreadName, time.Since(rec.CreatedAt))), false
 		}
 		if rec.Result != nil {
 			return BuildSyncUpdate(*rec.Result), false
@@ -451,9 +451,9 @@ func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, thr
 			Thread:       threadRef(threadName),
 		}), false
 	case <-timer.C:
-		return wrapSync(isUpdate, RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, threadName)), false
+		return wrapSync(isUpdate, RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, threadName, time.Since(rec.CreatedAt))), false
 	case <-ctx.Done():
-		return wrapSync(isUpdate, RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, threadName)), false
+		return wrapSync(isUpdate, RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, threadName, time.Since(rec.CreatedAt))), false
 	}
 }
 
