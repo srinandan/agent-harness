@@ -23,6 +23,7 @@ This repository has two separate `skills` directories with different audiences:
 
 ```text
 cmd/server/        Go entrypoint and dependency wiring (no business logic)
+cmd/gchat-adapter/ Optional Google Chat Workspace Add-on companion adapter entrypoint (ADR-0021)
 agents/            Declarative Markdown agent profiles (default.md)
 internal/
   api/             Thin HTTP/SSE and A2A v1.0 transport handlers
@@ -31,6 +32,7 @@ internal/
   config/          Validated env configuration loader
   coordinator/     Transport-agnostic session lifecycle, turn loop, Plan-Execute-Review, trajectories
   eval/            Deterministic + sampled GEAP LLM-as-judge evaluators and reviewers
+  gchat/           Optional Google Chat Workspace Add-on handler, A2A v1.0 client, Card v2 renderers (ADR-0021)
   gcpauth/         ADC token source helper + pure-Go Google OIDC RS256 JWKS verifier
   guardrails/      Guardrail seam + Model Armor REST client
   hands/           HandsExecutor seam (Cloud Run Sandbox CLI + *os.Root local) + Hands MCP server

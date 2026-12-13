@@ -64,6 +64,7 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 | A2A v1.0 protocol & Agent Card | Publishes an A2A v1.0 Agent Card at `/.well-known/agent-card.json` and a JSON-RPC 2.0 endpoint at `/a2a` sharing the same guardrails, telemetry, and state layer as the REST API. |
 | Configurable structured outputs | Optionally enforces a Draft 2020-12 JSON Schema in mixed (`optional`) or deterministic (`required`) mode via a loopback Hands tool, emitting Model Armor-screened A2A `DataPart` artifacts and REST SSE events while falling back to free-flowing text when unset ([`ADR-0020`](docs/adr/0020-configurable-structured-output-schemas.md), [`docs/forking.md`](docs/forking.md)). |
 | Native Cloud Run IAP & 3LO consent | Supports native Cloud Run IAP for browser sign-in and Service Account callers, plus built-in 3LO OAuth consent completion. |
+| Optional Google Chat adapter | Deployment-toggled (`GCHAT_ENABLED=true`) companion Cloud Run service (`cmd/gchat-adapter`) speaking pure A2A v1.0 to Brain with Workspace Add-on auth, Agent Card auto-discovery, `/new` and threaded sessions, `chat_api` and `card_refresh` delivery modes, and a live simulator ([`ADR-0021`](docs/adr/0021-optional-google-chat-adapter.md)). |
 | API-first proving sample | Ships a 10-day weather forecast scenario with no web UI, exercising every layer over `curl` and SSE. |
 
 ## Security posture

@@ -1,0 +1,276 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gchat
+
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	OIDCVerifyStrict      = "strict_oidc"
+	OIDCVerifyCloudRunIAM = "cloud_run_iam"
+	OIDCVerifyNone        = "none"
+
+	AsyncModeCardRefresh = "card_refresh"
+	AsyncModeChatAPI     = "chat_api"
+
+	DefaultChatAPIBaseURL  = "https://chat.googleapis.com/v1"
+	DefaultSyncBudget      = 20 * time.Second
+	MaxSyncBudget          = 25 * time.Second
+	DefaultRequestTimeout  = 240 * time.Second
+	DefaultTaskTTL         = 30 * time.Minute
+	DefaultMaxInflight     = 64
+	DefaultMaxBodyBytes    = int64(1 << 20) // 1 MiB
+	DefaultAgentCardMaxAge = 5 * time.Minute
+)
+
+// Config holds validated runtime configuration for cmd/gchat-adapter.
+type Config struct {
+	Port     string
+	LogLevel string
+
+	// Brain A2A v1.0 target configuration.
+	A2ATargetURL      string
+	A2AIAPAudience    string
+	A2AUseCloudRunIAM bool
+	A2ARequestTimeout time.Duration
+
+	// Inbound Google Workspace Add-on request verification.
+	OIDCVerifyMode      string
+	HTTPEndpoint        string
+	AllowedCallerEmails []string
+	OIDCJWKSURL         string
+
+	// Delivery mode and Google Chat REST API settings.
+	AsyncMode        string
+	SyncBudget       time.Duration
+	ChatAPIBaseURL   string
+	MultiuserSpaces  bool
+	WelcomeMessage   string
+	CardTitle        string
+	MaxInflightTasks int
+	TaskTTL          time.Duration
+	MaxBodyBytes     int64
+}
+
+// LoadConfig reads and validates adapter configuration from environment variables.
+func LoadConfig() (Config, error) {
+	cfg := Config{
+		Port:                envString("PORT", "8080"),
+		LogLevel:            strings.ToLower(envString("LOG_LEVEL", "info")),
+		A2ATargetURL:        strings.TrimRight(envString("A2A_TARGET_URL", ""), "/"),
+		A2AIAPAudience:      envString("A2A_IAP_AUDIENCE", ""),
+		A2AUseCloudRunIAM:   envBool("A2A_USE_CLOUD_RUN_IAM", false),
+		OIDCVerifyMode:      strings.ToLower(envString("GCHAT_OIDC_VERIFY", OIDCVerifyStrict)),
+		HTTPEndpoint:        strings.TrimSpace(os.Getenv("GCHAT_HTTP_ENDPOINT")),
+		AllowedCallerEmails: parseCSV(os.Getenv("GCHAT_ALLOWED_CALLER_EMAILS")),
+		OIDCJWKSURL:         strings.TrimSpace(os.Getenv("GCHAT_OIDC_JWKS_URL")),
+		AsyncMode:           strings.ToLower(envString("GCHAT_ASYNC_MODE", AsyncModeCardRefresh)),
+		ChatAPIBaseURL:      strings.TrimRight(envString("GCHAT_API_BASE_URL", DefaultChatAPIBaseURL), "/"),
+		MultiuserSpaces:     envBool("GCHAT_MULTIUSER_SPACES", false),
+		WelcomeMessage:      strings.TrimSpace(os.Getenv("GCHAT_WELCOME_MESSAGE")),
+		CardTitle:           strings.TrimSpace(os.Getenv("GCHAT_CARD_TITLE")),
+		MaxInflightTasks:    envInt("GCHAT_MAX_INFLIGHT_TASKS", DefaultMaxInflight),
+		MaxBodyBytes:        int64(envInt("GCHAT_MAX_BODY_BYTES", int(DefaultMaxBodyBytes))),
+	}
+
+	var err error
+	cfg.A2ARequestTimeout, err = envDuration("A2A_REQUEST_TIMEOUT", DefaultRequestTimeout)
+	if err != nil {
+		return Config{}, fmt.Errorf("A2A_REQUEST_TIMEOUT: %w", err)
+	}
+	cfg.SyncBudget, err = envDuration("GCHAT_SYNC_BUDGET", DefaultSyncBudget)
+	if err != nil {
+		return Config{}, fmt.Errorf("GCHAT_SYNC_BUDGET: %w", err)
+	}
+	cfg.TaskTTL, err = envDuration("GCHAT_TASK_TTL", DefaultTaskTTL)
+	if err != nil {
+		return Config{}, fmt.Errorf("GCHAT_TASK_TTL: %w", err)
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Validate enforces configuration invariants at startup.
+func (c Config) Validate() error {
+	if c.A2ATargetURL == "" {
+		return fmt.Errorf("A2A_TARGET_URL is required")
+	}
+	if err := validateTargetURL(c.A2ATargetURL); err != nil {
+		return fmt.Errorf("A2A_TARGET_URL: %w", err)
+	}
+	if c.A2ARequestTimeout < 5*time.Second || c.A2ARequestTimeout > 300*time.Second {
+		return fmt.Errorf("A2A_REQUEST_TIMEOUT must be between 5s and 300s")
+	}
+
+	switch c.OIDCVerifyMode {
+	case OIDCVerifyStrict, OIDCVerifyCloudRunIAM:
+		if err := ValidateHTTPSURL(c.HTTPEndpoint); err != nil {
+			return fmt.Errorf("GCHAT_HTTP_ENDPOINT must be a valid https:// URL when GCHAT_OIDC_VERIFY=%s: %w", c.OIDCVerifyMode, err)
+		}
+		if len(c.AllowedCallerEmails) == 0 {
+			return fmt.Errorf("GCHAT_ALLOWED_CALLER_EMAILS is required when GCHAT_OIDC_VERIFY=%s", c.OIDCVerifyMode)
+		}
+	case OIDCVerifyNone:
+		if c.HTTPEndpoint != "" {
+			if err := validateTargetURL(c.HTTPEndpoint); err != nil {
+				return fmt.Errorf("GCHAT_HTTP_ENDPOINT: %w", err)
+			}
+		}
+	default:
+		return fmt.Errorf("GCHAT_OIDC_VERIFY must be %q, %q, or %q", OIDCVerifyStrict, OIDCVerifyCloudRunIAM, OIDCVerifyNone)
+	}
+
+	switch c.AsyncMode {
+	case AsyncModeCardRefresh, AsyncModeChatAPI:
+	default:
+		return fmt.Errorf("GCHAT_ASYNC_MODE must be %q or %q", AsyncModeCardRefresh, AsyncModeChatAPI)
+	}
+
+	if c.SyncBudget <= 0 || c.SyncBudget > MaxSyncBudget {
+		return fmt.Errorf("GCHAT_SYNC_BUDGET must be > 0 and <= %s", MaxSyncBudget)
+	}
+	if err := validateTargetURL(c.ChatAPIBaseURL); err != nil {
+		return fmt.Errorf("GCHAT_API_BASE_URL: %w", err)
+	}
+	if c.MaxInflightTasks <= 0 || c.MaxInflightTasks > 1000 {
+		return fmt.Errorf("GCHAT_MAX_INFLIGHT_TASKS must be between 1 and 1000")
+	}
+	if c.TaskTTL <= 0 {
+		return fmt.Errorf("GCHAT_TASK_TTL must be positive")
+	}
+	if c.MaxBodyBytes <= 0 || c.MaxBodyBytes > 10<<20 {
+		return fmt.Errorf("GCHAT_MAX_BODY_BYTES must be between 1 and %d", 10<<20)
+	}
+	return nil
+}
+
+// ActionEndpoint returns the URL placed in Card v2 onClick.action.function.
+func (c Config) ActionEndpoint() string {
+	return c.HTTPEndpoint
+}
+
+// ValidateHTTPSURL requires an https:// URL with a non-empty hostname.
+func ValidateHTTPSURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("url is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("scheme must be https")
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("hostname is required")
+	}
+	return nil
+}
+
+// validateTargetURL allows https:// URLs or http:// loopback URLs for local dev/tests.
+func validateTargetURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid url: %w", err)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("hostname is required")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("http scheme is only allowed for loopback addresses")
+	default:
+		return fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+}
+
+func envString(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return fallback
+	}
+	return b
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func envDuration(key string, fallback time.Duration) (time.Duration, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q: %w", v, err)
+	}
+	return d, nil
+}
+
+func parseCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.ToLower(strings.TrimSpace(p))
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}

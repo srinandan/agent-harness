@@ -1,0 +1,40 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+FROM golang:1.27.5 AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/gchat-adapter/ ./cmd/gchat-adapter/
+COPY internal/gchat/ ./internal/gchat/
+COPY internal/gcpauth/ ./internal/gcpauth/
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/gchat-adapter ./cmd/gchat-adapter \
+    && chmod 0755 /out/gchat-adapter
+
+FROM gcr.io/distroless/base-debian13:nonroot@sha256:b829eafe301110cc1d4e506c54a34d3bec972934911e26c10cbd2900f85ab252
+WORKDIR /app
+
+COPY --from=builder /out/gchat-adapter /app/gchat-adapter
+
+USER nonroot:nonroot
+EXPOSE 8080
+
+ENV PORT=8080 \
+    LOG_LEVEL=info \
+    GCHAT_OIDC_VERIFY=cloud_run_iam \
+    GCHAT_ASYNC_MODE=card_refresh
+
+ENTRYPOINT ["/app/gchat-adapter"]

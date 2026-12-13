@@ -1,0 +1,68 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: ${GCHAT_SERVICE_NAME}
+  annotations:
+    run.googleapis.com/maxScale: "1"
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/cpu-throttling: "false"
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+    spec:
+      serviceAccountName: ${GCHAT_RUNTIME_SA}
+      containerConcurrency: 16
+      timeoutSeconds: 300
+      containers:
+        - name: gchat-adapter
+          image: ${GCHAT_IMAGE}
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          env:
+            - name: LOG_LEVEL
+              value: "info"
+            - name: A2A_TARGET_URL
+              value: "${A2A_TARGET_URL}"
+            - name: A2A_IAP_AUDIENCE
+              value: "${A2A_IAP_AUDIENCE}"
+            - name: A2A_USE_CLOUD_RUN_IAM
+              value: "${A2A_USE_CLOUD_RUN_IAM}"
+            - name: A2A_REQUEST_TIMEOUT
+              value: "${A2A_REQUEST_TIMEOUT}"
+            - name: GCHAT_OIDC_VERIFY
+              value: "${GCHAT_OIDC_VERIFY}"
+            - name: GCHAT_HTTP_ENDPOINT
+              value: "${GCHAT_HTTP_ENDPOINT}"
+            - name: GCHAT_ALLOWED_CALLER_EMAILS
+              value: "${GCHAT_ALLOWED_CALLER_EMAILS}"
+            - name: GCHAT_ASYNC_MODE
+              value: "${GCHAT_ASYNC_MODE}"
+            - name: GCHAT_SYNC_BUDGET
+              value: "${GCHAT_SYNC_BUDGET}"
+            - name: GCHAT_MULTIUSER_SPACES
+              value: "${GCHAT_MULTIUSER_SPACES}"
+            - name: GCHAT_WELCOME_MESSAGE
+              value: "${GCHAT_WELCOME_MESSAGE}"
+            - name: GCHAT_CARD_TITLE
+              value: "${GCHAT_CARD_TITLE}"

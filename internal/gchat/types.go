@@ -1,0 +1,233 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gchat
+
+// Slash command IDs configured in deploy/chat_app_config.yaml.tmpl.
+const (
+	CommandIDNew    int64 = 1
+	CommandIDHelp   int64 = 2
+	CommandIDStatus int64 = 3
+)
+
+const (
+	MarkupSyntaxMarkdown = "MARKUP_SYNTAX_MARKDOWN"
+	HistoryStateOff      = "HISTORY_OFF"
+	ThreadingThreaded    = "THREADED_MESSAGES"
+)
+
+// Event represents the incoming Google Workspace Add-on HTTP payload for Chat.
+// Never log raw Event or AuthorizationEventObject values.
+type Event struct {
+	CommonEventObject *CommonEventObject `json:"commonEventObject,omitempty"`
+	Chat              *ChatEvent         `json:"chat,omitempty"`
+}
+
+// CommonEventObject carries Add-on metadata and button action parameters.
+type CommonEventObject struct {
+	HostApp    string            `json:"hostApp,omitempty"`
+	Platform   string            `json:"platform,omitempty"`
+	Parameters map[string]string `json:"parameters,omitempty"`
+}
+
+// ChatEvent holds the union payload indicating which Chat interaction occurred.
+type ChatEvent struct {
+	User                    *User                    `json:"user,omitempty"`
+	MessagePayload          *MessagePayload          `json:"messagePayload,omitempty"`
+	AddedToSpacePayload     *AddedToSpacePayload     `json:"addedToSpacePayload,omitempty"`
+	RemovedFromSpacePayload *RemovedFromSpacePayload `json:"removedFromSpacePayload,omitempty"`
+	ButtonClickedPayload    *ButtonClickedPayload    `json:"buttonClickedPayload,omitempty"`
+	AppCommandPayload       *AppCommandPayload       `json:"appCommandPayload,omitempty"`
+}
+
+// User identifies the human Google Chat user triggering an event.
+type User struct {
+	Name        string `json:"name,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
+	Email       string `json:"email,omitempty"`
+	DomainID    string `json:"domainId,omitempty"`
+	Type        string `json:"type,omitempty"`
+}
+
+// Space describes the DM or multi-user Chat space.
+type Space struct {
+	Name                string `json:"name,omitempty"`
+	Type                string `json:"type,omitempty"`
+	SpaceType           string `json:"spaceType,omitempty"`
+	SingleUserBotDm     bool   `json:"singleUserBotDm,omitempty"`
+	SpaceThreadingState string `json:"spaceThreadingState,omitempty"`
+	SpaceHistoryState   string `json:"spaceHistoryState,omitempty"`
+	Customer            string `json:"customer,omitempty"`
+}
+
+// Thread identifies a thread within a Chat space.
+type Thread struct {
+	Name string `json:"name,omitempty"`
+}
+
+// IncomingMessage captures text fields on an inbound Chat message.
+type IncomingMessage struct {
+	Name         string  `json:"name,omitempty"`
+	Text         string  `json:"text,omitempty"`
+	ArgumentText string  `json:"argumentText,omitempty"`
+	Thread       *Thread `json:"thread,omitempty"`
+	Sender       *User   `json:"sender,omitempty"`
+}
+
+// MessagePayload arrives when a user sends a DM or @mentions the app in a space.
+type MessagePayload struct {
+	Space   *Space           `json:"space,omitempty"`
+	Message *IncomingMessage `json:"message,omitempty"`
+}
+
+// AddedToSpacePayload arrives when the app is added to a DM or space.
+type AddedToSpacePayload struct {
+	Space          *Space `json:"space,omitempty"`
+	InteractionAdd bool   `json:"interactionAdd,omitempty"`
+}
+
+// RemovedFromSpacePayload arrives when the app is removed from a DM or space.
+type RemovedFromSpacePayload struct {
+	Space *Space `json:"space,omitempty"`
+}
+
+// ButtonClickedPayload arrives when a user clicks an interactive Card v2 button.
+type ButtonClickedPayload struct {
+	Space   *Space           `json:"space,omitempty"`
+	Message *IncomingMessage `json:"message,omitempty"`
+}
+
+// AppCommandMetadata identifies which registered slash command was invoked.
+type AppCommandMetadata struct {
+	AppCommandID   int64  `json:"appCommandId,omitempty"`
+	AppCommandType string `json:"appCommandType,omitempty"`
+}
+
+// AppCommandPayload arrives when a user invokes a registered slash command.
+type AppCommandPayload struct {
+	AppCommandMetadata *AppCommandMetadata `json:"appCommandMetadata,omitempty"`
+	Space              *Space              `json:"space,omitempty"`
+	Message            *IncomingMessage    `json:"message,omitempty"`
+}
+
+// --- Outgoing synchronous Workspace Add-on envelopes & Chat Message resources ---
+
+// SyncResponse wraps synchronous replies in the required hostAppDataAction envelope.
+type SyncResponse struct {
+	HostAppDataAction *HostAppDataAction `json:"hostAppDataAction,omitempty"`
+}
+
+// HostAppDataAction selects the Chat host action.
+type HostAppDataAction struct {
+	ChatDataAction *ChatDataAction `json:"chatDataAction,omitempty"`
+}
+
+// ChatDataAction holds either a createMessageAction or updateMessageAction.
+type ChatDataAction struct {
+	CreateMessageAction *MessageAction `json:"createMessageAction,omitempty"`
+	UpdateMessageAction *MessageAction `json:"updateMessageAction,omitempty"`
+}
+
+// MessageAction wraps a Chat Message resource for synchronous replies.
+type MessageAction struct {
+	Message OutgoingMessage `json:"message"`
+}
+
+// OutgoingMessage is the Google Chat REST Message resource.
+// Used directly for async REST API calls and wrapped inside SyncResponse for sync replies.
+type OutgoingMessage struct {
+	Name         string   `json:"name,omitempty"`
+	Text         string   `json:"text,omitempty"`
+	FallbackText string   `json:"fallbackText,omitempty"`
+	MarkupSyntax string   `json:"markupSyntax,omitempty"`
+	Thread       *Thread  `json:"thread,omitempty"`
+	CardsV2      []CardV2 `json:"cardsV2,omitempty"`
+}
+
+// CardV2 represents a Google Chat Card v2 attachment.
+type CardV2 struct {
+	CardID string `json:"cardId"`
+	Card   Card   `json:"card"`
+}
+
+// Card defines the header and sections of a Card v2 message.
+type Card struct {
+	Header   *CardHeader   `json:"header,omitempty"`
+	Sections []CardSection `json:"sections,omitempty"`
+}
+
+// CardHeader renders the top title and subtitle of a card.
+type CardHeader struct {
+	Title    string `json:"title"`
+	Subtitle string `json:"subtitle,omitempty"`
+}
+
+// CardSection groups widgets under an optional header.
+type CardSection struct {
+	Header  string   `json:"header,omitempty"`
+	Widgets []Widget `json:"widgets"`
+}
+
+// Widget represents a single Card v2 UI element.
+type Widget struct {
+	TextParagraph *TextParagraph `json:"textParagraph,omitempty"`
+	DecoratedText *DecoratedText `json:"decoratedText,omitempty"`
+	ButtonList    *ButtonList    `json:"buttonList,omitempty"`
+}
+
+// TextParagraph renders simple HTML text inside a Card v2 section.
+type TextParagraph struct {
+	Text string `json:"text"`
+}
+
+// DecoratedText renders a labeled row inside a Card v2 section.
+type DecoratedText struct {
+	TopLabel string `json:"topLabel,omitempty"`
+	Text     string `json:"text"`
+	WrapText bool   `json:"wrapText,omitempty"`
+}
+
+// ButtonList holds one or more Card v2 buttons.
+type ButtonList struct {
+	Buttons []Button `json:"buttons"`
+}
+
+// Button renders an interactive link or action button.
+type Button struct {
+	Text    string  `json:"text"`
+	OnClick OnClick `json:"onClick"`
+}
+
+// OnClick defines either an openLink navigation or an HTTP action callback.
+type OnClick struct {
+	OpenLink *OpenLink `json:"openLink,omitempty"`
+	Action   *Action   `json:"action,omitempty"`
+}
+
+// OpenLink opens an https:// URL in the user's browser.
+type OpenLink struct {
+	URL string `json:"url"`
+}
+
+// Action invokes the configured full https:// endpoint URL with compact parameters.
+type Action struct {
+	Function   string            `json:"function"`
+	Parameters []ActionParameter `json:"parameters,omitempty"`
+}
+
+// ActionParameter passes a compact non-sensitive key/value pair back in commonEventObject.parameters.
+type ActionParameter struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}

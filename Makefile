@@ -59,14 +59,26 @@ OBO_TRUSTED_ASSERTION_SUBJECTS ?=
 OBO_USER_ASSERTION_JWT_AUDIENCE ?=
 STATIC_MCP_CONFIG ?=
 MCP_API_KEY_HEADERS_CONFIG ?= /app/deploy/mcp-api-key-headers.json
+GCHAT_ENABLED ?= false
+GCHAT_SERVICE_NAME ?= $(SERVICE_NAME)-gchat
+GCHAT_CHAT_PROJECT_ID ?=
+GCHAT_OIDC_VERIFY ?= cloud_run_iam
+GCHAT_ASYNC_MODE ?= card_refresh
+GCHAT_SYNC_BUDGET ?= 20s
+GCHAT_MULTIUSER_SPACES ?= false
+GCHAT_APP_NAME ?= Agent Harness
+GCHAT_APP_DESCRIPTION ?= Conversational AI assistant
+GCHAT_TEST_USERS ?=
+GCHAT_SIMULATOR_SA ?=
 _COMMIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 
-export GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_ENABLED AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL HARNESS_AGENT_FILE HARNESS_MAX_ACTIVE_SESSIONS TURN_TIMEOUT MAX_TOOL_CALLS_PER_TURN MAX_TOKENS_PER_TURN MAX_WORKSPACE_BYTES_PER_SESSION MAX_SESSIONS_PER_OWNER MODEL_ARMOR_ENABLED MODEL_ARMOR_TEMPLATE_ID MODEL_ARMOR_FAIL_CLOSED EVAL_ENABLED EVAL_SAMPLE_RATE EVAL_JUDGE_MODEL EVAL_JUDGE_LOCATION EVAL_JUDGE_THINKING_LEVEL SETUP_SUPPLY_CHAIN EXPORT_SBOM SANDBOX_ALLOW_EGRESS PUBLIC_BASE_URL ALLOWED_ORIGINS CALLER_VERIFY_JWT_AUDIENCE IAP_ENABLED IAP_VERIFY_JWT_AUDIENCE OBO_PROVIDER OBO_ALLOW_UNVERIFIED_CALLER OBO_AUTH_MANAGER_DEFAULT_PROVIDER OBO_AUTH_MANAGER_CONTINUE_URI OBO_STS_TOKEN_ENDPOINT OBO_STS_AUDIENCE OBO_STS_CLIENT_ID OBO_STS_SUBJECT_TOKEN_TYPE OBO_TRUSTED_ASSERTION_SUBJECTS OBO_USER_ASSERTION_JWT_AUDIENCE STATIC_MCP_CONFIG MCP_API_KEY_HEADERS_CONFIG _COMMIT_SHA
+export GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_ENABLED AGENT_REGISTRY_LOCATION SERVICE_NAME HARNESS_MODEL HARNESS_AGENT_FILE HARNESS_MAX_ACTIVE_SESSIONS TURN_TIMEOUT MAX_TOOL_CALLS_PER_TURN MAX_TOKENS_PER_TURN MAX_WORKSPACE_BYTES_PER_SESSION MAX_SESSIONS_PER_OWNER MODEL_ARMOR_ENABLED MODEL_ARMOR_TEMPLATE_ID MODEL_ARMOR_FAIL_CLOSED EVAL_ENABLED EVAL_SAMPLE_RATE EVAL_JUDGE_MODEL EVAL_JUDGE_LOCATION EVAL_JUDGE_THINKING_LEVEL SETUP_SUPPLY_CHAIN EXPORT_SBOM SANDBOX_ALLOW_EGRESS PUBLIC_BASE_URL ALLOWED_ORIGINS CALLER_VERIFY_JWT_AUDIENCE IAP_ENABLED IAP_VERIFY_JWT_AUDIENCE OBO_PROVIDER OBO_ALLOW_UNVERIFIED_CALLER OBO_AUTH_MANAGER_DEFAULT_PROVIDER OBO_AUTH_MANAGER_CONTINUE_URI OBO_STS_TOKEN_ENDPOINT OBO_STS_AUDIENCE OBO_STS_CLIENT_ID OBO_STS_SUBJECT_TOKEN_TYPE OBO_TRUSTED_ASSERTION_SUBJECTS OBO_USER_ASSERTION_JWT_AUDIENCE STATIC_MCP_CONFIG MCP_API_KEY_HEADERS_CONFIG GCHAT_ENABLED GCHAT_SERVICE_NAME GCHAT_CHAT_PROJECT_ID GCHAT_OIDC_VERIFY GCHAT_ASYNC_MODE GCHAT_SYNC_BUDGET GCHAT_MULTIUSER_SPACES GCHAT_APP_NAME GCHAT_APP_DESCRIPTION GCHAT_TEST_USERS GCHAT_SIMULATOR_SA _COMMIT_SHA
 
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 
 .PHONY: help setup-infra setup-all setup-iap setup-maps-mcp build deploy clean register-skills smoke-test \
-        local-build local-run local-run-stub local-clean lint license-check test coverage check
+        gchat-build gchat-deploy gchat-configure gchat-smoke-test \
+        local-build local-run local-run-stub local-run-gchat local-clean lint license-check test coverage check
 
 help:
 	@echo "Agent Harness Makefile"
@@ -80,12 +92,17 @@ help:
 	@echo "  make deploy           - Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1)"
 	@echo "  make register-skills  - Register sample runtime skills in Agent Registry"
 	@echo "  make smoke-test       - Run end-to-end API curl smoke test"
+	@echo "  make gchat-build      - Build & push optional Google Chat companion adapter image"
+	@echo "  make gchat-deploy     - Deploy optional private Google Chat companion adapter service"
+	@echo "  make gchat-configure  - Configure Google Workspace Add-on Chat app via gcloud"
+	@echo "  make gchat-smoke-test - Simulate Workspace Add-on Chat interactions against adapter"
 	@echo "  make clean            - Delete deployed Cloud Run service in GCP"
 	@echo ""
 	@echo "Local Development:"
-	@echo "  make local-build      - Build Go server binary locally to ./bin/server"
+	@echo "  make local-build      - Build Go binaries locally to ./bin/server and ./bin/gchat-adapter"
 	@echo "  make local-run        - Run harness locally (in-memory state + local hands + agy)"
 	@echo "  make local-run-stub   - Run harness offline with StubHarness (zero GCP / zero agy)"
+	@echo "  make local-run-gchat  - Run Google Chat adapter locally on :8081 targeting localhost:8080"
 	@echo "  make local-clean      - Remove local build artifacts and coverage files"
 	@echo ""
 	@echo "Testing & Linting:"
@@ -113,11 +130,32 @@ setup-maps-mcp:
 
 build:
 	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
-	./scripts/build.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+	./scripts/build.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"; \
+	if [ "$(GCHAT_ENABLED)" = "true" ]; then \
+		./scripts/build_gchat.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"; \
+	fi
 
 deploy:
 	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
-	./scripts/deploy.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+	./scripts/deploy.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"; \
+	if [ "$(GCHAT_ENABLED)" = "true" ]; then \
+		./scripts/deploy_gchat.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"; \
+	fi
+
+gchat-build:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/build_gchat.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+
+gchat-deploy:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/deploy_gchat.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+
+gchat-configure:
+	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
+	./scripts/configure_gchat_app.sh "$$proj" "$(GOOGLE_CLOUD_LOCATION)" "$(SERVICE_NAME)"
+
+gchat-smoke-test:
+	./scripts/simulate_gchat.sh
 
 register-skills:
 	@proj="$${GOOGLE_CLOUD_PROJECT:-$$(gcloud config get-value project 2>/dev/null)}"; \
@@ -136,7 +174,7 @@ local-build:
 	@if [ -z "$(GO_FILES)" ]; then \
 		echo "No Go source files yet; skipping local-build."; \
 	else \
-		mkdir -p bin && go build -o bin/server ./cmd/server; \
+		mkdir -p bin && go build -o bin/server ./cmd/server && go build -o bin/gchat-adapter ./cmd/gchat-adapter; \
 	fi
 
 local-run:
@@ -146,6 +184,9 @@ local-run:
 local-run-stub:
 	@test -d cmd/server || (echo "cmd/server not implemented yet." && exit 1)
 	HARNESS_BIN=stub HANDS_MODE=local STATE_STORE_MODE=memory AGENT_REGISTRY_ENABLED=false HARNESS_AGENT_FILE=none go run ./cmd/server
+
+local-run-gchat:
+	PORT=8081 A2A_TARGET_URL=http://localhost:8080 GCHAT_OIDC_VERIFY=none GCHAT_ASYNC_MODE=card_refresh go run ./cmd/gchat-adapter
 
 local-clean:
 	rm -rf bin/ coverage.out coverage.html

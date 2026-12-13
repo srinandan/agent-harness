@@ -1,0 +1,299 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gchat
+
+import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLoadConfigAndValidate(t *testing.T) {
+	t.Run("valid cloud_run_iam config", func(t *testing.T) {
+		t.Setenv("A2A_TARGET_URL", "https://brain.example.com/")
+		t.Setenv("GCHAT_OIDC_VERIFY", "cloud_run_iam")
+		t.Setenv("GCHAT_HTTP_ENDPOINT", "https://adapter.example.com")
+		t.Setenv("GCHAT_ALLOWED_CALLER_EMAILS", "service-123@gcp-sa-gsuiteaddons.iam.gserviceaccount.com, tester@example.com")
+		t.Setenv("GCHAT_ASYNC_MODE", "card_refresh")
+		t.Setenv("GCHAT_SYNC_BUDGET", "18s")
+		t.Setenv("GCHAT_MULTIUSER_SPACES", "true")
+
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig failed: %v", err)
+		}
+		if cfg.A2ATargetURL != "https://brain.example.com" {
+			t.Fatalf("unexpected A2ATargetURL: %q", cfg.A2ATargetURL)
+		}
+		if len(cfg.AllowedCallerEmails) != 2 {
+			t.Fatalf("expected 2 allowed emails, got %v", cfg.AllowedCallerEmails)
+		}
+		if !cfg.MultiuserSpaces || cfg.SyncBudget != 18*time.Second {
+			t.Fatalf("unexpected parsed flags: %+v", cfg)
+		}
+	})
+
+	cases := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{
+			name:    "missing target URL",
+			mutate:  func(c *Config) { c.A2ATargetURL = "" },
+			wantErr: "A2A_TARGET_URL is required",
+		},
+		{
+			name:    "non-loopback http target URL rejected",
+			mutate:  func(c *Config) { c.A2ATargetURL = "http://brain.example.com" },
+			wantErr: "loopback",
+		},
+		{
+			name:    "missing http endpoint in strict mode",
+			mutate:  func(c *Config) { c.HTTPEndpoint = "" },
+			wantErr: "GCHAT_HTTP_ENDPOINT",
+		},
+		{
+			name:    "non-https endpoint in strict mode",
+			mutate:  func(c *Config) { c.HTTPEndpoint = "http://localhost:8080" },
+			wantErr: "https",
+		},
+		{
+			name:    "missing allowed emails",
+			mutate:  func(c *Config) { c.AllowedCallerEmails = nil },
+			wantErr: "GCHAT_ALLOWED_CALLER_EMAILS",
+		},
+		{
+			name:    "invalid oidc mode",
+			mutate:  func(c *Config) { c.OIDCVerifyMode = "bogus" },
+			wantErr: "GCHAT_OIDC_VERIFY",
+		},
+		{
+			name:    "invalid async mode",
+			mutate:  func(c *Config) { c.AsyncMode = "pubsub" },
+			wantErr: "GCHAT_ASYNC_MODE",
+		},
+		{
+			name:    "sync budget over 25s rejected",
+			mutate:  func(c *Config) { c.SyncBudget = 28 * time.Second },
+			wantErr: "GCHAT_SYNC_BUDGET",
+		},
+		{
+			name:    "request timeout too low",
+			mutate:  func(c *Config) { c.A2ARequestTimeout = 1 * time.Second },
+			wantErr: "A2A_REQUEST_TIMEOUT",
+		},
+		{
+			name:    "invalid max inflight tasks",
+			mutate:  func(c *Config) { c.MaxInflightTasks = 0 },
+			wantErr: "GCHAT_MAX_INFLIGHT_TASKS",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestValidateHTTPSURL(t *testing.T) {
+	valid := []string{"https://example.com", "https://accounts.google.com/o/oauth2/auth?foo=bar"}
+	for _, u := range valid {
+		if err := ValidateHTTPSURL(u); err != nil {
+			t.Errorf("expected %q to be valid, got %v", u, err)
+		}
+	}
+	invalid := []string{"", "http://example.com", "javascript:alert(1)", "data:text/html,hi", "/relative/path", "https:///nohost"}
+	for _, u := range invalid {
+		if err := ValidateHTTPSURL(u); err == nil {
+			t.Errorf("expected %q to be rejected", u)
+		}
+	}
+}
+
+func TestVerifierStrictAndCloudRunIAM(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes())
+		e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.PublicKey.E)).Bytes())
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{
+				{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1", "n": n, "e": e},
+			},
+		})
+	}))
+	defer jwksSrv.Close()
+
+	now := time.Date(2026, 12, 13, 19, 0, 0, 0, time.UTC)
+	allowedSA := "service-123@gcp-sa-gsuiteaddons.iam.gserviceaccount.com"
+	aud := "https://adapter.example.com"
+
+	makeSignedToken := func(claims map[string]any) string {
+		hdr, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": "k1", "typ": "JWT"})
+		pl, _ := json.Marshal(claims)
+		signingInput := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pl)
+		sum := sha256.Sum256([]byte(signingInput))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, sum[:])
+		if err != nil {
+			t.Fatalf("sign jwt: %v", err)
+		}
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	makeStrippedToken := func(claims map[string]any) string {
+		hdr, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": "k1", "typ": "JWT"})
+		pl, _ := json.Marshal(claims)
+		return base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pl) + "." + gfeStrippedSignature
+	}
+
+	validClaims := func() map[string]any {
+		return map[string]any{
+			"iss":            "https://accounts.google.com",
+			"aud":            aud,
+			"sub":            "100001",
+			"email":          allowedSA,
+			"email_verified": true,
+			"exp":            now.Add(10 * time.Minute).Unix(),
+		}
+	}
+
+	strictVerifier, err := NewVerifier(VerifierConfig{
+		Mode:          OIDCVerifyStrict,
+		Audience:      aud,
+		AllowedEmails: []string{allowedSA},
+		JWKSURL:       jwksSrv.URL,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier strict: %v", err)
+	}
+
+	iamVerifier, err := NewVerifier(VerifierConfig{
+		Mode:          OIDCVerifyCloudRunIAM,
+		Audience:      aud,
+		AllowedEmails: []string{allowedSA},
+		JWKSURL:       jwksSrv.URL,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier cloud_run_iam: %v", err)
+	}
+
+	// 1. Strict accepts valid RS256 token and rejects GFE-stripped token.
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set("Authorization", "Bearer "+makeSignedToken(validClaims()))
+	if claims, err := strictVerifier.VerifyRequest(context.Background(), req); err != nil {
+		t.Fatalf("strict verify valid token failed: %v", err)
+	} else if claims.Email != allowedSA {
+		t.Fatalf("unexpected email %q", claims.Email)
+	}
+
+	reqStripped := httptest.NewRequest(http.MethodPost, "/", nil)
+	reqStripped.Header.Set("Authorization", "Bearer "+makeStrippedToken(validClaims()))
+	if _, err := strictVerifier.VerifyRequest(context.Background(), reqStripped); err == nil {
+		t.Fatalf("strict mode must reject SIGNATURE_REMOVED_BY_GOOGLE token")
+	}
+
+	// 2. cloud_run_iam accepts GFE-stripped token and valid RS256 token,
+	//    but rejects unstripped forged signature, wrong email, email_verified=false, wrong aud, expired.
+	if claims, err := iamVerifier.VerifyRequest(context.Background(), reqStripped); err != nil {
+		t.Fatalf("cloud_run_iam verify stripped token failed: %v", err)
+	} else if claims.Email != allowedSA {
+		t.Fatalf("unexpected email %q", claims.Email)
+	}
+
+	if _, err := iamVerifier.VerifyRequest(context.Background(), req); err != nil {
+		t.Fatalf("cloud_run_iam should also accept full RS256 token: %v", err)
+	}
+
+	negCases := []struct {
+		name   string
+		header string
+	}{
+		{"missing header", ""},
+		{"wrong scheme", "Basic abc"},
+		{"forged unstripped sig", "Bearer " + strings.Replace(makeStrippedToken(validClaims()), gfeStrippedSignature, "ZmFrZXNpZw", 1)},
+		{"unverified email", "Bearer " + makeStrippedToken(map[string]any{
+			"iss": "https://accounts.google.com", "aud": aud, "sub": "1",
+			"email": allowedSA, "email_verified": false, "exp": now.Add(5 * time.Minute).Unix(),
+		})},
+		{"disallowed email", "Bearer " + makeStrippedToken(map[string]any{
+			"iss": "https://accounts.google.com", "aud": aud, "sub": "1",
+			"email": "attacker@example.com", "email_verified": true, "exp": now.Add(5 * time.Minute).Unix(),
+		})},
+		{"wrong audience", "Bearer " + makeStrippedToken(map[string]any{
+			"iss": "https://accounts.google.com", "aud": "https://other.example.com", "sub": "1",
+			"email": allowedSA, "email_verified": true, "exp": now.Add(5 * time.Minute).Unix(),
+		})},
+		{"expired token", "Bearer " + makeStrippedToken(map[string]any{
+			"iss": "https://accounts.google.com", "aud": aud, "sub": "1",
+			"email": allowedSA, "email_verified": true, "exp": now.Add(-5 * time.Minute).Unix(),
+		})},
+	}
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", nil)
+			if tc.header != "" {
+				r.Header.Set("Authorization", tc.header)
+			}
+			_, err := iamVerifier.VerifyRequest(context.Background(), r)
+			if err == nil {
+				t.Fatalf("expected verification failure for %s", tc.name)
+			}
+			// Ensure raw tokens are never leaked in error strings.
+			if strings.Contains(err.Error(), "Bearer") || strings.Contains(err.Error(), gfeStrippedSignature) {
+				t.Fatalf("error leaked token material: %q", err.Error())
+			}
+		})
+	}
+}
+
+func validTestConfig() Config {
+	return Config{
+		Port:                "8080",
+		LogLevel:            "info",
+		A2ATargetURL:        "https://brain.example.com",
+		A2ARequestTimeout:   60 * time.Second,
+		OIDCVerifyMode:      OIDCVerifyStrict,
+		HTTPEndpoint:        "https://adapter.example.com",
+		AllowedCallerEmails: []string{"service-123@gcp-sa-gsuiteaddons.iam.gserviceaccount.com"},
+		AsyncMode:           AsyncModeCardRefresh,
+		SyncBudget:          20 * time.Second,
+		ChatAPIBaseURL:      DefaultChatAPIBaseURL,
+		MaxInflightTasks:    32,
+		TaskTTL:             30 * time.Minute,
+		MaxBodyBytes:        DefaultMaxBodyBytes,
+	}
+}

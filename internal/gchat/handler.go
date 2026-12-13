@@ -1,0 +1,554 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gchat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Handler serves Google Workspace Add-on Chat webhooks and /v1/health.
+type Handler struct {
+	cfg      Config
+	verifier RequestVerifier
+	agent    AgentClient
+	poster   ChatPoster
+	sessions *SessionStore
+	tasks    *TaskTracker
+	logger   *slog.Logger
+
+	bgWG sync.WaitGroup
+}
+
+// HandlerDeps collects collaborators for NewHandler.
+type HandlerDeps struct {
+	Config   Config
+	Verifier RequestVerifier
+	Agent    AgentClient
+	Poster   ChatPoster
+	Sessions *SessionStore
+	Tasks    *TaskTracker
+	Logger   *slog.Logger
+}
+
+// NewHandler constructs a Google Chat Workspace Add-on HTTP handler.
+func NewHandler(deps HandlerDeps) (*Handler, error) {
+	if deps.Verifier == nil {
+		return nil, errors.New("gchat handler: verifier is required")
+	}
+	if deps.Agent == nil {
+		return nil, errors.New("gchat handler: agent client is required")
+	}
+	if deps.Config.AsyncMode == AsyncModeChatAPI && deps.Poster == nil {
+		return nil, errors.New("gchat handler: chat poster is required when GCHAT_ASYNC_MODE=chat_api")
+	}
+	sessions := deps.Sessions
+	if sessions == nil {
+		sessions = NewSessionStore()
+	}
+	tasks := deps.Tasks
+	if tasks == nil {
+		tasks = NewTaskTracker(deps.Config.MaxInflightTasks, deps.Config.TaskTTL, nil)
+	}
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Handler{
+		cfg:      deps.Config,
+		verifier: deps.Verifier,
+		agent:    deps.Agent,
+		poster:   deps.Poster,
+		sessions: sessions,
+		tasks:    tasks,
+		logger:   logger,
+	}, nil
+}
+
+// Wait blocks until all background A2A turns finish (useful on shutdown and tests).
+func (h *Handler) Wait() {
+	h.bgWG.Wait()
+}
+
+// Routes returns an http.Handler mounting /v1/health and the webhook root /.
+func (h *Handler) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", h.handleHealth)
+	mux.HandleFunc("/", h.handleWebhook)
+	return mux
+}
+
+func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":           "ok",
+		"async_mode":       h.cfg.AsyncMode,
+		"oidc_verify_mode": h.cfg.OIDCVerifyMode,
+		"multiuser_spaces": h.cfg.MultiuserSpaces,
+	})
+}
+
+func (h *Handler) handleWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if _, err := h.verifier.VerifyRequest(r.Context(), r); err != nil {
+		var authErr *AuthError
+		code := "auth_error"
+		if errors.As(err, &authErr) {
+			code = authErr.Code
+		}
+		h.logger.Warn("rejected unauthorized chat webhook", "reason", code)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, h.cfg.MaxBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "failed to read request body", http.StatusBadRequest)
+		return
+	}
+
+	var event Event
+	if err := json.Unmarshal(body, &event); err != nil {
+		http.Error(w, "invalid json payload", http.StatusBadRequest)
+		return
+	}
+	if event.Chat == nil {
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return
+	}
+
+	resp, empty := h.dispatchChatEvent(r.Context(), event)
+	if empty {
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) dispatchChatEvent(ctx context.Context, event Event) (SyncResponse, bool) {
+	chat := event.Chat
+	switch {
+	case chat.AddedToSpacePayload != nil:
+		return h.handleAddedToSpace(ctx, chat.User, chat.AddedToSpacePayload)
+	case chat.RemovedFromSpacePayload != nil:
+		return h.handleRemovedFromSpace(chat.RemovedFromSpacePayload)
+	case chat.AppCommandPayload != nil:
+		return h.handleAppCommand(ctx, chat.User, chat.AppCommandPayload)
+	case chat.ButtonClickedPayload != nil:
+		return h.handleButtonClicked(ctx, event.CommonEventObject, chat.User, chat.ButtonClickedPayload)
+	case chat.MessagePayload != nil:
+		return h.handleMessage(ctx, chat.User, chat.MessagePayload)
+	default:
+		return SyncResponse{}, true
+	}
+}
+
+func (h *Handler) handleAddedToSpace(ctx context.Context, user *User, p *AddedToSpacePayload) (SyncResponse, bool) {
+	// Avoid duplicate replies when added via @mention or slash command.
+	if p.InteractionAdd {
+		return SyncResponse{}, true
+	}
+	if !h.spaceAllowed(p.Space) {
+		return BuildSyncCreate(OutgoingMessage{
+			Text:         "This assistant is currently enabled for 1:1 direct messages only.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+		}), false
+	}
+	card := h.fetchAgentCardBestEffort(ctx)
+	return BuildSyncCreate(RenderWelcome(card, h.cfg, user, "")), false
+}
+
+func (h *Handler) handleRemovedFromSpace(p *RemovedFromSpacePayload) (SyncResponse, bool) {
+	if p.Space != nil && strings.TrimSpace(p.Space.Name) != "" {
+		purgedSessions := h.sessions.PurgeSpace(p.Space.Name)
+		purgedTasks := h.tasks.PurgeSpace(p.Space.Name)
+		h.logger.Info("purged state for removed space", "sessions", purgedSessions, "tasks", purgedTasks)
+	}
+	return SyncResponse{}, true
+}
+
+func (h *Handler) handleAppCommand(ctx context.Context, user *User, p *AppCommandPayload) (SyncResponse, bool) {
+	if !h.spaceAllowed(p.Space) {
+		return BuildSyncCreate(OutgoingMessage{
+			Text:         "This assistant is currently enabled for 1:1 direct messages only.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(extractThreadName(p.Message)),
+		}), false
+	}
+	threadName := extractThreadName(p.Message)
+	var cmdID int64
+	if p.AppCommandMetadata != nil {
+		cmdID = p.AppCommandMetadata.AppCommandID
+	}
+
+	switch cmdID {
+	case CommandIDNew:
+		h.sessions.Reset(p.Space, user, threadName)
+		return BuildSyncCreate(OutgoingMessage{
+			Text:         "Started a fresh conversation session. Send your next message whenever you are ready.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	case CommandIDHelp:
+		card := h.fetchAgentCardBestEffort(ctx)
+		return BuildSyncCreate(RenderHelp(card, h.cfg, threadName)), false
+	case CommandIDStatus:
+		card := h.fetchAgentCardBestEffort(ctx)
+		activeCtx := h.sessions.Get(p.Space, user, threadName)
+		return BuildSyncCreate(RenderStatus(card, h.cfg, activeCtx, p.Space, threadName)), false
+	default:
+		return BuildSyncCreate(OutgoingMessage{
+			Text:         "Unknown command. Use `/help` to see available commands.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	}
+}
+
+func (h *Handler) handleMessage(ctx context.Context, user *User, p *MessagePayload) (SyncResponse, bool) {
+	threadName := extractThreadName(p.Message)
+	if !h.spaceAllowed(p.Space) {
+		return BuildSyncCreate(OutgoingMessage{
+			Text:         "This assistant is currently enabled for 1:1 direct messages only.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	}
+
+	prompt := extractPromptText(p.Message)
+	if prompt == "" {
+		return BuildSyncCreate(OutgoingMessage{
+			Text:         "Please include a message for the agent, or use `/help` to see available commands.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	}
+
+	a2aReq := A2ASendRequest{
+		ContextID: h.sessions.Get(p.Space, user, threadName),
+		Text:      prompt,
+	}
+	return h.executeTurn(ctx, p.Space, user, threadName, a2aReq, false)
+}
+
+func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventObject, user *User, p *ButtonClickedPayload) (SyncResponse, bool) {
+	threadName := extractThreadName(p.Message)
+	var actionName, localTaskID string
+	if common != nil && common.Parameters != nil {
+		actionName = strings.TrimSpace(common.Parameters["action"])
+		localTaskID = strings.TrimSpace(common.Parameters["task_id"])
+	}
+	if actionName == "" || localTaskID == "" {
+		return BuildSyncUpdate(OutgoingMessage{
+			Text:         "That card action is missing required parameters.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	}
+
+	rec, ok := h.tasks.Get(localTaskID)
+	if !ok {
+		return BuildSyncUpdate(OutgoingMessage{
+			Text:         "This task has expired. Please send your message again.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	}
+
+	// Authorize the clicking user server-side against the task owner and space.
+	callerName := ""
+	if user != nil {
+		callerName = strings.TrimSpace(user.Name)
+	}
+	spaceName := ""
+	if p.Space != nil {
+		spaceName = strings.TrimSpace(p.Space.Name)
+	}
+	if rec.OwnerUserName == "" || callerName != rec.OwnerUserName || (rec.SpaceName != "" && spaceName != rec.SpaceName) {
+		h.logger.Warn("denied unauthorized button click", "action", actionName)
+		return BuildSyncCreate(OutgoingMessage{
+			Text:         "Only the user who started this request can act on its card.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	}
+
+	card := h.fetchAgentCardBestEffort(ctx)
+	cardTitle := resolveCardTitle(card, h.cfg.CardTitle)
+
+	switch actionName {
+	case actionRefresh:
+		if !rec.Done {
+			return BuildSyncUpdate(RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, rec.ThreadName)), false
+		}
+		if rec.Result != nil {
+			return BuildSyncUpdate(*rec.Result), false
+		}
+		return BuildSyncUpdate(OutgoingMessage{
+			Text:         "The task completed without a response.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(rec.ThreadName),
+		}), false
+
+	case actionPlanApprove:
+		if rec.A2ATaskID == "" {
+			return BuildSyncUpdate(OutgoingMessage{
+				Text:         "Cannot approve: missing underlying A2A task.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(rec.ThreadName),
+			}), false
+		}
+		return h.executeTurn(ctx, p.Space, user, rec.ThreadName, A2ASendRequest{
+			ContextID: rec.A2AContextID,
+			TaskID:    rec.A2ATaskID,
+			Text:      "Approve plan",
+			Metadata: map[string]any{
+				"plan_decision": map[string]any{"decision": "approve"},
+			},
+		}, true)
+
+	case actionPlanReject:
+		if rec.A2ATaskID == "" {
+			return BuildSyncUpdate(OutgoingMessage{
+				Text:         "Cannot reject: missing underlying A2A task.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(rec.ThreadName),
+			}), false
+		}
+		callCtx, cancel := context.WithTimeout(ctx, h.cfg.SyncBudget)
+		defer cancel()
+		if _, err := h.agent.CancelTask(callCtx, rec.A2ATaskID); err != nil {
+			h.logger.Warn("cancel task failed", "error", err)
+			return BuildSyncUpdate(OutgoingMessage{
+				Text:         "Failed to cancel the pending plan. Please try again.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(rec.ThreadName),
+			}), false
+		}
+		return BuildSyncUpdate(OutgoingMessage{
+			Text:         "Plan rejected and task canceled.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(rec.ThreadName),
+		}), false
+
+	case actionAuthResume:
+		if rec.A2ATaskID == "" {
+			return BuildSyncUpdate(OutgoingMessage{
+				Text:         "Cannot resume authorization: missing underlying A2A task.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(rec.ThreadName),
+			}), false
+		}
+		resumeText := rec.PendingPrompt
+		if resumeText == "" {
+			resumeText = "Continue"
+		}
+		return h.executeTurn(ctx, p.Space, user, rec.ThreadName, A2ASendRequest{
+			ContextID: rec.A2AContextID,
+			TaskID:    rec.A2ATaskID,
+			Text:      resumeText,
+		}, true)
+
+	default:
+		return BuildSyncUpdate(OutgoingMessage{
+			Text:         "Unsupported card action.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	}
+}
+
+func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, threadName string, req A2ASendRequest, isUpdate bool) (SyncResponse, bool) {
+	ownerName := ""
+	if user != nil {
+		ownerName = user.Name
+	}
+	spaceName := ""
+	historyOff := false
+	if space != nil {
+		spaceName = space.Name
+		historyOff = strings.EqualFold(strings.TrimSpace(space.SpaceHistoryState), HistoryStateOff)
+	}
+
+	rec, err := h.tasks.Create(ownerName, spaceName, threadName, req.Text, historyOff)
+	if err != nil {
+		return wrapSync(isUpdate, OutgoingMessage{
+			Text:         "Too many requests are currently in flight. Please retry in a moment.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	}
+
+	card := h.fetchAgentCardBestEffort(ctx)
+	cardTitle := resolveCardTitle(card, h.cfg.CardTitle)
+
+	if h.cfg.AsyncMode == AsyncModeChatAPI {
+		h.bgWG.Add(1)
+		go func() {
+			defer h.bgWG.Done()
+			h.runBackgroundAndPost(space, user, threadName, rec.LocalID, cardTitle, req)
+		}()
+		return wrapSync(isUpdate, OutgoingMessage{
+			Text:         "Working on your request...",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	}
+
+	// card_refresh mode: run turn in a detached background context so it survives
+	// past the synchronous webhook deadline, while waiting up to SyncBudget.
+	h.bgWG.Add(1)
+	go func() {
+		defer h.bgWG.Done()
+		h.runBackgroundTurn(space, user, threadName, rec.LocalID, cardTitle, req)
+	}()
+
+	timer := time.NewTimer(h.cfg.SyncBudget)
+	defer timer.Stop()
+	select {
+	case <-rec.ready:
+		snap, ok := h.tasks.Get(rec.LocalID)
+		if ok && snap.Result != nil {
+			return wrapSync(isUpdate, *snap.Result), false
+		}
+		return wrapSync(isUpdate, OutgoingMessage{
+			Text:         "The agent finished without returning a message.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}), false
+	case <-timer.C:
+		return wrapSync(isUpdate, RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, threadName)), false
+	case <-ctx.Done():
+		return wrapSync(isUpdate, RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, threadName)), false
+	}
+}
+
+func (h *Handler) runBackgroundTurn(space *Space, user *User, threadName, localID, cardTitle string, req A2ASendRequest) OutgoingMessage {
+	bgCtx, cancel := context.WithTimeout(context.Background(), h.cfg.A2ARequestTimeout)
+	defer cancel()
+
+	task, err := h.agent.SendMessage(bgCtx, req)
+	if err != nil {
+		h.logger.Warn("a2a send failed", "task_id", localID, "error", err)
+		errMsg := OutgoingMessage{
+			Text:         "The agent encountered an error while processing your request. Please try again.",
+			MarkupSyntax: MarkupSyntaxMarkdown,
+			Thread:       threadRef(threadName),
+		}
+		h.tasks.Complete(localID, A2ATask{}, errMsg, err.Error())
+		return errMsg
+	}
+
+	if task.ContextID != "" {
+		h.sessions.Set(space, user, threadName, task.ContextID)
+	}
+	msg := RenderTaskOutcome(task, h.cfg.ActionEndpoint(), cardTitle, localID, threadName)
+	h.tasks.Complete(localID, task, msg, "")
+	return msg
+}
+
+func (h *Handler) runBackgroundAndPost(space *Space, user *User, threadName, localID, cardTitle string, req A2ASendRequest) {
+	msg := h.runBackgroundTurn(space, user, threadName, localID, cardTitle, req)
+	if space == nil || strings.TrimSpace(space.Name) == "" {
+		return
+	}
+	postCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := h.poster.CreateMessage(postCtx, space.Name, msg); err != nil {
+		h.logger.Warn("async chat message create failed", "task_id", localID, "error", err)
+	}
+}
+
+func (h *Handler) fetchAgentCardBestEffort(ctx context.Context) AgentCard {
+	fetchCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	card, err := h.agent.FetchAgentCard(fetchCtx)
+	if err != nil {
+		return AgentCard{}
+	}
+	return card
+}
+
+func (h *Handler) spaceAllowed(space *Space) bool {
+	if h.cfg.MultiuserSpaces || space == nil {
+		return true
+	}
+	if space.SingleUserBotDm {
+		return true
+	}
+	// Allow explicit 1:1 DM even when SingleUserBotDm is omitted in simple test payloads
+	// only if SpaceType is not a multi-user SPACE/GROUP_CHAT.
+	st := strings.ToUpper(strings.TrimSpace(space.SpaceType))
+	return st == "" && strings.ToUpper(strings.TrimSpace(space.Type)) == "DM"
+}
+
+func extractPromptText(msg *IncomingMessage) string {
+	if msg == nil {
+		return ""
+	}
+	if arg := strings.TrimSpace(msg.ArgumentText); arg != "" {
+		return arg
+	}
+	return strings.TrimSpace(msg.Text)
+}
+
+func extractThreadName(msg *IncomingMessage) string {
+	if msg == nil || msg.Thread == nil {
+		return ""
+	}
+	return strings.TrimSpace(msg.Thread.Name)
+}
+
+func wrapSync(isUpdate bool, msg OutgoingMessage) SyncResponse {
+	if isUpdate {
+		return BuildSyncUpdate(msg)
+	}
+	return BuildSyncCreate(msg)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, "internal encoding error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if _, err := w.Write(data); err != nil {
+		slog.Debug("write json response failed", "error", err)
+	}
+}

@@ -1,0 +1,41 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+displayName: "${GCHAT_APP_NAME}"
+description: "${GCHAT_APP_DESCRIPTION}"
+state: ACTIVE
+errorLoggingEnabled: true
+markupSyntax: MARKUP_SYNTAX_MARKDOWN
+interactiveFeatureConfig:
+  supportsMultiuserSpaces: ${GCHAT_MULTIUSER_SPACES}
+  connectionConfig:
+    httpEndpointConfig:
+      commonUrl: "${GCHAT_HTTP_ENDPOINT}"
+  appCommands:
+    - commandType: SLASH_COMMAND
+      commandId: 1
+      command: "/new"
+      description: "Start a fresh conversation session"
+      dialogEnabled: false
+    - commandType: SLASH_COMMAND
+      commandId: 2
+      command: "/help"
+      description: "Show agent capabilities and commands"
+      dialogEnabled: false
+    - commandType: SLASH_COMMAND
+      commandId: 3
+      command: "/status"
+      description: "Show active session status"
+      dialogEnabled: false
+${GCHAT_TEST_USERS_BLOCK}

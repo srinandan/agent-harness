@@ -1,0 +1,210 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gchat
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/srinandan/agent-harness/internal/gcpauth"
+)
+
+type fakeIDTokenProvider struct {
+	calls atomic.Int32
+	token string
+	exp   time.Time
+}
+
+func (f *fakeIDTokenProvider) IDToken(_ context.Context, _ string) (string, time.Time, error) {
+	f.calls.Add(1)
+	return f.token, f.exp, nil
+}
+
+func TestHTTPA2AClient(t *testing.T) {
+	var cardHits atomic.Int32
+	var lastAuth string
+	var lastMethod string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuth = r.Header.Get("Authorization")
+		if r.URL.Path == "/.well-known/agent-card.json" {
+			cardHits.Add(1)
+			_ = json.NewEncoder(w).Encode(AgentCard{
+				Name:        "Weather Bot",
+				Description: "Forecast assistant",
+				Version:     "0.9.0",
+				Skills:      []AgentCardSkill{{ID: "weather", Name: "Weather"}},
+			})
+			return
+		}
+		if r.URL.Path == "/a2a" {
+			if r.Header.Get("A2A-Version") != "1.0" {
+				t.Errorf("missing A2A-Version header")
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			lastMethod = req.Method
+
+			switch req.Method {
+			case "SendMessage":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"task": map[string]any{
+							"id":        "task_sess1_abc",
+							"contextId": "sess1",
+							"status":    map[string]any{"state": TaskStateCompleted},
+							"artifacts": []map[string]any{
+								{"name": "response", "parts": []map[string]any{{"text": "Sunny 72F"}}},
+							},
+						},
+					},
+				})
+			case "CancelTask":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"id":        "task_sess1_abc",
+						"contextId": "sess1",
+						"status":    map[string]any{"state": TaskStateCanceled},
+					},
+				})
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 13, 19, 0, 0, 0, time.UTC)
+	tokProv := &fakeIDTokenProvider{token: "id-tok-1", exp: now.Add(30 * time.Minute)}
+
+	client, err := NewHTTPA2AClient(A2AClientConfig{
+		TargetURL:       srv.URL,
+		IAPAudience:     "iap-client-id",
+		IDTokenProvider: tokProv,
+		CardCacheTTL:    5 * time.Minute,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPA2AClient: %v", err)
+	}
+
+	// Agent Card fetch caches within TTL.
+	card1, err := client.FetchAgentCard(context.Background())
+	if err != nil || card1.Name != "Weather Bot" {
+		t.Fatalf("FetchAgentCard #1: card=%+v err=%v", card1, err)
+	}
+	if _, err := client.FetchAgentCard(context.Background()); err != nil {
+		t.Fatalf("FetchAgentCard #2: %v", err)
+	}
+	if cardHits.Load() != 1 {
+		t.Fatalf("expected 1 cached Agent Card HTTP call, got %d", cardHits.Load())
+	}
+	if lastAuth != "Bearer id-tok-1" {
+		t.Fatalf("expected IAP Bearer token, got %q", lastAuth)
+	}
+
+	// SendMessage & CancelTask reuse cached ID token.
+	task, err := client.SendMessage(context.Background(), A2ASendRequest{Text: "weather?"})
+	if err != nil || task.ID != "task_sess1_abc" || task.ContextID != "sess1" {
+		t.Fatalf("SendMessage: task=%+v err=%v", task, err)
+	}
+	if lastMethod != "SendMessage" {
+		t.Fatalf("unexpected method %q", lastMethod)
+	}
+
+	canceled, err := client.CancelTask(context.Background(), "task_sess1_abc")
+	if err != nil || canceled.Status.State != TaskStateCanceled {
+		t.Fatalf("CancelTask: task=%+v err=%v", canceled, err)
+	}
+	if tokProv.calls.Load() != 1 {
+		t.Fatalf("expected 1 cached IDToken call, got %d", tokProv.calls.Load())
+	}
+}
+
+func TestRESTChatClient(t *testing.T) {
+	var createdBody map[string]any
+	var createdQuery string
+	var patchedMask string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer chat-bot-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/spaces/AAA/messages":
+			createdQuery = r.URL.RawQuery
+			_ = json.NewDecoder(r.Body).Decode(&createdBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "spaces/AAA/messages/m1"})
+		case r.Method == http.MethodPatch && r.URL.Path == "/spaces/AAA/messages/m1":
+			patchedMask = r.URL.Query().Get("updateMask")
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "spaces/AAA/messages/m1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewRESTChatClient(srv.URL, srv.Client(), gcpauth.StaticTokenProvider("chat-bot-token"))
+
+	msgName, err := client.CreateMessage(context.Background(), "spaces/AAA", OutgoingMessage{
+		Text:         "**Done**",
+		MarkupSyntax: MarkupSyntaxMarkdown,
+		Thread:       &Thread{Name: "spaces/AAA/threads/t1"},
+	})
+	if err != nil || msgName != "spaces/AAA/messages/m1" {
+		t.Fatalf("CreateMessage: name=%q err=%v", msgName, err)
+	}
+	if createdQuery != "messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" {
+		t.Fatalf("unexpected create query: %q", createdQuery)
+	}
+	// REST API calls must send raw Message objects (never wrapped in hostAppDataAction).
+	if _, wrapped := createdBody["hostAppDataAction"]; wrapped {
+		t.Fatalf("REST Chat API call must not wrap message in hostAppDataAction")
+	}
+	if createdBody["markupSyntax"] != MarkupSyntaxMarkdown {
+		t.Fatalf("expected MARKUP_SYNTAX_MARKDOWN, got %v", createdBody["markupSyntax"])
+	}
+
+	err = client.PatchMessage(context.Background(), msgName, OutgoingMessage{
+		Text:    "Updated",
+		CardsV2: []CardV2{{CardID: "c1"}},
+	})
+	if err != nil {
+		t.Fatalf("PatchMessage: %v", err)
+	}
+	if patchedMask != "text,cardsV2" {
+		t.Fatalf("expected updateMask text,cardsV2, got %q", patchedMask)
+	}
+
+	if _, err := client.CreateMessage(context.Background(), "invalid", OutgoingMessage{}); err == nil {
+		t.Fatalf("expected error on invalid space name")
+	}
+	if err := client.PatchMessage(context.Background(), "spaces/AAA", OutgoingMessage{}); err == nil {
+		t.Fatalf("expected error on invalid message name")
+	}
+}
