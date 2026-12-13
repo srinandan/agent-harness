@@ -145,8 +145,8 @@ func TestVerifierStrictAndCloudRunIAM(t *testing.T) {
 		t.Fatalf("generate rsa key: %v", err)
 	}
 	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes())
-		e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.PublicKey.E)).Bytes())
+		n := base64.RawURLEncoding.EncodeToString(priv.N.Bytes())
+		e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.E)).Bytes())
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"keys": []map[string]any{
 				{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1", "n": n, "e": e},
