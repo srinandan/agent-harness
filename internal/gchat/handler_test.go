@@ -672,3 +672,94 @@ func TestHandlerMultiuserThreadsCapacityAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected expired task message")
 	}
 }
+
+func TestAppCommandIDStringAndNumericJSON(t *testing.T) {
+	cfg := validTestConfig()
+	agent := &stubAgentClient{
+		card: AgentCard{Name: "Slash Bot", Description: "Tests slash commands"},
+	}
+	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	routes := h.Routes()
+
+	cases := []struct {
+		name     string
+		rawID    string
+		wantCode int
+		wantText string
+	}{
+		{
+			name:     "string /new (ProtoJSON)",
+			rawID:    `"1"`,
+			wantCode: http.StatusOK,
+			wantText: "fresh conversation session",
+		},
+		{
+			name:     "string /help (ProtoJSON)",
+			rawID:    `"2"`,
+			wantCode: http.StatusOK,
+			wantText: "Slash Bot",
+		},
+		{
+			name:     "string /status (ProtoJSON)",
+			rawID:    `"3"`,
+			wantCode: http.StatusOK,
+			wantText: "Slash Bot status",
+		},
+		{
+			name:     "numeric /help",
+			rawID:    `2`,
+			wantCode: http.StatusOK,
+			wantText: "Slash Bot",
+		},
+		{
+			name:     "null appCommandId",
+			rawID:    `null`,
+			wantCode: http.StatusOK,
+			wantText: "Unknown command",
+		},
+		{
+			name:     "empty string appCommandId",
+			rawID:    `""`,
+			wantCode: http.StatusOK,
+			wantText: "Unknown command",
+		},
+		{
+			name:     "non-integer string rejected",
+			rawID:    `"not-a-number"`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "boolean appCommandId rejected",
+			rawID:    `true`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "float appCommandId rejected",
+			rawID:    `1.5`,
+			wantCode: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"commonEventObject":{"hostApp":"CHAT"},"chat":{"user":{"name":"users/1","domainId":"dom1"},"appCommandPayload":{"appCommandMetadata":{"appCommandId":` + tc.rawID + `,"appCommandType":"SLASH_COMMAND"},"space":{"name":"spaces/DM1","singleUserBotDm":true}}}}`
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			routes.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantCode {
+				t.Fatalf("expected HTTP %d, got %d: %s", tc.wantCode, rec.Code, rec.Body.String())
+			}
+			if tc.wantCode == http.StatusOK {
+				msg := decodeSync(t, rec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+				if !strings.Contains(msg.Text, tc.wantText) {
+					t.Fatalf("expected response containing %q, got %q", tc.wantText, msg.Text)
+				}
+			}
+		})
+	}
+}

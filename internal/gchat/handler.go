@@ -143,6 +143,7 @@ func (h *Handler) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	var event Event
 	if err := json.Unmarshal(body, &event); err != nil {
+		h.logger.Warn("failed to decode chat webhook json", "error", err)
 		http.Error(w, "invalid json payload", http.StatusBadRequest)
 		return
 	}

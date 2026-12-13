@@ -136,7 +136,7 @@ if [[ "${INTERACTIVE}" == "true" ]]; then
         cmd_id=1
         [[ "${line}" == "/help" ]] && cmd_id=2
         [[ "${line}" == "/status" ]] && cmd_id=3
-        out="$(post_event "{\"commonEventObject\":{\"hostApp\":\"CHAT\"},\"chat\":{\"user\":{\"name\":\"${SIM_USER_NAME}\",\"domainId\":\"${SIM_DOMAIN}\"},\"appCommandPayload\":{\"appCommandMetadata\":{\"appCommandId\":${cmd_id}},\"space\":{\"name\":\"${SIM_SPACE}\",\"singleUserBotDm\":true}}}}")"
+        out="$(post_event "{\"commonEventObject\":{\"hostApp\":\"CHAT\"},\"chat\":{\"user\":{\"name\":\"${SIM_USER_NAME}\",\"domainId\":\"${SIM_DOMAIN}\"},\"appCommandPayload\":{\"appCommandMetadata\":{\"appCommandId\":\"${cmd_id}\",\"appCommandType\":\"SLASH_COMMAND\"},\"space\":{\"name\":\"${SIM_SPACE}\",\"singleUserBotDm\":true}}}}")"
         ;;
       *)
         out="$(send_message_and_resolve "${line}")"
@@ -170,7 +170,7 @@ WELCOME_RESP="$(post_event "{\"commonEventObject\":{\"hostApp\":\"CHAT\"},\"chat
 printf '%s' "${WELCOME_RESP}" | python3 -c "import json,sys; d=json.load(sys.stdin); t=d['hostAppDataAction']['chatDataAction']['createMessageAction']['message']['text']; assert t; print('    Welcome:', t.splitlines()[0])"
 
 echo "==> [3/5] Simulating /help slash command (verifies Brain Agent Card auto-discovery)"
-HELP_RESP="$(post_event "{\"commonEventObject\":{\"hostApp\":\"CHAT\"},\"chat\":{\"user\":{\"name\":\"${SIM_USER_NAME}\",\"domainId\":\"${SIM_DOMAIN}\"},\"appCommandPayload\":{\"appCommandMetadata\":{\"appCommandId\":2},\"space\":{\"name\":\"${SIM_SPACE}\",\"singleUserBotDm\":true}}}}")"
+HELP_RESP="$(post_event "{\"commonEventObject\":{\"hostApp\":\"CHAT\"},\"chat\":{\"user\":{\"name\":\"${SIM_USER_NAME}\",\"domainId\":\"${SIM_DOMAIN}\"},\"appCommandPayload\":{\"appCommandMetadata\":{\"appCommandId\":\"2\",\"appCommandType\":\"SLASH_COMMAND\"},\"space\":{\"name\":\"${SIM_SPACE}\",\"singleUserBotDm\":true}}}}")"
 printf '%s' "${HELP_RESP}" | python3 -c "import json,sys; d=json.load(sys.stdin); t=d['hostAppDataAction']['chatDataAction']['createMessageAction']['message']['text']; assert '/new' in t; print('    /help:', t.splitlines()[0])"
 
 echo "==> [4/5] Simulating messagePayload -> live Brain A2A v1.0 turn"
@@ -187,7 +187,7 @@ print("    Reply preview:", (text or msg.get("fallbackText", ""))[:200].replace(
 PY
 
 echo "==> [5/5] Simulating /new + removedFromSpacePayload cleanup"
-NEW_RESP="$(post_event "{\"commonEventObject\":{\"hostApp\":\"CHAT\"},\"chat\":{\"user\":{\"name\":\"${SIM_USER_NAME}\",\"domainId\":\"${SIM_DOMAIN}\"},\"appCommandPayload\":{\"appCommandMetadata\":{\"appCommandId\":1},\"space\":{\"name\":\"${SIM_SPACE}\",\"singleUserBotDm\":true}}}}")"
+NEW_RESP="$(post_event "{\"commonEventObject\":{\"hostApp\":\"CHAT\"},\"chat\":{\"user\":{\"name\":\"${SIM_USER_NAME}\",\"domainId\":\"${SIM_DOMAIN}\"},\"appCommandPayload\":{\"appCommandMetadata\":{\"appCommandId\":\"1\",\"appCommandType\":\"SLASH_COMMAND\"},\"space\":{\"name\":\"${SIM_SPACE}\",\"singleUserBotDm\":true}}}}")"
 printf '%s' "${NEW_RESP}" | python3 -c "import json,sys; d=json.load(sys.stdin); assert 'fresh' in d['hostAppDataAction']['chatDataAction']['createMessageAction']['message']['text']"
 REM_RESP="$(post_event "{\"commonEventObject\":{\"hostApp\":\"CHAT\"},\"chat\":{\"user\":{\"name\":\"${SIM_USER_NAME}\",\"domainId\":\"${SIM_DOMAIN}\"},\"removedFromSpacePayload\":{\"space\":{\"name\":\"${SIM_SPACE}\",\"singleUserBotDm\":true}}}}")"
 if [[ "$(printf '%s' "${REM_RESP}" | tr -d '[:space:]')" != "{}" ]]; then

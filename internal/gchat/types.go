@@ -14,6 +14,14 @@
 
 package gchat
 
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
 // Slash command IDs configured in deploy/chat_app_config.yaml.tmpl.
 const (
 	CommandIDNew    int64 = 1
@@ -109,9 +117,57 @@ type ButtonClickedPayload struct {
 }
 
 // AppCommandMetadata identifies which registered slash command was invoked.
+// Google Workspace Add-ons serialize int64 ProtoJSON fields such as
+// appCommandId as JSON strings (for example "1"), while some tests and clients
+// send JSON numbers (1). UnmarshalJSON accepts both forms.
 type AppCommandMetadata struct {
 	AppCommandID   int64  `json:"appCommandId,omitempty"`
 	AppCommandType string `json:"appCommandType,omitempty"`
+}
+
+// UnmarshalJSON decodes AppCommandMetadata accepting appCommandId as either a
+// JSON string ("1") or a JSON integer (1).
+func (m *AppCommandMetadata) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		AppCommandID   json.RawMessage `json:"appCommandId,omitempty"`
+		AppCommandType string          `json:"appCommandType,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.AppCommandType = raw.AppCommandType
+	m.AppCommandID = 0
+
+	trimmed := bytes.TrimSpace(raw.AppCommandID)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	var idStr string
+	if trimmed[0] == '"' {
+		if err := json.Unmarshal(trimmed, &idStr); err != nil {
+			return fmt.Errorf("invalid appCommandId string: %w", err)
+		}
+		idStr = strings.TrimSpace(idStr)
+		if idStr == "" {
+			return nil
+		}
+	} else {
+		var num json.Number
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&num); err != nil {
+			return fmt.Errorf("invalid appCommandId: %w", err)
+		}
+		idStr = strings.TrimSpace(num.String())
+	}
+
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid appCommandId: must be a base-10 integer")
+	}
+	m.AppCommandID = id
+	return nil
 }
 
 // AppCommandPayload arrives when a user invokes a registered slash command.
