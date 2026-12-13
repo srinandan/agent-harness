@@ -256,7 +256,8 @@ func (p *AgentRegistryProvider) GetSkill(ctx context.Context, skillID string) (S
 	}
 	var item arSkill
 	var found bool
-	for _, resName := range candidates {
+	var lastForbiddenErr error
+	for i, resName := range candidates {
 		endpoint := fmt.Sprintf("%s/%s", p.baseURL, strings.TrimLeft(resName, "/"))
 		err := p.getJSON(ctx, endpoint, "", &item)
 		if err == nil {
@@ -267,9 +268,19 @@ func (p *AgentRegistryProvider) GetSkill(ctx context.Context, skillID string) (S
 		if errors.As(err, &httpErr) && httpErr.status == http.StatusNotFound {
 			continue
 		}
+		if errors.As(err, &httpErr) && httpErr.status == http.StatusForbidden && i < len(candidates)-1 {
+			lastForbiddenErr = err
+			continue
+		}
 		return Skill{}, fmt.Errorf("agent registry get skill %q: %w", skillID, err)
 	}
-	if !found || item.TargetState == "TARGET_STATE_DISABLED" || item.DefaultRevision == "" {
+	if !found {
+		if lastForbiddenErr != nil {
+			return Skill{}, fmt.Errorf("agent registry get skill %q: %w", skillID, lastForbiddenErr)
+		}
+		return Skill{}, fmt.Errorf("agent registry skill %q: %w", skillID, ErrSkillNotFound)
+	}
+	if item.TargetState == "TARGET_STATE_DISABLED" || item.DefaultRevision == "" {
 		return Skill{}, fmt.Errorf("agent registry skill %q: %w", skillID, ErrSkillNotFound)
 	}
 

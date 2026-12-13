@@ -651,3 +651,65 @@ func TestStaticToolProviderAcceptsGoogleIDTokenAndCloudRunIAM(t *testing.T) {
 		t.Fatalf("unexpected specs: %+v", specs)
 	}
 }
+
+func TestAgentRegistryGetSkillForbiddenFallbackToPrivate(t *testing.T) {
+	zipBytes := buildTestZip(t, map[string]string{
+		"SKILL.md": "# Private Skill\n",
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/projects/p1/locations/global/skills/my-skill":
+			http.Error(w, "permission denied", http.StatusForbidden)
+		case r.URL.Path == "/projects/p1/locations/global/skills/private-my-skill" && r.URL.Query().Get("alt") == "":
+			_ = json.NewEncoder(w).Encode(arSkill{
+				Name:            "projects/p1/locations/global/skills/private-my-skill",
+				UID:             "uid-priv-1",
+				SkillID:         "urn:skill:private:my-skill",
+				TargetState:     "TARGET_STATE_ACTIVE",
+				DefaultRevision: "projects/p1/locations/global/skills/private-my-skill/revisions/rev-1",
+			})
+		case r.URL.Path == "/projects/p1/locations/global/skills/private-my-skill/revisions/rev-1" && r.URL.Query().Get("alt") == "media":
+			_, _ = w.Write(zipBytes)
+		case r.URL.Path == "/projects/p1/locations/global/skills/denied-both",
+			r.URL.Path == "/projects/p1/locations/global/skills/private-denied-both",
+			r.URL.Path == "/projects/p1/locations/global/skills/denied-first":
+			http.Error(w, "permission denied", http.StatusForbidden)
+		case r.URL.Path == "/projects/p1/locations/global/skills/private-denied-first":
+			http.Error(w, "not found", http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:  "p1",
+		Location:   "global",
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+		Tokens:     gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatalf("NewAgentRegistryProvider: %v", err)
+	}
+
+	// Per-skill IAM: skills/my-skill returns 403, falls back cleanly to skills/private-my-skill.
+	sk, err := p.GetSkill(context.Background(), "my-skill")
+	if err != nil {
+		t.Fatalf("expected fallback to private-my-skill on 403, got error: %v", err)
+	}
+	if sk.Name != "my-skill" || sk.UID != "uid-priv-1" {
+		t.Fatalf("unexpected resolved skill: %+v", sk)
+	}
+
+	// Both 403 -> still fails closed with 403.
+	if _, err := p.GetSkill(context.Background(), "denied-both"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 when both candidates return 403, got %v", err)
+	}
+
+	// First 403, second 404 -> preserves 403 rather than masking as not found.
+	if _, err := p.GetSkill(context.Background(), "denied-first"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 when first candidate is 403 and second is 404, got %v", err)
+	}
+}

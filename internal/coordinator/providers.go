@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sort"
 	"strings"
 
 	"github.com/srinandan/agent-harness/internal/brain"
@@ -193,16 +195,24 @@ func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string
 			remoteConfigs = append(remoteConfigs, spec)
 		}
 	}
-	toolProviders := []providers.ToolProvider{c.deps.StaticTools}
+	var staticServers, boundServers []providers.MCPServerConfig
+	if c.deps.StaticTools != nil {
+		servers, err := c.deps.StaticTools.ListMCPServers(ctx)
+		if err != nil {
+			c.deps.Logger.WarnContext(ctx, "static tool provider discovery failed", "session_id", sessionID, "error", err)
+		} else {
+			staticServers = servers
+		}
+	}
 	if useRegistry && c.deps.BoundTools != nil {
-		toolProviders = append(toolProviders, c.deps.BoundTools)
+		servers, err := c.deps.BoundTools.ListMCPServers(ctx)
+		if err != nil {
+			c.deps.Logger.WarnContext(ctx, "agent registry bound tool discovery failed", "session_id", sessionID, "error", err)
+		} else {
+			boundServers = servers
+		}
 	}
-	discovered, err := providers.NewCompositeToolProvider(c.deps.Logger, toolProviders...).ListMCPServers(ctx)
-	if err != nil {
-		c.deps.Logger.WarnContext(ctx, "tool provider discovery failed", "session_id", sessionID, "error", err)
-	} else {
-		remoteConfigs = append(remoteConfigs, discovered...)
-	}
+	remoteConfigs = append(remoteConfigs, mergeMCPServerConfigs(c.deps.Logger, staticServers, boundServers)...)
 
 	for _, cfg := range remoteConfigs {
 		if !c.hasMCPProxy() {
@@ -256,4 +266,32 @@ func (c *Coordinator) deleteSessionSkills(sessionID string) {
 	c.sessionSkillsMu.Lock()
 	delete(c.sessionSkills, sessionID)
 	c.sessionSkillsMu.Unlock()
+}
+
+// mergeMCPServerConfigs merges discovered MCP server slices in order so later
+// slices (such as Agent Registry bound tools) override earlier ones (static
+// tools) on name collision, returning a deterministically sorted slice.
+func mergeMCPServerConfigs(logger *slog.Logger, groups ...[]providers.MCPServerConfig) []providers.MCPServerConfig {
+	byName := make(map[string]providers.MCPServerConfig)
+	for _, group := range groups {
+		for _, srv := range group {
+			if _, exists := byName[srv.Name]; exists && logger != nil {
+				logger.Info("mcp_server_override", "server", srv.Name, "url", srv.URL)
+			}
+			byName[srv.Name] = srv
+		}
+	}
+	if len(byName) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]providers.MCPServerConfig, 0, len(names))
+	for _, name := range names {
+		out = append(out, byName[name])
+	}
+	return out
 }
