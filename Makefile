@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 ifdef PROJECT_ID
 GOOGLE_CLOUD_PROJECT := $(PROJECT_ID)
 endif
@@ -52,7 +66,7 @@ export GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION AGENT_REGISTRY_ENABLED AGENT_R
 GO_FILES := $(shell find . -name '*.go' -not -path './.git/*' 2>/dev/null)
 
 .PHONY: help setup-infra setup-all setup-iap setup-maps-mcp build deploy clean register-skills smoke-test \
-        local-build local-run local-run-stub local-clean lint test coverage check
+        local-build local-run local-run-stub local-clean lint license-check test coverage check
 
 help:
 	@echo "Agent Harness Makefile"
@@ -76,6 +90,7 @@ help:
 	@echo ""
 	@echo "Testing & Linting:"
 	@echo "  make lint             - Run gofmt check, go vet ./..., and golangci-lint (if installed)"
+	@echo "  make license-check    - Verify Apache-2.0 license headers with addlicense"
 	@echo "  make test             - Run Go unit tests with race detector"
 	@echo "  make coverage         - Run tests with coverage profile and summary"
 	@echo "  make check            - Run lint + test (mandatory before git push)"
@@ -154,6 +169,9 @@ lint:
 			fi; \
 		fi; \
 	fi
+
+license-check:
+	go run github.com/google/addlicense@v1.2.0 -check -ignore '.git/**' -ignore 'bin/**' .
 
 test:
 	@if [ -z "$(GO_FILES)" ]; then \
