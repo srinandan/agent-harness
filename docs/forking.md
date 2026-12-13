@@ -115,6 +115,38 @@ Choose the mode that matches your agent role:
 - **Additional knobs:** `HARNESS_OUTPUT_TOOL_NAME` (default `emit_structured_output`), `HARNESS_OUTPUT_MAX_RETRIES` (`0..2`, default `1`), and `HARNESS_OUTPUT_MAX_BYTES` (`1024..49152`, default `32768`).
 - **Guardrails & trust boundary:** The harness automatically screens serialized structured outputs through Model Armor (`StageModelResponse`) and advertises `application/json` on `/.well-known/agent-card.json`. Your BFF reads `task.artifacts` (or SSE `artifactUpdate` / REST `structured_output`) by artifact name and `parts[0].data`, while retaining ownership of domain-level trust-boundary invariants (server-minted IDs, live valuation checks, tenant ownership).
 
+### Optional Google Chat companion adapter (ADR-0021)
+
+By default (`GCHAT_ENABLED=false`), Agent Harness deploys strictly headless. When you want a ready-made Google Chat interface for demos, single-agent assistants, or interactively testing multi-turn sessions, Memory Bank recall, dynamic Agent Registry skills, Model Armor, Plan-Execute-Review, structured outputs, and 3LO OBO flows, enable the optional companion adapter (`cmd/gchat-adapter`, see [ADR-0021](adr/0021-optional-google-chat-adapter.md)):
+
+- **Separate private Cloud Run service:** Runs as its own distroless service (`<service>-gchat`, `--no-allow-unauthenticated`, `--no-cpu-throttling`, dedicated least-privilege runtime SA) speaking pure A2A v1.0 to Brain. `agent-harness-brain-base` stays completely free of Chat dependencies, ingress changes, or credentials.
+- **Zero persona duplication:** Domain instructions and skills stay in Brain (`agents/*.md`). The adapter fetches Brain's A2A Agent Card (`/.well-known/agent-card.json`) automatically to populate onboarding welcome text, `/help`, and Card v2 headers, with optional `GCHAT_WELCOME_MESSAGE` and `GCHAT_CARD_TITLE` env var overrides.
+- **Deploy-time toggle and Chat app registration:**
+
+```bash
+# Build and deploy both Brain/Hands and the optional Google Chat companion adapter
+make build GCHAT_ENABLED=true
+make deploy GCHAT_ENABLED=true IAP_ENABLED=true OBO_PROVIDER=auth_manager
+
+# Or build/deploy only the companion adapter (supports cross-project GCHAT_CHAT_PROJECT_ID)
+make gchat-build
+make gchat-deploy GCHAT_CHAT_PROJECT_ID="${CHAT_PROJECT_ID:-$PROJECT_ID}" \
+  GCHAT_ASYNC_MODE=card_refresh \
+  GCHAT_SIMULATOR_SA="${SERVICE_NAME}-smoke@${PROJECT_ID}.iam.gserviceaccount.com"
+
+# Configure the Google Workspace Add-on Chat app (/new, /help, /status; requires user gcloud account)
+make gchat-configure GCHAT_CHAT_PROJECT_ID="${CHAT_PROJECT_ID:-$PROJECT_ID}" \
+  GCHAT_APP_NAME="My Agent" \
+  GCHAT_APP_DESCRIPTION="Domain AI assistant" \
+  GCHAT_TEST_USERS="you@example.com"
+```
+
+- **Choosing a delivery mode (`GCHAT_ASYNC_MODE`):**
+  - `chat_api`: For same-project Workspace deployments where the adapter's runtime SA can call the Google Chat REST API (`https://www.googleapis.com/auth/chat.bot`) to post and update replies asynchronously past Google Chat's 30-second webhook deadline.
+  - `card_refresh` *(default)*: Waits up to `GCHAT_SYNC_BUDGET` (default `15s`) for a direct reply; if Brain is still running, keeps the A2A turn alive in the background and returns a Card v2 **"Check result"** button showing elapsed time. Works with zero Chat REST API credentials, including cross-project deployments.
+- **1:1 DMs vs. Spaces & local simulation:** Defaults to 1:1 DMs (`GCHAT_MULTIUSER_SPACES=false`) with `/new`, `/help`, and `/status` slash commands; set `GCHAT_MULTIUSER_SPACES=true` for threaded Spaces (`(space.customer, space.name, thread.name)`). Verify end to end locally or against Cloud Run with `make local-run-gchat`, `make gchat-smoke-test`, or `./scripts/simulate_gchat.sh --interactive`.
+- **When to keep Chat in your consuming app instead:** If your downstream application enforces domain trust boundaries in a custom BFF (such as custom approval cards, independent reviewer orchestration, or trade execution), place Chat in front of your BFF rather than pointing the generic adapter directly at Brain.
+
 ---
 
 ## Option B: Fork the full repository

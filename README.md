@@ -98,11 +98,13 @@ Design decisions live in [`docs/adr/`](docs/adr/). To adapt a fork into your own
 Run the full HTTP and SSE stack locally on `127.0.0.1:8080` using in-memory state and the local Hands runner (`make local-run` uses `agy`; use `make local-run-stub` for zero-dependency offline runs without `agy` or GCP):
 
 ```bash
-make check          # Run gofmt, go vet, and race-enabled unit tests
-make local-build    # Build ./bin/server
-make local-run-stub # Start server offline with StubHarness (zero GCP / zero agy)
-make local-run      # Start server locally with agy (in-memory state + local hands)
-make smoke-test     # Run two-session 10-day weather SSE smoke test
+make check            # Run gofmt, go vet, and race-enabled unit tests
+make local-build      # Build ./bin/server and ./bin/gchat-adapter
+make local-run-stub   # Start server offline with StubHarness (zero GCP / zero agy)
+make local-run        # Start server locally with agy (in-memory state + local hands)
+make local-run-gchat  # (Optional) Start Google Chat adapter on :8081 targeting localhost:8080
+make smoke-test       # Run two-session 10-day weather SSE smoke test
+make gchat-smoke-test # (Optional) Simulate Google Workspace Add-on Chat interactions
 ```
 
 ### Cloud Run deployment
@@ -132,6 +134,15 @@ PROJ="$(gcloud config get-value project)"
 BASE_URL="$(gcloud run services describe agent-harness --region=us-central1 --format='value(status.url)')" \
 SMOKE_IMPERSONATE_SA="agent-harness-smoke@${PROJ}.iam.gserviceaccount.com" \
 make smoke-test
+
+# 7. (Optional) Build, deploy, and configure the Google Chat companion adapter (ADR-0021)
+#    You can also pass GCHAT_ENABLED=true directly to `make build` and `make deploy`.
+make gchat-build
+make gchat-deploy GCHAT_SIMULATOR_SA="agent-harness-smoke@${PROJ}.iam.gserviceaccount.com"
+make gchat-configure GCHAT_APP_NAME="Agent Harness" GCHAT_TEST_USERS="you@example.com"
+GCHAT_URL="$(gcloud run services describe agent-harness-gchat --region=us-central1 --format='value(status.url)')" \
+GCHAT_SIMULATOR_SA="agent-harness-smoke@${PROJ}.iam.gserviceaccount.com" \
+make gchat-smoke-test
 
 # Teardown Cloud Run service
 make clean
