@@ -82,20 +82,31 @@ func (s *stubAgentClient) CancelTask(ctx context.Context, taskID string) (A2ATas
 }
 
 type stubPoster struct {
-	mu     sync.Mutex
-	posted []OutgoingMessage
-	spaces []string
+	mu        sync.Mutex
+	posted    []OutgoingMessage
+	spaces    []string
+	patched   map[string]OutgoingMessage
+	createErr error
 }
 
 func (s *stubPoster) CreateMessage(_ context.Context, spaceName string, msg OutgoingMessage) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.createErr != nil {
+		return "", s.createErr
+	}
 	s.spaces = append(s.spaces, spaceName)
 	s.posted = append(s.posted, msg)
 	return spaceName + "/messages/m1", nil
 }
 
-func (s *stubPoster) PatchMessage(_ context.Context, _ string, _ OutgoingMessage) error {
+func (s *stubPoster) PatchMessage(_ context.Context, name string, msg OutgoingMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.patched == nil {
+		s.patched = map[string]OutgoingMessage{}
+	}
+	s.patched[name] = msg
 	return nil
 }
 
@@ -527,16 +538,55 @@ func TestHandlerAuthRequiredPlanApprovalAndChatAPIMode(t *testing.T) {
 			t.Fatalf("NewHandler chat_api: %v", err)
 		}
 		rec := postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
+			User: alice,
+			MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{
+				Text:   "hello async",
+				Thread: &Thread{Name: "spaces/DM3/threads/t1"},
+			}},
+		}})
+		// The acknowledgement goes through the Chat API into the thread, so
+		// the webhook response is empty.
+		if sync := decodeSync(t, rec); sync.HostAppDataAction != nil {
+			t.Fatalf("expected an empty sync response, got %+v", sync.HostAppDataAction)
+		}
+		h.Wait()
+		if len(poster.posted) != 1 || !strings.Contains(poster.posted[0].Text, "Working") || poster.spaces[0] != "spaces/DM3" {
+			t.Fatalf("expected one working ack in spaces/DM3, got spaces=%v posted=%+v", poster.spaces, poster.posted)
+		}
+		if th := poster.posted[0].Thread; th == nil || th.Name != "spaces/DM3/threads/t1" {
+			t.Fatalf("expected the ack in the asker's thread, got %+v", th)
+		}
+		if got := poster.patched["spaces/DM3/messages/m1"]; got.Text != "Async result" {
+			t.Fatalf("expected the result to replace the ack, got patched=%+v", poster.patched)
+		}
+	})
+
+	// 3b. If the Chat API refuses the acknowledgement, it falls back to the
+	// synchronous response.
+	t.Run("chat_api ack falls back to sync", func(t *testing.T) {
+		cfgAsync := validTestConfig()
+		cfgAsync.AsyncMode = AsyncModeChatAPI
+		poster := &stubPoster{createErr: errors.New("chat api down")}
+		agent := &stubAgentClient{
+			sendFn: func(_ context.Context, _ A2ASendRequest) (A2ATask, error) {
+				return A2ATask{ID: "task_async_2", Status: A2ATaskStatus{State: TaskStateCompleted}}, nil
+			},
+		}
+		h, err := NewHandler(HandlerDeps{Config: cfgAsync, Verifier: stubVerifier{}, Agent: agent, Poster: poster})
+		if err != nil {
+			t.Fatalf("NewHandler chat_api: %v", err)
+		}
+		rec := postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
 			User:           alice,
 			MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "hello async"}},
 		}})
+		h.Wait()
 		ack := decodeSync(t, rec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
 		if !strings.Contains(ack.Text, "Working") {
-			t.Fatalf("expected immediate working ack, got %q", ack.Text)
+			t.Fatalf("expected the sync working ack, got %q", ack.Text)
 		}
-		h.Wait()
-		if len(poster.posted) != 1 || poster.posted[0].Text != "Async result" || poster.spaces[0] != "spaces/DM3" {
-			t.Fatalf("expected async post to spaces/DM3, got spaces=%v posted=%+v", poster.spaces, poster.posted)
+		if len(poster.patched) != 0 {
+			t.Fatalf("expected no patch without an ack, got %+v", poster.patched)
 		}
 	})
 

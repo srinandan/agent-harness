@@ -418,16 +418,34 @@ func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, thr
 	cardTitle := resolveCardTitle(card, h.cfg.CardTitle)
 
 	if h.cfg.AsyncMode == AsyncModeChatAPI {
-		h.bgWG.Add(1)
-		go func() {
-			defer h.bgWG.Done()
-			h.runBackgroundAndPost(space, user, threadName, rec.LocalID, cardTitle, req)
-		}()
-		return wrapSync(isUpdate, OutgoingMessage{
+		ack := OutgoingMessage{
 			Text:         "Working on your request...",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		}
+		// Chat posts a synchronous reply to a top-level space message as a new
+		// top-level message, so the acknowledgement goes through the Chat API,
+		// which replies in the thread. The answer later replaces it.
+		ackName := ""
+		if !isUpdate && space != nil && strings.TrimSpace(space.Name) != "" {
+			ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			name, err := h.poster.CreateMessage(ackCtx, space.Name, ack)
+			cancel()
+			if err != nil {
+				h.logger.Warn("async chat ack create failed", "task_id", rec.LocalID, "error", err)
+			} else {
+				ackName = name
+			}
+		}
+		h.bgWG.Add(1)
+		go func() {
+			defer h.bgWG.Done()
+			h.runBackgroundAndPost(space, user, threadName, rec.LocalID, cardTitle, req, ackName)
+		}()
+		if ackName != "" {
+			return SyncResponse{}, false
+		}
+		return wrapSync(isUpdate, ack), false
 	}
 
 	// card_refresh mode: run turn in a detached background context so it survives
@@ -482,13 +500,23 @@ func (h *Handler) runBackgroundTurn(space *Space, user *User, threadName, localI
 	return msg
 }
 
-func (h *Handler) runBackgroundAndPost(space *Space, user *User, threadName, localID, cardTitle string, req A2ASendRequest) {
+// runBackgroundAndPost runs the turn and posts its result. If ackName names a
+// posted acknowledgement, the result replaces it, and a new message is posted
+// only if that update fails.
+func (h *Handler) runBackgroundAndPost(space *Space, user *User, threadName, localID, cardTitle string, req A2ASendRequest, ackName string) {
 	msg := h.runBackgroundTurn(space, user, threadName, localID, cardTitle, req)
 	if space == nil || strings.TrimSpace(space.Name) == "" {
 		return
 	}
 	postCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	if ackName != "" {
+		err := h.poster.PatchMessage(postCtx, ackName, msg)
+		if err == nil {
+			return
+		}
+		h.logger.Warn("async chat ack update failed", "task_id", localID, "error", err)
+	}
 	if _, err := h.poster.CreateMessage(postCtx, space.Name, msg); err != nil {
 		h.logger.Warn("async chat message create failed", "task_id", localID, "error", err)
 	}
