@@ -2,6 +2,16 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.9.0] - 2026-12-13
+
+### Added
+- **Configurable JSON Schema structured outputs (`ADR-0020`, #121, #122, #123):** Added opt-in Draft 2020-12 JSON Schema enforcement (`internal/outputschema` backed by `github.com/google/jsonschema-go v0.4.4`, `HARNESS_OUTPUT_SCHEMA_*` env vars) via a synthetic loopback Hands MCP tool, supporting both `optional` (mixed-mode conversational) and `required` (deterministic) modes with Coordinator validation/repair retries, Model Armor screening on structured JSON payloads, A2A v1.0 `DataPart` artifacts, REST `structured_output` SSE events, Agent Card capability advertisement, and telemetry/trajectory recording; documented in `ADR-0020`, `docs/spec/03-contracts.md`, `docs/forking.md`, and `README.md`.
+- **`golangci-lint` v2 and Apache-2.0 license-header CI checks (#124, #125):** Added `.golangci.yaml` (`version: "2"`) enabling `bodyclose`, `depguard` (enforcing `internal/brain` isolation from vendor provider/state/guardrail clients), `gosec`, `misspell`, `noctx`, and `gofmt` via `golangci/golangci-lint-action@v9` (`v2.16.0`), plus `make license-check` (`addlicense@v1.2.0 -check`) in `.github/workflows/ci.yml`.
+
+### Changed
+- **Static analysis, security, and Go 1.27 / OTel 1.48 cleanups (#124, #125):** Hardened `StaticSkillProvider` directory loading in `internal/providers/static.go` with root-scoped `os.OpenRoot` + `fs.WalkDir` + `root.ReadFile` (eliminating symlink TOCTOU), tightened staged agent profile and session workspace directory/file permissions to `0o750`/`0o600`, migrated deprecated `ecdsa.PublicKey.{X,Y}` and OTel `log/global` / `attribute.Value.Emit` calls to `ecdsa.ParseUncompressedPublicKey` / `pub.Bytes()`, `otel.SetLoggerProvider`, and `Value.String()`, switched loopback listeners to `(*net.ListenConfig).Listen`, and added Apache-2.0 headers to `osv-scanner.toml`, `Makefile`, and `deploy/Dockerfile.{brain,hands}`.
+- Bumped `internal/version.Version` to `0.9.0`.
+
 ## [v0.8.4] - 2026-12-12
 
 ### Added
