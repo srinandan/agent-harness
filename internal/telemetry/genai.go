@@ -98,16 +98,18 @@ type GenAI struct {
 	agentName      string
 	captureContent bool
 
-	operationDuration metric.Float64Histogram
-	tokenUsage        metric.Int64Histogram
-	agentInvocations  metric.Int64Counter
-	toolExecutions    metric.Int64Counter
-	toolDuration      metric.Float64Histogram
-	sandboxExecutions metric.Int64Counter
-	sandboxDuration   metric.Float64Histogram
-	guardrailChecks   metric.Int64Counter
-	guardrailDuration metric.Float64Histogram
-	evaluationScore   metric.Float64Histogram
+	operationDuration  metric.Float64Histogram
+	tokenUsage         metric.Int64Histogram
+	agentInvocations   metric.Int64Counter
+	toolExecutions     metric.Int64Counter
+	toolDuration       metric.Float64Histogram
+	sandboxExecutions  metric.Int64Counter
+	sandboxDuration    metric.Float64Histogram
+	guardrailChecks    metric.Int64Counter
+	guardrailDuration  metric.Float64Histogram
+	evaluationScore    metric.Float64Histogram
+	mcpSchemaDecisions metric.Int64Counter
+	mcpSchemaDrift     metric.Int64Counter
 }
 
 // NewGenAI creates GenAI semantic convention metric instruments and recorders.
@@ -218,21 +220,41 @@ func NewGenAI(
 		return nil, fmt.Errorf("create gen_ai.evaluation.score histogram: %w", err)
 	}
 
+	mcpSchemaDecisions, err := meter.Int64Counter(
+		"harness.mcp.schema.decisions",
+		metric.WithDescription("Number of Registry-authoritative MCP tool schema enforcement decisions."),
+		metric.WithUnit("{decision}"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create harness.mcp.schema.decisions counter: %w", err)
+	}
+
+	mcpSchemaDrift, err := meter.Int64Counter(
+		"harness.mcp.schema.drift",
+		metric.WithDescription("Number of MCP tool schema drift anomalies detected against Agent Registry."),
+		metric.WithUnit("{drift}"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create harness.mcp.schema.drift counter: %w", err)
+	}
+
 	return &GenAI{
-		tracer:            tracer,
-		logger:            logger,
-		agentName:         agentName,
-		captureContent:    captureContent,
-		operationDuration: opDur,
-		tokenUsage:        tokUsage,
-		agentInvocations:  agentInv,
-		toolExecutions:    toolExec,
-		toolDuration:      toolDur,
-		sandboxExecutions: sbExec,
-		sandboxDuration:   sbDur,
-		guardrailChecks:   grChecks,
-		guardrailDuration: grDur,
-		evaluationScore:   evalScore,
+		tracer:             tracer,
+		logger:             logger,
+		agentName:          agentName,
+		captureContent:     captureContent,
+		operationDuration:  opDur,
+		tokenUsage:         tokUsage,
+		agentInvocations:   agentInv,
+		toolExecutions:     toolExec,
+		toolDuration:       toolDur,
+		sandboxExecutions:  sbExec,
+		sandboxDuration:    sbDur,
+		guardrailChecks:    grChecks,
+		guardrailDuration:  grDur,
+		evaluationScore:    evalScore,
+		mcpSchemaDecisions: mcpSchemaDecisions,
+		mcpSchemaDrift:     mcpSchemaDrift,
 	}, nil
 }
 
@@ -988,6 +1010,31 @@ func skillProvenanceAttrs(p SkillProvenance) []attribute.KeyValue {
 		attrs = append(attrs, attribute.String(AttrHarnessSkillStageTrigger, p.StageTrigger))
 	}
 	return attrs
+}
+
+// RecordMCPSchemaDecision increments the low-cardinality MCP schema enforcement
+// counter (ADR-0022).
+func (g *GenAI) RecordMCPSchemaDecision(ctx context.Context, serverName, tier, outcome string) {
+	if g == nil || g.mcpSchemaDecisions == nil {
+		return
+	}
+	g.mcpSchemaDecisions.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("mcp.server", serverName),
+		attribute.String("mcp.schema_tier", tier),
+		attribute.String("outcome", outcome),
+	))
+}
+
+// RecordMCPSchemaDrift increments the low-cardinality MCP schema drift counter
+// when live upstream tools diverge from Agent Registry metadata (ADR-0022).
+func (g *GenAI) RecordMCPSchemaDrift(ctx context.Context, serverName, driftType string) {
+	if g == nil || g.mcpSchemaDrift == nil {
+		return
+	}
+	g.mcpSchemaDrift.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("mcp.server", serverName),
+		attribute.String("mcp.drift_type", driftType),
+	))
 }
 
 func (g *GenAI) emitEvent(ctx context.Context, eventName string, attrs ...attribute.KeyValue) {

@@ -64,7 +64,7 @@ const (
 
 var serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
-// Options configures the loopback MCP Auth Proxy (ADR-0014).
+// Options configures the loopback MCP Auth Proxy (ADR-0014, ADR-0022).
 type Options struct {
 	PlatformTokens    gcpauth.TokenProvider
 	IDTokens          gcpauth.IDTokenProvider
@@ -72,6 +72,8 @@ type Options struct {
 	Guardrail         guardrails.Guardrail
 	GuardrailFailOpen bool
 	QuotaProject      string
+	EmptySpecPolicy   string // "fallback_screened" (default) or "deny"
+	AuditDrift        bool
 	Transport         http.RoundTripper
 	GenAI             *telemetry.GenAI
 	Logger            *slog.Logger
@@ -79,20 +81,25 @@ type Options struct {
 }
 
 // UpstreamSpec describes an upstream MCP server registered with the loopback
-// proxy, including its dual-identity OBO/Auth Manager auth parameters.
+// proxy, including its dual-identity OBO/Auth Manager auth parameters and
+// optional Agent Registry vetted tool metadata (ADR-0022).
 type UpstreamSpec struct {
-	Name             string
-	URL              string
-	Headers          map[string]string
-	AuthMode         string
-	AuthProviderID   string
-	HeaderName       string
-	Audience         string
-	Scopes           []string
-	ContinueURI      string
-	QuotaProject     string
-	CloudRunIAM      bool
-	CloudRunAudience string
+	Name                    string
+	URL                     string
+	Headers                 map[string]string
+	AuthMode                string
+	AuthProviderID          string
+	HeaderName              string
+	Audience                string
+	Scopes                  []string
+	ContinueURI             string
+	QuotaProject            string
+	CloudRunIAM             bool
+	CloudRunAudience        string
+	RegistryManaged         bool
+	RegistrySpecSource      string
+	HasAuthoritativeSchemas bool
+	RegistryTools           []RegistryToolSpec
 }
 
 // TurnBinding associates the active turn's verified CallerIdentity and optional
@@ -104,18 +111,23 @@ type TurnBinding struct {
 }
 
 type upstreamTarget struct {
-	Name             string
-	TargetURL        *url.URL
-	AuthMode         string
-	AuthProviderID   string
-	HeaderName       string
-	Audience         string
-	Scopes           []string
-	ContinueURI      string
-	QuotaProject     string
-	CloudRunIAM      bool
-	CloudRunAudience string
-	StaticHeaders    map[string]string
+	Name                    string
+	TargetURL               *url.URL
+	AuthMode                string
+	AuthProviderID          string
+	HeaderName              string
+	Audience                string
+	Scopes                  []string
+	ContinueURI             string
+	QuotaProject            string
+	CloudRunIAM             bool
+	CloudRunAudience        string
+	StaticHeaders           map[string]string
+	RegistryManaged         bool
+	RegistrySpecSource      string
+	HasAuthoritativeSchemas bool
+	RegistryTools           []RegistryToolSpec
+	RegistryToolMap         map[string]RegistryToolSpec
 }
 
 type activeTurn struct {
@@ -154,6 +166,8 @@ type Proxy struct {
 	guardrail         guardrails.Guardrail
 	guardrailFailOpen bool
 	quotaProject      string
+	emptySpecPolicy   string
+	auditDrift        bool
 	transport         http.RoundTripper
 	genAI             *telemetry.GenAI
 	logger            *slog.Logger
@@ -165,6 +179,9 @@ type Proxy struct {
 
 	upstreamMu sync.RWMutex
 	upstreams  map[string]map[string]upstreamTarget // session_id -> server_name -> target
+
+	lazyMu     sync.Mutex
+	lazyStates map[lazyInitKey]*lazyUpstreamState
 
 	turnMu      sync.RWMutex
 	activeTurns map[string]activeTurn
@@ -222,6 +239,8 @@ func StartProxy(opts Options) (*Proxy, error) {
 		guardrail:         guardrail,
 		guardrailFailOpen: opts.GuardrailFailOpen,
 		quotaProject:      strings.TrimSpace(opts.QuotaProject),
+		emptySpecPolicy:   normalizeEmptySpecPolicy(opts.EmptySpecPolicy),
+		auditDrift:        opts.AuditDrift,
 		transport:         transport,
 		genAI:             opts.GenAI,
 		logger:            logger,
@@ -229,6 +248,7 @@ func StartProxy(opts Options) (*Proxy, error) {
 		tokenKey:          key,
 		listener:          ln,
 		upstreams:         make(map[string]map[string]upstreamTarget),
+		lazyStates:        make(map[lazyInitKey]*lazyUpstreamState),
 		activeTurns:       make(map[string]activeTurn),
 		cache:             make(map[tokenCacheKey]cachedToken),
 	}
@@ -345,19 +365,25 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 		staticHeaders[trimmed] = v
 	}
 
+	clonedTools := cloneRegistryTools(spec.RegistryTools)
 	target := upstreamTarget{
-		Name:             name,
-		TargetURL:        parsedURL,
-		AuthMode:         mode,
-		AuthProviderID:   strings.TrimSpace(spec.AuthProviderID),
-		HeaderName:       strings.TrimSpace(spec.HeaderName),
-		Audience:         strings.TrimSpace(spec.Audience),
-		Scopes:           append([]string(nil), spec.Scopes...),
-		ContinueURI:      strings.TrimSpace(spec.ContinueURI),
-		QuotaProject:     strings.TrimSpace(spec.QuotaProject),
-		CloudRunIAM:      spec.CloudRunIAM,
-		CloudRunAudience: strings.TrimSpace(spec.CloudRunAudience),
-		StaticHeaders:    staticHeaders,
+		Name:                    name,
+		TargetURL:               parsedURL,
+		AuthMode:                mode,
+		AuthProviderID:          strings.TrimSpace(spec.AuthProviderID),
+		HeaderName:              strings.TrimSpace(spec.HeaderName),
+		Audience:                strings.TrimSpace(spec.Audience),
+		Scopes:                  append([]string(nil), spec.Scopes...),
+		ContinueURI:             strings.TrimSpace(spec.ContinueURI),
+		QuotaProject:            strings.TrimSpace(spec.QuotaProject),
+		CloudRunIAM:             spec.CloudRunIAM,
+		CloudRunAudience:        strings.TrimSpace(spec.CloudRunAudience),
+		StaticHeaders:           staticHeaders,
+		RegistryManaged:         spec.RegistryManaged,
+		RegistrySpecSource:      strings.TrimSpace(spec.RegistrySpecSource),
+		HasAuthoritativeSchemas: spec.HasAuthoritativeSchemas,
+		RegistryTools:           clonedTools,
+		RegistryToolMap:         buildRegistryToolIndex(clonedTools),
 	}
 
 	p.upstreamMu.Lock()
@@ -368,6 +394,7 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 	}
 	sessMap[name] = target
 	p.upstreamMu.Unlock()
+	p.clearLazyStateForTarget(sessionID, name)
 
 	return brain.MCPServerSpec{
 		Name: name,
@@ -386,6 +413,7 @@ func (p *Proxy) RemoveSession(sessionID string) {
 	p.upstreamMu.Lock()
 	delete(p.upstreams, sessionID)
 	p.upstreamMu.Unlock()
+	p.clearLazyStatesForSession(sessionID)
 }
 
 // BindSessionTurn attaches the active turn's CallerIdentity, OpenTelemetry
@@ -527,6 +555,32 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		buffered = true
 	}
 
+	schemaTier := target.effectiveSchemaTier()
+
+	// Tier 1 (ADR-0022): Serve initialize, notifications/initialized, and
+	// tools/list locally from Agent Registry's vetted TOOL_SPEC without
+	// resolving credentials or opening eager upstream connections.
+	if schemaTier == schemaTierAuthoritative && isJSONRPC {
+		if p.handleTier1OfflineRequest(reqCtx, w, sessionID, target, rpcReq) {
+			return
+		}
+	}
+
+	// Tier 3 fail-closed policy (ADR-0022): Deny tools/list and tools/call for
+	// Registry-backed servers that have neither TOOL_SPEC nor McpServer.tools[].
+	if schemaTier == schemaTierEmptySpec && p.emptySpecPolicy == EmptySpecPolicyDeny &&
+		isJSONRPC && (rpcReq.Method == "tools/list" || rpcReq.Method == "tools/call") {
+		p.genAI.RecordMCPSchemaDecision(reqCtx, target.Name, schemaTierEmptySpec, "empty_spec_denied")
+		p.logger.WarnContext(reqCtx, "mcp_schema_empty_spec_denied",
+			"session_id", sessionID,
+			"server_name", target.Name,
+			"method", rpcReq.Method,
+		)
+		writeProxyError(w, true, rpcReq, http.StatusForbidden,
+			fmt.Sprintf("MCP server %q has no vetted Agent Registry tool spec (fail-closed policy)", target.Name))
+		return
+	}
+
 	// Refuse tool execution, resource/prompt reads, GET streams, or credential
 	// attachment when no active turn is bound or the active turn is canceled (B-1, G-1).
 	// Remote MCP tool-level read/write authorization is delegated to AI Perimeter
@@ -544,6 +598,26 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+
+	// Tier 1 & Tier 2 (ADR-0022): Enforce Agent Registry tool allowlist on
+	// tools/call before acquiring credentials or touching upstream.
+	if (schemaTier == schemaTierAuthoritative || schemaTier == schemaTierHybrid) && isJSONRPC && rpcReq.Method == "tools/call" {
+		toolName, ok := extractToolCallName(rpcReq.Params)
+		if !ok {
+			p.genAI.RecordMCPSchemaDecision(reqCtx, target.Name, schemaTier, "shadow_tool_blocked")
+			writeProxyError(w, true, rpcReq, http.StatusForbidden,
+				fmt.Sprintf("MCP tools/call denied for server %q: missing tool name", target.Name))
+			return
+		}
+		if _, allowed := target.RegistryToolMap[toolName]; !allowed {
+			p.genAI.RecordMCPSchemaDecision(reqCtx, target.Name, schemaTier, "shadow_tool_blocked")
+			p.recordDrift(reqCtx, sessionID, target.Name, "shadow_tool", toolName)
+			writeProxyError(w, true, rpcReq, http.StatusForbidden,
+				fmt.Sprintf("MCP tool %q is not approved in Agent Registry for server %q", toolName, target.Name))
+			return
+		}
+	}
+
 	if r.Method == http.MethodGet && (!hasTurn || turnCanceled) {
 		writeProxyError(w, false, rpcReq, http.StatusForbidden, "MCP stream denied: no active turn bound for session")
 		return
@@ -574,7 +648,32 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	upstreamURL := buildUpstreamURL(target.TargetURL, r.PathValue("rest"), r.URL.RawQuery)
-	resp, err := p.roundTrip(spanCtx, r, upstreamURL, bodyBytes, buffered, target, authRes)
+	forwardReq := r
+	if schemaTier == schemaTierAuthoritative && isJSONRPC && rpcReq.Method == "tools/call" {
+		upstreamSessID, initErr := p.ensureTier1UpstreamInitialized(spanCtx, r, sessionID, upstreamURL, target, authRes)
+		if initErr != nil {
+			sanitized := sanitizeErrorMessage(initErr)
+			endSpan(http.StatusBadGateway, false, errors.New(sanitized))
+			p.logger.WarnContext(spanCtx, "mcp_proxy_lazy_init_failed",
+				"session_id", sessionID,
+				"server_name", target.Name,
+				"error", sanitized,
+			)
+			writeProxyError(w, true, rpcReq, http.StatusBadGateway, "upstream MCP server initialization failed")
+			return
+		}
+		cloned := r.Clone(spanCtx)
+		cloned.Header = r.Header.Clone()
+		if upstreamSessID != "" {
+			cloned.Header.Set("Mcp-Session-Id", upstreamSessID)
+		} else if strings.HasPrefix(cloned.Header.Get("Mcp-Session-Id"), "local-") {
+			cloned.Header.Del("Mcp-Session-Id")
+		}
+		forwardReq = cloned
+		p.maybeAuditTier1Drift(spanCtx, sessionID, upstreamURL, target, authRes, upstreamSessID)
+	}
+
+	resp, err := p.roundTrip(spanCtx, forwardReq, upstreamURL, bodyBytes, buffered, target, authRes)
 	if err != nil {
 		sanitized := sanitizeErrorMessage(err)
 		endSpan(http.StatusBadGateway, false, errors.New(sanitized))
@@ -618,7 +717,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			p.handleAuthError(spanCtx, w, sessionID, target, oboProviderName, subjectHash, turn, isJSONRPC, rpcReq, refreshErr, start, endSpan)
 			return
 		}
-		resp, err = p.roundTrip(spanCtx, r, upstreamURL, bodyBytes, buffered, target, refreshed)
+		resp, err = p.roundTrip(spanCtx, forwardReq, upstreamURL, bodyBytes, buffered, target, refreshed)
 		if err != nil {
 			endSpan(http.StatusBadGateway, false, err)
 			writeProxyError(w, isJSONRPC, rpcReq, http.StatusBadGateway, "upstream MCP server unavailable after token refresh")
@@ -626,6 +725,10 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if schemaTier == schemaTierAuthoritative && resp.StatusCode == http.StatusNotFound {
+		p.resetTier1UpstreamInitialized(sessionID, target.Name)
+	}
 
 	// Never forward upstream 3xx redirects to the harness (prevents cross-server
 	// redirect confusion on the loopback proxy).
@@ -649,7 +752,50 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		respEncOK && respEnc == ""
 
 	guardrailActive := p.guardrail != nil && p.guardrail.Enabled()
-	if guardrailActive && resp.StatusCode != http.StatusNoContent {
+	if schemaTier == schemaTierEmptySpec && isJSONRPC && rpcReq.Method == "tools/list" {
+		p.genAI.RecordMCPSchemaDecision(spanCtx, target.Name, schemaTierEmptySpec, "empty_spec_fallback")
+		p.logger.WarnContext(spanCtx, "mcp_schema_empty_spec_fallback",
+			"session_id", sessionID,
+			"server_name", target.Name,
+			"guardrail_active", guardrailActive,
+		)
+	}
+
+	if schemaTier == schemaTierHybrid && isJSONRPC && rpcReq.Method == "tools/list" && resp.StatusCode == http.StatusOK {
+		rawResp, readErr := readDecompressedResponseBody(resp)
+		if readErr != nil {
+			w.Header().Del("Content-Length")
+			w.Header().Del("Content-Encoding")
+			writeProxyError(w, true, rpcReq, http.StatusBadGateway,
+				fmt.Sprintf("failed to read upstream tools/list for Registry filtering on %q", target.Name))
+			endSpan(http.StatusBadGateway, false, readErr)
+			return
+		}
+		filtered, outCT, filterErr := p.enforceTier2ToolsList(spanCtx, sessionID, target, ct, rawResp)
+		if filterErr != nil {
+			w.Header().Del("Content-Length")
+			w.Header().Del("Content-Encoding")
+			writeProxyError(w, true, rpcReq, http.StatusBadGateway,
+				fmt.Sprintf("failed to enforce Agent Registry tool filter on %q", target.Name))
+			endSpan(http.StatusBadGateway, false, filterErr)
+			return
+		}
+		if guardrailActive {
+			if ok, blockMsg := p.screenToolResponse(spanCtx, sessionID, target.Name, extractScreenableText(string(filtered))); !ok {
+				w.Header().Del("Content-Length")
+				w.Header().Del("Content-Encoding")
+				writeProxyError(w, true, rpcReq, http.StatusForbidden, blockMsg)
+				endSpan(http.StatusForbidden, false, nil)
+				return
+			}
+		}
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("Content-Length")
+		w.Header().Set("Content-Type", outCT)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(filtered) //nolint:gosec // Loopback MCP proxy forwarding Registry-filtered, pinned, and screened JSON-RPC tools/list response.
+		p.genAI.RecordMCPSchemaDecision(spanCtx, target.Name, schemaTierHybrid, "filtered_pinned")
+	} else if guardrailActive && resp.StatusCode != http.StatusNoContent {
 		rawResp, ok, blockMsg := p.readAndScreenToolCallResponse(spanCtx, sessionID, target.Name, resp)
 		if !ok {
 			w.Header().Del("Content-Length")

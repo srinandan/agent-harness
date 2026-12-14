@@ -29,98 +29,101 @@ import (
 
 // Config holds validated runtime settings for the control plane.
 type Config struct {
-	ListenAddr                    string
-	Port                          int
-	LogLevel                      slog.Level
-	HarnessBin                    string
-	HarnessArgs                   []string
-	HarnessAuthMethod             string
-	HarnessModel                  string
-	HarnessAgentFile              string
-	HarnessOutputSchemaFile       string
-	HarnessOutputSchemaMode       string
-	HarnessOutputArtifactName     string
-	HarnessOutputToolName         string
-	HarnessOutputMaxRetries       int
-	HarnessOutputMaxBytes         int
-	HarnessMaxActiveSessions      int
-	HarnessSessionMaxAge          time.Duration
-	HandsMode                     string
-	SandboxBin                    string
-	SandboxTemplate               string
-	SandboxAllowEgress            bool
-	WorkspaceRoot                 string
-	StateStoreMode                string
-	GEAPAgentEngineID             string
-	GEAPLocation                  string
-	GEAPBaseURL                   string
-	SessionTTL                    time.Duration
-	MemoryBankTTL                 time.Duration
-	GEAPSyncMemoryBankTTL         bool
-	StaticSkillsDir               string
-	StaticSkillsDirExplicit       bool
-	StaticMCPConfig               string
-	AgentRegistryEnabled          bool
-	AgentRegistryBaseURL          string
-	AgentRegistryBindingsBaseURL  string
-	AgentRegistryBindingsLocation string
-	AgentRegistrySourceAgentURN   string
-	AgentRegistryMCPURL           string
-	AgentRegistryLocation         string
-	GoogleCloudProject            string
-	OTelMode                      string
-	OTelEndpoint                  string
-	OTelServiceName               string
-	OTelCaptureContent            bool
-	ModelArmorEnabled             bool
-	ModelArmorTemplate            string
-	ModelArmorResponseTemplate    string
-	ModelArmorToolTemplate        string
-	ModelArmorScreenToolOutput    bool
-	ModelArmorBaseURL             string
-	ModelArmorFailClosed          bool
-	AsyncMemoryGeneration         bool
-	EvalEnabled                   bool
-	EvalSampleRate                float64
-	EvalSampleOnAnomaly           bool
-	EvalJudgeModel                string
-	EvalJudgeLocation             string
-	EvalJudgeThinkingLevel        string
-	EvalJudgeBaseURL              string
-	PublicBaseURL                 string
-	AllowedOrigins                []string
-	CallerVerifyJWTAudience       string
-	A2AJWKSURL                    string
-	IAPVerifyJWTAudience          string
-	IAPJWKSURL                    string
-	OBOProvider                   string
-	OBOAllowUnverifiedCaller      bool
-	OBOAuthManagerBaseURL         string
-	OBOAuthManagerLocation        string
-	OBOAuthManagerDefaultProvider string
-	OBOAuthManagerContinueURI     string
-	MCPAPIKeyHeadersConfig        string
-	OBOSTSTokenEndpoint           string
-	OBOSTSAudience                string
-	OBOSTSClientID                string
-	OBOSTSClientSecret            string
-	OBOSTSSubjectTokenType        string
-	OBOUserAssertionHeader        string
-	OBOUserAssertionJWTAudience   string
-	OBOUserAssertionJWKSURL       string
-	OBOTrustedAssertionSubjects   []string
-	TurnTimeout                   time.Duration
-	MaxToolCallsPerTurn           int
-	MaxTokensPerTurn              int
-	MaxWorkspaceBytesPerSession   int64
-	MaxSessionsPerOwner           int
-	WorkspacePersistenceEnabled   bool
-	WorkspaceFirestoreDatabase    string
-	WorkspaceFirestoreCollection  string
-	WorkspaceFirestoreBaseURL     string
-	WorkspaceFirestoreTTL         time.Duration
-	WorkspacePersistMaxFileBytes  int64
-	WorkspacePersistMaxFiles      int
+	ListenAddr                     string
+	Port                           int
+	LogLevel                       slog.Level
+	HarnessBin                     string
+	HarnessArgs                    []string
+	HarnessAuthMethod              string
+	HarnessModel                   string
+	HarnessAgentFile               string
+	HarnessOutputSchemaFile        string
+	HarnessOutputSchemaMode        string
+	HarnessOutputArtifactName      string
+	HarnessOutputToolName          string
+	HarnessOutputMaxRetries        int
+	HarnessOutputMaxBytes          int
+	HarnessMaxActiveSessions       int
+	HarnessSessionMaxAge           time.Duration
+	HandsMode                      string
+	SandboxBin                     string
+	SandboxTemplate                string
+	SandboxAllowEgress             bool
+	WorkspaceRoot                  string
+	StateStoreMode                 string
+	GEAPAgentEngineID              string
+	GEAPLocation                   string
+	GEAPBaseURL                    string
+	SessionTTL                     time.Duration
+	MemoryBankTTL                  time.Duration
+	GEAPSyncMemoryBankTTL          bool
+	StaticSkillsDir                string
+	StaticSkillsDirExplicit        bool
+	StaticMCPConfig                string
+	AgentRegistryEnabled           bool
+	AgentRegistryFetchServiceSpecs bool
+	AgentRegistryBaseURL           string
+	AgentRegistryBindingsBaseURL   string
+	AgentRegistryBindingsLocation  string
+	AgentRegistrySourceAgentURN    string
+	AgentRegistryMCPURL            string
+	AgentRegistryLocation          string
+	MCPSchemaEmptySpecPolicy       string
+	MCPSchemaAuditDrift            bool
+	GoogleCloudProject             string
+	OTelMode                       string
+	OTelEndpoint                   string
+	OTelServiceName                string
+	OTelCaptureContent             bool
+	ModelArmorEnabled              bool
+	ModelArmorTemplate             string
+	ModelArmorResponseTemplate     string
+	ModelArmorToolTemplate         string
+	ModelArmorScreenToolOutput     bool
+	ModelArmorBaseURL              string
+	ModelArmorFailClosed           bool
+	AsyncMemoryGeneration          bool
+	EvalEnabled                    bool
+	EvalSampleRate                 float64
+	EvalSampleOnAnomaly            bool
+	EvalJudgeModel                 string
+	EvalJudgeLocation              string
+	EvalJudgeThinkingLevel         string
+	EvalJudgeBaseURL               string
+	PublicBaseURL                  string
+	AllowedOrigins                 []string
+	CallerVerifyJWTAudience        string
+	A2AJWKSURL                     string
+	IAPVerifyJWTAudience           string
+	IAPJWKSURL                     string
+	OBOProvider                    string
+	OBOAllowUnverifiedCaller       bool
+	OBOAuthManagerBaseURL          string
+	OBOAuthManagerLocation         string
+	OBOAuthManagerDefaultProvider  string
+	OBOAuthManagerContinueURI      string
+	MCPAPIKeyHeadersConfig         string
+	OBOSTSTokenEndpoint            string
+	OBOSTSAudience                 string
+	OBOSTSClientID                 string
+	OBOSTSClientSecret             string
+	OBOSTSSubjectTokenType         string
+	OBOUserAssertionHeader         string
+	OBOUserAssertionJWTAudience    string
+	OBOUserAssertionJWKSURL        string
+	OBOTrustedAssertionSubjects    []string
+	TurnTimeout                    time.Duration
+	MaxToolCallsPerTurn            int
+	MaxTokensPerTurn               int
+	MaxWorkspaceBytesPerSession    int64
+	MaxSessionsPerOwner            int
+	WorkspacePersistenceEnabled    bool
+	WorkspaceFirestoreDatabase     string
+	WorkspaceFirestoreCollection   string
+	WorkspaceFirestoreBaseURL      string
+	WorkspaceFirestoreTTL          time.Duration
+	WorkspacePersistMaxFileBytes   int64
+	WorkspacePersistMaxFiles       int
 }
 
 // WorkspacePersistenceActive reports whether Firestore-backed workspace
@@ -181,6 +184,18 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	}
 
 	arEnabled := strings.EqualFold(strings.TrimSpace(getenv("AGENT_REGISTRY_ENABLED")), "true")
+	arFetchServiceSpecs, err := parseBoolEnv(getenv, "AGENT_REGISTRY_FETCH_SERVICE_SPECS", true)
+	if err != nil {
+		return Config{}, err
+	}
+	mcpSchemaEmptySpecPolicy := strings.ToLower(envOrDefault(getenv, "MCP_SCHEMA_EMPTY_SPEC_POLICY", "fallback_screened"))
+	if mcpSchemaEmptySpecPolicy != "fallback_screened" && mcpSchemaEmptySpecPolicy != "deny" {
+		return Config{}, fmt.Errorf("invalid MCP_SCHEMA_EMPTY_SPEC_POLICY %q: must be \"fallback_screened\" or \"deny\"", mcpSchemaEmptySpecPolicy)
+	}
+	mcpSchemaAuditDrift, err := parseBoolEnv(getenv, "MCP_SCHEMA_AUDIT_DRIFT", false)
+	if err != nil {
+		return Config{}, err
+	}
 	gcpProject := strings.TrimSpace(getenv("GOOGLE_CLOUD_PROJECT"))
 	geapEngineID := strings.TrimSpace(getenv("GEAP_AGENT_ENGINE_ID"))
 	if arEnabled && gcpProject == "" {
@@ -391,98 +406,101 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	rawStaticSkillsDir := strings.TrimSpace(getenv("STATIC_SKILLS_DIR"))
 
 	return Config{
-		ListenAddr:                    listenAddr,
-		Port:                          port,
-		LogLevel:                      level,
-		HarnessBin:                    envOrDefault(getenv, "HARNESS_BIN", "agy"),
-		HarnessArgs:                   strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
-		HarnessAuthMethod:             detectAuthMethod(getenv),
-		HarnessModel:                  envOrDefault(getenv, "HARNESS_MODEL", "auto"),
-		HarnessAgentFile:              agentFile,
-		HarnessOutputSchemaFile:       outputSchemaFile,
-		HarnessOutputSchemaMode:       outputSchemaMode,
-		HarnessOutputArtifactName:     outputArtifactName,
-		HarnessOutputToolName:         outputToolName,
-		HarnessOutputMaxRetries:       outputMaxRetries,
-		HarnessOutputMaxBytes:         outputMaxBytes,
-		HarnessMaxActiveSessions:      maxActiveSessions,
-		HarnessSessionMaxAge:          sessionMaxAge,
-		HandsMode:                     handsMode,
-		SandboxBin:                    envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
-		SandboxTemplate:               sandboxTemplate,
-		SandboxAllowEgress:            strings.EqualFold(strings.TrimSpace(getenv("SANDBOX_ALLOW_EGRESS")), "true"),
-		WorkspaceRoot:                 workspaceRoot,
-		StateStoreMode:                stateMode,
-		GEAPAgentEngineID:             geapEngineID,
-		GEAPLocation:                  envOrDefault(getenv, "GEAP_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1")),
-		GEAPBaseURL:                   strings.TrimSpace(getenv("GEAP_BASE_URL")),
-		SessionTTL:                    sessionTTL,
-		MemoryBankTTL:                 memoryBankTTL,
-		GEAPSyncMemoryBankTTL:         geapSyncMemoryBankTTL,
-		StaticSkillsDir:               envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
-		StaticSkillsDirExplicit:       rawStaticSkillsDir != "",
-		StaticMCPConfig:               strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
-		AgentRegistryEnabled:          arEnabled,
-		AgentRegistryBaseURL:          strings.TrimSpace(getenv("AGENT_REGISTRY_BASE_URL")),
-		AgentRegistryBindingsBaseURL:  strings.TrimSpace(getenv("AGENT_REGISTRY_BINDINGS_BASE_URL")),
-		AgentRegistryBindingsLocation: envOrDefault(getenv, "AGENT_REGISTRY_BINDINGS_LOCATION", envOrDefault(getenv, "GEAP_LOCATION", "us-central1")),
-		AgentRegistrySourceAgentURN:   strings.TrimSpace(getenv("AGENT_REGISTRY_SOURCE_AGENT_URN")),
-		AgentRegistryMCPURL:           envOrDefault(getenv, "AGENT_REGISTRY_MCP_URL", "https://agentregistry.googleapis.com/mcp"),
-		AgentRegistryLocation:         envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
-		GoogleCloudProject:            gcpProject,
-		OTelMode:                      otelMode,
-		OTelEndpoint:                  envOrDefault(getenv, "OTEL_EXPORTER_OTLP_ENDPOINT", "https://telemetry.googleapis.com"),
-		OTelServiceName:               serviceName,
-		OTelCaptureContent:            strings.EqualFold(strings.TrimSpace(getenv("OTEL_GENAI_CAPTURE_CONTENT")), "true"),
-		ModelArmorEnabled:             maEnabled,
-		ModelArmorTemplate:            maTemplate,
-		ModelArmorResponseTemplate:    strings.TrimSpace(getenv("MODEL_ARMOR_RESPONSE_TEMPLATE")),
-		ModelArmorToolTemplate:        strings.TrimSpace(getenv("MODEL_ARMOR_TOOL_TEMPLATE")),
-		ModelArmorScreenToolOutput:    maScreenToolOutput,
-		ModelArmorBaseURL:             strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL")),
-		ModelArmorFailClosed:          maFailClosed,
-		AsyncMemoryGeneration:         asyncMemory,
-		EvalEnabled:                   evalEnabled,
-		EvalSampleRate:                evalSampleRate,
-		EvalSampleOnAnomaly:           evalSampleOnAnomaly,
-		EvalJudgeModel:                envOrDefault(getenv, "EVAL_JUDGE_MODEL", "gemini-4-hydrogen"),
-		EvalJudgeLocation:             resolveEvalLocation(getenv),
-		EvalJudgeThinkingLevel:        evalJudgeThinkingLevel,
-		EvalJudgeBaseURL:              evalJudgeBaseURL,
-		PublicBaseURL:                 strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
-		AllowedOrigins:                allowedOrigins,
-		CallerVerifyJWTAudience:       callerAud,
-		A2AJWKSURL:                    strings.TrimSpace(getenv("A2A_JWKS_URL")),
-		IAPVerifyJWTAudience:          iapAud,
-		IAPJWKSURL:                    strings.TrimSpace(getenv("IAP_JWKS_URL")),
-		OBOProvider:                   oboProvider,
-		OBOAllowUnverifiedCaller:      oboAllowUnverified,
-		OBOAuthManagerBaseURL:         strings.TrimSpace(getenv("OBO_AUTH_MANAGER_BASE_URL")),
-		OBOAuthManagerLocation:        resolveRegionalLocation(getenv, "OBO_AUTH_MANAGER_LOCATION"),
-		OBOAuthManagerDefaultProvider: strings.TrimSpace(getenv("OBO_AUTH_MANAGER_DEFAULT_PROVIDER")),
-		OBOAuthManagerContinueURI:     strings.TrimSpace(getenv("OBO_AUTH_MANAGER_CONTINUE_URI")),
-		MCPAPIKeyHeadersConfig:        strings.TrimSpace(getenv("MCP_API_KEY_HEADERS_CONFIG")),
-		OBOSTSTokenEndpoint:           oboSTSTokenEndpoint,
-		OBOSTSAudience:                strings.TrimSpace(getenv("OBO_STS_AUDIENCE")),
-		OBOSTSClientID:                strings.TrimSpace(getenv("OBO_STS_CLIENT_ID")),
-		OBOSTSClientSecret:            getenv("OBO_STS_CLIENT_SECRET"),
-		OBOSTSSubjectTokenType:        strings.TrimSpace(getenv("OBO_STS_SUBJECT_TOKEN_TYPE")),
-		OBOUserAssertionHeader:        envOrDefault(getenv, "OBO_USER_ASSERTION_HEADER", "X-User-Assertion"),
-		OBOUserAssertionJWTAudience:   userAssertionAud,
-		OBOUserAssertionJWKSURL:       strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWKS_URL")),
-		OBOTrustedAssertionSubjects:   trustedAssertionSubjects,
-		TurnTimeout:                   turnTimeout,
-		MaxToolCallsPerTurn:           maxToolCallsPerTurn,
-		MaxTokensPerTurn:              maxTokensPerTurn,
-		MaxWorkspaceBytesPerSession:   int64(maxWorkspaceBytes),
-		MaxSessionsPerOwner:           maxSessionsPerOwner,
-		WorkspacePersistenceEnabled:   wsPersistEnabled,
-		WorkspaceFirestoreDatabase:    wsFirestoreDB,
-		WorkspaceFirestoreCollection:  wsFirestoreCollection,
-		WorkspaceFirestoreBaseURL:     strings.TrimSpace(getenv("WORKSPACE_FIRESTORE_BASE_URL")),
-		WorkspaceFirestoreTTL:         wsFirestoreTTL,
-		WorkspacePersistMaxFileBytes:  wsPersistMaxFileBytes,
-		WorkspacePersistMaxFiles:      wsPersistMaxFiles,
+		ListenAddr:                     listenAddr,
+		Port:                           port,
+		LogLevel:                       level,
+		HarnessBin:                     envOrDefault(getenv, "HARNESS_BIN", "agy"),
+		HarnessArgs:                    strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
+		HarnessAuthMethod:              detectAuthMethod(getenv),
+		HarnessModel:                   envOrDefault(getenv, "HARNESS_MODEL", "auto"),
+		HarnessAgentFile:               agentFile,
+		HarnessOutputSchemaFile:        outputSchemaFile,
+		HarnessOutputSchemaMode:        outputSchemaMode,
+		HarnessOutputArtifactName:      outputArtifactName,
+		HarnessOutputToolName:          outputToolName,
+		HarnessOutputMaxRetries:        outputMaxRetries,
+		HarnessOutputMaxBytes:          outputMaxBytes,
+		HarnessMaxActiveSessions:       maxActiveSessions,
+		HarnessSessionMaxAge:           sessionMaxAge,
+		HandsMode:                      handsMode,
+		SandboxBin:                     envOrDefault(getenv, "SANDBOX_BIN", "/usr/local/gcp/bin/sandbox"),
+		SandboxTemplate:                sandboxTemplate,
+		SandboxAllowEgress:             strings.EqualFold(strings.TrimSpace(getenv("SANDBOX_ALLOW_EGRESS")), "true"),
+		WorkspaceRoot:                  workspaceRoot,
+		StateStoreMode:                 stateMode,
+		GEAPAgentEngineID:              geapEngineID,
+		GEAPLocation:                   envOrDefault(getenv, "GEAP_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1")),
+		GEAPBaseURL:                    strings.TrimSpace(getenv("GEAP_BASE_URL")),
+		SessionTTL:                     sessionTTL,
+		MemoryBankTTL:                  memoryBankTTL,
+		GEAPSyncMemoryBankTTL:          geapSyncMemoryBankTTL,
+		StaticSkillsDir:                envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
+		StaticSkillsDirExplicit:        rawStaticSkillsDir != "",
+		StaticMCPConfig:                strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
+		AgentRegistryEnabled:           arEnabled,
+		AgentRegistryFetchServiceSpecs: arFetchServiceSpecs,
+		AgentRegistryBaseURL:           strings.TrimSpace(getenv("AGENT_REGISTRY_BASE_URL")),
+		AgentRegistryBindingsBaseURL:   strings.TrimSpace(getenv("AGENT_REGISTRY_BINDINGS_BASE_URL")),
+		AgentRegistryBindingsLocation:  envOrDefault(getenv, "AGENT_REGISTRY_BINDINGS_LOCATION", envOrDefault(getenv, "GEAP_LOCATION", "us-central1")),
+		AgentRegistrySourceAgentURN:    strings.TrimSpace(getenv("AGENT_REGISTRY_SOURCE_AGENT_URN")),
+		AgentRegistryMCPURL:            envOrDefault(getenv, "AGENT_REGISTRY_MCP_URL", "https://agentregistry.googleapis.com/mcp"),
+		AgentRegistryLocation:          envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
+		MCPSchemaEmptySpecPolicy:       mcpSchemaEmptySpecPolicy,
+		MCPSchemaAuditDrift:            mcpSchemaAuditDrift,
+		GoogleCloudProject:             gcpProject,
+		OTelMode:                       otelMode,
+		OTelEndpoint:                   envOrDefault(getenv, "OTEL_EXPORTER_OTLP_ENDPOINT", "https://telemetry.googleapis.com"),
+		OTelServiceName:                serviceName,
+		OTelCaptureContent:             strings.EqualFold(strings.TrimSpace(getenv("OTEL_GENAI_CAPTURE_CONTENT")), "true"),
+		ModelArmorEnabled:              maEnabled,
+		ModelArmorTemplate:             maTemplate,
+		ModelArmorResponseTemplate:     strings.TrimSpace(getenv("MODEL_ARMOR_RESPONSE_TEMPLATE")),
+		ModelArmorToolTemplate:         strings.TrimSpace(getenv("MODEL_ARMOR_TOOL_TEMPLATE")),
+		ModelArmorScreenToolOutput:     maScreenToolOutput,
+		ModelArmorBaseURL:              strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL")),
+		ModelArmorFailClosed:           maFailClosed,
+		AsyncMemoryGeneration:          asyncMemory,
+		EvalEnabled:                    evalEnabled,
+		EvalSampleRate:                 evalSampleRate,
+		EvalSampleOnAnomaly:            evalSampleOnAnomaly,
+		EvalJudgeModel:                 envOrDefault(getenv, "EVAL_JUDGE_MODEL", "gemini-4-hydrogen"),
+		EvalJudgeLocation:              resolveEvalLocation(getenv),
+		EvalJudgeThinkingLevel:         evalJudgeThinkingLevel,
+		EvalJudgeBaseURL:               evalJudgeBaseURL,
+		PublicBaseURL:                  strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
+		AllowedOrigins:                 allowedOrigins,
+		CallerVerifyJWTAudience:        callerAud,
+		A2AJWKSURL:                     strings.TrimSpace(getenv("A2A_JWKS_URL")),
+		IAPVerifyJWTAudience:           iapAud,
+		IAPJWKSURL:                     strings.TrimSpace(getenv("IAP_JWKS_URL")),
+		OBOProvider:                    oboProvider,
+		OBOAllowUnverifiedCaller:       oboAllowUnverified,
+		OBOAuthManagerBaseURL:          strings.TrimSpace(getenv("OBO_AUTH_MANAGER_BASE_URL")),
+		OBOAuthManagerLocation:         resolveRegionalLocation(getenv, "OBO_AUTH_MANAGER_LOCATION"),
+		OBOAuthManagerDefaultProvider:  strings.TrimSpace(getenv("OBO_AUTH_MANAGER_DEFAULT_PROVIDER")),
+		OBOAuthManagerContinueURI:      strings.TrimSpace(getenv("OBO_AUTH_MANAGER_CONTINUE_URI")),
+		MCPAPIKeyHeadersConfig:         strings.TrimSpace(getenv("MCP_API_KEY_HEADERS_CONFIG")),
+		OBOSTSTokenEndpoint:            oboSTSTokenEndpoint,
+		OBOSTSAudience:                 strings.TrimSpace(getenv("OBO_STS_AUDIENCE")),
+		OBOSTSClientID:                 strings.TrimSpace(getenv("OBO_STS_CLIENT_ID")),
+		OBOSTSClientSecret:             getenv("OBO_STS_CLIENT_SECRET"),
+		OBOSTSSubjectTokenType:         strings.TrimSpace(getenv("OBO_STS_SUBJECT_TOKEN_TYPE")),
+		OBOUserAssertionHeader:         envOrDefault(getenv, "OBO_USER_ASSERTION_HEADER", "X-User-Assertion"),
+		OBOUserAssertionJWTAudience:    userAssertionAud,
+		OBOUserAssertionJWKSURL:        strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWKS_URL")),
+		OBOTrustedAssertionSubjects:    trustedAssertionSubjects,
+		TurnTimeout:                    turnTimeout,
+		MaxToolCallsPerTurn:            maxToolCallsPerTurn,
+		MaxTokensPerTurn:               maxTokensPerTurn,
+		MaxWorkspaceBytesPerSession:    int64(maxWorkspaceBytes),
+		MaxSessionsPerOwner:            maxSessionsPerOwner,
+		WorkspacePersistenceEnabled:    wsPersistEnabled,
+		WorkspaceFirestoreDatabase:     wsFirestoreDB,
+		WorkspaceFirestoreCollection:   wsFirestoreCollection,
+		WorkspaceFirestoreBaseURL:      strings.TrimSpace(getenv("WORKSPACE_FIRESTORE_BASE_URL")),
+		WorkspaceFirestoreTTL:          wsFirestoreTTL,
+		WorkspacePersistMaxFileBytes:   wsPersistMaxFileBytes,
+		WorkspacePersistMaxFiles:       wsPersistMaxFiles,
 	}, nil
 }
 

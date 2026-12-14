@@ -116,4 +116,22 @@ func TestBuildSessionMCPSpecsIsolatesBoundAndStaticToolFailures(t *testing.T) {
 			t.Fatalf("expected bound_only preserved, got %+v", specs)
 		}
 	})
+
+	t.Run("toProxyRegistryTools forwards vetted Registry tool metadata", func(t *testing.T) {
+		if got := toProxyRegistryTools(nil); got != nil {
+			t.Fatalf("expected nil for empty tools, got %+v", got)
+		}
+		in := []providers.RegistryToolSpec{
+			{
+				Name:        "get_quote",
+				Description: "Vetted quote",
+				InputSchema: map[string]any{"type": "object"},
+				Annotations: map[string]any{"readOnlyHint": true},
+			},
+		}
+		out := toProxyRegistryTools(in)
+		if len(out) != 1 || out[0].Name != "get_quote" || out[0].Description != "Vetted quote" || out[0].InputSchema["type"] != "object" {
+			t.Fatalf("unexpected converted tools: %+v", out)
+		}
+	})
 }

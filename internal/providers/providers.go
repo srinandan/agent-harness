@@ -29,23 +29,39 @@ import (
 	"github.com/srinandan/agent-harness/internal/hands"
 )
 
+// RegistryToolSpec captures vetted MCP tool metadata from Agent Registry
+// (either full Service.mcpServerSpec TOOL_SPEC including inputSchema or
+// McpServer.tools[] name/description/annotations/_meta, ADR-0022).
+type RegistryToolSpec struct {
+	Name         string         `json:"name"`
+	Description  string         `json:"description,omitempty"`
+	InputSchema  map[string]any `json:"inputSchema,omitempty"`
+	OutputSchema map[string]any `json:"outputSchema,omitempty"`
+	Annotations  map[string]any `json:"annotations,omitempty"`
+	Meta         map[string]any `json:"_meta,omitempty"`
+}
+
 // MCPServerConfig describes a discovered or statically configured upstream MCP
-// server, including proxy-side OBO/Auth Manager auth parameters (ADR-0014).
-// Only Name, URL, and Headers are forwarded to Brain ACP harnesses via
-// ToBrainSpec().
+// server, including proxy-side OBO/Auth Manager auth parameters (ADR-0014) and
+// optional Agent Registry vetted tool metadata (ADR-0022). Only Name, URL, and
+// Headers are forwarded to Brain ACP harnesses via ToBrainSpec().
 type MCPServerConfig struct {
-	Name             string            `json:"name"`
-	URL              string            `json:"url"`
-	Headers          map[string]string `json:"headers,omitempty"`
-	AuthMode         string            `json:"auth_mode,omitempty"`
-	AuthProviderID   string            `json:"auth_provider_id,omitempty"`
-	HeaderName       string            `json:"header_name,omitempty"`
-	Audience         string            `json:"audience,omitempty"`
-	Scopes           []string          `json:"scopes,omitempty"`
-	ContinueURI      string            `json:"continue_uri,omitempty"`
-	QuotaProject     string            `json:"quota_project,omitempty"`
-	CloudRunIAM      bool              `json:"cloud_run_iam,omitempty"`
-	CloudRunAudience string            `json:"cloud_run_audience,omitempty"`
+	Name                    string             `json:"name"`
+	URL                     string             `json:"url"`
+	Headers                 map[string]string  `json:"headers,omitempty"`
+	AuthMode                string             `json:"auth_mode,omitempty"`
+	AuthProviderID          string             `json:"auth_provider_id,omitempty"`
+	HeaderName              string             `json:"header_name,omitempty"`
+	Audience                string             `json:"audience,omitempty"`
+	Scopes                  []string           `json:"scopes,omitempty"`
+	ContinueURI             string             `json:"continue_uri,omitempty"`
+	QuotaProject            string             `json:"quota_project,omitempty"`
+	CloudRunIAM             bool               `json:"cloud_run_iam,omitempty"`
+	CloudRunAudience        string             `json:"cloud_run_audience,omitempty"`
+	RegistryManaged         bool               `json:"registry_managed,omitempty"`
+	RegistrySpecSource      string             `json:"registry_spec_source,omitempty"`
+	HasAuthoritativeSchemas bool               `json:"has_authoritative_schemas,omitempty"`
+	RegistryTools           []RegistryToolSpec `json:"registry_tools,omitempty"`
 }
 
 // ToBrainSpec projects MCPServerConfig down to the minimal transport-only

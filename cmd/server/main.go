@@ -205,15 +205,16 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	var registryMCP coordinator.RegistryMCPProvider
 	if cfg.AgentRegistryEnabled {
 		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
-			ProjectID:         cfg.GoogleCloudProject,
-			Location:          cfg.AgentRegistryLocation,
-			BaseURL:           cfg.AgentRegistryBaseURL,
-			BindingsBaseURL:   cfg.AgentRegistryBindingsBaseURL,
-			BindingsLocation:  cfg.AgentRegistryBindingsLocation,
-			SourceAgentURN:    cfg.AgentRegistrySourceAgentURN,
-			SourceServiceName: cfg.OTelServiceName,
-			MCPURL:            cfg.AgentRegistryMCPURL,
-			Logger:            logger,
+			ProjectID:                   cfg.GoogleCloudProject,
+			Location:                    cfg.AgentRegistryLocation,
+			BaseURL:                     cfg.AgentRegistryBaseURL,
+			BindingsBaseURL:             cfg.AgentRegistryBindingsBaseURL,
+			BindingsLocation:            cfg.AgentRegistryBindingsLocation,
+			SourceAgentURN:              cfg.AgentRegistrySourceAgentURN,
+			SourceServiceName:           cfg.OTelServiceName,
+			MCPURL:                      cfg.AgentRegistryMCPURL,
+			DisableServiceToolSpecFetch: !cfg.AgentRegistryFetchServiceSpecs,
+			Logger:                      logger,
 		})
 		if err != nil {
 			rollback()
@@ -396,6 +397,8 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		Guardrail:         toolGuardrail,
 		GuardrailFailOpen: !cfg.ModelArmorFailClosed,
 		QuotaProject:      cfg.GoogleCloudProject,
+		EmptySpecPolicy:   cfg.MCPSchemaEmptySpecPolicy,
+		AuditDrift:        cfg.MCPSchemaAuditDrift,
 		GenAI:             tel.GenAI,
 		Logger:            logger,
 	})

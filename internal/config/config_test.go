@@ -673,6 +673,40 @@ func TestLoadFromEnv(t *testing.T) {
 			env:     map[string]string{"WORKSPACE_PERSIST_MAX_FILES": "0"},
 			wantErr: "invalid WORKSPACE_PERSIST_MAX_FILES",
 		},
+		{
+			name: "registry schema enforcement custom settings",
+			env: map[string]string{
+				"AGENT_REGISTRY_FETCH_SERVICE_SPECS": "false",
+				"MCP_SCHEMA_EMPTY_SPEC_POLICY":       "deny",
+				"MCP_SCHEMA_AUDIT_DRIFT":             "true",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.AgentRegistryFetchServiceSpecs {
+					t.Fatal("expected AgentRegistryFetchServiceSpecs=false")
+				}
+				if cfg.MCPSchemaEmptySpecPolicy != "deny" {
+					t.Fatalf("MCPSchemaEmptySpecPolicy = %q, want deny", cfg.MCPSchemaEmptySpecPolicy)
+				}
+				if !cfg.MCPSchemaAuditDrift {
+					t.Fatal("expected MCPSchemaAuditDrift=true")
+				}
+			},
+		},
+		{
+			name:    "invalid mcp schema empty spec policy rejected",
+			env:     map[string]string{"MCP_SCHEMA_EMPTY_SPEC_POLICY": "allow_all"},
+			wantErr: "invalid MCP_SCHEMA_EMPTY_SPEC_POLICY",
+		},
+		{
+			name:    "invalid agent registry fetch service specs bool",
+			env:     map[string]string{"AGENT_REGISTRY_FETCH_SERVICE_SPECS": "nope"},
+			wantErr: "invalid AGENT_REGISTRY_FETCH_SERVICE_SPECS",
+		},
+		{
+			name:    "invalid mcp schema audit drift bool",
+			env:     map[string]string{"MCP_SCHEMA_AUDIT_DRIFT": "nope"},
+			wantErr: "invalid MCP_SCHEMA_AUDIT_DRIFT",
+		},
 	}
 
 	for _, tc := range tests {

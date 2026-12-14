@@ -220,18 +220,22 @@ func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string
 			continue
 		}
 		rewritten, proxyErr := c.deps.MCPProxy.EndpointForSession(sessionID, mcpproxy.UpstreamSpec{
-			Name:             cfg.Name,
-			URL:              cfg.URL,
-			Headers:          cfg.Headers,
-			AuthMode:         cfg.AuthMode,
-			AuthProviderID:   cfg.AuthProviderID,
-			HeaderName:       cfg.HeaderName,
-			Audience:         cfg.Audience,
-			Scopes:           cfg.Scopes,
-			ContinueURI:      cfg.ContinueURI,
-			QuotaProject:     cfg.QuotaProject,
-			CloudRunIAM:      cfg.CloudRunIAM,
-			CloudRunAudience: cfg.CloudRunAudience,
+			Name:                    cfg.Name,
+			URL:                     cfg.URL,
+			Headers:                 cfg.Headers,
+			AuthMode:                cfg.AuthMode,
+			AuthProviderID:          cfg.AuthProviderID,
+			HeaderName:              cfg.HeaderName,
+			Audience:                cfg.Audience,
+			Scopes:                  cfg.Scopes,
+			ContinueURI:             cfg.ContinueURI,
+			QuotaProject:            cfg.QuotaProject,
+			CloudRunIAM:             cfg.CloudRunIAM,
+			CloudRunAudience:        cfg.CloudRunAudience,
+			RegistryManaged:         cfg.RegistryManaged,
+			RegistrySpecSource:      cfg.RegistrySpecSource,
+			HasAuthoritativeSchemas: cfg.HasAuthoritativeSchemas,
+			RegistryTools:           toProxyRegistryTools(cfg.RegistryTools),
 		})
 		if proxyErr != nil {
 			c.deps.Logger.WarnContext(ctx, "mcp proxy registration failed; skipping server",
@@ -241,6 +245,24 @@ func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string
 		specs = append(specs, rewritten)
 	}
 	return specs
+}
+
+func toProxyRegistryTools(src []providers.RegistryToolSpec) []mcpproxy.RegistryToolSpec {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]mcpproxy.RegistryToolSpec, len(src))
+	for i, t := range src {
+		out[i] = mcpproxy.RegistryToolSpec{
+			Name:         t.Name,
+			Description:  t.Description,
+			InputSchema:  t.InputSchema,
+			OutputSchema: t.OutputSchema,
+			Annotations:  t.Annotations,
+			Meta:         t.Meta,
+		}
+	}
+	return out
 }
 
 func (c *Coordinator) setSessionSkills(sessionID string, skills []brain.SkillProvenance) {

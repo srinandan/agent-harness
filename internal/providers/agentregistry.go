@@ -39,55 +39,59 @@ const (
 	defaultAgentRegistryBaseURL         = "https://agentregistry.googleapis.com/v1alpha"
 	defaultAgentRegistryBindingsBaseURL = "https://agentregistry.googleapis.com/v1"
 	defaultAgentRegistryMCPURL          = "https://agentregistry.googleapis.com/mcp"
-	maxArchiveBytes                     = 16 << 20 // 16 MiB archive cap
-	maxExtractedFileBytes               = 4 << 20  // 4 MiB per file cap
-	maxExtractedTotalBytes              = 16 << 20 // 16 MiB total uncompressed cap
-	maxExtractedFiles                   = 256      // max regular file entries per skill archive
+	maxArchiveBytes                     = 16 << 20   // 16 MiB archive cap
+	maxExtractedFileBytes               = 4 << 20    // 4 MiB per file cap
+	maxExtractedTotalBytes              = 16 << 20   // 16 MiB total uncompressed cap
+	maxExtractedFiles                   = 256        // max regular file entries per skill archive
+	maxToolSpecBytes                    = 150 * 1024 // 150 KiB Agent Registry TOOL_SPEC cap (ADR-0022)
 	defaultMaxCachedRevisions           = 64
 	defaultBindingsCacheTTL             = 60 * time.Second
 )
 
 var (
-	skillShortIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
-	skillFullPattern    = regexp.MustCompile(`^projects/([a-zA-Z0-9._-]+)/locations/([a-zA-Z0-9._-]+)/skills/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
-	revisionNamePattern = regexp.MustCompile(`^projects/([a-zA-Z0-9._-]+)/locations/([a-zA-Z0-9._-]+)/skills/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})/revisions/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
+	skillShortIDPattern    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	skillFullPattern       = regexp.MustCompile(`^projects/([a-zA-Z0-9._-]+)/locations/([a-zA-Z0-9._-]+)/skills/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
+	revisionNamePattern    = regexp.MustCompile(`^projects/([a-zA-Z0-9._-]+)/locations/([a-zA-Z0-9._-]+)/skills/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})/revisions/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
+	serviceResourcePattern = regexp.MustCompile(`^projects/[a-zA-Z0-9._-]+/locations/[a-zA-Z0-9._-]+/services/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 )
 
 // AgentRegistryConfig configures the Agent Registry REST and MCP provider.
 type AgentRegistryConfig struct {
-	ProjectID          string
-	Location           string
-	BaseURL            string
-	BindingsBaseURL    string // defaults to v1 GA endpoint for bindings/agents/mcpServers
-	BindingsLocation   string // regional location holding Cloud Run agents & bindings (e.g. us-central1)
-	SourceAgentURN     string // optional explicit source urn:agent:... for bindings:fetchAvailable
-	SourceServiceName  string // optional Cloud Run service name for auto-discovering source urn:agent:...
-	MCPURL             string
-	MaxCachedRevisions int           // defaults to 64
-	BindingsCacheTTL   time.Duration // defaults to 60s; negative disables caching
-	Now                func() time.Time
-	HTTPClient         *http.Client
-	Tokens             gcpauth.TokenProvider
-	Logger             *slog.Logger
+	ProjectID                   string
+	Location                    string
+	BaseURL                     string
+	BindingsBaseURL             string // defaults to v1 GA endpoint for bindings/agents/mcpServers
+	BindingsLocation            string // regional location holding Cloud Run agents & bindings (e.g. us-central1)
+	SourceAgentURN              string // optional explicit source urn:agent:... for bindings:fetchAvailable
+	SourceServiceName           string // optional Cloud Run service name for auto-discovering source urn:agent:...
+	MCPURL                      string
+	DisableServiceToolSpecFetch bool          // opt-out of fetching Service.mcpServerSpec TOOL_SPEC via RuntimeReference
+	MaxCachedRevisions          int           // defaults to 64
+	BindingsCacheTTL            time.Duration // defaults to 60s; negative disables caching
+	Now                         func() time.Time
+	HTTPClient                  *http.Client
+	Tokens                      gcpauth.TokenProvider
+	Logger                      *slog.Logger
 }
 
 // AgentRegistryProvider dynamically discovers skills and bound MCP servers from
 // Google Cloud Agent Registry over REST and exposes the hosted Agent Registry
 // MCP server spec for lazy Brain-driven catalog search.
 type AgentRegistryProvider struct {
-	projectID          string
-	location           string
-	baseURL            string
-	bindingsBaseURL    string
-	bindingsLocation   string
-	sourceServiceName  string
-	mcpURL             string
-	maxCachedRevisions int
-	bindingsCacheTTL   time.Duration
-	nowFn              func() time.Time
-	httpClient         *http.Client
-	tokens             gcpauth.TokenProvider
-	logger             *slog.Logger
+	projectID                   string
+	location                    string
+	baseURL                     string
+	bindingsBaseURL             string
+	bindingsLocation            string
+	sourceServiceName           string
+	mcpURL                      string
+	disableServiceToolSpecFetch bool
+	maxCachedRevisions          int
+	bindingsCacheTTL            time.Duration
+	nowFn                       func() time.Time
+	httpClient                  *http.Client
+	tokens                      gcpauth.TokenProvider
+	logger                      *slog.Logger
 
 	sourceURNMu sync.RWMutex
 	sourceURN   string
@@ -156,21 +160,22 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 		logger = slog.Default()
 	}
 	return &AgentRegistryProvider{
-		projectID:          cfg.ProjectID,
-		location:           loc,
-		baseURL:            baseURL,
-		bindingsBaseURL:    bindingsBaseURL,
-		bindingsLocation:   bindingsLoc,
-		sourceURN:          strings.TrimSpace(cfg.SourceAgentURN),
-		sourceServiceName:  strings.TrimSpace(cfg.SourceServiceName),
-		mcpURL:             mcpURL,
-		maxCachedRevisions: maxCached,
-		bindingsCacheTTL:   bindingsTTL,
-		nowFn:              nowFn,
-		httpClient:         client,
-		tokens:             tokens,
-		logger:             logger,
-		cache:              make(map[string]map[string][]byte),
+		projectID:                   cfg.ProjectID,
+		location:                    loc,
+		baseURL:                     baseURL,
+		bindingsBaseURL:             bindingsBaseURL,
+		bindingsLocation:            bindingsLoc,
+		sourceURN:                   strings.TrimSpace(cfg.SourceAgentURN),
+		sourceServiceName:           strings.TrimSpace(cfg.SourceServiceName),
+		mcpURL:                      mcpURL,
+		disableServiceToolSpecFetch: cfg.DisableServiceToolSpecFetch,
+		maxCachedRevisions:          maxCached,
+		bindingsCacheTTL:            bindingsTTL,
+		nowFn:                       nowFn,
+		httpClient:                  client,
+		tokens:                      tokens,
+		logger:                      logger,
+		cache:                       make(map[string]map[string][]byte),
 	}, nil
 }
 
@@ -335,10 +340,31 @@ type arListMCPServersResponse struct {
 }
 
 type arMCPServer struct {
-	Name        string        `json:"name"`
-	MCPServerID string        `json:"mcpServerId"`
-	DisplayName string        `json:"displayName"`
-	Interfaces  []arInterface `json:"interfaces"`
+	Name        string                     `json:"name"`
+	MCPServerID string                     `json:"mcpServerId"`
+	DisplayName string                     `json:"displayName"`
+	Interfaces  []arInterface              `json:"interfaces"`
+	Tools       []arMCPTool                `json:"tools"`
+	Attributes  map[string]json.RawMessage `json:"attributes"`
+}
+
+type arMCPTool struct {
+	Name         string         `json:"name"`
+	Description  string         `json:"description,omitempty"`
+	InputSchema  map[string]any `json:"inputSchema,omitempty"`
+	OutputSchema map[string]any `json:"outputSchema,omitempty"`
+	Annotations  map[string]any `json:"annotations,omitempty"`
+	Meta         map[string]any `json:"_meta,omitempty"`
+}
+
+type arService struct {
+	Name          string           `json:"name"`
+	MCPServerSpec *arMCPServerSpec `json:"mcpServerSpec,omitempty"`
+}
+
+type arMCPServerSpec struct {
+	Type    string          `json:"type"`
+	Content json.RawMessage `json:"content,omitempty"`
 }
 
 type arInterface struct {
@@ -467,10 +493,15 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 		if httpURL == "" {
 			continue
 		}
+		tools, specSource, authoritative := p.resolveMCPServerTools(ctx, srv)
 		spec := MCPServerConfig{
-			Name:        boundMCPServerName(srv),
-			URL:         httpURL,
-			CloudRunIAM: isCloudRunHost(httpURL),
+			Name:                    boundMCPServerName(srv),
+			URL:                     httpURL,
+			CloudRunIAM:             isCloudRunHost(httpURL),
+			RegistryManaged:         true,
+			RegistrySpecSource:      specSource,
+			HasAuthoritativeSchemas: authoritative,
+			RegistryTools:           tools,
 		}
 		if b.AuthProviderBinding != nil && strings.TrimSpace(b.AuthProviderBinding.AuthProvider) != "" {
 			spec.AuthProviderID = strings.TrimSpace(b.AuthProviderBinding.AuthProvider)
@@ -516,9 +547,184 @@ func cloneMCPConfigs(src []MCPServerConfig) []MCPServerConfig {
 		if len(c.Scopes) > 0 {
 			cp.Scopes = append([]string(nil), c.Scopes...)
 		}
+		if len(c.RegistryTools) > 0 {
+			cp.RegistryTools = cloneRegistryTools(c.RegistryTools)
+		}
 		out[i] = cp
 	}
 	return out
+}
+
+func cloneRegistryTools(src []RegistryToolSpec) []RegistryToolSpec {
+	out := make([]RegistryToolSpec, len(src))
+	for i, t := range src {
+		out[i] = RegistryToolSpec{
+			Name:         t.Name,
+			Description:  t.Description,
+			InputSchema:  deepCloneMap(t.InputSchema),
+			OutputSchema: deepCloneMap(t.OutputSchema),
+			Annotations:  deepCloneMap(t.Annotations),
+			Meta:         deepCloneMap(t.Meta),
+		}
+	}
+	return out
+}
+
+func deepCloneMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = deepCloneValue(v)
+	}
+	return out
+}
+
+func deepCloneValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return deepCloneMap(x)
+	case []any:
+		cp := make([]any, len(x))
+		for i, elem := range x {
+			cp[i] = deepCloneValue(elem)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func (p *AgentRegistryProvider) resolveMCPServerTools(ctx context.Context, srv arMCPServer) ([]RegistryToolSpec, string, bool) {
+	if !p.disableServiceToolSpecFetch {
+		if svcResource, ok := extractServiceResourceName(srv.Attributes); ok {
+			tools, authoritative, err := p.fetchServiceToolSpec(ctx, svcResource)
+			if err != nil {
+				p.logger.WarnContext(ctx, "agent registry service TOOL_SPEC lookup failed; falling back to McpServer.tools",
+					"server_name", boundMCPServerName(srv),
+					"service_resource", svcResource,
+					"error", err,
+				)
+			} else if len(tools) > 0 {
+				return tools, "service_tool_spec", authoritative
+			}
+		}
+	}
+	if tools := normalizeRegistryTools(srv.Tools); len(tools) > 0 {
+		return tools, "mcp_server_tools", allToolsHaveInputSchema(tools)
+	}
+	return nil, "none", false
+}
+
+func extractServiceResourceName(attrs map[string]json.RawMessage) (string, bool) {
+	if len(attrs) == 0 {
+		return "", false
+	}
+	rawRef, ok := attrs["agentregistry.googleapis.com/system/RuntimeReference"]
+	if !ok {
+		return "", false
+	}
+	var ref struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(rawRef, &ref); err != nil {
+		return "", false
+	}
+	uri := strings.TrimSpace(ref.URI)
+	const prefix = "//agentregistry.googleapis.com/"
+	rel, ok := strings.CutPrefix(uri, prefix)
+	if !ok {
+		return "", false
+	}
+	rel = strings.TrimLeft(rel, "/")
+	if !serviceResourcePattern.MatchString(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+func (p *AgentRegistryProvider) fetchServiceToolSpec(ctx context.Context, serviceResource string) ([]RegistryToolSpec, bool, error) {
+	endpoint := fmt.Sprintf("%s/%s", p.bindingsBaseURL, serviceResource)
+	body, err := p.doGet(ctx, endpoint)
+	if err != nil {
+		return nil, false, err
+	}
+	var svc arService
+	if err := json.Unmarshal(body, &svc); err != nil {
+		return nil, false, fmt.Errorf("decode service %s: %w", serviceResource, err)
+	}
+	if svc.MCPServerSpec == nil || !strings.EqualFold(strings.TrimSpace(svc.MCPServerSpec.Type), "TOOL_SPEC") {
+		return nil, false, nil
+	}
+	rawSpec := bytes.TrimSpace(svc.MCPServerSpec.Content)
+	if len(rawSpec) == 0 || bytes.Equal(rawSpec, []byte("null")) {
+		return nil, false, nil
+	}
+	if len(rawSpec) > maxToolSpecBytes {
+		return nil, false, fmt.Errorf("service %s TOOL_SPEC exceeds %d-byte cap (%d bytes)", serviceResource, maxToolSpecBytes, len(rawSpec))
+	}
+	tools, err := parseToolSpecContent(rawSpec)
+	if err != nil {
+		return nil, false, fmt.Errorf("parse service %s TOOL_SPEC: %w", serviceResource, err)
+	}
+	return tools, allToolsHaveInputSchema(tools), nil
+}
+
+func parseToolSpecContent(raw []byte) ([]RegistryToolSpec, error) {
+	var direct struct {
+		Tools  []arMCPTool `json:"tools"`
+		Result *struct {
+			Tools []arMCPTool `json:"tools"`
+		} `json:"result,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &direct); err != nil {
+		return nil, err
+	}
+	items := direct.Tools
+	if len(items) == 0 && direct.Result != nil {
+		items = direct.Result.Tools
+	}
+	return normalizeRegistryTools(items), nil
+}
+
+func normalizeRegistryTools(items []arMCPTool) []RegistryToolSpec {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]RegistryToolSpec, 0, len(items))
+	for _, item := range items {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, RegistryToolSpec{
+			Name:         name,
+			Description:  item.Description,
+			InputSchema:  deepCloneMap(item.InputSchema),
+			OutputSchema: deepCloneMap(item.OutputSchema),
+			Annotations:  deepCloneMap(item.Annotations),
+			Meta:         deepCloneMap(item.Meta),
+		})
+	}
+	return out
+}
+
+func allToolsHaveInputSchema(tools []RegistryToolSpec) bool {
+	if len(tools) == 0 {
+		return false
+	}
+	for _, t := range tools {
+		if len(t.InputSchema) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *AgentRegistryProvider) resolveSourceAgentURN(ctx context.Context) (string, error) {

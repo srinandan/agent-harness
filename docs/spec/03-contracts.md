@@ -356,8 +356,10 @@ type ToolProvider interface {
     ListMCPServers(ctx context.Context) ([]MCPServerConfig, error)
 }
 // MCPServerConfig supports auth_mode ("none", "platform_adc", "auth_manager",
-// "obo", "google_id_token"), optional audience, and orthogonal cloud_run_iam /
-// cloud_run_audience (X-Serverless-Authorization).
+// "obo", "google_id_token"), optional audience, orthogonal cloud_run_iam /
+// cloud_run_audience (X-Serverless-Authorization), and Agent Registry vetted
+// tool metadata (RegistryManaged, RegistrySpecSource, HasAuthoritativeSchemas,
+// RegistryTools) enforced by internal/mcpproxy (ADR-0022).
 
 // internal/state
 type SessionStore interface {
