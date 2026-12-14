@@ -466,7 +466,7 @@ func TestHandlerAuthRequiredPlanApprovalAndChatAPIMode(t *testing.T) {
 	t.Run("plan approve and reject", func(t *testing.T) {
 		agent := &stubAgentClient{
 			sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
-				if req.Metadata != nil {
+				if _, ok := req.Metadata["plan_decision"]; ok {
 					return A2ATask{
 						ID:        req.TaskID,
 						ContextID: req.ContextID,
@@ -812,4 +812,158 @@ func TestAppCommandIDStringAndNumericJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecuteTurnA2AScopeIsolation(t *testing.T) {
+	tests := []struct {
+		name            string
+		multiuserSpaces bool
+		user            *User
+		space           *Space
+		wantScope       string
+		wantPrefix      string
+	}{
+		{
+			name:      "1:1 DM scopes by Chat user",
+			user:      &User{Name: "users/42", Email: "alice@example.com"},
+			space:     &Space{Name: "spaces/dm_alice", Type: "DM", SingleUserBotDm: true},
+			wantScope: "gchat:users/42",
+		},
+		{
+			name:      "distinct DM user gets distinct scope",
+			user:      &User{Name: "users/99", Email: "bob@example.com"},
+			space:     &Space{Name: "spaces/dm_bob", Type: "DM", SingleUserBotDm: true},
+			wantScope: "gchat:users/99",
+		},
+		{
+			name:      "DM trims whitespace around user name",
+			user:      &User{Name: "  users/42  "},
+			space:     &Space{Name: "spaces/dm_alice", Type: "DM", SingleUserBotDm: true},
+			wantScope: "gchat:users/42",
+		},
+		{
+			name:      "DM with blank user name falls back to space name",
+			user:      &User{Name: "   "},
+			space:     &Space{Name: "spaces/dm_anon", Type: "DM", SingleUserBotDm: true},
+			wantScope: "gchat:spaces/dm_anon",
+		},
+		{
+			name:            "multi-user Space scopes by space not starter user",
+			multiuserSpaces: true,
+			user:            &User{Name: "users/42", Email: "alice@example.com"},
+			space:           &Space{Name: "spaces/TEAM_1", Type: "ROOM", SingleUserBotDm: false},
+			wantScope:       "gchat:spaces/TEAM_1",
+		},
+		{
+			name:       "HISTORY_OFF DM uses ephemeral per-turn scope",
+			user:       &User{Name: "users/42", Email: "alice@example.com"},
+			space:      &Space{Name: "spaces/dm_off", Type: "DM", SingleUserBotDm: true, SpaceHistoryState: HistoryStateOff},
+			wantPrefix: "gchat:ephemeral:gt_",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got A2ASendRequest
+			agent := &stubAgentClient{
+				sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+					got = req
+					return A2ATask{
+						ID:        "t1",
+						ContextID: "c1",
+						Status:    A2ATaskStatus{State: TaskStateCompleted},
+						Artifacts: []A2AArtifact{{Name: "response", Parts: []A2APart{{Text: "ok"}}}},
+					}, nil
+				},
+			}
+			cfg := validTestConfig()
+			cfg.MultiuserSpaces = tc.multiuserSpaces
+			h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
+			if err != nil {
+				t.Fatalf("NewHandler: %v", err)
+			}
+			postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
+				User: tc.user,
+				MessagePayload: &MessagePayload{
+					Space:   tc.space,
+					Message: &IncomingMessage{Text: "hi", Thread: &Thread{Name: "spaces/TEAM_1/threads/th1"}},
+				},
+			}})
+
+			gotScope, _ := got.Metadata["scope"].(string)
+			if tc.wantScope != "" && gotScope != tc.wantScope {
+				t.Fatalf("scope = %q, want %q", gotScope, tc.wantScope)
+			}
+			if tc.wantPrefix != "" && !strings.HasPrefix(gotScope, tc.wantPrefix) {
+				t.Fatalf("scope = %q, want prefix %q", gotScope, tc.wantPrefix)
+			}
+		})
+	}
+
+	t.Run("HISTORY_OFF turns produce distinct ephemeral scopes", func(t *testing.T) {
+		var scopes []string
+		agent := &stubAgentClient{
+			sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+				s, _ := req.Metadata["scope"].(string)
+				scopes = append(scopes, s)
+				return A2ATask{
+					ID:        "t1",
+					ContextID: "c1",
+					Status:    A2ATaskStatus{State: TaskStateCompleted},
+					Artifacts: []A2AArtifact{{Name: "response", Parts: []A2APart{{Text: "ok"}}}},
+				}, nil
+			},
+		}
+		h, _ := NewHandler(HandlerDeps{Config: validTestConfig(), Verifier: stubVerifier{}, Agent: agent})
+		ev := Event{Chat: &ChatEvent{
+			User: &User{Name: "users/42"},
+			MessagePayload: &MessagePayload{
+				Space:   &Space{Name: "spaces/dm_off", SingleUserBotDm: true, SpaceHistoryState: HistoryStateOff},
+				Message: &IncomingMessage{Text: "secret"},
+			},
+		}}
+		postEvent(t, h.Routes(), ev)
+		postEvent(t, h.Routes(), ev)
+		if len(scopes) != 2 || scopes[0] == scopes[1] {
+			t.Fatalf("expected two distinct ephemeral scopes, got %v", scopes)
+		}
+	})
+
+	t.Run("preserves existing non-empty scope without mutating caller metadata", func(t *testing.T) {
+		var got A2ASendRequest
+		agent := &stubAgentClient{
+			sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+				got = req
+				return A2ATask{
+					ID:        "t1",
+					ContextID: "c1",
+					Status:    A2ATaskStatus{State: TaskStateCompleted},
+					Artifacts: []A2AArtifact{{Name: "response", Parts: []A2APart{{Text: "ok"}}}},
+				}, nil
+			},
+		}
+		h, _ := NewHandler(HandlerDeps{Config: validTestConfig(), Verifier: stubVerifier{}, Agent: agent})
+		origMeta := map[string]any{"plan_decision": map[string]any{"decision": "approve"}}
+		_, _ = h.executeTurn(context.Background(), &Space{Name: "spaces/dm", SingleUserBotDm: true}, &User{Name: "users/42"}, "", A2ASendRequest{
+			Text:     "approve",
+			Metadata: origMeta,
+		}, false)
+		if _, mutated := origMeta["scope"]; mutated {
+			t.Fatalf("caller metadata map was mutated: %v", origMeta)
+		}
+		if got.Metadata["scope"] != "gchat:users/42" {
+			t.Fatalf("got scope = %v, want gchat:users/42", got.Metadata["scope"])
+		}
+		if _, hasPlan := got.Metadata["plan_decision"]; !hasPlan {
+			t.Fatalf("plan_decision was dropped from metadata: %v", got.Metadata)
+		}
+
+		_, _ = h.executeTurn(context.Background(), &Space{Name: "spaces/dm", SingleUserBotDm: true}, &User{Name: "users/42"}, "", A2ASendRequest{
+			Text:     "custom",
+			Metadata: map[string]any{"scope": "custom-scope"},
+		}, false)
+		if got.Metadata["scope"] != "custom-scope" {
+			t.Fatalf("got scope = %v, want custom-scope", got.Metadata["scope"])
+		}
+	})
 }

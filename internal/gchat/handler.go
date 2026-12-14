@@ -396,12 +396,12 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, threadName string, req A2ASendRequest, isUpdate bool) (SyncResponse, bool) {
 	ownerName := ""
 	if user != nil {
-		ownerName = user.Name
+		ownerName = strings.TrimSpace(user.Name)
 	}
 	spaceName := ""
 	historyOff := false
 	if space != nil {
-		spaceName = space.Name
+		spaceName = strings.TrimSpace(space.Name)
 		historyOff = strings.EqualFold(strings.TrimSpace(space.SpaceHistoryState), HistoryStateOff)
 	}
 
@@ -412,6 +412,20 @@ func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, thr
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
 		}), false
+	}
+
+	// All Chat traffic reaches Brain under the adapter's single service account,
+	// so set an explicit A2A scope to keep sessions and GEAP Memory Bank entries
+	// isolated per DM user, per shared Space, or per off-the-record turn.
+	if scope := resolveA2AScope(space, user, historyOff, rec.LocalID); scope != "" {
+		if existing, ok := req.Metadata["scope"].(string); !ok || strings.TrimSpace(existing) == "" {
+			meta := make(map[string]any, len(req.Metadata)+1)
+			for k, v := range req.Metadata {
+				meta[k] = v
+			}
+			meta["scope"] = scope
+			req.Metadata = meta
+		}
 	}
 
 	card := h.fetchAgentCardBestEffort(ctx)
@@ -560,6 +574,33 @@ func extractThreadName(msg *IncomingMessage) string {
 		return ""
 	}
 	return strings.TrimSpace(msg.Thread.Name)
+}
+
+func resolveA2AScope(space *Space, user *User, historyOff bool, localTaskID string) string {
+	if historyOff {
+		if id := strings.TrimSpace(localTaskID); id != "" {
+			return "gchat:ephemeral:" + id
+		}
+		return ""
+	}
+	spaceName := ""
+	if space != nil {
+		spaceName = strings.TrimSpace(space.Name)
+		if !space.SingleUserBotDm && spaceName != "" {
+			// Shared multi-user Spaces must never inherit or write into a
+			// single participant's 1:1 DM Memory Bank scope.
+			return "gchat:" + spaceName
+		}
+	}
+	if user != nil {
+		if ownerName := strings.TrimSpace(user.Name); ownerName != "" {
+			return "gchat:" + ownerName
+		}
+	}
+	if spaceName != "" {
+		return "gchat:" + spaceName
+	}
+	return ""
 }
 
 func wrapSync(isUpdate bool, msg OutgoingMessage) SyncResponse {

@@ -16,6 +16,7 @@ package gchat_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -170,5 +171,156 @@ func TestGChatAdapterToRealBrainLoopback(t *testing.T) {
 	}})
 	if !strings.Contains(statusAfter.HostAppDataAction.ChatDataAction.CreateMessageAction.Message.Text, "none (new session") {
 		t.Fatalf("expected cleared session after /new, got %q", statusAfter.HostAppDataAction.ChatDataAction.CreateMessageAction.Message.Text)
+	}
+}
+
+func TestGChatAdapterScopeIsolationEndToEnd(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	coord := coordinator.New(coordinator.Dependencies{
+		Logger:       logger,
+		Sessions:     store,
+		Memories:     store,
+		Hands:        exec,
+		Harness:      brain.StubHarness{},
+		AgentName:    "Loopback Scoped Agent",
+		DefaultModel: "stub",
+		HandsMode:    "local",
+		StateMode:    "memory",
+		OTelMode:     "off",
+	})
+	brainSrv := httptest.NewServer(api.NewServer(api.Dependencies{
+		Coordinator:      coord,
+		Logger:           logger,
+		AgentName:        "Loopback Scoped Agent",
+		AgentDescription: "Verifies Chat A2A scope isolation",
+	}).Handler())
+	defer brainSrv.Close()
+
+	cfg := gchat.Config{
+		Port:              "8080",
+		LogLevel:          "info",
+		A2ATargetURL:      brainSrv.URL,
+		A2ARequestTimeout: 30 * time.Second,
+		OIDCVerifyMode:    gchat.OIDCVerifyNone,
+		AsyncMode:         gchat.AsyncModeCardRefresh,
+		SyncBudget:        10 * time.Second,
+		ChatAPIBaseURL:    gchat.DefaultChatAPIBaseURL,
+		MultiuserSpaces:   true,
+		MaxInflightTasks:  16,
+		TaskTTL:           10 * time.Minute,
+		MaxBodyBytes:      gchat.DefaultMaxBodyBytes,
+	}
+	verifier, err := gchat.NewVerifier(gchat.VerifierConfig{Mode: gchat.OIDCVerifyNone})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+	a2aClient, err := gchat.NewHTTPA2AClient(gchat.A2AClientConfig{
+		TargetURL:  brainSrv.URL,
+		HTTPClient: brainSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPA2AClient: %v", err)
+	}
+	handler, err := gchat.NewHandler(gchat.HandlerDeps{
+		Config:   cfg,
+		Verifier: verifier,
+		Agent:    a2aClient,
+		Logger:   logger,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	adapterSrv := httptest.NewServer(handler.Routes())
+	defer adapterSrv.Close()
+
+	post := func(ev gchat.Event) {
+		t.Helper()
+		raw, _ := json.Marshal(ev)
+		resp, err := adapterSrv.Client().Post(adapterSrv.URL+"/", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("POST /: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d", resp.StatusCode)
+		}
+	}
+
+	alice := &gchat.User{Name: "users/alice", DisplayName: "Alice"}
+	bob := &gchat.User{Name: "users/bob", DisplayName: "Bob"}
+
+	// 1. Alice and Bob send 1:1 DMs -> separate per-user scopes.
+	post(gchat.Event{Chat: &gchat.ChatEvent{
+		User: alice,
+		MessagePayload: &gchat.MessagePayload{
+			Space:   &gchat.Space{Name: "spaces/dm_alice", SingleUserBotDm: true},
+			Message: &gchat.IncomingMessage{Text: "Remember I prefer concise bullet lists"},
+		},
+	}})
+	post(gchat.Event{Chat: &gchat.ChatEvent{
+		User: bob,
+		MessagePayload: &gchat.MessagePayload{
+			Space:   &gchat.Space{Name: "spaces/dm_bob", SingleUserBotDm: true},
+			Message: &gchat.IncomingMessage{Text: "Hello from Bob"},
+		},
+	}})
+
+	// 2. Alice starts a thread in a shared multi-user Space, Bob replies -> Space scope, NOT Alice's DM scope.
+	teamSpace := &gchat.Space{Name: "spaces/TEAM_SPACE", Type: "ROOM", SingleUserBotDm: false}
+	teamThread := &gchat.Thread{Name: "spaces/TEAM_SPACE/threads/t1"}
+	post(gchat.Event{Chat: &gchat.ChatEvent{
+		User: alice,
+		MessagePayload: &gchat.MessagePayload{
+			Space:   teamSpace,
+			Message: &gchat.IncomingMessage{Text: "Team status check", Thread: teamThread},
+		},
+	}})
+	post(gchat.Event{Chat: &gchat.ChatEvent{
+		User: bob,
+		MessagePayload: &gchat.MessagePayload{
+			Space:   teamSpace,
+			Message: &gchat.IncomingMessage{Text: "Follow up from Bob", Thread: teamThread},
+		},
+	}})
+
+	// 3. Alice sends a HISTORY_OFF DM -> ephemeral scope (does not share gchat:users/alice).
+	post(gchat.Event{Chat: &gchat.ChatEvent{
+		User: alice,
+		MessagePayload: &gchat.MessagePayload{
+			Space:   &gchat.Space{Name: "spaces/dm_alice_off", SingleUserBotDm: true, SpaceHistoryState: gchat.HistoryStateOff},
+			Message: &gchat.IncomingMessage{Text: "Off the record"},
+		},
+	}})
+
+	listed, err := store.ListSessions(context.Background(), state.ListSessionsOptions{Limit: 20})
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(listed.Sessions) != 4 {
+		t.Fatalf("expected 4 sessions (alice DM, bob DM, team thread, history-off DM), got %d", len(listed.Sessions))
+	}
+
+	scopes := make(map[string]int, len(listed.Sessions))
+	ephemeralCount := 0
+	for _, sess := range listed.Sessions {
+		if strings.HasPrefix(sess.Scope, "gchat:ephemeral:gt_") {
+			ephemeralCount++
+			continue
+		}
+		scopes[sess.Scope]++
+	}
+	if scopes["gchat:users/alice"] != 1 {
+		t.Fatalf("expected 1 session with scope gchat:users/alice, got %v", scopes)
+	}
+	if scopes["gchat:users/bob"] != 1 {
+		t.Fatalf("expected 1 session with scope gchat:users/bob, got %v", scopes)
+	}
+	if scopes["gchat:spaces/TEAM_SPACE"] != 1 {
+		t.Fatalf("expected 1 shared space session with scope gchat:spaces/TEAM_SPACE, got %v", scopes)
+	}
+	if ephemeralCount != 1 {
+		t.Fatalf("expected 1 ephemeral HISTORY_OFF session, got %d (scopes=%v)", ephemeralCount, scopes)
 	}
 }
