@@ -39,7 +39,7 @@ func EnsureSessionDir(root, sessionID string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve workspace root: %w", err)
 	}
-	if err := os.MkdirAll(absRoot, 0o750); err != nil { //nolint:gosec // Workspace root is configured at startup and validated below.
+	if err := os.MkdirAll(absRoot, 0o755); err != nil { //nolint:gosec // Workspace root is configured at startup; 0755 is required for Cloud Run Sandbox subPath container traversal.
 		return "", fmt.Errorf("create workspace root: %w", err)
 	}
 	realRoot, err := filepath.EvalSymlinks(absRoot)
@@ -50,8 +50,11 @@ func EnsureSessionDir(root, sessionID string) (string, error) {
 	if !isWithin(realRoot, dir) {
 		return "", fmt.Errorf("%w: session dir %q", ErrPathEscape, sessionID)
 	}
-	if err := os.MkdirAll(dir, 0o750); err != nil { //nolint:gosec // sessionID is validated by ValidateSessionID and confined via isWithin.
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // sessionID is validated by ValidateSessionID; 0755 is required for Cloud Run Sandbox subPath container traversal.
 		return "", fmt.Errorf("create session workspace: %w", err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // Ensure o+rx even under restrictive process umask so Hands sandbox container can traverse /workspace.
+		return "", fmt.Errorf("chmod session workspace: %w", err)
 	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {

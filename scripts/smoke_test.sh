@@ -64,10 +64,18 @@ SESS1_JSON="$(curl -fsSL -X POST "${AUTH_HEADER[@]}" \
 SESS1_ID="$(printf '%s' "${SESS1_JSON}" | python3 -c "import json,sys; print(json.load(sys.stdin)['session_id'])")"
 echo "    Created session 1: ${SESS1_ID}"
 
-curl -fsSL -N -X POST "${AUTH_HEADER[@]}" \
+SESS1_OUT="$(curl -fsSL -N -X POST "${AUTH_HEADER[@]}" \
   -H "Content-Type: application/json" \
   -d '{"message":"Give me the 10-day weather forecast for Tokyo. I prefer Celsius and concise bullets."}' \
-  "${BASE_URL}/v1/sessions/${SESS1_ID}/messages"
+  "${BASE_URL}/v1/sessions/${SESS1_ID}/messages")"
+printf '%s\n' "${SESS1_OUT}"
+printf '%s' "${SESS1_OUT}" | python3 -c "
+import json, sys
+text = sys.stdin.read()
+assert 'Permission denied' not in text, 'FAIL: sandbox Permission denied in session 1'
+done_lines = [l[6:] for l in text.splitlines() if l.startswith('data: ') and '\"final_text\"' in l]
+assert done_lines and json.loads(done_lines[-1]).get('final_text', '').strip(), 'FAIL: empty final_text in session 1'
+"
 echo ""
 
 echo "==> [3/6] Session 2: 10-day London forecast (verifying cross-session memory recall)"
@@ -78,10 +86,18 @@ SESS2_JSON="$(curl -fsSL -X POST "${AUTH_HEADER[@]}" \
 SESS2_ID="$(printf '%s' "${SESS2_JSON}" | python3 -c "import json,sys; print(json.load(sys.stdin)['session_id'])")"
 echo "    Created session 2: ${SESS2_ID}"
 
-curl -fsSL -N -X POST "${AUTH_HEADER[@]}" \
+SESS2_OUT="$(curl -fsSL -N -X POST "${AUTH_HEADER[@]}" \
   -H "Content-Type: application/json" \
   -d '{"message":"Now give me the 10-day weather forecast for London."}' \
-  "${BASE_URL}/v1/sessions/${SESS2_ID}/messages"
+  "${BASE_URL}/v1/sessions/${SESS2_ID}/messages")"
+printf '%s\n' "${SESS2_OUT}"
+printf '%s' "${SESS2_OUT}" | python3 -c "
+import json, sys
+text = sys.stdin.read()
+assert 'Permission denied' not in text, 'FAIL: sandbox Permission denied in session 2'
+done_lines = [l[6:] for l in text.splitlines() if l.startswith('data: ') and '\"final_text\"' in l]
+assert done_lines and json.loads(done_lines[-1]).get('final_text', '').strip(), 'FAIL: empty final_text in session 2'
+"
 echo ""
 
 echo "==> [4/6] Cleaning up smoke-test sessions via DELETE /v1/sessions/{id}"

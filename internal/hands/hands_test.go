@@ -311,3 +311,18 @@ func TestRemoveWorkspaceSecurityAndIdempotency(t *testing.T) {
 		t.Fatalf("outside directory must remain intact: %v", err)
 	}
 }
+
+func TestEnsureSessionDirTraversalPermissions(t *testing.T) {
+	root := t.TempDir()
+	dir, err := EnsureSessionDir(root, "sess_perm_01")
+	if err != nil {
+		t.Fatalf("EnsureSessionDir: %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("Stat(%q): %v", dir, err)
+	}
+	if got := info.Mode().Perm(); got&0o005 != 0o005 {
+		t.Fatalf("session dir mode = %o, want world read+traverse bits (0755) for Cloud Run Sandbox subPath mount", got)
+	}
+}
