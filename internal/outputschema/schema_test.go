@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 const sampleVerdictSchema = `{
@@ -247,5 +248,63 @@ func TestLoadFromDisk(t *testing.T) {
 	}
 	if _, err := Load(LoadOptions{Path: bigPath}); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
 		t.Fatalf("expected oversized schema error, got %v", err)
+	}
+}
+
+func TestInlineLocalDefs(t *testing.T) {
+	spec, err := Parse([]byte(sampleVerdictSchema), LoadOptions{Mode: ModeRequired})
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	inlined := InlineLocalDefs(spec.RawSchema)
+	if _, hasDefs := inlined["$defs"]; hasDefs {
+		t.Fatalf("expected $defs to be stripped, got %+v", inlined)
+	}
+	raw, err := json.Marshal(inlined)
+	if err != nil {
+		t.Fatalf("marshal inlined schema: %v", err)
+	}
+	if strings.Contains(string(raw), `"$ref"`) || strings.Contains(string(raw), `"$defs"`) {
+		t.Fatalf("expected no remaining $ref/$defs in %s", string(raw))
+	}
+	if !strings.Contains(string(raw), `"rule_id"`) {
+		t.Fatalf("expected inlined rule properties in %s", string(raw))
+	}
+
+	// Recursive cycle should terminate cleanly without dangling $ref.
+	cyclic := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"node": map[string]any{"$ref": "#/definitions/TreeNode", "description": "root node"},
+		},
+		"definitions": map[string]any{
+			"TreeNode": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"child": map[string]any{"$ref": "#/definitions/TreeNode"},
+				},
+			},
+		},
+	}
+	cyclicInlined := InlineLocalDefs(cyclic)
+	cyclicRaw, err := json.Marshal(cyclicInlined)
+	if err != nil {
+		t.Fatalf("marshal cyclic inlined schema: %v", err)
+	}
+	if strings.Contains(string(cyclicRaw), `"$ref"`) || strings.Contains(string(cyclicRaw), `"definitions"`) {
+		t.Fatalf("expected cyclic schema to strip $ref/definitions, got %s", string(cyclicRaw))
+	}
+	if !strings.Contains(string(cyclicRaw), `"root node"`) {
+		t.Fatalf("expected sibling description to be preserved, got %s", string(cyclicRaw))
+	}
+}
+
+func TestTruncateStringPreservesUTF8(t *testing.T) {
+	s := "hello 世界 🚀 world"
+	for limit := 0; limit <= len(s); limit++ {
+		got := truncateString(s, limit)
+		if !utf8.ValidString(got) {
+			t.Fatalf("truncateString(%q, %d) produced invalid UTF-8: %q", s, limit, got)
+		}
 	}
 }

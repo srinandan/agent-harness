@@ -71,7 +71,7 @@ func TestLocalExecKillsChildProcessGroupOnTimeout(t *testing.T) {
 	start := time.Now()
 	res, err := exec.Exec(context.Background(), "sess-s21-pgid", ExecRequest{
 		Command: []string{"sh", "-c", "sleep 30 & wait"},
-		Timeout: 1 * time.Second,
+		Timeout: 150 * time.Millisecond,
 	})
 	elapsed := time.Since(start)
 	if err != nil {

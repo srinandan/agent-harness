@@ -181,3 +181,53 @@ func TestMCPServerOmitsStructuredOutputToolWhenUnconfigured(t *testing.T) {
 		}
 	}
 }
+
+func TestHandsToolSchemasInlinesLocalDefs(t *testing.T) {
+	spec, err := outputschema.Parse([]byte(`{
+		"type": "object",
+		"required": ["rules"],
+		"properties": {
+			"rules": {
+				"type": "array",
+				"items": {"$ref": "#/$defs/rule"}
+			}
+		},
+		"$defs": {
+			"rule": {
+				"type": "object",
+				"required": ["id"],
+				"properties": {
+					"id": {"type": "string"}
+				}
+			}
+		}
+	}`), outputschema.LoadOptions{
+		Mode:         outputschema.ModeRequired,
+		ArtifactName: "verdict",
+		ToolName:     "emit_structured_output",
+	})
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	tools := handsToolSchemas(false, spec)
+	var schema map[string]any
+	for _, tool := range tools {
+		if tool["name"] == "emit_structured_output" {
+			schema, _ = tool["inputSchema"].(map[string]any)
+		}
+	}
+	if schema == nil {
+		t.Fatalf("emit_structured_output missing from handsToolSchemas")
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("marshal inputSchema: %v", err)
+	}
+	if strings.Contains(string(raw), `"$defs"`) || strings.Contains(string(raw), `"$ref"`) {
+		t.Fatalf("expected $defs/$ref to be inlined in handsToolSchemas, got %s", string(raw))
+	}
+	if !strings.Contains(string(raw), `"id"`) {
+		t.Fatalf("expected inlined rule property in handsToolSchemas, got %s", string(raw))
+	}
+}

@@ -27,18 +27,16 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/coordinator"
-	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
 const (
-	a2aRoleUser  = "ROLE_USER"
 	a2aRoleAgent = "ROLE_AGENT"
 
-	a2aStateSubmitted     = "TASK_STATE_SUBMITTED"
 	a2aStateWorking       = "TASK_STATE_WORKING"
 	a2aStateCompleted     = "TASK_STATE_COMPLETED"
 	a2aStateFailed        = "TASK_STATE_FAILED"
@@ -233,7 +231,7 @@ func truncateA2ATaskText(task *a2aTask, maxTextBytes int) {
 	for i := range task.Artifacts {
 		for j := range task.Artifacts[i].Parts {
 			if len(task.Artifacts[i].Parts[j].Text) > maxTextBytes {
-				task.Artifacts[i].Parts[j].Text = task.Artifacts[i].Parts[j].Text[:maxTextBytes] + "...[truncated]"
+				task.Artifacts[i].Parts[j].Text = truncateUTF8String(task.Artifacts[i].Parts[j].Text, maxTextBytes)
 			}
 		}
 	}
@@ -242,11 +240,25 @@ func truncateA2ATaskText(task *a2aTask, maxTextBytes int) {
 		msgCopy.Parts = append([]a2aPart(nil), task.Status.Message.Parts...)
 		for i := range msgCopy.Parts {
 			if len(msgCopy.Parts[i].Text) > maxTextBytes {
-				msgCopy.Parts[i].Text = msgCopy.Parts[i].Text[:maxTextBytes] + "...[truncated]"
+				msgCopy.Parts[i].Text = truncateUTF8String(msgCopy.Parts[i].Text, maxTextBytes)
 			}
 		}
 		task.Status.Message = &msgCopy
 	}
+}
+
+func truncateUTF8String(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return "...[truncated]"
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...[truncated]"
 }
 
 // hydrateA2ATaskArtifacts re-reads workspace output files referenced by stored
@@ -342,7 +354,7 @@ func sessionIDFromTaskID(taskID string) (string, bool) {
 	if _, err := hex.DecodeString(suffix); err != nil {
 		return "", false
 	}
-	if err := hands.ValidateSessionID(sessionID); err != nil {
+	if err := state.ValidateSessionID(sessionID); err != nil {
 		return "", false
 	}
 	return sessionID, true
@@ -682,7 +694,9 @@ func parseA2AOutputFiles(meta map[string]any) []string {
 func (s *Server) loadA2AOutputArtifacts(ctx context.Context, sessionID string, paths []string, caller auth.CallerIdentity) []a2aArtifact {
 	var artifacts []a2aArtifact
 	for _, relPath := range paths {
-		data, cleanRel, err := s.coord.ReadSessionFile(ctx, sessionID, relPath, caller)
+		// S5(a): loadA2AOutputArtifacts runs inside RunTurn's AfterExecute hook
+		// while the per-session turn lock is already held.
+		data, cleanRel, err := s.coord.ReadSessionFileLocked(ctx, sessionID, relPath, caller)
 		if err != nil || len(data) > maxA2AFilePartBytes {
 			continue
 		}

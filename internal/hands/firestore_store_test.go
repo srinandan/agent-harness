@@ -80,7 +80,36 @@ func (f *fakeFirestoreServer) handle(w http.ResponseWriter, r *http.Request) {
 	resource := strings.TrimPrefix(r.URL.Path, "/v1/")
 	switch r.Method {
 	case http.MethodGet:
-		f.handleList(w, r, resource)
+		if strings.HasSuffix(resource, "/files") {
+			f.handleList(w, r, resource)
+			return
+		}
+		doc, ok := f.docs[resource]
+		if !ok {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(doc)
+	case http.MethodPost:
+		if strings.HasSuffix(resource, "/documents:commit") {
+			var req fsCommitRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			for _, wr := range req.Writes {
+				if wr.Update != nil && wr.Update.Name != "" {
+					f.docs[wr.Update.Name] = *wr.Update
+				} else if wr.Delete != "" {
+					delete(f.docs, wr.Delete)
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"writeResults":[]}`))
+			return
+		}
+		http.Error(w, "not found", http.StatusNotFound)
 	case http.MethodPatch:
 		var doc fsDocument
 		if err := json.NewDecoder(r.Body).Decode(&doc); err != nil {
@@ -412,9 +441,12 @@ func TestFirestoreWorkspaceStoreDirtyFlushTTLAndDelete(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
+	var screenMu sync.Mutex
 	var screened []string
 	screener := ContentScreenerFunc(func(_ context.Context, relPath, _ string) error {
+		screenMu.Lock()
 		screened = append(screened, relPath)
+		screenMu.Unlock()
 		return nil
 	})
 
@@ -541,18 +573,23 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 		}
 	})
 
-	t.Run("per-file size cap violation", func(t *testing.T) {
+	t.Run("oversized text file skipped without aborting flush", func(t *testing.T) {
 		fake := newFakeFirestoreServer(t, 10)
 		store, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: fake.server.URL + "/v1", MaxFileBytes: 16, MaxFiles: 10, Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		ws := t.TempDir()
 		mustWriteFile(t, filepath.Join(ws, "too_big.txt"), []byte(strings.Repeat("a", 17)))
-		if _, err := store.Flush(ctx, sessID, owner, ws, WorkspaceSnapshot{}, nil); !errors.Is(err, ErrWorkspaceFileTooLarge) {
-			t.Fatalf("Flush err = %v, want ErrWorkspaceFileTooLarge", err)
+		mustWriteFile(t, filepath.Join(ws, "small.txt"), []byte("ok"))
+		res, err := store.Flush(ctx, sessID, owner, ws, WorkspaceSnapshot{}, nil)
+		if err != nil {
+			t.Fatalf("Flush err = %v, want oversized file skipped", err)
 		}
-		if fake.docCount() != 0 {
-			t.Fatalf("expected 0 writes on size cap violation, got %d", fake.docCount())
+		if res.SkippedOversized != 1 || res.Written != 1 {
+			t.Fatalf("FlushResult = %+v, want SkippedOversized=1 Written=1", res)
+		}
+		if fake.docCount() != 1 {
+			t.Fatalf("expected 1 persisted doc (small.txt), got %d", fake.docCount())
 		}
 	})
 
@@ -630,6 +667,132 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 			t.Fatalf("err = %v, want HTTP 503", err)
 		}
 	})
+}
+
+func TestFirestoreWorkspaceStoreBatchingHydrateFileAndCleanLeftover(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeFirestoreServer(t, 100)
+	store, err := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		ProjectID: "demo-proj",
+		BaseURL:   fake.server.URL + "/v1",
+		Tokens:    gcpauth.StaticTokenProvider("test-token"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID := "sess_batch_001"
+	owner := "accounts.google.com:alice"
+	ws := t.TempDir()
+	for i := range 5 {
+		mustWriteFile(t, filepath.Join(ws, fmt.Sprintf("file_%d.txt", i)), []byte(fmt.Sprintf("content-%d", i)))
+	}
+
+	fake.resetRequests()
+	res, err := store.Flush(ctx, sessID, owner, ws, WorkspaceSnapshot{}, nil)
+	if err != nil {
+		t.Fatalf("Flush() error = %v", err)
+	}
+	if res.Written != 5 {
+		t.Fatalf("Written = %d, want 5", res.Written)
+	}
+	// Flush must use 1 owner list GET + 1 documents:commit POST (not 5 PATCH RPCs).
+	reqs := fake.recordedRequests()
+	if len(reqs) != 2 || !strings.HasPrefix(reqs[0], "GET ") || !strings.HasSuffix(reqs[1], "/documents:commit") {
+		t.Fatalf("expected [GET list, POST documents:commit], got %v", reqs)
+	}
+
+	// Hydrate onto the same workspace must skip rewriting files with matching SHA-256.
+	targetPath := filepath.Join(ws, "file_0.txt")
+	past := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(targetPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Hydrate(ctx, sessID, owner, ws); err != nil {
+		t.Fatalf("Hydrate() error = %v", err)
+	}
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(past) {
+		t.Fatalf("expected Hydrate to skip rewrite for identical SHA-256; mtime=%v want=%v", info.ModTime(), past)
+	}
+
+	// HydrateFile fetches a single doc directly without listing the collection.
+	coldWS := t.TempDir()
+	fake.resetRequests()
+	found, err := store.HydrateFile(ctx, sessID, owner, coldWS, "file_2.txt")
+	if err != nil || !found {
+		t.Fatalf("HydrateFile = (%v, %v), want (true, nil)", found, err)
+	}
+	reqs = fake.recordedRequests()
+	if len(reqs) != 1 || !strings.HasSuffix(reqs[0], "/files/"+fileDocID("file_2.txt")) {
+		t.Fatalf("expected single doc GET, got %v", reqs)
+	}
+	gotData, err := os.ReadFile(filepath.Join(coldWS, "file_2.txt"))
+	if err != nil || string(gotData) != "content-2" {
+		t.Fatalf("HydrateFile content = (%q, %v), want content-2", string(gotData), err)
+	}
+
+	// Missing doc returns (false, nil).
+	found, err = store.HydrateFile(ctx, sessID, owner, coldWS, "nope.txt")
+	if err != nil || found {
+		t.Fatalf("HydrateFile(missing) = (%v, %v), want (false, nil)", found, err)
+	}
+
+	// Cross-tenant HydrateFile fails closed.
+	if _, err := store.HydrateFile(ctx, sessID, "bob", coldWS, "file_2.txt"); !errors.Is(err, ErrWorkspaceTenantMismatch) {
+		t.Fatalf("cross-tenant HydrateFile err = %v, want ErrWorkspaceTenantMismatch", err)
+	}
+
+	// CleanLeftover rejects cross-tenant non-empty owner, cleans same owner and empty owner.
+	if err := store.CleanLeftover(ctx, sessID, "bob"); !errors.Is(err, ErrWorkspaceTenantMismatch) {
+		t.Fatalf("CleanLeftover(other owner) err = %v, want ErrWorkspaceTenantMismatch", err)
+	}
+	if err := store.CleanLeftover(ctx, sessID, ""); !errors.Is(err, ErrWorkspaceTenantMismatch) {
+		t.Fatalf("CleanLeftover(unauth against auth doc) err = %v, want ErrWorkspaceTenantMismatch", err)
+	}
+	fake.resetRequests()
+	if err := store.CleanLeftover(ctx, sessID, owner); err != nil {
+		t.Fatalf("CleanLeftover(same owner) err = %v", err)
+	}
+	if fake.docCount() != 0 {
+		t.Fatalf("expected 0 docs after CleanLeftover, got %d", fake.docCount())
+	}
+	// CleanLeftover also uses 1 GET + 1 commit.
+	reqs = fake.recordedRequests()
+	if len(reqs) != 2 || !strings.HasSuffix(reqs[1], "/documents:commit") {
+		t.Fatalf("expected batched commit on CleanLeftover, got %v", reqs)
+	}
+
+	// Unauthenticated leftover doc (ownerSubject == "") can be cleaned by both unauth and auth callers.
+	fake.seedDoc("demo-proj", "(default)", "workspaces", sessID, fileDocID("anon.txt"), "anon.txt", "", "anon", "")
+	if err := store.CleanLeftover(ctx, sessID, owner); err != nil {
+		t.Fatalf("CleanLeftover(auth over anon leftover) err = %v", err)
+	}
+	if fake.docCount() != 0 {
+		t.Fatalf("expected anon leftover deleted, got %d", fake.docCount())
+	}
+
+	// Document missing ownerSubject field entirely must fail closed even for unauthenticated caller.
+	missingOwnerName := fmt.Sprintf("projects/demo-proj/databases/(default)/documents/workspaces/%s/files/%s", sessID, fileDocID("spoof.txt"))
+	relPath := "spoof.txt"
+	content := "spoof"
+	fake.mu.Lock()
+	fake.docs[missingOwnerName] = fsDocument{
+		Name: missingOwnerName,
+		Fields: map[string]fsValue{
+			"path":    {StringValue: &relPath},
+			"content": {StringValue: &content},
+		},
+	}
+	fake.mu.Unlock()
+	if _, err := store.Hydrate(ctx, sessID, "", t.TempDir()); !errors.Is(err, ErrWorkspaceTenantMismatch) {
+		t.Fatalf("Hydrate(missing ownerSubject) err = %v, want ErrWorkspaceTenantMismatch", err)
+	}
+	if err := store.CleanLeftover(ctx, sessID, ""); !errors.Is(err, ErrWorkspaceTenantMismatch) {
+		t.Fatalf("CleanLeftover(missing ownerSubject) err = %v, want ErrWorkspaceTenantMismatch", err)
+	}
 }
 
 func mustWriteFile(t *testing.T, p string, data []byte) {

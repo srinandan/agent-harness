@@ -200,21 +200,6 @@ func (s *MCPServer) sessionToken(sessionID string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// BindSessionTurn associates the active turn's OpenTelemetry SpanContext and an
-// optional lazy skill-staging callback with sessionID so loopback Hands MCP
-// calls nest under the parent `invoke_agent` span and report staged skill
-// provenance back to the turn coordinator (ADR-0011).
-func (s *MCPServer) BindSessionTurn(sessionID string, ctx context.Context, onSkill func(StagedSkillResult)) func() {
-	return s.BindSessionTurnWithOptions(sessionID, ctx, TurnBindingOptions{OnSkill: onSkill})
-}
-
-// BindSessionTurnReadOnly binds the active turn like BindSessionTurn while
-// denying mutating Hands tools (sandbox_write_file and sandbox_exec) during
-// Plan-Execute-Review's read-only planning phase (ADR-0013).
-func (s *MCPServer) BindSessionTurnReadOnly(sessionID string, ctx context.Context, onSkill func(StagedSkillResult)) func() {
-	return s.BindSessionTurnWithOptions(sessionID, ctx, TurnBindingOptions{OnSkill: onSkill, ReadOnly: true})
-}
-
 // BindSessionTurnWithOptions binds the active turn context, read-only mode,
 // skill provenance callback, and pre-execution tool gate to sessionID.
 func (s *MCPServer) BindSessionTurnWithOptions(sessionID string, ctx context.Context, opts TurnBindingOptions) func() {
@@ -686,7 +671,7 @@ func handsToolSchemas(includeStageSkill bool, outSchema *outputschema.Spec) []ma
 		tools = append(tools, map[string]any{
 			"name":        outSchema.ToolName,
 			"description": outSchema.ToolDescription(),
-			"inputSchema": outSchema.RawSchema,
+			"inputSchema": outputschema.InlineLocalDefs(outSchema.RawSchema),
 		})
 	}
 	return tools

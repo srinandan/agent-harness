@@ -106,8 +106,10 @@ type stsTokenResponse struct {
 	AccessToken string `json:"access_token"`
 	TokenType   string `json:"token_type"`
 	ExpiresIn   int64  `json:"expires_in"`
-	Error       string `json:"error"`
-	ErrorDesc   string `json:"error_description"`
+	// Only the machine-readable OAuth error code is decoded; error_description
+	// is intentionally ignored because upstream STS servers may echo raw caller
+	// subject_token assertions.
+	Error string `json:"error"`
 }
 
 // Resolve exchanges req.Caller.Assertion for a downstream audience-scoped token.

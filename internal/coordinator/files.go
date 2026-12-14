@@ -15,6 +15,7 @@
 package coordinator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/guardrails"
@@ -36,36 +38,79 @@ const workspaceFlushTimeout = 15 * time.Second
 // inside sessionID's confined workspace, serializing against session deletion
 // and active turns via AcquireSessionTurn (C-6).
 func (c *Coordinator) WriteSessionFile(ctx context.Context, sessionID, relPath string, data []byte, caller auth.CallerIdentity) (string, error) {
-	if err := hands.ValidateSessionID(sessionID); err != nil {
-		return "", &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: err}
+	cleanRel, _, err := c.WriteSessionFileFrom(ctx, sessionID, relPath, caller, func() ([]byte, error) {
+		return data, nil
+	})
+	return cleanRel, err
+}
+
+// WriteSessionFileFrom validates sessionID, relPath, and caller ownership under
+// the per-session turn lock BEFORE invoking readData, preventing unauthenticated
+// or cross-owner callers from forcing large upload buffers (C-4) while avoiding
+// duplicate session metadata lookups.
+func (c *Coordinator) WriteSessionFileFrom(
+	ctx context.Context,
+	sessionID, relPath string,
+	caller auth.CallerIdentity,
+	readData func() ([]byte, error),
+) (string, int, error) {
+	if err := state.ValidateSessionID(sessionID); err != nil {
+		return "", 0, &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: err}
+	}
+	cleanRel, err := sanitizeWorkspaceRelPath(relPath, true)
+	if err != nil {
+		return "", 0, &Error{Code: "invalid_path", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
 	}
 	releaseTurn, err := c.AcquireSessionTurn(ctx, sessionID)
 	if err != nil {
-		return "", &Error{Code: "request_canceled", Kind: KindCanceled, Message: "canceled while waiting for active turn on session", Err: err}
+		return "", 0, &Error{Code: "request_canceled", Kind: KindCanceled, Message: "canceled while waiting for active turn on session", Err: err}
 	}
 	defer releaseTurn()
 
-	return c.writeSessionFile(ctx, sessionID, relPath, data, caller, true)
+	sess, err := c.GetSessionMetadata(ctx, sessionID, caller)
+	if err != nil {
+		return "", 0, err
+	}
+	data, err := readData()
+	if err != nil {
+		return "", 0, err
+	}
+	writtenPath, err := c.writeSessionFileWithSession(ctx, sess, cleanRel, data, true)
+	if err != nil {
+		return "", 0, err
+	}
+	return writtenPath, len(data), nil
 }
 
 // WriteSessionFileLocked writes raw bytes into relPath inside sessionID's
 // confined workspace for callers that already hold AcquireSessionTurn (e.g.,
 // A2A inline FilePart staging, whose turn-end flush persists staged files).
 func (c *Coordinator) WriteSessionFileLocked(ctx context.Context, sessionID, relPath string, data []byte, caller auth.CallerIdentity) (string, error) {
-	return c.writeSessionFile(ctx, sessionID, relPath, data, caller, false)
-}
-
-func (c *Coordinator) writeSessionFile(ctx context.Context, sessionID, relPath string, data []byte, caller auth.CallerIdentity, flushAfterWrite bool) (string, error) {
+	cleanRel, err := sanitizeWorkspaceRelPath(relPath, true)
+	if err != nil {
+		return "", &Error{Code: "invalid_path", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
+	}
 	sess, err := c.GetSessionMetadata(ctx, sessionID, caller)
 	if err != nil {
 		return "", err
 	}
+	return c.writeSessionFileWithSession(ctx, sess, cleanRel, data, false)
+}
+
+func (c *Coordinator) writeSessionFileWithSession(ctx context.Context, sess state.Session, cleanRel string, data []byte, flushAfterWrite bool) (string, error) {
+	sessionID := sess.SessionID
 	if len(data) > MaxWorkspaceFileBytes {
 		return "", &Error{Code: "file_too_large", Kind: KindTooLarge, Message: fmt.Sprintf("file exceeds maximum size of %d bytes", MaxWorkspaceFileBytes)}
 	}
-	cleanRel, err := sanitizeWorkspaceRelPath(relPath, true)
-	if err != nil {
-		return "", &Error{Code: "invalid_path", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
+
+	// S5(d): Screen UTF-8 uploaded content via Model Armor / guardrails BEFORE
+	// writing to disk so blocked uploads never pollute the local workspace.
+	if flushAfterWrite && isUTF8TextBytes(data) {
+		if screener := c.workspaceFileScreener(c.genAI(), sess.SessionID); screener != nil {
+			if err := screener.ScreenWorkspaceFile(ctx, cleanRel, string(data)); err != nil {
+				return "", &Error{Code: "guardrail_blocked", Kind: KindForbidden, Message: "workspace file blocked by Model Armor guardrail", Err: err}
+			}
+		}
 	}
 
 	var (
@@ -122,11 +167,7 @@ func (c *Coordinator) writeSessionFile(ctx context.Context, sessionID, relPath s
 		if flushErr != nil {
 			switch {
 			case errors.Is(flushErr, hands.ErrWorkspaceContentBlocked):
-				if _, existed := baseline.Files[cleanRel]; !existed {
-					if resolved, resErr := hands.ResolvePath(workDir, cleanRel); resErr == nil {
-						_ = os.Remove(resolved)
-					}
-				}
+				c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
 				return "", &Error{Code: "guardrail_blocked", Kind: KindForbidden, Message: "workspace file blocked by Model Armor guardrail", Err: flushErr}
 			case errors.Is(flushErr, hands.ErrWorkspaceTenantMismatch):
 				return "", &Error{Code: "forbidden", Kind: KindForbidden, Message: "workspace belongs to a different caller", Err: flushErr}
@@ -140,9 +181,30 @@ func (c *Coordinator) writeSessionFile(ctx context.Context, sessionID, relPath s
 	return cleanRel, nil
 }
 
-// ReadSessionFile reads raw bytes (up to MaxWorkspaceFileBytes) from relPath
-// inside sessionID's confined workspace after verifying ownership.
+// ReadSessionFile acquires the per-session turn lock (S5a) and reads raw bytes
+// (up to MaxWorkspaceFileBytes) from relPath inside sessionID's confined
+// workspace after verifying ownership and hydrating persisted state if needed.
 func (c *Coordinator) ReadSessionFile(ctx context.Context, sessionID, relPath string, caller auth.CallerIdentity) ([]byte, string, error) {
+	if err := state.ValidateSessionID(sessionID); err != nil {
+		return nil, "", &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: err}
+	}
+	releaseTurn, err := c.AcquireSessionTurn(ctx, sessionID)
+	if err != nil {
+		return nil, "", &Error{Code: "request_canceled", Kind: KindCanceled, Message: "canceled while waiting for active turn on session", Err: err}
+	}
+	defer releaseTurn()
+
+	return c.readSessionFile(ctx, sessionID, relPath, caller, true)
+}
+
+// ReadSessionFileLocked reads raw bytes (up to MaxWorkspaceFileBytes) from
+// relPath for callers that ALREADY hold AcquireSessionTurn (for example,
+// loading A2A output artifacts inside RunTurn's AfterExecute hook).
+func (c *Coordinator) ReadSessionFileLocked(ctx context.Context, sessionID, relPath string, caller auth.CallerIdentity) ([]byte, string, error) {
+	return c.readSessionFile(ctx, sessionID, relPath, caller, false)
+}
+
+func (c *Coordinator) readSessionFile(ctx context.Context, sessionID, relPath string, caller auth.CallerIdentity, allowRemoteHydrate bool) ([]byte, string, error) {
 	sess, err := c.GetSessionMetadata(ctx, sessionID, caller)
 	if err != nil {
 		return nil, "", err
@@ -151,13 +213,21 @@ func (c *Coordinator) ReadSessionFile(ctx context.Context, sessionID, relPath st
 	if err != nil {
 		return nil, "", &Error{Code: "invalid_path", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
 	}
-	if c.deps.WorkspaceStore.Enabled() && !c.isTurnActive(sessionID) {
+	if allowRemoteHydrate && c.deps.WorkspaceStore.Enabled() {
 		dir, dirErr := c.deps.Hands.PrepareWorkspace(ctx, sessionID)
 		if dirErr != nil {
 			c.deps.Logger.ErrorContext(ctx, "prepare workspace before read failed", "session_id", sessionID, "path", cleanRel, "error", dirErr)
 			return nil, "", &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare workspace", Err: dirErr}
 		}
-		if _, hydErr := c.hydrateWorkspace(ctx, sess, dir); hydErr != nil {
+		if hydrator, ok := c.deps.WorkspaceStore.(hands.WorkspaceFileHydrator); ok {
+			if _, hydErr := hydrator.HydrateFile(ctx, sess.SessionID, sess.OwnerSubject, dir, cleanRel); hydErr != nil {
+				if errors.Is(hydErr, hands.ErrWorkspaceTenantMismatch) {
+					return nil, "", &Error{Code: "forbidden", Kind: KindForbidden, Message: "workspace belongs to a different caller", Err: hydErr}
+				}
+				c.deps.Logger.ErrorContext(ctx, "hydrate single workspace file failed", "session_id", sess.SessionID, "path", cleanRel, "error", hydErr)
+				return nil, "", &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to hydrate session workspace", Err: hydErr}
+			}
+		} else if _, hydErr := c.hydrateWorkspace(ctx, sess, dir); hydErr != nil {
 			return nil, "", hydErr
 		}
 	}
@@ -186,6 +256,26 @@ func (c *Coordinator) ReadSessionFile(ctx context.Context, sessionID, relPath st
 		return nil, "", &Error{Code: "file_too_large", Kind: KindTooLarge, Message: fmt.Sprintf("file exceeds maximum size of %d bytes", MaxWorkspaceFileBytes)}
 	}
 	return data, cleanRel, nil
+}
+
+func isUTF8TextBytes(data []byte) bool {
+	return bytes.IndexByte(data, 0) < 0 && utf8.Valid(data)
+}
+
+// reconcileWorkspaceAfterAbort evicts local workspace state when a turn is
+// guardrail-blocked or aborted so dirty/blocked files left on local disk can
+// never poison subsequent turns on this replica (S5d). When durable workspace
+// persistence is enabled, the next turn or ReadSessionFile re-hydrates clean
+// pre-turn state from WorkspaceStore.
+func (c *Coordinator) reconcileWorkspaceAfterAbort(ctx context.Context, sess state.Session, _ string, _ hands.WorkspaceSnapshot) {
+	if !c.deps.WorkspaceStore.Enabled() || strings.TrimSpace(sess.SessionID) == "" {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := c.deps.Hands.RemoveWorkspace(cleanCtx, sess.SessionID); err != nil {
+		c.deps.Logger.WarnContext(cleanCtx, "reconcile local workspace after aborted turn failed", "session_id", sess.SessionID, "error", err)
+	}
 }
 
 func sanitizeWorkspaceRelPath(raw string, forbidAgentsDir bool) (string, error) {
@@ -256,7 +346,7 @@ func (c *Coordinator) flushWorkspaceOnTurn(
 		c.deps.Logger.WarnContext(flushCtx, "workspace persistence flush failed", "session_id", sess.SessionID, "error", err)
 		return TurnOutcome{}, false
 	}
-	if res.Written > 0 || res.Deleted > 0 || res.SkippedBinary > 0 || res.SkippedSymlinks > 0 {
+	if res.Written > 0 || res.Deleted > 0 || res.SkippedBinary > 0 || res.SkippedSymlinks > 0 || res.SkippedOversized > 0 {
 		c.deps.Logger.InfoContext(flushCtx, "workspace_flushed",
 			"session_id", sess.SessionID,
 			"written", res.Written,
@@ -264,6 +354,7 @@ func (c *Coordinator) flushWorkspaceOnTurn(
 			"unchanged", res.Unchanged,
 			"skipped_binary", res.SkippedBinary,
 			"skipped_symlinks", res.SkippedSymlinks,
+			"skipped_oversized", res.SkippedOversized,
 		)
 	}
 	return TurnOutcome{}, false

@@ -25,24 +25,28 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
 type memWorkspaceStore struct {
-	mu           sync.Mutex
-	owners       map[string]string
-	files        map[string]map[string]string // sessionID -> relPath -> content
-	hydrateCalls int
-	flushCalls   int
-	deleteCalls  int
-	hydrateErr   error
-	flushErr     error
-	deleteErr    error
+	mu                sync.Mutex
+	owners            map[string]string
+	files             map[string]map[string]string // sessionID -> relPath -> content
+	hydrateCalls      int
+	hydrateFileCalls  int
+	flushCalls        int
+	deleteCalls       int
+	cleanLeftoverCall int
+	hydrateErr        error
+	flushErr          error
+	deleteErr         error
 }
 
 func newMemWorkspaceStore() *memWorkspaceStore {
@@ -158,6 +162,47 @@ func (m *memWorkspaceStore) Flush(ctx context.Context, sessionID, ownerSubject, 
 	}
 	res.Snapshot = hands.WorkspaceSnapshot{OwnerSubject: owner, Hydrated: true, Files: current}
 	return res, nil
+}
+
+func (m *memWorkspaceStore) HydrateFile(_ context.Context, sessionID, ownerSubject, sessionDir, relPath string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hydrateFileCalls++
+	if m.hydrateErr != nil {
+		return false, m.hydrateErr
+	}
+	owner := strings.TrimSpace(ownerSubject)
+	if storedOwner, ok := m.owners[sessionID]; ok && storedOwner != owner {
+		return false, hands.ErrWorkspaceTenantMismatch
+	}
+	content, ok := m.files[sessionID][relPath]
+	if !ok {
+		return false, nil
+	}
+	dst := filepath.Join(sessionDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(dst, []byte(content), 0o600); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (m *memWorkspaceStore) CleanLeftover(_ context.Context, sessionID, ownerSubject string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cleanLeftoverCall++
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
+	owner := strings.TrimSpace(ownerSubject)
+	if storedOwner, ok := m.owners[sessionID]; ok && storedOwner != owner && storedOwner != "" {
+		return hands.ErrWorkspaceTenantMismatch
+	}
+	delete(m.files, sessionID)
+	delete(m.owners, sessionID)
+	return nil
 }
 
 func (m *memWorkspaceStore) Delete(_ context.Context, sessionID, ownerSubject string) error {
@@ -568,6 +613,188 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 		wsStore.deleteErr = errors.New("firestore delete timeout")
 		if err := coord.DeleteSession(ctx, sess.SessionID, alice); err != nil {
 			t.Fatalf("DeleteSession should succeed best-effort on workspace delete error: %v", err)
+		}
+	})
+}
+
+func TestCoordinatorS5WorkspaceHardeningAndBounds(t *testing.T) {
+	ctx := context.Background()
+	alice := auth.CallerIdentity{Subject: "accounts.google.com:alice"}
+	bob := auth.CallerIdentity{Subject: "accounts.google.com:bob"}
+
+	t.Run("S5(a) ReadSessionFile serializes with active turn and uses HydrateFile", func(t *testing.T) {
+		memState := state.NewInMemoryStore()
+		wsStore := newMemWorkspaceStore()
+		coord := New(Dependencies{
+			Sessions:       memState,
+			Memories:       memState,
+			Hands:          hands.NewLocalExecutor(t.TempDir()),
+			WorkspaceStore: wsStore,
+			Harness:        brain.StubHarness{},
+		})
+		sess, err := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_s5a_lock1", OwnerSubject: alice.Subject})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := coord.WriteSessionFile(ctx, sess.SessionID, "a.txt", []byte("hello"), alice); err != nil {
+			t.Fatal(err)
+		}
+
+		release, err := coord.AcquireSessionTurn(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readDone := make(chan error, 1)
+		go func() {
+			_, _, rErr := coord.ReadSessionFile(ctx, sess.SessionID, "a.txt", alice)
+			readDone <- rErr
+		}()
+		select {
+		case rErr := <-readDone:
+			t.Fatalf("ReadSessionFile returned while turn lock held: err=%v", rErr)
+		case <-time.After(40 * time.Millisecond):
+		}
+		// ReadSessionFileLocked works while holding the turn lock without deadlocking.
+		got, _, err := coord.ReadSessionFileLocked(ctx, sess.SessionID, "a.txt", alice)
+		if err != nil || string(got) != "hello" {
+			t.Fatalf("ReadSessionFileLocked = (%q, %v), want hello", string(got), err)
+		}
+		release()
+		if rErr := <-readDone; rErr != nil {
+			t.Fatalf("ReadSessionFile after release failed: %v", rErr)
+		}
+		if wsStore.hydrateFileCalls == 0 {
+			t.Fatalf("expected single-file HydrateFile to be used on ReadSessionFile")
+		}
+	})
+
+	t.Run("S5(b) CreateSession cleans leftover same/unauth docs and rejects cross-tenant", func(t *testing.T) {
+		memState := state.NewInMemoryStore()
+		wsStore := newMemWorkspaceStore()
+		coord := New(Dependencies{
+			Sessions:       memState,
+			Memories:       memState,
+			Hands:          hands.NewLocalExecutor(t.TempDir()),
+			WorkspaceStore: wsStore,
+			Harness:        brain.StubHarness{},
+		})
+		// Seed leftover unauthenticated docs.
+		wsStore.owners["sess_s5b_reuse"] = ""
+		wsStore.files["sess_s5b_reuse"] = map[string]string{"old.txt": "leaked"}
+		if _, err := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_s5b_reuse", OwnerSubject: ""}); err != nil {
+			t.Fatalf("unauth CreateSession reuse failed: %v", err)
+		}
+		if len(wsStore.snapshot("sess_s5b_reuse")) != 0 {
+			t.Fatalf("expected unauth leftover docs cleaned, got %+v", wsStore.snapshot("sess_s5b_reuse"))
+		}
+
+		// Seed leftover docs owned by alice; bob must be rejected with KindForbidden.
+		wsStore.owners["sess_s5b_other"] = alice.Subject
+		wsStore.files["sess_s5b_other"] = map[string]string{"secret.txt": "alice-only"}
+		_, err := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_s5b_other", OwnerSubject: bob.Subject})
+		var ce *Error
+		if !errors.As(err, &ce) || ce.Kind != KindForbidden {
+			t.Fatalf("cross-tenant CreateSession err = %v, want KindForbidden", err)
+		}
+		// Alice reusing her own vanished session ID cleans leftover docs cleanly.
+		if _, err := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_s5b_other", OwnerSubject: alice.Subject}); err != nil {
+			t.Fatalf("same-owner CreateSession reuse failed: %v", err)
+		}
+		if len(wsStore.snapshot("sess_s5b_other")) != 0 {
+			t.Fatalf("expected same-owner leftover docs cleaned, got %+v", wsStore.snapshot("sess_s5b_other"))
+		}
+	})
+
+	t.Run("S5(d) blocked turn reconciles dirty local file so next turn is not bricked", func(t *testing.T) {
+		memState := state.NewInMemoryStore()
+		wsStore := newMemWorkspaceStore()
+		wsRoot := t.TempDir()
+		turnNum := 0
+		coord := New(Dependencies{
+			Sessions:       memState,
+			Memories:       memState,
+			Hands:          hands.NewLocalExecutor(wsRoot),
+			WorkspaceStore: wsStore,
+			Guardrail:      wsToolGuardrail{blockSubstr: "HARNESS-SECRET"},
+			Harness: wsFuncHarness{run: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+				turnNum++
+				switch turnNum {
+				case 1:
+					_ = os.WriteFile(filepath.Join(req.WorkDir, "clean.txt"), []byte("safe-v1"), 0o600)
+					return brain.TurnResult{Model: "auto", FinalText: "turn1 ok"}, nil
+				case 2:
+					// Dirty new file AND dirty modification to clean.txt.
+					_ = os.WriteFile(filepath.Join(req.WorkDir, "poison.txt"), []byte("HARNESS-SECRET-123"), 0o600)
+					_ = os.WriteFile(filepath.Join(req.WorkDir, "clean.txt"), []byte("HARNESS-SECRET-MOD"), 0o600)
+					return brain.TurnResult{Model: "auto", FinalText: "turn2"}, nil
+				default:
+					b, _ := os.ReadFile(filepath.Join(req.WorkDir, "clean.txt"))
+					return brain.TurnResult{Model: "auto", FinalText: "clean=" + string(b)}, nil
+				}
+			}},
+		})
+		sess, out1, err := coord.RunTurn(ctx, RunTurnRequest{
+			SessionID:       "sess_s5d_recov",
+			Message:         "t1",
+			CreateIfMissing: true,
+			Options:         TurnOptions{Caller: alice},
+		}, TurnCallbacks{})
+		if err != nil || out1.Err != nil {
+			t.Fatalf("turn1 failed: err=%v out=%+v", err, out1)
+		}
+		_, out2, err := coord.RunTurn(ctx, RunTurnRequest{
+			SessionID: sess.SessionID,
+			Message:   "t2",
+			Options:   TurnOptions{Caller: alice},
+		}, TurnCallbacks{})
+		if err != nil || !out2.GuardrailBlocked {
+			t.Fatalf("expected turn2 guardrail blocked, err=%v out=%+v", err, out2)
+		}
+		// Turn 3 must succeed and see original clean.txt without being bricked by poison.txt!
+		_, out3, err := coord.RunTurn(ctx, RunTurnRequest{
+			SessionID: sess.SessionID,
+			Message:   "t3",
+			Options:   TurnOptions{Caller: alice},
+		}, TurnCallbacks{})
+		if err != nil || out3.GuardrailBlocked || out3.FinalText != "clean=safe-v1" {
+			t.Fatalf("turn3 should recover cleanly, err=%v out=%+v", err, out3)
+		}
+	})
+
+	t.Run("sessionSkills deduplicates and bounds entries, and AgentCardSkills lists static skills", func(t *testing.T) {
+		memState := state.NewInMemoryStore()
+		skillsDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(skillsDir, "alpha"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillsDir, "alpha", "SKILL.md"), []byte("---\nname: alpha\ndescription: Alpha skill\n---\nBody"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		coord := New(Dependencies{
+			Sessions:     memState,
+			Memories:     memState,
+			Hands:        hands.NewLocalExecutor(t.TempDir()),
+			Harness:      brain.StubHarness{},
+			StaticSkills: providers.NewStaticSkillProvider(skillsDir),
+		})
+		cards := coord.AgentCardSkills(ctx)
+		if len(cards) != 1 || cards[0].ID != "alpha" || cards[0].Description != "Alpha skill" {
+			t.Fatalf("AgentCardSkills = %+v", cards)
+		}
+		prov := brain.SkillProvenance{Name: "alpha", UID: "u1", RevisionID: "r1"}
+		coord.appendSessionSkill("sess_dedup_01", prov)
+		coord.appendSessionSkill("sess_dedup_01", prov)
+		if got := coord.getSessionSkills("sess_dedup_01"); len(got) != 1 {
+			t.Fatalf("expected deduplicated sessionSkills len=1, got %d", len(got))
+		}
+		for i := range maxSessionSkillsEntries + 20 {
+			coord.setSessionSkills(fmt.Sprintf("sess_lru_%04d", i), []brain.SkillProvenance{prov})
+		}
+		coord.sessionSkillsMu.Lock()
+		n := len(coord.sessionSkills)
+		coord.sessionSkillsMu.Unlock()
+		if n > maxSessionSkillsEntries {
+			t.Fatalf("sessionSkills grew to %d > %d", n, maxSessionSkillsEntries)
 		}
 	})
 }

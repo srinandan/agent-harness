@@ -22,7 +22,7 @@ func TestPermissionPolicy(t *testing.T) {
 		{OptionID: "reject-1", Name: "Reject once", Kind: "reject_once"},
 	}
 
-	policy := NewPermissionPolicy([]string{"hands", "weather_mcp", "agentregistry"})
+	policy := NewPermissionPolicyWithConfig([]string{"hands", "weather_mcp", "agentregistry"}, DefaultPermissionPolicyConfig())
 
 	tests := []struct {
 		name        string
@@ -345,7 +345,7 @@ func TestPermissionPolicyStructuredOutputToolAllowlist(t *testing.T) {
 		}
 	}
 
-	defaultPolicy := NewPermissionPolicy([]string{"hands"})
+	defaultPolicy := NewPermissionPolicyWithConfig([]string{"hands"}, DefaultPermissionPolicyConfig())
 	decDefault := defaultPolicy.Evaluate(PermissionRequestParams{
 		SessionID: "acp_sess_1",
 		ToolCall:  PermissionToolCall{Title: "mcp_hands_emit_structured_output", Kind: "other"},

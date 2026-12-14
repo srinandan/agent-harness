@@ -62,18 +62,13 @@ type harnessPhaseOutcome struct {
 func (c *Coordinator) prepareSessionProviders(ctx context.Context, sess state.Session, refreshProviders bool) ([]brain.MCPServerSpec, []string) {
 	if refreshProviders {
 		c.invalidateBindingsCache()
-	}
-	mcpSpecs := c.buildSessionMCPSpecs(ctx, sess.SessionID, sess.UseRegistry)
-	loadedSkills := sess.LoadedSkills
-	if refreshProviders {
-		refreshedSkills, _, err := c.resolveAndStageProviders(ctx, sess.SessionID, nil, sess.UseRegistry)
-		if err != nil {
-			c.deps.Logger.WarnContext(ctx, "refresh providers failed", "session_id", sess.SessionID, "error", err)
-		} else {
-			loadedSkills = refreshedSkills
+		refreshedSkills, mcpSpecs, err := c.resolveAndStageProvidersWithSpecs(ctx, sess.SessionID, nil, sess.UseRegistry)
+		if err == nil {
+			return mcpSpecs, refreshedSkills
 		}
+		c.deps.Logger.WarnContext(ctx, "refresh providers failed", "session_id", sess.SessionID, "error", err)
 	}
-	return mcpSpecs, loadedSkills
+	return c.buildSessionMCPSpecs(ctx, sess.SessionID, sess.UseRegistry), sess.LoadedSkills
 }
 
 func (c *Coordinator) recordInitialSessionSkills(sessionID string, recorder *trajectoryRecorder, turnSpan *telemetry.AgentTurnSpan) {
@@ -247,92 +242,114 @@ type phaseFailureClass int
 const (
 	phaseOK phaseFailureClass = iota
 	phaseConsentRequired
+	phaseGuardrailBlocked
 	phaseBusy
 	phaseBudgetExceeded
 	phaseHarnessError
 )
 
-func (c *Coordinator) classifyPhaseResult(
-	ctx context.Context,
-	parentCtx context.Context,
-	sessID string,
-	model string,
-	priorUsage brain.TokenUsage,
-	phase harnessPhaseOutcome,
-	budget *turnBudget,
-	recorder *trajectoryRecorder,
-	turnSpan *telemetry.AgentTurnSpan,
-	endPhaseSpan func(status string, err error),
-	logLabel string,
-) (phaseFailureClass, TurnOutcome) {
+type phaseClassifyParams struct {
+	parentCtx    context.Context
+	genAI        *telemetry.GenAI
+	sess         state.Session
+	workDir      string
+	baseline     hands.WorkspaceSnapshot
+	model        string
+	priorUsage   brain.TokenUsage
+	phase        harnessPhaseOutcome
+	budget       *turnBudget
+	recorder     *trajectoryRecorder
+	turnSpan     *telemetry.AgentTurnSpan
+	endPhaseSpan func(status string, err error)
+	logLabel     string
+}
+
+func (c *Coordinator) classifyPhaseResult(ctx context.Context, p phaseClassifyParams) (phaseFailureClass, TurnOutcome) {
+	endPhaseSpan := p.endPhaseSpan
 	if endPhaseSpan == nil {
 		endPhaseSpan = func(string, error) {}
 	}
-	combinedUsage := addTokenUsage(priorUsage, phase.result.Usage)
+	sessID := p.sess.SessionID
+	combinedUsage := addTokenUsage(p.priorUsage, p.phase.result.Usage)
 
-	if phase.consent != nil {
-		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		c.savePendingConsent(persistCtx, sessID, *phase.consent)
-		cancelPersist()
-		resolvedModel := phase.result.Model
+	if p.phase.consent != nil {
+		resolvedModel := p.phase.result.Model
 		if resolvedModel == "" {
-			resolvedModel = model
+			resolvedModel = p.model
 		}
+		// S5(d): Flush workspace edits BEFORE persisting pending consent so
+		// edits made before the 3LO pause are durably persisted, and a
+		// guardrail block fails closed without saving pending consent.
+		if block, blocked := c.flushWorkspaceOnTurn(ctx, p.genAI, p.sess, p.workDir, p.baseline); blocked {
+			c.reconcileWorkspaceAfterAbort(ctx, p.sess, p.workDir, p.baseline)
+			c.evictWarmHarnessSession(sessID)
+			p.recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
+			endPhaseSpan("guardrail_blocked", nil)
+			p.turnSpan.End(resolvedModel, "", nil)
+			block.SessionID = sessID
+			block.Model = resolvedModel
+			block.Usage = combinedUsage
+			block.Trajectory = p.recorder.finish("guardrail_blocked", resolvedModel, "", combinedUsage, nil)
+			return phaseGuardrailBlocked, block
+		}
+
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		c.savePendingConsent(persistCtx, sessID, *p.phase.consent)
+		cancelPersist()
 		endPhaseSpan("auth_required", nil)
-		turnSpan.End(resolvedModel, "", nil)
+		p.turnSpan.End(resolvedModel, "", nil)
 		return phaseConsentRequired, TurnOutcome{
 			SessionID:    sessID,
 			Model:        resolvedModel,
 			Usage:        combinedUsage,
-			AuthRequired: phase.consent,
-			Trajectory:   recorder.finish("auth_required", resolvedModel, "", combinedUsage, nil),
+			AuthRequired: p.phase.consent,
+			Trajectory:   p.recorder.finish("auth_required", resolvedModel, "", combinedUsage, nil),
 		}
 	}
 
-	if errors.Is(phase.err, brain.ErrHarnessBusy) {
-		endPhaseSpan("busy", phase.err)
+	if errors.Is(p.phase.err, brain.ErrHarnessBusy) {
+		endPhaseSpan("busy", p.phase.err)
 		return phaseBusy, TurnOutcome{
 			SessionID: sessID,
-			Model:     model,
-			Usage:     priorUsage,
+			Model:     p.model,
+			Usage:     p.priorUsage,
 			ErrCode:   "harness_busy",
-			Err:       phase.err,
+			Err:       p.phase.err,
 		}
 	}
 
-	if reason, exceeded := budget.exceededReason(parentCtx, phase.err); exceeded {
+	if reason, exceeded := p.budget.exceededReason(p.parentCtx, p.phase.err); exceeded {
 		budgetErr := errors.New(reason)
 		endPhaseSpan("budget_exceeded", budgetErr)
-		c.deps.Logger.WarnContext(parentCtx, "turn budget exceeded", "session_id", sessID, "reason", reason)
+		c.deps.Logger.WarnContext(p.parentCtx, "turn budget exceeded", "session_id", sessID, "reason", reason)
 		return phaseBudgetExceeded, TurnOutcome{
 			SessionID: sessID,
-			Model:     model,
+			Model:     p.model,
 			Usage:     combinedUsage,
 			ErrCode:   "budget_exceeded",
 			Err:       budgetErr,
 		}
 	}
 
-	if phase.err != nil {
-		endPhaseSpan("", phase.err)
-		c.deps.Logger.ErrorContext(ctx, logLabel+" failed", "session_id", sessID, "error", phase.err)
+	if p.phase.err != nil {
+		endPhaseSpan("", p.phase.err)
+		c.deps.Logger.ErrorContext(ctx, p.logLabel+" failed", "session_id", sessID, "error", p.phase.err)
 		return phaseHarnessError, TurnOutcome{
 			SessionID: sessID,
-			Model:     model,
-			Usage:     priorUsage,
+			Model:     p.model,
+			Usage:     p.priorUsage,
 			ErrCode:   "harness_error",
-			Err:       phase.err,
+			Err:       p.phase.err,
 		}
 	}
 
-	if reason, exceeded := budget.checkTokens(combinedUsage); exceeded {
-		c.evictWarmHarnessSession(sessID)
+	if reason, exceeded := p.budget.checkTokens(combinedUsage); exceeded {
 		budgetErr := errors.New(reason)
 		endPhaseSpan("budget_exceeded", budgetErr)
-		c.deps.Logger.WarnContext(parentCtx, "turn token budget exceeded", "session_id", sessID, "reason", reason)
+		c.deps.Logger.WarnContext(p.parentCtx, "turn token budget exceeded", "session_id", sessID, "reason", reason)
 		return phaseBudgetExceeded, TurnOutcome{
 			SessionID: sessID,
-			Model:     model,
+			Model:     p.model,
 			Usage:     combinedUsage,
 			ErrCode:   "budget_exceeded",
 			Err:       budgetErr,
@@ -413,6 +430,7 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 	}
 	cancelScreen()
 	if blocked {
+		c.reconcileWorkspaceAfterAbort(ctx, p.sess, p.workDir, p.baseline)
 		c.evictWarmHarnessSession(p.sess.SessionID)
 		p.recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 		p.turnSpan.End(p.resolvedModel, "", nil)
@@ -424,6 +442,7 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 	}
 
 	if wsBlock, wsBlocked := c.flushWorkspaceOnTurn(ctx, p.genAI, p.sess, p.workDir, p.baseline); wsBlocked {
+		c.reconcileWorkspaceAfterAbort(ctx, p.sess, p.workDir, p.baseline)
 		c.evictWarmHarnessSession(p.sess.SessionID)
 		p.recorder.recordGuardrailBlock(wsBlock.BlockStage, wsBlock.BlockReason, wsBlock.BlockFilters)
 		p.turnSpan.End(p.resolvedModel, "", nil)

@@ -168,7 +168,10 @@ func writeWorkspaceFileInDir(dir, relPath string, data []byte) error {
 		return fmt.Errorf("open workspace root: %w", err)
 	}
 	defer func() { _ = rfs.Close() }()
+	return writeWorkspaceFileInRoot(rfs, relPath, data)
+}
 
+func writeWorkspaceFileInRoot(rfs *os.Root, relPath string, data []byte) error {
 	cleanRel := filepath.Clean(relPath)
 	parent := filepath.Dir(cleanRel)
 	if parent != "." && parent != "" {

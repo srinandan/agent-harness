@@ -18,19 +18,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
-)
 
-var sessionIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,64}$`)
+	"github.com/srinandan/agent-harness/internal/state"
+)
 
 // ValidateSessionID ensures sessionID contains only safe directory characters
 // so it can safely populate Cloud Run Sandbox subPath placeholders.
 func ValidateSessionID(sessionID string) error {
-	if !sessionIDPattern.MatchString(sessionID) {
-		return fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionID)
-	}
-	return nil
+	return state.ValidateSessionID(sessionID)
 }
 
 // EnsureSessionDir creates and returns the resolved directory for sessionID

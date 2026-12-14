@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/version"
@@ -238,47 +237,22 @@ func (s *Server) resolveA2AEndpointURL(r *http.Request) string {
 
 func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string, extended bool) []a2aCardSkill {
 	var out []a2aCardSkill
-	seen := make(map[string]struct{})
 	extraTags := s.extendedCapabilityTags()
 
-	if s.deps.StaticSkills != nil {
-		listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		listed, err := s.deps.StaticSkills.ListSkills(listCtx)
-		cancel()
-		if err != nil {
-			s.deps.Logger.WarnContext(ctx, "agent card static skill listing failed", "error", err)
-		} else {
-			for _, sk := range listed {
-				if _, dup := seen[sk.Name]; dup {
-					continue
-				}
-				seen[sk.Name] = struct{}{}
-				skName := strings.TrimSpace(sk.DisplayName)
-				if skName == "" {
-					skName = sk.Name
-				}
-				skDesc := strings.TrimSpace(sk.Description)
-				if skDesc == "" {
-					skDesc = extractSkillDescription(sk.Files["SKILL.md"])
-				}
-				if skDesc == "" {
-					skDesc = "Skill " + skName
-				}
-				tags := []string{"agent-harness", sk.Name}
-				cardSkill := a2aCardSkill{
-					ID:          sk.Name,
-					Name:        skName,
-					Description: skDesc,
-					Tags:        tags,
-				}
-				if extended {
-					cardSkill.Tags = append(tags, extraTags...)
-					cardSkill.InputModes = []string{"text/plain"}
-					cardSkill.OutputModes = []string{"text/plain"}
-				}
-				out = append(out, cardSkill)
-			}
+	for _, sk := range s.coord.AgentCardSkills(ctx) {
+		tags := []string{"agent-harness", sk.ID}
+		cardSkill := a2aCardSkill{
+			ID:          sk.ID,
+			Name:        sk.Name,
+			Description: sk.Description,
+			Tags:        tags,
 		}
+		if extended {
+			cardSkill.Tags = append(tags, extraTags...)
+			cardSkill.InputModes = []string{"text/plain"}
+			cardSkill.OutputModes = []string{"text/plain"}
+		}
+		out = append(out, cardSkill)
 	}
 
 	if len(out) == 0 {
@@ -356,42 +330,4 @@ func (s *Server) buildExtendedSelfCapabilitySkill(capTags []string) a2aCardSkill
 		InputModes:  []string{"text/plain"},
 		OutputModes: []string{"text/plain"},
 	}
-}
-
-func extractSkillDescription(skillMD []byte) string {
-	if len(skillMD) == 0 {
-		return ""
-	}
-	lines := strings.Split(string(skillMD), "\n")
-	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
-		return ""
-	}
-	for i := 1; i < len(lines); i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		if trimmed == "---" {
-			break
-		}
-		key, val, ok := strings.Cut(trimmed, ":")
-		if !ok || strings.TrimSpace(key) != "description" {
-			continue
-		}
-		val = strings.TrimSpace(val)
-		if val != ">" && val != ">-" && val != "|" && val != "|-" {
-			return strings.Trim(val, `"'`)
-		}
-		var parts []string
-		for j := i + 1; j < len(lines); j++ {
-			next := lines[j]
-			if strings.TrimSpace(next) == "---" {
-				break
-			}
-			if len(next) > 0 && (next[0] == ' ' || next[0] == '\t') {
-				parts = append(parts, strings.TrimSpace(next))
-				continue
-			}
-			break
-		}
-		return strings.Join(parts, " ")
-	}
-	return ""
 }

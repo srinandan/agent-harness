@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/srinandan/agent-harness/internal/state"
 )
 
 const (
@@ -33,7 +35,7 @@ const (
 
 var (
 	// ErrInvalidSessionID indicates a session ID failed allowlist validation.
-	ErrInvalidSessionID = errors.New("invalid session id")
+	ErrInvalidSessionID = state.ErrInvalidSessionID
 	// ErrPathEscape indicates a path attempts to escape the session workspace.
 	ErrPathEscape = errors.New("path escapes session workspace")
 	// ErrCommandRequired indicates an ExecRequest contained no command tokens.

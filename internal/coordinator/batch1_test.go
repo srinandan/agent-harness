@@ -92,15 +92,15 @@ func TestExecuteTurnCancelCallbackDoesNotRaceOpenTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	workDir, _, err := coord.prepareTurn(context.Background(), sess, "hi")
+	workDir, err := coord.deps.Hands.PrepareWorkspace(context.Background(), sess.SessionID)
 	if err != nil {
-		t.Fatalf("PrepareTurn: %v", err)
+		t.Fatalf("PrepareWorkspace: %v", err)
 	}
 
 	for range 10 {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_ = coord.executeTurn(ctx, sess, workDir, "cancel me", TurnOptions{}, nil, TurnCallbacks{
+		_ = coord.executeTurnWithBaseline(ctx, sess, workDir, hands.WorkspaceSnapshot{}, "cancel me", TurnOptions{}, nil, TurnCallbacks{
 			OnEvent: func(brain.Event) {},
 		})
 	}

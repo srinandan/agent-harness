@@ -81,12 +81,13 @@ type WorkspaceSnapshot struct {
 // FlushResult summarizes the outcome of flushing a local session workspace to
 // durable storage.
 type FlushResult struct {
-	Snapshot        WorkspaceSnapshot
-	Written         int
-	Deleted         int
-	Unchanged       int
-	SkippedBinary   int
-	SkippedSymlinks int
+	Snapshot         WorkspaceSnapshot
+	Written          int
+	Deleted          int
+	Unchanged        int
+	SkippedBinary    int
+	SkippedSymlinks  int
+	SkippedOversized int
 }
 
 // WorkspaceStore persists and hydrates per-session UTF-8 text workspace files
@@ -96,6 +97,21 @@ type WorkspaceStore interface {
 	Hydrate(ctx context.Context, sessionID, ownerSubject, sessionDir string) (WorkspaceSnapshot, error)
 	Flush(ctx context.Context, sessionID, ownerSubject, sessionDir string, baseline WorkspaceSnapshot, screener ContentScreener) (FlushResult, error)
 	Delete(ctx context.Context, sessionID, ownerSubject string) error
+}
+
+// WorkspaceFileHydrator is an optional interface implemented by WorkspaceStore
+// backends that can hydrate a single file directly by path on local cache miss
+// without downloading the entire session workspace.
+type WorkspaceFileHydrator interface {
+	HydrateFile(ctx context.Context, sessionID, ownerSubject, sessionDir, relPath string) (bool, error)
+}
+
+// WorkspaceLeftoverCleaner is an optional interface implemented by WorkspaceStore
+// backends to clean leftover remote documents when creating a fresh session:
+// documents owned by ownerSubject or an empty owner ("") are deleted, while
+// documents owned by any other non-empty owner return ErrWorkspaceTenantMismatch.
+type WorkspaceLeftoverCleaner interface {
+	CleanLeftover(ctx context.Context, sessionID, ownerSubject string) error
 }
 
 // NoopWorkspaceStore is the default ephemeral WorkspaceStore used in local

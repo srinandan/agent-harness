@@ -113,7 +113,6 @@ func newServerForTest(cfg testServerConfig) *Server {
 		Coordinator:             coord,
 		Logger:                  cfg.Logger,
 		Telemetry:               cfg.Telemetry,
-		StaticSkills:            cfg.StaticSkills,
 		A2ATokenVerifier:        cfg.A2ATokenVerifier,
 		IAPTokenVerifier:        cfg.IAPTokenVerifier,
 		UserAssertionVerifier:   cfg.UserAssertionVerifier,

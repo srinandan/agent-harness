@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
@@ -29,12 +30,124 @@ import (
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
+const (
+	maxSessionSkillsEntries = 512
+	sessionSkillsIdleTTL    = 1 * time.Hour
+)
+
+type sessionSkillsEntry struct {
+	skills     []brain.SkillProvenance
+	lastAccess time.Time
+}
+
+// CardSkill describes a static skill advertised on the agent's A2A Agent Card.
+type CardSkill struct {
+	ID          string
+	Name        string
+	Description string
+}
+
+// AgentCardSkills lists deduplicated static skills for the A2A Agent Card so
+// transport packages do not need to depend on internal/providers directly.
+func (c *Coordinator) AgentCardSkills(ctx context.Context) []CardSkill {
+	if c == nil || c.deps.StaticSkills == nil {
+		return nil
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	listed, err := c.deps.StaticSkills.ListSkills(listCtx)
+	cancel()
+	if err != nil {
+		c.deps.Logger.WarnContext(ctx, "agent card static skill listing failed", "error", err)
+		return nil
+	}
+	out := make([]CardSkill, 0, len(listed))
+	seen := make(map[string]struct{}, len(listed))
+	for _, sk := range listed {
+		if _, dup := seen[sk.Name]; dup {
+			continue
+		}
+		seen[sk.Name] = struct{}{}
+		skName := strings.TrimSpace(sk.DisplayName)
+		if skName == "" {
+			skName = sk.Name
+		}
+		skDesc := strings.TrimSpace(sk.Description)
+		if skDesc == "" {
+			skDesc = extractSkillDescription(sk.Files["SKILL.md"])
+		}
+		if skDesc == "" {
+			skDesc = "Skill " + skName
+		}
+		out = append(out, CardSkill{
+			ID:          sk.Name,
+			Name:        skName,
+			Description: skDesc,
+		})
+	}
+	return out
+}
+
+func extractSkillDescription(skillMD []byte) string {
+	if len(skillMD) == 0 {
+		return ""
+	}
+	lines := strings.Split(string(skillMD), "\n")
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+		return ""
+	}
+	for i := 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "---" {
+			break
+		}
+		key, val, ok := strings.Cut(trimmed, ":")
+		if !ok || strings.TrimSpace(key) != "description" {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if val != ">" && val != ">-" && val != "|" && val != "|-" {
+			return strings.Trim(val, `"'`)
+		}
+		var parts []string
+		for j := i + 1; j < len(lines); j++ {
+			next := lines[j]
+			if strings.TrimSpace(next) == "---" {
+				break
+			}
+			if len(next) > 0 && (next[0] == ' ' || next[0] == '\t') {
+				parts = append(parts, strings.TrimSpace(next))
+				continue
+			}
+			break
+		}
+		return strings.Join(parts, " ")
+	}
+	return ""
+}
+
 func (c *Coordinator) resolveAndStageProviders(
 	ctx context.Context,
 	sessionID string,
 	requestedSkills []string,
 	useRegistry bool,
 ) ([]string, []string, error) {
+	stagedNames, mcpSpecs, err := c.resolveAndStageProvidersWithSpecs(ctx, sessionID, requestedSkills, useRegistry)
+	if err != nil {
+		return nil, nil, err
+	}
+	mcpNames := make([]string, 0, len(mcpSpecs))
+	for _, spec := range mcpSpecs {
+		mcpNames = append(mcpNames, spec.Name)
+	}
+	return stagedNames, mcpNames, nil
+}
+
+func (c *Coordinator) resolveAndStageProvidersWithSpecs(
+	ctx context.Context,
+	sessionID string,
+	requestedSkills []string,
+	useRegistry bool,
+) ([]string, []brain.MCPServerSpec, error) {
 	var selected []providers.Skill
 	if len(requestedSkills) > 0 {
 		skillProviders := []providers.SkillProvider{c.deps.StaticSkills}
@@ -105,11 +218,7 @@ func (c *Coordinator) resolveAndStageProviders(
 	c.setSessionSkills(sessionID, provenances)
 
 	mcpSpecs := c.buildSessionMCPSpecs(ctx, sessionID, useRegistry)
-	mcpNames := make([]string, 0, len(mcpSpecs))
-	for _, spec := range mcpSpecs {
-		mcpNames = append(mcpNames, spec.Name)
-	}
-	return stagedNames, mcpNames, nil
+	return stagedNames, mcpSpecs, nil
 }
 
 // ensureSessionSkillsStaged verifies that every skill listed in
@@ -266,28 +375,122 @@ func toProxyRegistryTools(src []providers.RegistryToolSpec) []mcpproxy.RegistryT
 }
 
 func (c *Coordinator) setSessionSkills(sessionID string, skills []brain.SkillProvenance) {
+	now := time.Now()
 	c.sessionSkillsMu.Lock()
-	c.sessionSkills[sessionID] = append([]brain.SkillProvenance(nil), skills...)
-	c.sessionSkillsMu.Unlock()
+	defer c.sessionSkillsMu.Unlock()
+	c.evictSessionSkillsLocked(now)
+	c.sessionSkills[sessionID] = &sessionSkillsEntry{
+		skills:     dedupeSkillProvenance(skills),
+		lastAccess: now,
+	}
+	c.touchSessionSkillsOrderLocked(sessionID)
+	c.enforceSessionSkillsCapLocked()
 }
 
 func (c *Coordinator) appendSessionSkill(sessionID string, prov brain.SkillProvenance) {
+	now := time.Now()
 	c.sessionSkillsMu.Lock()
-	c.sessionSkills[sessionID] = append(c.sessionSkills[sessionID], prov)
-	c.sessionSkillsMu.Unlock()
+	defer c.sessionSkillsMu.Unlock()
+	c.evictSessionSkillsLocked(now)
+	entry, ok := c.sessionSkills[sessionID]
+	if !ok {
+		entry = &sessionSkillsEntry{}
+		c.sessionSkills[sessionID] = entry
+	}
+	entry.lastAccess = now
+	if !containsSkillProvenance(entry.skills, prov) {
+		entry.skills = append(entry.skills, prov)
+	}
+	c.touchSessionSkillsOrderLocked(sessionID)
+	c.enforceSessionSkillsCapLocked()
 }
 
 func (c *Coordinator) getSessionSkills(sessionID string) []brain.SkillProvenance {
-	c.sessionSkillsMu.RLock()
-	out := append([]brain.SkillProvenance(nil), c.sessionSkills[sessionID]...)
-	c.sessionSkillsMu.RUnlock()
-	return out
+	now := time.Now()
+	c.sessionSkillsMu.Lock()
+	defer c.sessionSkillsMu.Unlock()
+	entry, ok := c.sessionSkills[sessionID]
+	if !ok {
+		return nil
+	}
+	if now.Sub(entry.lastAccess) > sessionSkillsIdleTTL {
+		delete(c.sessionSkills, sessionID)
+		c.removeSessionSkillsOrderLocked(sessionID)
+		return nil
+	}
+	entry.lastAccess = now
+	c.touchSessionSkillsOrderLocked(sessionID)
+	return append([]brain.SkillProvenance(nil), entry.skills...)
 }
 
 func (c *Coordinator) deleteSessionSkills(sessionID string) {
 	c.sessionSkillsMu.Lock()
 	delete(c.sessionSkills, sessionID)
+	c.removeSessionSkillsOrderLocked(sessionID)
 	c.sessionSkillsMu.Unlock()
+}
+
+func (c *Coordinator) evictSessionSkillsLocked(now time.Time) {
+	if len(c.sessionSkillsOrder) == 0 {
+		return
+	}
+	kept := c.sessionSkillsOrder[:0]
+	for _, id := range c.sessionSkillsOrder {
+		entry, ok := c.sessionSkills[id]
+		if !ok {
+			continue
+		}
+		if now.Sub(entry.lastAccess) > sessionSkillsIdleTTL {
+			delete(c.sessionSkills, id)
+			continue
+		}
+		kept = append(kept, id)
+	}
+	c.sessionSkillsOrder = kept
+}
+
+func (c *Coordinator) enforceSessionSkillsCapLocked() {
+	for len(c.sessionSkills) > maxSessionSkillsEntries && len(c.sessionSkillsOrder) > 0 {
+		evictID := c.sessionSkillsOrder[0]
+		c.sessionSkillsOrder = c.sessionSkillsOrder[1:]
+		delete(c.sessionSkills, evictID)
+	}
+}
+
+func (c *Coordinator) touchSessionSkillsOrderLocked(sessionID string) {
+	c.removeSessionSkillsOrderLocked(sessionID)
+	c.sessionSkillsOrder = append(c.sessionSkillsOrder, sessionID)
+}
+
+func (c *Coordinator) removeSessionSkillsOrderLocked(sessionID string) {
+	for i, id := range c.sessionSkillsOrder {
+		if id == sessionID {
+			c.sessionSkillsOrder = append(c.sessionSkillsOrder[:i], c.sessionSkillsOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func containsSkillProvenance(list []brain.SkillProvenance, prov brain.SkillProvenance) bool {
+	for _, cur := range list {
+		if cur.Name == prov.Name && cur.UID == prov.UID && cur.Revision == prov.Revision && cur.RevisionID == prov.RevisionID {
+			return true
+		}
+	}
+	return false
+}
+
+func dedupeSkillProvenance(skills []brain.SkillProvenance) []brain.SkillProvenance {
+	if len(skills) == 0 {
+		return nil
+	}
+	out := make([]brain.SkillProvenance, 0, len(skills))
+	for _, sk := range skills {
+		if !containsSkillProvenance(out, sk) {
+			out = append(out, sk)
+		}
+	}
+	return out
 }
 
 // mergeMCPServerConfigs merges discovered MCP server slices in order so later

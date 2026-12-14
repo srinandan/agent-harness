@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
@@ -567,5 +568,40 @@ func TestA2AJWTVerification(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if !strings.Contains(rec.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
 		t.Fatalf("valid /a2a SendMessage = %s, want TASK_STATE_COMPLETED", rec.Body.String())
+	}
+}
+
+func TestRemoveA2ATaskCleansTaskOrderAndUTF8Truncation(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+	})
+
+	sess := state.Session{SessionID: "sess_s9_order1", OwnerSubject: "alice"}
+	if err := store.CreateSession(context.Background(), sess); err != nil {
+		t.Fatal(err)
+	}
+	task := a2aTask{ID: "task_sess_s9_order1_0123456789abcdef", ContextID: sess.SessionID}
+	tasks := srv.recordA2ATaskLocked(context.Background(), sess, nil, task)
+	srv.removeA2ATask(context.Background(), sess, tasks, task.ID)
+
+	srv.taskMu.RLock()
+	numTasks := len(srv.tasks)
+	numOrder := len(srv.taskOrder)
+	srv.taskMu.RUnlock()
+	if numTasks != 0 || numOrder != 0 {
+		t.Fatalf("expected tasks=0 taskOrder=0 after removeA2ATask (S9), got tasks=%d taskOrder=%d", numTasks, numOrder)
+	}
+
+	sample := "こんにちは世界🌍"
+	for limit := 0; limit <= len(sample); limit++ {
+		got := truncateUTF8String(sample, limit)
+		if !utf8.ValidString(got) {
+			t.Fatalf("truncateUTF8String(%q, %d) produced invalid UTF-8: %q", sample, limit, got)
+		}
 	}
 }

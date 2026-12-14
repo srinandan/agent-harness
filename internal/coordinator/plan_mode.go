@@ -245,6 +245,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 
 	if screenInput != "" {
 		if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, screenInput, ""); blocked {
+			c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
 			recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 			turnSpan.End(requestedModel, "", nil)
 			block.SessionID = sess.SessionID
@@ -298,15 +299,27 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 			cb:               cb,
 			budget:           budget,
 		})
-		if class, failOutcome := c.classifyPhaseResult(ctx, parentCtx, sess.SessionID, requestedModel, totalUsage, phase, budget, recorder, turnSpan, endPlanSpan, "plan phase"); class != phaseOK {
-			if class == phaseConsentRequired {
-				if block, blocked := c.flushWorkspaceOnTurn(ctx, genAI, sess, workDir, baseline); blocked {
-					block.SessionID = sess.SessionID
-					block.Model = failOutcome.Model
-					block.Usage = failOutcome.Usage
-					return block
-				}
+		if class, failOutcome := c.classifyPhaseResult(ctx, phaseClassifyParams{
+			parentCtx:    parentCtx,
+			genAI:        genAI,
+			sess:         sess,
+			workDir:      workDir,
+			baseline:     baseline,
+			model:        requestedModel,
+			priorUsage:   totalUsage,
+			phase:        phase,
+			budget:       budget,
+			recorder:     recorder,
+			turnSpan:     turnSpan,
+			endPhaseSpan: endPlanSpan,
+			logLabel:     "plan phase",
+		}); class != phaseOK {
+			if class == phaseConsentRequired || class == phaseGuardrailBlocked {
 				return failOutcome
+			}
+			if class != phaseBusy {
+				c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
+				c.evictWarmHarnessSession(sess.SessionID)
 			}
 			turnSpan.End(requestedModel, "", failOutcome.Err)
 			failOutcome.Trajectory = recorder.finish(trajectoryStatusForPhase(class), requestedModel, "", failOutcome.Usage, failOutcome.Err)
@@ -319,6 +332,8 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		totalUsage = addTokenUsage(totalUsage, phase.result.Usage)
 
 		if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, phase.result.FinalText); blocked {
+			c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
+			c.evictWarmHarnessSession(sess.SessionID)
 			recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 			endPlanSpan("guardrail_blocked", nil)
 			turnSpan.End(resolvedModel, "", nil)
@@ -416,14 +431,22 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 			cb:               cb,
 			budget:           budget,
 		})
-		if class, failOutcome := c.classifyPhaseResult(ctx, parentCtx, sess.SessionID, resolvedModel, totalUsage, phase, budget, recorder, turnSpan, endExecSpan, "execute phase"); class != phaseOK {
-			if class == phaseConsentRequired {
-				if block, blocked := c.flushWorkspaceOnTurn(ctx, genAI, sess, workDir, baseline); blocked {
-					block.SessionID = sess.SessionID
-					block.Model = failOutcome.Model
-					block.Usage = failOutcome.Usage
-					return block
-				}
+		if class, failOutcome := c.classifyPhaseResult(ctx, phaseClassifyParams{
+			parentCtx:    parentCtx,
+			genAI:        genAI,
+			sess:         sess,
+			workDir:      workDir,
+			baseline:     baseline,
+			model:        resolvedModel,
+			priorUsage:   totalUsage,
+			phase:        phase,
+			budget:       budget,
+			recorder:     recorder,
+			turnSpan:     turnSpan,
+			endPhaseSpan: endExecSpan,
+			logLabel:     "execute phase",
+		}); class != phaseOK {
+			if class == phaseConsentRequired || class == phaseGuardrailBlocked {
 				return failOutcome
 			}
 			// Preserve the last completed candidate if a later revision
@@ -432,6 +455,10 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				c.deps.Logger.WarnContext(parentCtx, "returning last completed plan_execute_review candidate after later iteration failed",
 					"session_id", sess.SessionID, "completed_iterations", iterationsRun, "error", failOutcome.Err)
 				break
+			}
+			if class != phaseBusy {
+				c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
+				c.evictWarmHarnessSession(sess.SessionID)
 			}
 			turnSpan.End(resolvedModel, "", failOutcome.Err)
 			failOutcome.Trajectory = recorder.finish(trajectoryStatusForPhase(class), resolvedModel, "", failOutcome.Usage, failOutcome.Err)
@@ -511,6 +538,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		recorder:       recorder,
 		sess:           sess,
 		workDir:        workDir,
+		baseline:       baseline,
 		resolvedModel:  resolvedModel,
 		loadedSkills:   loadedSkills,
 		mcpSpecs:       mcpSpecs,
@@ -606,6 +634,8 @@ func (c *Coordinator) pauseForPlanApproval(
 ) TurnOutcome {
 	sessionID := sess.SessionID
 	if block, blocked := c.flushWorkspaceOnTurn(ctx, genAI, sess, workDir, baseline); blocked {
+		c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
+		c.evictWarmHarnessSession(sessionID)
 		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 		turnSpan.End(resolvedModel, "", nil)
 		block.SessionID = sessionID

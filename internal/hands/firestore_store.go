@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,12 +37,15 @@ import (
 )
 
 const (
-	defaultFirestoreBaseURL = "https://firestore.googleapis.com/v1"
-	firestoreListPageSize   = 15       // 15 * 512 KiB max file = 7.5 MiB raw, safely under 16 MiB list cap
-	firestoreMaxListPages   = 40       // covers up to 600 docs (> MaxAllowedWorkspacePersistFiles=500)
-	firestoreMaxDocResp     = 2 << 20  // 2 MiB cap for single document responses
-	firestoreMaxListResp    = 16 << 20 // 16 MiB cap for paginated list responses
-	binarySniffPrefixBytes  = 8192
+	defaultFirestoreBaseURL    = "https://firestore.googleapis.com/v1"
+	firestoreFullListPageSize  = 8        // 8 * 512 KiB max file = 4 MiB raw, safely under 16 MiB list cap even with JSON escaping
+	firestoreOwnerListPageSize = 300      // owner-only mask returns tiny metadata docs
+	firestoreMaxListPages      = 80       // covers up to 640 docs at full pageSize=8 (> MaxAllowedWorkspacePersistFiles=500)
+	firestoreMaxCommitWrites   = 500      // Firestore REST v1 documents:commit max writes per RPC
+	maxFlushScreenWorkers      = 6        // bounded concurrency for Model Armor workspace file screening
+	firestoreMaxDocResp        = 2 << 20  // 2 MiB cap for single document and commit responses
+	firestoreMaxListResp       = 16 << 20 // 16 MiB cap for paginated list responses
+	binarySniffPrefixBytes     = 8192
 )
 
 // FirestoreStoreConfig configures FirestoreWorkspaceStore (ADR-0026).
@@ -181,8 +185,8 @@ func (s *FirestoreWorkspaceStore) Hydrate(ctx context.Context, sessionID, ownerS
 	files := make([]validatedFile, 0, len(docs))
 	seenPaths := make(map[string]struct{}, len(docs))
 	for _, doc := range docs {
-		docOwner := strings.TrimSpace(stringField(doc.Fields, "ownerSubject"))
-		if docOwner != owner {
+		docOwner, hasOwner := docOwnerFromFields(doc.Fields)
+		if !hasOwner || docOwner != owner {
 			return WorkspaceSnapshot{}, fmt.Errorf("hydrate session %q: %w", sessionID, ErrWorkspaceTenantMismatch)
 		}
 		rawPath := strings.TrimSpace(stringField(doc.Fields, "path"))
@@ -224,17 +228,98 @@ func (s *FirestoreWorkspaceStore) Hydrate(ctx context.Context, sessionID, ownerS
 	}
 
 	snapFiles := make(map[string]string, len(files))
-	for _, f := range files {
-		if err := writeWorkspaceFileInDir(realDir, f.relPath, f.content); err != nil {
-			return WorkspaceSnapshot{}, fmt.Errorf("hydrate session %q write %q: %w", sessionID, f.relPath, err)
+	if len(files) > 0 {
+		rfs, err := os.OpenRoot(realDir)
+		if err != nil {
+			return WorkspaceSnapshot{}, fmt.Errorf("open workspace root for hydrate: %w", err)
 		}
-		snapFiles[f.relPath] = f.sha256
+		defer func() { _ = rfs.Close() }()
+
+		for _, f := range files {
+			if !localFileMatchesSHA(rfs, f.relPath, f.sha256, int64(len(f.content))) {
+				if err := writeWorkspaceFileInRoot(rfs, f.relPath, f.content); err != nil {
+					return WorkspaceSnapshot{}, fmt.Errorf("hydrate session %q write %q: %w", sessionID, f.relPath, err)
+				}
+			}
+			snapFiles[f.relPath] = f.sha256
+		}
 	}
 	return WorkspaceSnapshot{
 		OwnerSubject: owner,
 		Hydrated:     true,
 		Files:        snapFiles,
 	}, nil
+}
+
+// HydrateFile fetches and hydrates a single persisted UTF-8 text file directly
+// by its deterministic document ID on local cache miss, avoiding a full
+// collection list. Returns (false, nil) if the document does not exist.
+func (s *FirestoreWorkspaceStore) HydrateFile(ctx context.Context, sessionID, ownerSubject, sessionDir, relPath string) (bool, error) {
+	if err := ValidateSessionID(sessionID); err != nil {
+		return false, err
+	}
+	realDir, err := filepath.EvalSymlinks(sessionDir)
+	if err != nil {
+		return false, fmt.Errorf("resolve session dir for hydrate file: %w", err)
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(relPath))
+	if isAgentsPath(cleanRel) {
+		return false, fmt.Errorf("hydrate session %q file %q: %w", sessionID, relPath, ErrPathEscape)
+	}
+	if _, err := ResolvePath(realDir, cleanRel); err != nil {
+		return false, fmt.Errorf("hydrate session %q file %q: %w", sessionID, relPath, err)
+	}
+
+	raw, err := s.doJSON(ctx, http.MethodGet, s.fileDocURL(sessionID, fileDocID(cleanRel)), nil, firestoreMaxDocResp)
+	if err != nil {
+		var ae *firestoreAPIError
+		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+			return false, nil
+		}
+		return false, fmt.Errorf("firestore get workspace file %q: %w", cleanRel, err)
+	}
+	var doc fsDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false, fmt.Errorf("decode firestore workspace file %q: %w", cleanRel, err)
+	}
+
+	owner := strings.TrimSpace(ownerSubject)
+	docOwner, hasOwner := docOwnerFromFields(doc.Fields)
+	if !hasOwner || docOwner != owner {
+		return false, fmt.Errorf("hydrate session %q file %q: %w", sessionID, cleanRel, ErrWorkspaceTenantMismatch)
+	}
+	rawPath := strings.TrimSpace(stringField(doc.Fields, "path"))
+	if rawPath == "" || filepath.ToSlash(filepath.Clean(rawPath)) != cleanRel {
+		return false, fmt.Errorf("hydrate session %q file %q: path mismatch %q", sessionID, cleanRel, rawPath)
+	}
+	contentStr, hasContent := stringFieldOK(doc.Fields, "content")
+	if !hasContent {
+		return false, fmt.Errorf("hydrate session %q file %q: missing content", sessionID, cleanRel)
+	}
+	data := []byte(contentStr)
+	if int64(len(data)) > s.maxFileBytes {
+		return false, fmt.Errorf("hydrate session %q file %q (%d bytes > %d): %w", sessionID, cleanRel, len(data), s.maxFileBytes, ErrWorkspaceFileTooLarge)
+	}
+	if !isValidUTF8Text(data) {
+		return false, fmt.Errorf("hydrate session %q file %q: invalid non-UTF-8 content", sessionID, cleanRel)
+	}
+	actualSHA := sha256Hex(data)
+	if storedSHA := strings.TrimSpace(stringField(doc.Fields, "sha256")); storedSHA != "" && storedSHA != actualSHA {
+		return false, fmt.Errorf("hydrate session %q file %q: sha256 mismatch", sessionID, cleanRel)
+	}
+
+	rfs, err := os.OpenRoot(realDir)
+	if err != nil {
+		return false, fmt.Errorf("open workspace root for hydrate file: %w", err)
+	}
+	defer func() { _ = rfs.Close() }()
+
+	if !localFileMatchesSHA(rfs, cleanRel, actualSHA, int64(len(data))) {
+		if err := writeWorkspaceFileInRoot(rfs, cleanRel, data); err != nil {
+			return false, fmt.Errorf("hydrate session %q write %q: %w", sessionID, cleanRel, err)
+		}
+	}
+	return true, nil
 }
 
 type dirtyWorkspaceFile struct {
@@ -245,17 +330,18 @@ type dirtyWorkspaceFile struct {
 }
 
 type localWorkspaceScan struct {
-	currentFiles    map[string]string
-	toWrite         []dirtyWorkspaceFile
-	toDelete        []string
-	unchanged       int
-	skippedBinary   int
-	skippedSymlinks int
+	currentFiles     map[string]string
+	toWrite          []dirtyWorkspaceFile
+	toDelete         []string
+	unchanged        int
+	skippedBinary    int
+	skippedSymlinks  int
+	skippedOversized int
 }
 
 // Flush scans sessionDir, screens created/modified UTF-8 text files via
-// screener, verifies tenant ownership, writes dirty files, and deletes files
-// removed since baseline.
+// screener (with bounded concurrency), verifies tenant ownership, and commits
+// dirty writes and deletions in batched Firestore documents:commit RPCs.
 func (s *FirestoreWorkspaceStore) Flush(
 	ctx context.Context,
 	sessionID, ownerSubject, sessionDir string,
@@ -281,23 +367,19 @@ func (s *FirestoreWorkspaceStore) Flush(
 			Hydrated:     true,
 			Files:        scan.currentFiles,
 		},
-		Unchanged:       scan.unchanged,
-		SkippedBinary:   scan.skippedBinary,
-		SkippedSymlinks: scan.skippedSymlinks,
+		Unchanged:        scan.unchanged,
+		SkippedBinary:    scan.skippedBinary,
+		SkippedSymlinks:  scan.skippedSymlinks,
+		SkippedOversized: scan.skippedOversized,
 	}
 	if len(scan.toWrite) == 0 && len(scan.toDelete) == 0 {
 		return res, nil
 	}
 
 	// Screen every created/modified file before issuing any Firestore writes.
-	if screener != nil {
-		for _, item := range scan.toWrite {
-			if err := screener.ScreenWorkspaceFile(ctx, item.relPath, item.content); err != nil {
-				if errors.Is(err, ErrWorkspaceContentBlocked) {
-					return FlushResult{}, fmt.Errorf("flush session %q file %q: %w", sessionID, item.relPath, err)
-				}
-				return FlushResult{}, fmt.Errorf("flush session %q file %q: %w: %v", sessionID, item.relPath, ErrWorkspaceContentBlocked, err)
-			}
+	if screener != nil && len(scan.toWrite) > 0 {
+		if err := screenDirtyFiles(ctx, sessionID, scan.toWrite, screener); err != nil {
+			return FlushResult{}, err
 		}
 	}
 
@@ -307,18 +389,19 @@ func (s *FirestoreWorkspaceStore) Flush(
 	}
 
 	now := s.now().UTC()
+	writes := make([]fsWrite, 0, len(scan.toWrite)+len(scan.toDelete))
 	for _, item := range scan.toWrite {
-		if err := s.putFileDocument(ctx, sessionID, owner, item, now); err != nil {
-			return FlushResult{}, err
-		}
-		res.Written++
+		doc := s.buildFileDocument(sessionID, owner, item, now)
+		writes = append(writes, fsWrite{Update: &doc})
 	}
 	for _, relPath := range scan.toDelete {
-		if err := s.deleteFileDocumentByURL(ctx, s.fileDocURL(sessionID, fileDocID(relPath))); err != nil {
-			return FlushResult{}, err
-		}
-		res.Deleted++
+		writes = append(writes, fsWrite{Delete: s.fileDocResource(sessionID, fileDocID(relPath))})
 	}
+	if err := s.commitWrites(ctx, writes); err != nil {
+		return FlushResult{}, fmt.Errorf("flush session %q commit: %w", sessionID, err)
+	}
+	res.Written = len(scan.toWrite)
+	res.Deleted = len(scan.toDelete)
 	return res, nil
 }
 
@@ -333,20 +416,56 @@ func (s *FirestoreWorkspaceStore) Delete(ctx context.Context, sessionID, ownerSu
 	if err != nil {
 		return err
 	}
-	for _, doc := range docs {
-		if strings.TrimSpace(stringField(doc.Fields, "ownerSubject")) != owner {
-			return fmt.Errorf("delete session workspace %q: %w", sessionID, ErrWorkspaceTenantMismatch)
-		}
+	if len(docs) == 0 {
+		return nil
 	}
 	prefix := s.filesCollectionResource(sessionID) + "/"
+	writes := make([]fsWrite, 0, len(docs))
 	for _, doc := range docs {
+		docOwner, hasOwner := docOwnerFromFields(doc.Fields)
+		if !hasOwner || docOwner != owner {
+			return fmt.Errorf("delete session workspace %q: %w", sessionID, ErrWorkspaceTenantMismatch)
+		}
 		if !strings.HasPrefix(doc.Name, prefix) {
 			return fmt.Errorf("delete session workspace %q: unexpected document name %q", sessionID, doc.Name)
 		}
-		docURL := s.baseURL + "/" + strings.TrimLeft(doc.Name, "/")
-		if err := s.deleteFileDocumentByURL(ctx, docURL); err != nil {
-			return err
+		writes = append(writes, fsWrite{Delete: doc.Name})
+	}
+	if err := s.commitWrites(ctx, writes); err != nil {
+		return fmt.Errorf("delete session workspace %q: %w", sessionID, err)
+	}
+	return nil
+}
+
+// CleanLeftover deletes leftover remote documents for sessionID when they belong
+// to ownerSubject or to an empty unauthenticated owner (""), while rejecting
+// documents owned by a different non-empty owner or missing ownerSubject (S5b).
+func (s *FirestoreWorkspaceStore) CleanLeftover(ctx context.Context, sessionID, ownerSubject string) error {
+	if err := ValidateSessionID(sessionID); err != nil {
+		return err
+	}
+	owner := strings.TrimSpace(ownerSubject)
+	docs, err := s.listFileDocuments(ctx, sessionID, true, false)
+	if err != nil {
+		return err
+	}
+	if len(docs) == 0 {
+		return nil
+	}
+	prefix := s.filesCollectionResource(sessionID) + "/"
+	writes := make([]fsWrite, 0, len(docs))
+	for _, doc := range docs {
+		docOwner, hasOwner := docOwnerFromFields(doc.Fields)
+		if !hasOwner || (docOwner != owner && docOwner != "") {
+			return fmt.Errorf("clean leftover workspace %q: %w", sessionID, ErrWorkspaceTenantMismatch)
 		}
+		if !strings.HasPrefix(doc.Name, prefix) {
+			return fmt.Errorf("clean leftover workspace %q: unexpected document name %q", sessionID, doc.Name)
+		}
+		writes = append(writes, fsWrite{Delete: doc.Name})
+	}
+	if err := s.commitWrites(ctx, writes); err != nil {
+		return fmt.Errorf("clean leftover workspace %q: %w", sessionID, err)
 	}
 	return nil
 }
@@ -409,6 +528,15 @@ func (s *FirestoreWorkspaceStore) scanLocalWorkspace(
 
 		data, isBinary, readErr := s.readPersistableFile(rfs, slashRel)
 		if readErr != nil {
+			if errors.Is(readErr, ErrWorkspaceFileTooLarge) {
+				scan.skippedOversized++
+				s.logger.WarnContext(ctx, "skipping oversized workspace file during persistence",
+					"session_id", sessionID,
+					"path", slashRel,
+					"max_file_bytes", s.maxFileBytes,
+				)
+				return nil
+			}
 			return readErr
 		}
 		if isBinary {
@@ -505,7 +633,8 @@ func (s *FirestoreWorkspaceStore) verifyRemoteOwnership(ctx context.Context, ses
 		return err
 	}
 	for _, doc := range docs {
-		if strings.TrimSpace(stringField(doc.Fields, "ownerSubject")) != owner {
+		docOwner, hasOwner := docOwnerFromFields(doc.Fields)
+		if !hasOwner || docOwner != owner {
 			return fmt.Errorf("flush session %q: %w", sessionID, ErrWorkspaceTenantMismatch)
 		}
 	}
@@ -514,12 +643,16 @@ func (s *FirestoreWorkspaceStore) verifyRemoteOwnership(ctx context.Context, ses
 
 func (s *FirestoreWorkspaceStore) listFileDocuments(ctx context.Context, sessionID string, ownerOnly bool, enforceCap bool) ([]fsDocument, error) {
 	base := s.filesCollectionURL(sessionID)
+	pageSize := firestoreFullListPageSize
+	if ownerOnly {
+		pageSize = firestoreOwnerListPageSize
+	}
 	var all []fsDocument
 	pageToken := ""
 
 	for range firestoreMaxListPages {
 		q := url.Values{}
-		q.Set("pageSize", strconv.Itoa(firestoreListPageSize))
+		q.Set("pageSize", strconv.Itoa(pageSize))
 		if ownerOnly {
 			q.Set("mask.fieldPaths", "ownerSubject")
 		}
@@ -546,14 +679,18 @@ func (s *FirestoreWorkspaceStore) listFileDocuments(ctx context.Context, session
 	return nil, fmt.Errorf("firestore list workspace files %q exceeded pagination limit", sessionID)
 }
 
-func (s *FirestoreWorkspaceStore) putFileDocument(ctx context.Context, sessionID, owner string, item dirtyWorkspaceFile, now time.Time) error {
+func (s *FirestoreWorkspaceStore) buildFileDocument(sessionID, owner string, item dirtyWorkspaceFile, now time.Time) fsDocument {
 	updatedAt := now.UTC().Format(time.RFC3339Nano)
 	sizeStr := strconv.FormatInt(item.size, 10)
+	relPath := item.relPath
+	ownerCopy := owner
+	content := item.content
+	digest := item.sha256
 	fields := map[string]fsValue{
-		"path":         {StringValue: &item.relPath},
-		"ownerSubject": {StringValue: &owner},
-		"content":      {StringValue: &item.content},
-		"sha256":       {StringValue: &item.sha256},
+		"path":         {StringValue: &relPath},
+		"ownerSubject": {StringValue: &ownerCopy},
+		"content":      {StringValue: &content},
+		"sha256":       {StringValue: &digest},
 		"sizeBytes":    {IntegerValue: &sizeStr},
 		"updatedAt":    {TimestampValue: &updatedAt},
 	}
@@ -561,28 +698,109 @@ func (s *FirestoreWorkspaceStore) putFileDocument(ctx context.Context, sessionID
 		expireAt := now.Add(s.ttl).UTC().Format(time.RFC3339Nano)
 		fields["expireAt"] = fsValue{TimestampValue: &expireAt}
 	}
+	return fsDocument{
+		Name:   s.fileDocResource(sessionID, fileDocID(item.relPath)),
+		Fields: fields,
+	}
+}
 
-	endpoint := s.fileDocURL(sessionID, fileDocID(item.relPath))
-	if _, err := s.doJSON(ctx, http.MethodPatch, endpoint, fsDocument{Fields: fields}, firestoreMaxDocResp); err != nil {
-		return fmt.Errorf("firestore write workspace file %q: %w", item.relPath, err)
+func (s *FirestoreWorkspaceStore) commitWrites(ctx context.Context, writes []fsWrite) error {
+	if len(writes) == 0 {
+		return nil
+	}
+	endpoint := s.commitURL()
+	for start := 0; start < len(writes); start += firestoreMaxCommitWrites {
+		end := min(start+firestoreMaxCommitWrites, len(writes))
+		if _, err := s.doJSON(ctx, http.MethodPost, endpoint, fsCommitRequest{Writes: writes[start:end]}, firestoreMaxDocResp); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (s *FirestoreWorkspaceStore) deleteFileDocumentByURL(ctx context.Context, endpoint string) error {
-	_, err := s.doJSON(ctx, http.MethodDelete, endpoint, nil, firestoreMaxDocResp)
-	if err != nil {
-		var ae *firestoreAPIError
-		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
-			return nil
+func screenDirtyFiles(ctx context.Context, sessionID string, items []dirtyWorkspaceFile, screener ContentScreener) error {
+	if len(items) == 1 {
+		item := items[0]
+		if err := screener.ScreenWorkspaceFile(ctx, item.relPath, item.content); err != nil {
+			return wrapScreenError(sessionID, item.relPath, err)
 		}
-		return fmt.Errorf("firestore delete workspace file: %w", err)
+		return nil
+	}
+
+	workers := min(len(items), maxFlushScreenWorkers)
+	screenCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan int, len(items))
+	for i := range items {
+		jobs <- i
+	}
+	close(jobs)
+
+	errs := make([]error, len(items))
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if screenCtx.Err() != nil {
+					return
+				}
+				item := items[idx]
+				if err := screener.ScreenWorkspaceFile(screenCtx, item.relPath, item.content); err != nil {
+					errs[idx] = wrapScreenError(sessionID, item.relPath, err)
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func wrapScreenError(sessionID, relPath string, err error) error {
+	if errors.Is(err, ErrWorkspaceContentBlocked) {
+		return fmt.Errorf("flush session %q file %q: %w", sessionID, relPath, err)
+	}
+	return fmt.Errorf("flush session %q file %q: %w: %v", sessionID, relPath, ErrWorkspaceContentBlocked, err)
+}
+
+func localFileMatchesSHA(rfs *os.Root, relPath, expectedSHA string, expectedSize int64) bool {
+	f, err := rfs.OpenFile(filepath.Clean(relPath), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != expectedSize {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, expectedSize+1))
+	if err != nil || int64(len(data)) != expectedSize {
+		return false
+	}
+	return sha256Hex(data) == expectedSHA
+}
+
+func (s *FirestoreWorkspaceStore) commitURL() string {
+	return fmt.Sprintf("%s/projects/%s/databases/%s/documents:commit", s.baseURL, s.projectID, s.database)
 }
 
 func (s *FirestoreWorkspaceStore) filesCollectionResource(sessionID string) string {
 	return fmt.Sprintf("projects/%s/databases/%s/documents/%s/%s/files", s.projectID, s.database, s.collection, sessionID)
+}
+
+func (s *FirestoreWorkspaceStore) fileDocResource(sessionID, docID string) string {
+	return s.filesCollectionResource(sessionID) + "/" + docID
 }
 
 func (s *FirestoreWorkspaceStore) filesCollectionURL(sessionID string) string {
@@ -673,6 +891,23 @@ type fsDocument struct {
 type fsListDocumentsResponse struct {
 	Documents     []fsDocument `json:"documents,omitempty"`
 	NextPageToken string       `json:"nextPageToken,omitempty"`
+}
+
+type fsCommitRequest struct {
+	Writes []fsWrite `json:"writes"`
+}
+
+type fsWrite struct {
+	Update *fsDocument `json:"update,omitempty"`
+	Delete string      `json:"delete,omitempty"`
+}
+
+func docOwnerFromFields(fields map[string]fsValue) (string, bool) {
+	raw, ok := stringFieldOK(fields, "ownerSubject")
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(raw), true
 }
 
 func stringField(fields map[string]fsValue, key string) string {

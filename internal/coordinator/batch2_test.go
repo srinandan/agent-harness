@@ -80,22 +80,25 @@ func TestBatch2PlanTextScreenedByGuardrail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	workDir, memories, err := coord.prepareTurn(context.Background(), sess, "make a plan")
-	if err != nil {
-		t.Fatalf("PrepareTurn: %v", err)
-	}
 	var sawPlanEvent bool
-	outcome := coord.executeTurn(context.Background(), sess, workDir, "make a plan", TurnOptions{
-		ExecutionMode:       ExecutionModePlanExecuteReview,
-		RequirePlanApproval: true,
-		Caller:              auth.CallerIdentity{Subject: "sub-alice"},
-	}, memories, TurnCallbacks{
+	_, outcome, err := coord.RunTurn(context.Background(), RunTurnRequest{
+		SessionID: sess.SessionID,
+		Message:   "make a plan",
+		Options: TurnOptions{
+			ExecutionMode:       ExecutionModePlanExecuteReview,
+			RequirePlanApproval: true,
+			Caller:              auth.CallerIdentity{Subject: "sub-alice"},
+		},
+	}, TurnCallbacks{
 		OnEvent: func(ev brain.Event) {
 			if ev.Type == brain.EventPlan {
 				sawPlanEvent = true
 			}
 		},
 	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
 
 	if !outcome.GuardrailBlocked || outcome.BlockStage != guardrails.StageModelResponse {
 		t.Fatalf("expected guardrail_blocked on plan text, got %+v", outcome)

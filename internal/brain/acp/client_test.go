@@ -186,17 +186,18 @@ func TestClientEndToEndAndPermissionGate(t *testing.T) {
 		t.Fatalf("Authenticate failed: %v", err)
 	}
 
-	sessID, err := client.NewSession(ctx, t.TempDir(), []MCPServer{
+	sessInfo, err := client.NewSessionWithInfo(ctx, t.TempDir(), []MCPServer{
 		{Type: "http", Name: "hands", URL: "http://127.0.0.1:9999/mcp/sess_12345678"},
 	})
+	sessID := sessInfo.SessionID
 	if err != nil || sessID != "acp_fake_1" {
-		t.Fatalf("NewSession = (%q, %v)", sessID, err)
+		t.Fatalf("NewSessionWithInfo = (%+v, %v)", sessInfo, err)
 	}
 
 	var events []brain.Event
-	res, err := client.Prompt(ctx, sessID, "tokyo 10-day weather", func(ev brain.Event) {
+	res, err := client.PromptWithUsage(ctx, sessID, "tokyo 10-day weather", func(ev brain.Event) {
 		events = append(events, ev)
-	})
+	}, nil)
 	if err != nil || res.StopReason != "end_turn" {
 		t.Fatalf("Prompt = (%+v, %v)", res, err)
 	}
@@ -249,11 +250,11 @@ func TestClientCrashAndCancellation(t *testing.T) {
 		if _, err := client.Initialize(ctx); err != nil {
 			t.Fatal(err)
 		}
-		sessID, err := client.NewSession(ctx, t.TempDir(), nil)
+		sessInfo, err := client.NewSessionWithInfo(ctx, t.TempDir(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := client.Prompt(ctx, sessID, "trigger crash", nil); err == nil {
+		if _, err := client.PromptWithUsage(ctx, sessInfo.SessionID, "trigger crash", nil, nil); err == nil {
 			t.Fatal("expected error when subprocess exits mid-prompt")
 		}
 	})
@@ -271,13 +272,13 @@ func TestClientCrashAndCancellation(t *testing.T) {
 		if _, err := client.Initialize(ctx); err != nil {
 			t.Fatal(err)
 		}
-		sessID, err := client.NewSession(ctx, t.TempDir(), nil)
+		sessInfo, err := client.NewSessionWithInfo(ctx, t.TempDir(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		promptCtx, promptCancel := context.WithTimeout(ctx, 100*time.Millisecond)
 		defer promptCancel()
-		if _, err := client.Prompt(promptCtx, sessID, "hang", nil); err == nil {
+		if _, err := client.PromptWithUsage(promptCtx, sessInfo.SessionID, "hang", nil, nil); err == nil {
 			t.Fatal("expected timeout error")
 		}
 	})

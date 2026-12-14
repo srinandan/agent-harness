@@ -160,6 +160,14 @@ You are a weather specialist.
 				wantAbsent:    []string{"session_ttl", "memory_bank_ttl"},
 			},
 			{
+				name:          "quoted keys, trailing comments, and indented delimiter inside block scalar",
+				content:       "---\nname: comment-agent # inline comment\ndescription: |\n  line one\n  ---\n  line two\n\"session_ttl\": 48h # two days\n'memory_bank_ttl': \"720h\" # thirty days\n---\n# Role\nWork.\n",
+				wantSession:   durPtr(48 * time.Hour),
+				wantMemory:    durPtr(720 * time.Hour),
+				wantStagedSub: []string{"name: comment-agent", "  ---", "# Role\nWork."},
+				wantAbsent:    []string{"session_ttl", "memory_bank_ttl"},
+			},
+			{
 				name:    "session_ttl below 24h rejected",
 				content: "---\nname: bad-ttl\nsession_ttl: 12h\n---\n# Role\nHi.\n",
 				wantErr: "invalid session_ttl",

@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -45,7 +46,7 @@ func TestMCPServerAuthAndTools(t *testing.T) {
 	})
 
 	url, headers := srv.EndpointForSession("sess_mcp_test_01")
-	defer srv.BindSessionTurn("sess_mcp_test_01", context.Background(), nil)()
+	defer srv.BindSessionTurnWithOptions("sess_mcp_test_01", context.Background(), TurnBindingOptions{})()
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	// 1. Missing bearer token must return 401.
@@ -54,6 +55,7 @@ func TestMCPServerAuthAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unauth request failed: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauth status = %d, want 401", resp.StatusCode)
@@ -165,6 +167,7 @@ func TestMCPServerAuthAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, _ = io.Copy(io.Discard, badRes.Body)
 	_ = badRes.Body.Close()
 	if badRes.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid session_id status = %d, want 400", badRes.StatusCode)
@@ -206,7 +209,7 @@ func TestMCPServerStageSkillTool(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close(context.Background()) })
 
 	url, headers := srv.EndpointForSession("sess_stage_mcp_01")
-	defer srv.BindSessionTurn("sess_stage_mcp_01", context.Background(), nil)()
+	defer srv.BindSessionTurnWithOptions("sess_stage_mcp_01", context.Background(), TurnBindingOptions{})()
 	client := &http.Client{Timeout: 5 * time.Second}
 	call := func(body map[string]any) rpcResponse {
 		b, _ := json.Marshal(body)
@@ -316,7 +319,7 @@ func TestMCPServerToolOutputGuardrail(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = srv.Close(context.Background()) })
-		defer srv.BindSessionTurn("sess_guard_mcp_01", context.Background(), nil)()
+		defer srv.BindSessionTurnWithOptions("sess_guard_mcp_01", context.Background(), TurnBindingOptions{})()
 
 		// Poisoned sandbox_exec output must be blocked without leaking payload.
 		execBlocked := callMCP(t, srv, map[string]any{
@@ -375,7 +378,7 @@ func TestMCPServerToolOutputGuardrail(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = closedSrv.Close(context.Background()) })
-		defer closedSrv.BindSessionTurn("sess_guard_mcp_01", context.Background(), nil)()
+		defer closedSrv.BindSessionTurnWithOptions("sess_guard_mcp_01", context.Background(), TurnBindingOptions{})()
 
 		resClosed := callMCP(t, closedSrv, map[string]any{
 			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -391,7 +394,7 @@ func TestMCPServerToolOutputGuardrail(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = openSrv.Close(context.Background()) })
-		defer openSrv.BindSessionTurn("sess_guard_mcp_01", context.Background(), nil)()
+		defer openSrv.BindSessionTurnWithOptions("sess_guard_mcp_01", context.Background(), TurnBindingOptions{})()
 
 		resOpen := callMCP(t, openSrv, map[string]any{
 			"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -452,8 +455,10 @@ func TestMCPServerBindSessionTurnTraceCorrelationAndSkillProvenance(t *testing.T
 	})
 
 	var gotSkill StagedSkillResult
-	unbind := srv.BindSessionTurn(sessionID, turnCtx, func(res StagedSkillResult) {
-		gotSkill = res
+	unbind := srv.BindSessionTurnWithOptions(sessionID, turnCtx, TurnBindingOptions{
+		OnSkill: func(res StagedSkillResult) {
+			gotSkill = res
+		},
 	})
 	defer unbind()
 
@@ -469,6 +474,7 @@ func TestMCPServerBindSessionTurnTraceCorrelationAndSkillProvenance(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, _ = io.Copy(io.Discard, res.Body)
 		_ = res.Body.Close()
 	}
 
@@ -508,7 +514,7 @@ func TestMCPServerBindSessionTurnTraceCorrelationAndSkillProvenance(t *testing.T
 	}
 
 	// Verify stale unbind does not remove a newer turn binding.
-	unbindNew := srv.BindSessionTurn(sessionID, turnCtx, nil)
+	unbindNew := srv.BindSessionTurnWithOptions(sessionID, turnCtx, TurnBindingOptions{})
 	unbind()
 	if _, ok := srv.lookupTurnBinding(sessionID); !ok {
 		t.Fatal("stale unbind should not remove newer turn binding")
@@ -553,7 +559,7 @@ func TestMCPServerReadOnlyPlanningBoundary(t *testing.T) {
 		return mustMarshal(out.Result)
 	}
 
-	unbindRO := srv.BindSessionTurnReadOnly(sessionID, context.Background(), nil)
+	unbindRO := srv.BindSessionTurnWithOptions(sessionID, context.Background(), TurnBindingOptions{ReadOnly: true})
 
 	// Mutating tools must be denied during read-only planning.
 	writeRes := call("sandbox_write_file", map[string]any{"path": "new.txt", "content": "nope"})
@@ -577,7 +583,7 @@ func TestMCPServerReadOnlyPlanningBoundary(t *testing.T) {
 		t.Fatalf("expected sandbox_write_file denied with no active turn, got %s", writeUnbound)
 	}
 	// When a regular read-write turn is bound, writes work normally.
-	defer srv.BindSessionTurn(sessionID, context.Background(), nil)()
+	defer srv.BindSessionTurnWithOptions(sessionID, context.Background(), TurnBindingOptions{})()
 	writeOK := call("sandbox_write_file", map[string]any{"path": "new.txt", "content": "allowed"})
 	if strings.Contains(writeOK, `"isError":true`) {
 		t.Fatalf("expected sandbox_write_file allowed in read-write turn, got %s", writeOK)

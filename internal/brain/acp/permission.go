@@ -64,12 +64,6 @@ type PermissionPolicy struct {
 	readOnlyServers   map[string][]string
 }
 
-// NewPermissionPolicy constructs a fail-closed policy allowing the named MCP
-// servers (always including "hands") with default Hands and read-only rules.
-func NewPermissionPolicy(mcpServerNames []string) *PermissionPolicy {
-	return NewPermissionPolicyWithConfig(mcpServerNames, DefaultPermissionPolicyConfig())
-}
-
 // NewPermissionPolicyWithConfig constructs a fail-closed policy with custom
 // Hands and read-only MCP server rules.
 func NewPermissionPolicyWithConfig(mcpServerNames []string, cfg PermissionPolicyConfig) *PermissionPolicy {

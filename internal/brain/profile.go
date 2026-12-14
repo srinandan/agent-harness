@@ -57,13 +57,13 @@ func LoadAgentProfile(path string) (AgentProfile, error) {
 func ParseAgentProfile(raw []byte, sourcePath string) (AgentProfile, error) {
 	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
-	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+	if len(lines) < 3 || !isFrontmatterDelimiter(lines[0]) {
 		return AgentProfile{}, fmt.Errorf("agent profile %q: missing opening YAML frontmatter delimiter '---'", sourcePath)
 	}
 
 	closingIdx := -1
 	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
+		if isFrontmatterDelimiter(lines[i]) {
 			closingIdx = i
 			break
 		}
@@ -75,14 +75,11 @@ func ParseAgentProfile(raw []byte, sourcePath string) (AgentProfile, error) {
 	var name, desc string
 	var sessionTTL, memoryBankTTL *time.Duration
 	for _, line := range lines[1:closingIdx] {
-		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") || strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		key, val, ok := strings.Cut(line, ":")
+		key, val, ok := parseFrontmatterKeyValue(line)
 		if !ok {
 			continue
 		}
-		switch strings.TrimSpace(key) {
+		switch key {
 		case "name":
 			name = unquoteYAML(val)
 		case "description":
@@ -146,12 +143,12 @@ func (p AgentProfile) StagedRaw() []byte {
 	}
 	normalized := strings.ReplaceAll(string(p.Raw), "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
-	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+	if len(lines) < 3 || !isFrontmatterDelimiter(lines[0]) {
 		return p.Raw
 	}
 	closingIdx := -1
 	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
+		if isFrontmatterDelimiter(lines[i]) {
 			closingIdx = i
 			break
 		}
@@ -162,12 +159,10 @@ func (p AgentProfile) StagedRaw() []byte {
 	filtered := make([]string, 0, len(lines))
 	filtered = append(filtered, lines[0])
 	for _, line := range lines[1:closingIdx] {
-		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
-			if key, _, ok := strings.Cut(line, ":"); ok {
-				switch strings.TrimSpace(key) {
-				case "session_ttl", "memory_bank_ttl":
-					continue
-				}
+		if key, _, ok := parseFrontmatterKeyValue(line); ok {
+			switch key {
+			case "session_ttl", "memory_bank_ttl":
+				continue
 			}
 		}
 		filtered = append(filtered, line)
@@ -176,11 +171,53 @@ func (p AgentProfile) StagedRaw() []byte {
 	return []byte(strings.Join(filtered, sep))
 }
 
+// isFrontmatterDelimiter requires column-0 `---` (optionally followed only by
+// horizontal whitespace) so indented YAML block scalar lines do not prematurely
+// terminate frontmatter.
+func isFrontmatterDelimiter(line string) bool {
+	return strings.HasPrefix(line, "---") && strings.TrimRight(line, " \t") == "---"
+}
+
+func parseFrontmatterKeyValue(line string) (string, string, bool) {
+	if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") || strings.HasPrefix(strings.TrimSpace(line), "#") {
+		return "", "", false
+	}
+	rawKey, val, ok := strings.Cut(line, ":")
+	if !ok {
+		return "", "", false
+	}
+	key := unquoteYAML(rawKey)
+	if key == "" {
+		return "", "", false
+	}
+	return key, val, true
+}
+
 func unquoteYAML(raw string) string {
 	s := strings.TrimSpace(raw)
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') {
+		quote := s[0]
+		for i := 1; i < len(s); i++ {
+			if quote == '"' && s[i] == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if s[i] == quote {
+				rest := strings.TrimSpace(s[i+1:])
+				if rest == "" || strings.HasPrefix(rest, "#") {
+					return s[1:i]
+				}
+				break
+			}
+		}
+	}
+	// Strip unquoted trailing YAML comment (# preceded by whitespace, or leading #).
+	if strings.HasPrefix(s, "#") {
+		return ""
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
+			return strings.TrimSpace(s[:i])
 		}
 	}
 	return s

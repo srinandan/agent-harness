@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/eval"
@@ -187,7 +188,10 @@ func (j *Judge) Evaluate(ctx context.Context, traj brain.Trajectory) (eval.Repor
 		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("read vertex judge response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("vertex judge returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("vertex judge returned HTTP %d: %s", resp.StatusCode, truncateStr(strings.TrimSpace(string(body)), 1024))
+	}
+	if len(body) > maxResponseBodyBytes {
+		return eval.Report{Evaluator: j.Name()}, fmt.Errorf("vertex judge response exceeded maximum size of %d bytes", maxResponseBodyBytes)
 	}
 
 	parsed, err := parseJudgeResponse(body)
@@ -278,7 +282,10 @@ func (j *Judge) Review(ctx context.Context, req eval.ReviewRequest) (eval.Review
 		return eval.ReviewVerdict{}, fmt.Errorf("read vertex reviewer response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return eval.ReviewVerdict{}, fmt.Errorf("vertex reviewer returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return eval.ReviewVerdict{}, fmt.Errorf("vertex reviewer returned HTTP %d: %s", resp.StatusCode, truncateStr(strings.TrimSpace(string(body)), 1024))
+	}
+	if len(body) > maxResponseBodyBytes {
+		return eval.ReviewVerdict{}, fmt.Errorf("vertex reviewer response exceeded maximum size of %d bytes", maxResponseBodyBytes)
 	}
 
 	text, err := extractCandidateText(body)
@@ -447,5 +454,12 @@ func truncateStr(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "...[truncated]"
+	if maxLen <= 0 {
+		return "...[truncated]"
+	}
+	cut := maxLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...[truncated]"
 }

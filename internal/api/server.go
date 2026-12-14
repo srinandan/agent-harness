@@ -29,18 +29,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/coordinator"
-	"github.com/srinandan/agent-harness/internal/hands"
-	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
 const maxTrackedA2ATasks = 256
+
+type turnFlushFlagKey struct{}
+
+func markRequestExecutedTurn(ctx context.Context) {
+	if flag, ok := ctx.Value(turnFlushFlagKey{}).(*atomic.Bool); ok && flag != nil {
+		flag.Store(true)
+	}
+}
 
 // TokenVerifier validates a raw HTTP Bearer token (for example a Google OIDC
 // ID token when CALLER_VERIFY_JWT_AUDIENCE or A2A_VERIFY_JWT_AUDIENCE is
@@ -56,7 +63,6 @@ type Dependencies struct {
 	// HTTP / A2A transport settings
 	Logger                  *slog.Logger
 	Telemetry               *telemetry.Provider
-	StaticSkills            providers.SkillProvider
 	A2ATokenVerifier        TokenVerifier
 	IAPTokenVerifier        TokenVerifier
 	UserAssertionVerifier   TokenVerifier
@@ -134,9 +140,11 @@ func (s *Server) Handler() http.Handler {
 	if s.deps.Telemetry != nil && s.deps.Telemetry.Tracer != nil {
 		traced := telemetry.HTTPMiddleware(s.deps.Telemetry.Tracer, h)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			traced.ServeHTTP(w, r)
-			if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/messages") || r.URL.Path == "/a2a") {
-				flushCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+			var executedTurn atomic.Bool
+			req := r.WithContext(context.WithValue(r.Context(), turnFlushFlagKey{}, &executedTurn))
+			traced.ServeHTTP(w, req)
+			if executedTurn.Load() {
+				flushCtx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), 3*time.Second)
 				defer cancel()
 				_ = s.deps.Telemetry.ForceFlush(flushCtx)
 			}
@@ -352,30 +360,35 @@ func (s *Server) handlePutSessionFile(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := r.PathValue("session_id")
 	relPath := r.PathValue("path")
-	if err := hands.ValidateSessionID(sessionID); err != nil {
+	if err := state.ValidateSessionID(sessionID); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
 		return
 	}
-	// C-4: Verify session existence and ownership BEFORE reading the upload
-	// body so cross-owner callers cannot force the server to buffer 10 MiB.
-	if _, err := s.coord.GetSessionMetadata(r.Context(), sessionID, caller); err != nil {
-		s.writeCoordError(r, w, err)
-		return
-	}
-
-	limited := http.MaxBytesReader(w, r.Body, coordinator.MaxWorkspaceFileBytes)
-	data, err := io.ReadAll(limited)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeError(w, http.StatusRequestEntityTooLarge, "file_too_large", fmt.Sprintf("file exceeds maximum size of %d bytes", coordinator.MaxWorkspaceFileBytes))
-			return
+	// C-4: WriteSessionFileFrom verifies session existence and ownership under
+	// the turn lock BEFORE reading the upload body so cross-owner callers
+	// cannot force 10 MiB buffering while eliminating a duplicate metadata GET.
+	cleanRel, writtenBytes, err := s.coord.WriteSessionFileFrom(r.Context(), sessionID, relPath, caller, func() ([]byte, error) {
+		limited := http.MaxBytesReader(w, r.Body, coordinator.MaxWorkspaceFileBytes)
+		data, readErr := io.ReadAll(limited)
+		if readErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				return nil, &coordinator.Error{
+					Code:    "file_too_large",
+					Kind:    coordinator.KindTooLarge,
+					Message: fmt.Sprintf("file exceeds maximum size of %d bytes", coordinator.MaxWorkspaceFileBytes),
+					Err:     readErr,
+				}
+			}
+			return nil, &coordinator.Error{
+				Code:    "invalid_request",
+				Kind:    coordinator.KindInvalidRequest,
+				Message: "failed to read file body",
+				Err:     readErr,
+			}
 		}
-		writeError(w, http.StatusBadRequest, "invalid_request", "failed to read file body")
-		return
-	}
-
-	cleanRel, err := s.coord.WriteSessionFile(r.Context(), sessionID, relPath, data, caller)
+		return data, nil
+	})
 	if err != nil {
 		s.writeCoordError(r, w, err)
 		return
@@ -383,7 +396,7 @@ func (s *Server) handlePutSessionFile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id": sessionID,
 		"path":       cleanRel,
-		"bytes":      len(data),
+		"bytes":      writtenBytes,
 	})
 }
 
@@ -394,7 +407,7 @@ func (s *Server) handleGetSessionFile(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := r.PathValue("session_id")
 	relPath := r.PathValue("path")
-	if err := hands.ValidateSessionID(sessionID); err != nil {
+	if err := state.ValidateSessionID(sessionID); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
 		return
 	}
@@ -438,7 +451,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionID := r.PathValue("session_id")
-	if err := hands.ValidateSessionID(sessionID); err != nil {
+	if err := state.ValidateSessionID(sessionID); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "invalid session_id format")
 		return
 	}
@@ -503,6 +516,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
+	markRequestExecutedTurn(r.Context())
 	_, outcome, err := s.coord.RunTurn(turnCtx, coordinator.RunTurnRequest{
 		SessionID: sessionID,
 		Message:   req.Message,

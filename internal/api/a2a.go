@@ -29,7 +29,6 @@ import (
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/coordinator"
-	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
@@ -264,7 +263,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 
 	requestedContextID := strings.TrimSpace(params.Message.ContextID)
 	if requestedContextID != "" {
-		if err := hands.ValidateSessionID(requestedContextID); err != nil {
+		if err := state.ValidateSessionID(requestedContextID); err != nil {
 			writeA2AError(w, req.ID, -32602, "invalid contextId format")
 			return
 		}
@@ -433,6 +432,8 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		}
 	}
 
+	markRequestExecutedTurn(r.Context())
+	var sessionTasks []a2aTask
 	_, _, err := s.coord.RunTurn(reqCtx, coordinator.RunTurnRequest{
 		SessionID:          sessionID,
 		Message:            text,
@@ -464,7 +465,9 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			activeTask = s.registerActiveA2ATask(taskID, sess.SessionID, sess.OwnerSubject, cancelTurn)
 			// P-1: Persist a compact TASK_STATE_WORKING record before execution
 			// begins so GetTask can observe in-flight tasks and detect orphaned
-			// tasks after a container restart.
+			// tasks after a container restart. RunTurn holds the per-session
+			// turn lock and just loaded sess fresh, so reuse tasksFromSession(sess)
+			// without issuing a redundant GetSessionMetadata GEAP GET.
 			workingTask := a2aTask{
 				ID:        taskID,
 				ContextID: sess.SessionID,
@@ -473,7 +476,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
 				},
 			}
-			_ = s.recordA2ATask(ctx, sess, workingTask)
+			sessionTasks = s.recordA2ATaskLocked(ctx, sess, tasksFromSession(sess), workingTask)
 			cleanup := func() {
 				cancelTurn()
 				s.unregisterActiveA2ATask(taskID, activeTask)
@@ -491,10 +494,10 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			// A-9: Do not persist transient harness_busy rejections as failed
 			// tasks so they do not consume one of the 20 durable task slots.
 			if outcome.ErrCode == "harness_busy" {
-				s.removeA2ATask(persistCtx, sess, taskID)
+				s.removeA2ATask(persistCtx, sess, sessionTasks, taskID)
 				return
 			}
-			_ = s.recordA2ATask(persistCtx, sess, finalTask)
+			sessionTasks = s.recordA2ATaskLocked(persistCtx, sess, sessionTasks, finalTask)
 		},
 	}, callbacks)
 	if err != nil {
@@ -814,37 +817,33 @@ func mergeA2ATaskList(existing []a2aTask, stored a2aTask) []a2aTask {
 	return updated
 }
 
-func (s *Server) recordA2ATask(ctx context.Context, sess state.Session, task a2aTask) error {
+func (s *Server) recordA2ATaskLocked(ctx context.Context, sess state.Session, existing []a2aTask, task a2aTask) []a2aTask {
 	stored := sanitizeA2ATaskForStorage(task)
 	// Keep the owner-scoped in-memory cache with consent_url recovery metadata
 	// (A-9) while persisting strictly the sanitized copy (zero secrets, D-2).
 	s.cacheA2ATask(task, sess.OwnerSubject)
-	// Re-read the session fresh so merging this task does not overwrite
-	// tasks persisted concurrently since the turn began.
-	freshSess := sess
-	if loaded, err := s.coord.GetSessionMetadata(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
-		freshSess = loaded
-	}
-	updated := mergeA2ATaskList(tasksFromSession(freshSess), stored)
+	updated := mergeA2ATaskList(existing, stored)
 	if err := s.coord.PersistA2ATasksLocked(ctx, sess.SessionID, updated); err != nil {
 		s.deps.Logger.WarnContext(ctx, "persist a2a task failed", "session_id", sess.SessionID, "task_id", stored.ID, "error", err)
-		return err
 	}
-	return nil
+	return updated
 }
 
-func (s *Server) removeA2ATask(ctx context.Context, sess state.Session, taskID string) {
+func (s *Server) removeA2ATask(ctx context.Context, sess state.Session, existing []a2aTask, taskID string) {
 	owner := strings.TrimSpace(sess.OwnerSubject)
 	key := taskCacheKey{ownerSubject: owner, taskID: taskID}
 	s.taskMu.Lock()
 	delete(s.tasks, key)
+	// S9: Also remove key from s.taskOrder so transient rejections do not leak
+	// slots out of maxTrackedA2ATasks.
+	for i, k := range s.taskOrder {
+		if k == key {
+			s.taskOrder = append(s.taskOrder[:i], s.taskOrder[i+1:]...)
+			break
+		}
+	}
 	s.taskMu.Unlock()
 
-	freshSess := sess
-	if loaded, err := s.coord.GetSessionMetadata(ctx, sess.SessionID, auth.CallerIdentity{Subject: sess.OwnerSubject}); err == nil {
-		freshSess = loaded
-	}
-	existing := tasksFromSession(freshSess)
 	filtered := make([]a2aTask, 0, len(existing))
 	removed := false
 	for _, t := range existing {

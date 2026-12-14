@@ -268,8 +268,9 @@ type Coordinator struct {
 	turnLockCh  chan struct{}
 	activeTurns map[string]struct{}
 
-	sessionSkillsMu sync.RWMutex
-	sessionSkills   map[string][]brain.SkillProvenance
+	sessionSkillsMu    sync.Mutex
+	sessionSkills      map[string]*sessionSkillsEntry
+	sessionSkillsOrder []string
 }
 
 // New constructs a Coordinator over the injected seams. It panics if any
@@ -308,7 +309,7 @@ func New(deps Dependencies) *Coordinator {
 		evalSem:       make(chan struct{}, maxConcurrentEvalJobs),
 		turnLockCh:    make(chan struct{}),
 		activeTurns:   make(map[string]struct{}),
-		sessionSkills: make(map[string][]brain.SkillProvenance),
+		sessionSkills: make(map[string]*sessionSkillsEntry),
 	}
 }
 
@@ -413,6 +414,25 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 		}
 	}
 
+	// S5(b): Clean any leftover persisted remote workspace docs for sessionID
+	// (same owner or unauthenticated empty owner) and reject cross-tenant reuse
+	// before preparing a brand-new session workspace.
+	if c.deps.WorkspaceStore.Enabled() {
+		var cleanErr error
+		if cleaner, ok := c.deps.WorkspaceStore.(hands.WorkspaceLeftoverCleaner); ok {
+			cleanErr = cleaner.CleanLeftover(ctx, sessionID, owner)
+		} else {
+			cleanErr = c.deps.WorkspaceStore.Delete(ctx, sessionID, owner)
+		}
+		if cleanErr != nil {
+			if errors.Is(cleanErr, hands.ErrWorkspaceTenantMismatch) {
+				return state.Session{}, &Error{Code: "forbidden", Kind: KindForbidden, Message: "workspace belongs to a different caller", Err: cleanErr}
+			}
+			c.deps.Logger.ErrorContext(ctx, "clean leftover persisted workspace failed", "session_id", sessionID, "error", cleanErr)
+			return state.Session{}, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to clean persisted session workspace", Err: cleanErr}
+		}
+	}
+
 	// I-7: Clear any leftover files on the shared volume for sessionID before
 	// preparing a brand-new session so a vanished/expired session record can
 	// never leak its workspace files to the next caller using that ID.
@@ -425,9 +445,17 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 		return state.Session{}, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare session workspace", Err: err}
 	}
 
+	cleanupPartialSession := func() {
+		c.deleteSessionSkills(sessionID)
+		if c.hasMCPProxy() {
+			c.deps.MCPProxy.RemoveSession(sessionID)
+		}
+		_ = c.deps.Hands.RemoveWorkspace(ctx, sessionID)
+	}
+
 	loadedSkills, mcpNames, err := c.resolveAndStageProviders(ctx, sessionID, req.RequestedSkills, req.UseRegistry)
 	if err != nil {
-		_ = c.deps.Hands.RemoveWorkspace(ctx, sessionID)
+		cleanupPartialSession()
 		var ce *Error
 		if errors.As(err, &ce) {
 			return state.Session{}, ce
@@ -459,6 +487,7 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 		Events:              []state.TurnEvent{},
 	}
 	if err := c.deps.Sessions.CreateSession(ctx, sess); err != nil {
+		cleanupPartialSession()
 		c.deps.Logger.ErrorContext(ctx, "create session failed", "session_id", sessionID, "error", err)
 		return state.Session{}, &Error{Code: "state_error", Kind: KindInternal, Message: "failed to persist session", Err: err}
 	}
@@ -498,7 +527,7 @@ func (c *Coordinator) loadSessionMetadata(ctx context.Context, sessionID string)
 // GetSessionMetadata retrieves session metadata and durable State (skipping
 // turn event history when supported by the store) and enforces owner matching.
 func (c *Coordinator) GetSessionMetadata(ctx context.Context, sessionID string, caller auth.CallerIdentity) (state.Session, error) {
-	if err := hands.ValidateSessionID(sessionID); err != nil {
+	if err := state.ValidateSessionID(sessionID); err != nil {
 		return state.Session{}, &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: err}
 	}
 	sess, err := c.loadSessionMetadata(ctx, sessionID)
@@ -516,7 +545,7 @@ func (c *Coordinator) GetSessionMetadata(ctx context.Context, sessionID string, 
 
 // GetSession retrieves a session and enforces owner matching.
 func (c *Coordinator) GetSession(ctx context.Context, sessionID string, caller auth.CallerIdentity) (state.Session, error) {
-	if err := hands.ValidateSessionID(sessionID); err != nil {
+	if err := state.ValidateSessionID(sessionID); err != nil {
 		return state.Session{}, &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: err}
 	}
 	sess, err := c.deps.Sessions.GetSession(ctx, sessionID)
@@ -566,7 +595,7 @@ func (c *Coordinator) updateSessionState(ctx context.Context, sessionID string, 
 // ownership, removes state/skills/pending plans/proxy upstreams, closes any
 // warm ACP session, and removes the isolated workspace.
 func (c *Coordinator) DeleteSession(ctx context.Context, sessionID string, caller auth.CallerIdentity) error {
-	if err := hands.ValidateSessionID(sessionID); err != nil {
+	if err := state.ValidateSessionID(sessionID); err != nil {
 		return &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: err}
 	}
 
@@ -619,7 +648,7 @@ func (c *Coordinator) DeleteSession(ctx context.Context, sessionID string, calle
 // workspace and memories, and executes the turn.
 func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCallbacks) (state.Session, TurnOutcome, error) {
 	sessionID := strings.TrimSpace(req.SessionID)
-	if err := hands.ValidateSessionID(sessionID); err != nil {
+	if err := state.ValidateSessionID(sessionID); err != nil {
 		return state.Session{}, TurnOutcome{}, &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: err}
 	}
 
@@ -691,17 +720,6 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 	return sess, outcome, nil
 }
 
-// prepareTurn prepares the session workspace, re-stages any loaded skills
-// missing after a container cold start (P-2), and retrieves tenant-scoped
-// long-term memories. Callers must hold the per-session turn lock.
-func (c *Coordinator) prepareTurn(ctx context.Context, sess state.Session, message string) (string, []state.Memory, error) {
-	workDir, err := c.deps.Hands.PrepareWorkspace(ctx, sess.SessionID)
-	if err != nil {
-		return "", nil, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare workspace", Err: err}
-	}
-	return workDir, c.prepareTurnContext(ctx, sess, message), nil
-}
-
 // prepareTurnContext re-stages any loaded skills missing after a container cold
 // start (P-2) and retrieves tenant-scoped long-term memories.
 func (c *Coordinator) prepareTurnContext(ctx context.Context, sess state.Session, message string) []state.Memory {
@@ -712,19 +730,6 @@ func (c *Coordinator) prepareTurnContext(ctx context.Context, sess state.Session
 		return nil
 	}
 	return memories
-}
-
-// executeTurn runs a single turn with an empty workspace snapshot baseline.
-func (c *Coordinator) executeTurn(
-	ctx context.Context,
-	sess state.Session,
-	workDir string,
-	message string,
-	opts TurnOptions,
-	memories []state.Memory,
-	cb TurnCallbacks,
-) TurnOutcome {
-	return c.executeTurnWithBaseline(ctx, sess, workDir, hands.WorkspaceSnapshot{}, message, opts, memories, cb)
 }
 
 // executeTurnWithBaseline runs a single turn in either `direct` or
@@ -783,6 +788,7 @@ func (c *Coordinator) executeTurnWithBaseline(
 	recorder := newTrajectoryRecorder(ctx, sess.SessionID, sess.Scope, requestedModel, message, len(memories))
 
 	if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageUserPrompt, message, ""); blocked {
+		c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
 		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
 		turnSpan.End(requestedModel, "", nil)
 		block.SessionID = sess.SessionID
@@ -817,25 +823,28 @@ func (c *Coordinator) executeTurnWithBaseline(
 		budget:           budget,
 	})
 
-	if class, failOutcome := c.classifyPhaseResult(ctx, parentCtx, sess.SessionID, requestedModel, brain.TokenUsage{}, phase, budget, recorder, turnSpan, nil, "harness turn"); class != phaseOK {
-		if class == phaseConsentRequired {
-			if block, blocked := c.flushWorkspaceOnTurn(ctx, genAI, sess, workDir, baseline); blocked {
-				block.SessionID = sess.SessionID
-				block.Model = failOutcome.Model
-				block.Usage = failOutcome.Usage
-				return block
-			}
+	if class, failOutcome := c.classifyPhaseResult(ctx, phaseClassifyParams{
+		parentCtx: parentCtx,
+		genAI:     genAI,
+		sess:      sess,
+		workDir:   workDir,
+		baseline:  baseline,
+		model:     requestedModel,
+		phase:     phase,
+		budget:    budget,
+		recorder:  recorder,
+		turnSpan:  turnSpan,
+		logLabel:  "harness turn",
+	}); class != phaseOK {
+		if class == phaseConsentRequired || class == phaseGuardrailBlocked {
 			return failOutcome
 		}
-		turnSpan.End(requestedModel, "", failOutcome.Err)
-		trajStatus := "error"
-		switch class {
-		case phaseBusy:
-			trajStatus = "busy"
-		case phaseBudgetExceeded:
-			trajStatus = "budget_exceeded"
+		if class != phaseBusy {
+			c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
+			c.evictWarmHarnessSession(sess.SessionID)
 		}
-		failOutcome.Trajectory = recorder.finish(trajStatus, requestedModel, "", failOutcome.Usage, failOutcome.Err)
+		turnSpan.End(requestedModel, "", failOutcome.Err)
+		failOutcome.Trajectory = recorder.finish(trajectoryStatusForPhase(class), requestedModel, "", failOutcome.Usage, failOutcome.Err)
 		return failOutcome
 	}
 
@@ -854,6 +863,7 @@ func (c *Coordinator) executeTurnWithBaseline(
 		recorder:       recorder,
 		sess:           sess,
 		workDir:        workDir,
+		baseline:       baseline,
 		resolvedModel:  resolvedModel,
 		loadedSkills:   loadedSkills,
 		mcpSpecs:       mcpSpecs,
@@ -891,13 +901,6 @@ func (c *Coordinator) executeTurnWithBaseline(
 		bufferedTextDeltas: outCheck.bufferedDeltas,
 		cb:                 cb,
 	})
-}
-
-func (c *Coordinator) isTurnActive(sessionID string) bool {
-	c.turnLockMu.Lock()
-	_, busy := c.activeTurns[sessionID]
-	c.turnLockMu.Unlock()
-	return busy
 }
 
 // AcquireSessionTurn serializes concurrent turns and deletions on sessionID.

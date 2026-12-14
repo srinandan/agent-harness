@@ -118,13 +118,16 @@ func TestBatch3PreExecutionToolCapAndMidTurnUsageBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workDir, memories, err := coord.prepareTurn(context.Background(), sess, "write two files")
+	_, outcome, err := coord.RunTurn(context.Background(), RunTurnRequest{
+		SessionID: sess.SessionID,
+		Message:   "write two files",
+		Options: TurnOptions{
+			Caller: auth.CallerIdentity{Subject: "sub-a"},
+		},
+	}, TurnCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	outcome := coord.executeTurn(context.Background(), sess, workDir, "write two files", TurnOptions{
-		Caller: auth.CallerIdentity{Subject: "sub-a"},
-	}, memories, TurnCallbacks{})
 	if outcome.ErrCode != "budget_exceeded" {
 		t.Fatalf("outcome.ErrCode = %q, want budget_exceeded", outcome.ErrCode)
 	}
@@ -153,9 +156,16 @@ func TestBatch3PreExecutionToolCapAndMidTurnUsageBudget(t *testing.T) {
 			return brain.TurnResult{}, ctx.Err()
 		}},
 	})
-	tokOutcome := coordTok.executeTurn(context.Background(), sess, workDir, "big prompt", TurnOptions{
-		Caller: auth.CallerIdentity{Subject: "sub-a"},
-	}, memories, TurnCallbacks{})
+	_, tokOutcome, err := coordTok.RunTurn(context.Background(), RunTurnRequest{
+		SessionID: sess.SessionID,
+		Message:   "big prompt",
+		Options: TurnOptions{
+			Caller: auth.CallerIdentity{Subject: "sub-a"},
+		},
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if tokOutcome.ErrCode != "budget_exceeded" || !strings.Contains(tokOutcome.Err.Error(), "max_tokens_per_turn") {
 		t.Fatalf("mid-turn usage cap outcome = %+v, want budget_exceeded max_tokens_per_turn", tokOutcome)
 	}
@@ -199,15 +209,18 @@ func TestBatch3PlanModePreservesLastCompletedCandidateOnIter2Timeout(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	workDir, memories, err := coord.prepareTurn(context.Background(), sess, "analyze")
+	_, outcome, err := coord.RunTurn(context.Background(), RunTurnRequest{
+		SessionID: sess.SessionID,
+		Message:   "analyze",
+		Options: TurnOptions{
+			ExecutionMode: ExecutionModePlanExecuteReview,
+			MaxIterations: 3,
+			Caller:        auth.CallerIdentity{Subject: "sub-a"},
+		},
+	}, TurnCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	outcome := coord.executeTurn(context.Background(), sess, workDir, "analyze", TurnOptions{
-		ExecutionMode: ExecutionModePlanExecuteReview,
-		MaxIterations: 3,
-		Caller:        auth.CallerIdentity{Subject: "sub-a"},
-	}, memories, TurnCallbacks{})
 	if outcome.Err != nil {
 		t.Fatalf("expected iteration 1 candidate preserved on iter 2 timeout, got err=%v (code=%s)", outcome.Err, outcome.ErrCode)
 	}
@@ -241,13 +254,16 @@ func TestBatch3FailedAssistantAppendReportsStateErrorAndUploadDeleteSerializes(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	workDir, memories, err := coord.prepareTurn(context.Background(), sess, "hi")
+	_, outcome, err := coord.RunTurn(context.Background(), RunTurnRequest{
+		SessionID: sess.SessionID,
+		Message:   "hi",
+		Options: TurnOptions{
+			Caller: auth.CallerIdentity{Subject: "sub-a"},
+		},
+	}, TurnCallbacks{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("RunTurn returned unexpected error: %v", err)
 	}
-	outcome := coord.executeTurn(context.Background(), sess, workDir, "hi", TurnOptions{
-		Caller: auth.CallerIdentity{Subject: "sub-a"},
-	}, memories, TurnCallbacks{})
 	if outcome.ErrCode != "state_error" || outcome.Err == nil {
 		t.Fatalf("expected state_error when assistant AppendEvent fails, got %+v", outcome)
 	}

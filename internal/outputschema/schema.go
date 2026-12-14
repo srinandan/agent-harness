@@ -22,10 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/jsonschema-go/jsonschema"
 )
@@ -48,6 +50,8 @@ const (
 	MaxAllowedRetries   = 2
 
 	maxValidationErrBytes = 1024
+	maxInlineRefDepth     = 16
+	maxInlineVisitedNodes = 2048
 )
 
 var (
@@ -358,9 +362,143 @@ func rejectExternalRefs(v any) error {
 	return nil
 }
 
+// InlineLocalDefs recursively dereferences local `#/$defs/...` and
+// `#/definitions/...` JSON Schema `$ref` pointers and strips `$defs` /
+// `definitions` so ACP / Gemini tool converters (such as `agy acp`) that drop
+// schemas containing unresolved `$defs`/`$ref` accept the tool schema (S7).
+// Recursive cycles and expansion-budget limits fall back cleanly by stripping
+// the dangling `$ref`.
+func InlineLocalDefs(schema map[string]any) map[string]any {
+	if schema == nil {
+		return nil
+	}
+	defs := map[string]any{}
+	hasDefs := false
+	for _, key := range []string{"$defs", "definitions"} {
+		if m, ok := schema[key].(map[string]any); ok {
+			hasDefs = true
+			maps.Copy(defs, m)
+		}
+	}
+	if !hasDefs {
+		return schema
+	}
+
+	root := make(map[string]any, len(schema))
+	for k, v := range schema {
+		if k == "$defs" || k == "definitions" {
+			continue
+		}
+		root[k] = v
+	}
+	budget := maxInlineVisitedNodes
+	resolved := resolveSchemaNode(root, defs, 0, map[string]bool{}, &budget)
+	if m, ok := resolved.(map[string]any); ok {
+		return m
+	}
+	return root
+}
+
+func resolveSchemaNode(node any, defs map[string]any, depth int, active map[string]bool, budget *int) any {
+	if budget != nil {
+		if *budget <= 0 {
+			return stripLocalRefFallback(node)
+		}
+		*budget--
+	}
+	if depth > maxInlineRefDepth {
+		return stripLocalRefFallback(node)
+	}
+	switch v := node.(type) {
+	case map[string]any:
+		if ref, ok := v["$ref"].(string); ok {
+			if name, ok := localDefName(ref); ok {
+				if target, exists := defs[name]; exists {
+					if !active[name] && depth < maxInlineRefDepth && (budget == nil || *budget > 0) {
+						active[name] = true
+						resolvedTarget := resolveSchemaNode(target, defs, depth+1, active, budget)
+						delete(active, name)
+						if tm, ok := resolvedTarget.(map[string]any); ok {
+							merged := make(map[string]any, len(tm)+len(v))
+							maps.Copy(merged, tm)
+							for sk, sv := range v {
+								if sk == "$ref" {
+									continue
+								}
+								merged[sk] = resolveSchemaNode(sv, defs, depth+1, active, budget)
+							}
+							return merged
+						}
+						return resolvedTarget
+					}
+					return stripLocalRefFallback(v)
+				}
+			}
+		}
+		out := make(map[string]any, len(v))
+		for k, val := range v {
+			if k == "$defs" || k == "definitions" {
+				continue
+			}
+			out[k] = resolveSchemaNode(val, defs, depth+1, active, budget)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, elem := range v {
+			out[i] = resolveSchemaNode(elem, defs, depth+1, active, budget)
+		}
+		return out
+	default:
+		return node
+	}
+}
+
+func stripLocalRefFallback(node any) any {
+	m, ok := node.(map[string]any)
+	if !ok {
+		return node
+	}
+	ref, hasRef := m["$ref"].(string)
+	if !hasRef {
+		return node
+	}
+	if _, isLocal := localDefName(ref); !isLocal {
+		return node
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == "$ref" || k == "$defs" || k == "definitions" {
+			continue
+		}
+		out[k] = v
+	}
+	if _, hasType := out["type"]; !hasType {
+		out["type"] = "object"
+	}
+	return out
+}
+
+func localDefName(ref string) (string, bool) {
+	for _, prefix := range []string{"#/$defs/", "#/definitions/"} {
+		if name, ok := strings.CutPrefix(ref, prefix); ok && name != "" && !strings.Contains(name, "/") {
+			name = strings.ReplaceAll(name, "~1", "/")
+			return strings.ReplaceAll(name, "~0", "~"), true
+		}
+	}
+	return "", false
+}
+
 func truncateString(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes] + "...[truncated]"
+	if maxBytes <= 0 {
+		return "...[truncated]"
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...[truncated]"
 }

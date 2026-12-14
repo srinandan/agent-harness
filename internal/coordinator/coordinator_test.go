@@ -104,17 +104,17 @@ func TestCoordinatorTransportAgnosticLifecycleAndBindingsInvalidation(t *testing
 		t.Fatalf("bob DeleteSession err = %v, want forbidden", err)
 	}
 
-	// ExecuteTurn with RefreshProviders=true invalidates bindings cache.
-	workDir, memories, err := coord.prepareTurn(ctx, sess, "hello")
-	if err != nil {
-		t.Fatalf("PrepareTurn failed: %v", err)
-	}
-	outcome := coord.executeTurn(ctx, sess, workDir, "hello", TurnOptions{
-		RefreshProviders: true,
-		Caller:           alice,
-	}, memories, TurnCallbacks{})
-	if outcome.Err != nil {
-		t.Fatalf("ExecuteTurn failed: %v", outcome.Err)
+	// RunTurn with RefreshProviders=true invalidates bindings cache.
+	_, outcome, err := coord.RunTurn(ctx, RunTurnRequest{
+		SessionID: sess.SessionID,
+		Message:   "hello",
+		Options: TurnOptions{
+			RefreshProviders: true,
+			Caller:           alice,
+		},
+	}, TurnCallbacks{})
+	if err != nil || outcome.Err != nil {
+		t.Fatalf("RunTurn failed: err=%v outcome=%+v", err, outcome)
 	}
 	if boundTools.invalidations.Load() != 1 {
 		t.Fatalf("expected RefreshProviders to invalidate bindings cache once, got %d", boundTools.invalidations.Load())

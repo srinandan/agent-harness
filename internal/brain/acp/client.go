@@ -255,16 +255,6 @@ func (c *Client) Authenticate(ctx context.Context, methodID string) error {
 	return nil
 }
 
-// NewSession creates an ACP session rooted at cwd with the given MCP servers
-// and registers its fail-closed permission policy.
-func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPServer) (string, error) {
-	res, err := c.NewSessionWithInfo(ctx, cwd, mcpServers)
-	if err != nil {
-		return "", err
-	}
-	return res.SessionID, nil
-}
-
 // NewSessionWithInfo creates an ACP session and returns the full response
 // including the agent's resolved default model ID.
 func (c *Client) NewSessionWithInfo(ctx context.Context, cwd string, mcpServers []MCPServer) (SessionNewResult, error) {
@@ -332,11 +322,6 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 		return fmt.Errorf("acp session/close(%s): %w", sessionID, err)
 	}
 	return nil
-}
-
-// Prompt sends a user prompt to sessionID, streaming mapped updates to emit.
-func (c *Client) Prompt(ctx context.Context, sessionID, text string, emit func(brain.Event)) (PromptResult, error) {
-	return c.PromptWithUsage(ctx, sessionID, text, emit, nil)
 }
 
 // PromptWithUsage sends a user prompt to sessionID, streaming mapped updates to

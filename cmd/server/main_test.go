@@ -714,3 +714,146 @@ func TestBuildServerWorkspacePersistenceAutoFallbackAndToggle(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildServerCloudRunAgyOutputSchemaAgentRegistryAndShutdown(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cloudrun hands + outputSchema + agentregistry + auth_manager + agy harness wiring", func(t *testing.T) {
+		// Create a fake binary named "agy" that answers ACP initialize cleanly.
+		binDir := t.TempDir()
+		fakeAgy := filepath.Join(binDir, "agy")
+		const agyScript = `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(fakeAgy, []byte(agyScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		schemaPath := filepath.Join(t.TempDir(), "verdict.schema.json")
+		const rawSchema = `{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}`
+		if err := os.WriteFile(schemaPath, []byte(rawSchema), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		apiKeysPath := filepath.Join(t.TempDir(), "api-keys.json")
+		if err := os.WriteFile(apiKeysPath, []byte(`{"maps":"X-Goog-Api-Key"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		agentPath := filepath.Join(t.TempDir(), "default.md")
+		if err := os.WriteFile(agentPath, []byte("---\nname: agy-test\ndescription: Agy test\n---\n# Role\nTest.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := baseStubConfig(t)
+		cfg.HandsMode = "cloudrun"
+		cfg.SandboxBin = "/usr/local/gcp/bin/sandbox"
+		cfg.SandboxTemplate = "hands-python"
+		cfg.SandboxAllowEgress = true
+		cfg.HarnessBin = fakeAgy
+		cfg.HarnessAgentFile = agentPath
+		cfg.HarnessOutputSchemaFile = schemaPath
+		cfg.HarnessOutputSchemaMode = "required"
+		cfg.HarnessOutputArtifactName = "verdict"
+		cfg.HarnessOutputToolName = "emit_verdict"
+		cfg.HarnessOutputMaxBytes = 8192
+		cfg.HarnessOutputMaxRetries = 1
+		cfg.GoogleCloudProject = "demo-proj"
+		cfg.AgentRegistryEnabled = true
+		cfg.AgentRegistryLocation = "global"
+		cfg.AgentRegistryBindingsLocation = "us-central1"
+		cfg.AgentRegistryMCPURL = "https://agentregistry.googleapis.com/mcp"
+		cfg.OBOProvider = "auth_manager"
+		cfg.OBOAuthManagerLocation = "us-central1"
+		cfg.MCPAPIKeyHeadersConfig = apiKeysPath
+		cfg.EvalEnabled = true
+		cfg.EvalSampleRate = 0.5
+		cfg.EvalJudgeModel = "gemini-4-hydrogen"
+		cfg.EvalJudgeLocation = "global"
+		cfg.EvalJudgeThinkingLevel = "LOW"
+
+		built, err := buildServer(ctx, cfg)
+		if err != nil {
+			t.Fatalf("buildServer(cloudrun+agy+schema+ar+auth_manager) failed: %v", err)
+		}
+		defer built.Close(ctx)
+
+		if built.harnessName != "agy" || built.agentName != "agy-test" || !built.evalEnabled {
+			t.Fatalf("unexpected builtServer metadata: harness=%q agent=%q eval=%v", built.harnessName, built.agentName, built.evalEnabled)
+		}
+
+		rec := httptest.NewRecorder()
+		built.apiServer.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+		body := rec.Body.String()
+		for _, want := range []string{`"hands_mode":"cloudrun"`, `"output_schema_mode":"required"`, `"output_artifact_name":"verdict"`, `"obo_provider":"auth_manager"`} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("health missing %s: %s", want, body)
+			}
+		}
+
+		// Exercise shutdownServer with a live HTTP server + cancellable baseCtx.
+		baseCtx, cancelBase := context.WithCancel(context.Background())
+		httpSrv := newHTTPServer(cfg, built.apiServer.Handler(), baseCtx)
+		if err := shutdownServer(context.Background(), httpSrv, built, cancelBase); err != nil {
+			t.Fatalf("shutdownServer() error = %v", err)
+		}
+		if baseCtx.Err() == nil {
+			t.Fatal("expected shutdownServer to cancel baseCtx")
+		}
+		// Calling Close a second time is an idempotent no-op via sync.Once.
+		built.Close(ctx)
+	})
+
+	t.Run("error paths fail closed with rollback", func(t *testing.T) {
+		// Invalid output schema file.
+		cfg := baseStubConfig(t)
+		cfg.HarnessOutputSchemaFile = "/nonexistent/schema.json"
+		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "load output schema") {
+			t.Fatalf("expected output schema error, got %v", err)
+		}
+
+		// STATIC_SKILLS_DIR pointing at a file instead of directory.
+		tmpFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(tmpFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg = baseStubConfig(t)
+		cfg.StaticSkillsDir = tmpFile
+		cfg.StaticSkillsDirExplicit = true
+		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("expected not a directory error, got %v", err)
+		}
+
+		// Invalid Firestore database fails closed when workspace persistence is active.
+		cfg = baseStubConfig(t)
+		cfg.StateStoreMode = "geap"
+		cfg.GoogleCloudProject = "demo-proj"
+		cfg.GEAPAgentEngineID = "eng-1"
+		cfg.WorkspacePersistenceEnabled = true
+		cfg.WorkspaceFirestoreDatabase = "bad/db"
+		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "init firestore workspace store") {
+			t.Fatalf("expected firestore init error, got %v", err)
+		}
+
+		// Invalid Agent Registry config (missing project).
+		cfg = baseStubConfig(t)
+		cfg.AgentRegistryEnabled = true
+		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "init agent registry provider") {
+			t.Fatalf("expected agent registry init error, got %v", err)
+		}
+
+		// Invalid GEAP config (missing engine ID).
+		cfg = baseStubConfig(t)
+		cfg.StateStoreMode = "geap"
+		cfg.GoogleCloudProject = "demo-proj"
+		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "init geap state store") {
+			t.Fatalf("expected geap init error, got %v", err)
+		}
+	})
+}

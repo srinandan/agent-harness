@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/state"
@@ -75,6 +76,11 @@ type Adapter struct {
 	opts   AdapterOptions
 	logger *slog.Logger
 
+	// startMu serializes subprocess startup/initialization (BeforeStart,
+	// Start, Initialize, Authenticate) so a.mu is never held across blocking
+	// I/O. Lock order when acquiring both: startMu before mu.
+	startMu sync.Mutex
+
 	mu           sync.Mutex
 	stateCh      chan struct{}
 	client       *Client
@@ -103,9 +109,7 @@ func (a *Adapter) Name() string {
 
 // Start launches the ACP subprocess and completes the initialize/auth handshake.
 func (a *Adapter) Start(ctx context.Context) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	_, err := a.ensureClientLocked(ctx)
+	_, err := a.ensureClient(ctx)
 	return err
 }
 
@@ -232,6 +236,9 @@ func (a *Adapter) CloseSession(ctx context.Context, sessionID string) error {
 
 // Close terminates the underlying ACP subprocess if running.
 func (a *Adapter) Close() error {
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+
 	a.mu.Lock()
 	client := a.client
 	a.client = nil
@@ -366,13 +373,17 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 	defer slotTimer.Stop()
 
 	for {
-		a.mu.Lock()
 		setupCtx, cancelSetup := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
-		client, err := a.ensureClientLocked(setupCtx)
+		client, err := a.ensureClient(setupCtx)
 		cancelSetup()
 		if err != nil {
-			a.mu.Unlock()
 			return nil, nil, "", false, err
+		}
+
+		a.mu.Lock()
+		if a.client != client || !client.Alive() {
+			a.mu.Unlock()
+			continue
 		}
 
 		if entry, exists := a.sessions[req.SessionID]; exists {
@@ -453,20 +464,28 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 			continue
 		}
 
-		sessionCWD, cwdErr := a.createIsolatedSessionCWD()
-		if cwdErr != nil {
-			a.mu.Unlock()
-			return nil, nil, "", false, cwdErr
-		}
-		ownedCWD := ""
-		if strings.TrimSpace(a.opts.SessionCWD) == "" {
-			ownedCWD = sessionCWD
-		}
-
-		entry := &activeSession{inFlight: 1, cwd: ownedCWD, createdAt: a.now()}
+		// Reserve the session slot under a.mu, then create the isolated temp
+		// directory outside a.mu so filesystem I/O never stalls other sessions.
+		entry := &activeSession{inFlight: 1, createdAt: a.now()}
 		a.sessions[req.SessionID] = entry
 		a.touchOrderLocked(req.SessionID)
 		a.mu.Unlock()
+
+		sessionCWD, cwdErr := a.createIsolatedSessionCWD()
+		if cwdErr != nil {
+			a.dropReservation(req.SessionID, entry)
+			return nil, nil, "", false, cwdErr
+		}
+		if strings.TrimSpace(a.opts.SessionCWD) == "" {
+			a.mu.Lock()
+			if a.sessions[req.SessionID] != entry {
+				a.mu.Unlock()
+				removeIsolatedCWD(sessionCWD)
+				return nil, nil, "", false, fmt.Errorf("acp session %q closed during initialization", req.SessionID)
+			}
+			entry.cwd = sessionCWD
+			a.mu.Unlock()
+		}
 
 		// Start ACP sessions in an empty isolated directory (never the
 		// sandbox-writable session workspace) with a bounded setup timeout so a
@@ -565,11 +584,27 @@ func (a *Adapter) removeOrderLocked(logicalID string) {
 	}
 }
 
-func (a *Adapter) ensureClientLocked(ctx context.Context) (*Client, error) {
-	if a.client != nil && a.client.Alive() {
-		return a.client, nil
+func (a *Adapter) ensureClient(ctx context.Context) (*Client, error) {
+	a.mu.Lock()
+	existing := a.client
+	a.mu.Unlock()
+	if existing != nil && existing.Alive() {
+		return existing, nil
 	}
-	for _, dir := range a.collectAndClearSessionsLocked() {
+
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+
+	a.mu.Lock()
+	if a.client != nil && a.client.Alive() {
+		c := a.client
+		a.mu.Unlock()
+		return c, nil
+	}
+	cwds := a.collectAndClearSessionsLocked()
+	a.notifyLocked()
+	a.mu.Unlock()
+	for _, dir := range cwds {
 		removeIsolatedCWD(dir)
 	}
 
@@ -603,7 +638,10 @@ func (a *Adapter) ensureClientLocked(ctx context.Context) (*Client, error) {
 		}
 	}
 
+	a.mu.Lock()
 	a.client = client
+	a.notifyLocked()
+	a.mu.Unlock()
 	return client, nil
 }
 
@@ -753,7 +791,11 @@ func boundedColdStartHistory(history []state.TurnEvent, maxEvents, maxBytes int)
 		keep = 0
 	}
 	if len(last.Text) > keep {
-		last.Text = last.Text[:keep] + "...[truncated]"
+		cut := keep
+		for cut > 0 && !utf8.RuneStart(last.Text[cut]) {
+			cut--
+		}
+		last.Text = last.Text[:cut] + "...[truncated]"
 	}
 	return []state.TurnEvent{last}
 }

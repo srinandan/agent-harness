@@ -19,9 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
@@ -61,6 +63,7 @@ type requiredOutputCheckParams struct {
 	recorder       *trajectoryRecorder
 	sess           state.Session
 	workDir        string
+	baseline       hands.WorkspaceSnapshot
 	resolvedModel  string
 	loadedSkills   []string
 	mcpSpecs       []brain.MCPServerSpec
@@ -142,8 +145,23 @@ func (c *Coordinator) ensureRequiredStructuredOutput(
 			budget:           p.budget,
 		})
 		out.validationErrs += phase.outputSchemaErrors
-		if class, failOutcome := c.classifyPhaseResult(ctx, parentCtx, p.sess.SessionID, out.resolvedModel, out.usage, phase, p.budget, p.recorder, p.turnSpan, nil, "structured output repair turn"); class != phaseOK {
-			if class != phaseConsentRequired {
+		if class, failOutcome := c.classifyPhaseResult(ctx, phaseClassifyParams{
+			parentCtx:  parentCtx,
+			genAI:      p.genAI,
+			sess:       p.sess,
+			workDir:    p.workDir,
+			baseline:   p.baseline,
+			model:      out.resolvedModel,
+			priorUsage: out.usage,
+			phase:      phase,
+			budget:     p.budget,
+			recorder:   p.recorder,
+			turnSpan:   p.turnSpan,
+			logLabel:   "structured output repair turn",
+		}); class != phaseOK {
+			if class != phaseConsentRequired && class != phaseGuardrailBlocked {
+				c.reconcileWorkspaceAfterAbort(ctx, p.sess, p.workDir, p.baseline)
+				c.evictWarmHarnessSession(p.sess.SessionID)
 				p.recorder.recordOutputSchema(c.outputSchemaMode(), false, out.validationErrs, out.repairAttempts)
 				p.turnSpan.RecordStructuredOutput(c.outputSchemaMode(), false, out.validationErrs, out.repairAttempts)
 				p.turnSpan.End(out.resolvedModel, "", failOutcome.Err)
@@ -173,7 +191,9 @@ func (c *Coordinator) ensureRequiredStructuredOutput(
 		}
 	}
 
-	// Still no valid structured output: evict warm session and fail closed.
+	// Still no valid structured output: reconcile local workspace, evict warm
+	// session, and fail closed.
+	c.reconcileWorkspaceAfterAbort(ctx, p.sess, p.workDir, p.baseline)
 	c.evictWarmHarnessSession(p.sess.SessionID)
 	violationErr := fmt.Errorf("agent did not emit required structured output via %q matching schema for artifact %q", spec.ToolName, spec.ArtifactName)
 	p.recorder.recordOutputSchema(c.outputSchemaMode(), false, out.validationErrs, out.repairAttempts)
@@ -213,7 +233,11 @@ func assistantHistoryText(finalText string, structured *outputschema.Result) str
 	}
 	raw := string(structured.RawJSON)
 	if len(raw) > maxStructuredHistoryTextBytes {
-		raw = raw[:maxStructuredHistoryTextBytes] + "...[truncated]"
+		cut := maxStructuredHistoryTextBytes
+		for cut > 0 && !utf8.RuneStart(raw[cut]) {
+			cut--
+		}
+		raw = raw[:cut] + "...[truncated]"
 	}
 	return fmt.Sprintf("[%s] %s", structured.ArtifactName, raw)
 }

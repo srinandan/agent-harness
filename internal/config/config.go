@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/state"
 )
@@ -391,15 +392,25 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	wsFirestoreTTL, err := parseNonNegativeDuration(envOrDefault(getenv, "WORKSPACE_FIRESTORE_TTL", "1440h"), "WORKSPACE_FIRESTORE_TTL")
+	wsFirestoreTTL, err := parseNonNegativeDuration(envOrDefault(getenv, "WORKSPACE_FIRESTORE_TTL", hands.DefaultWorkspaceFirestoreTTL.String()), "WORKSPACE_FIRESTORE_TTL")
 	if err != nil {
 		return Config{}, err
 	}
-	wsPersistMaxFileBytes, err := parseBoundedInt64(envOrDefault(getenv, "WORKSPACE_PERSIST_MAX_FILE_BYTES", "262144"), "WORKSPACE_PERSIST_MAX_FILE_BYTES", 1, 524288)
+	wsPersistMaxFileBytes, err := parseBoundedInt64(
+		envOrDefault(getenv, "WORKSPACE_PERSIST_MAX_FILE_BYTES", strconv.FormatInt(hands.DefaultWorkspacePersistMaxFileBytes, 10)),
+		"WORKSPACE_PERSIST_MAX_FILE_BYTES",
+		1,
+		hands.MaxAllowedWorkspacePersistFileBytes,
+	)
 	if err != nil {
 		return Config{}, err
 	}
-	wsPersistMaxFiles, err := parseBoundedInt(envOrDefault(getenv, "WORKSPACE_PERSIST_MAX_FILES", "50"), "WORKSPACE_PERSIST_MAX_FILES", 1, 500)
+	wsPersistMaxFiles, err := parseBoundedInt(
+		envOrDefault(getenv, "WORKSPACE_PERSIST_MAX_FILES", strconv.Itoa(hands.DefaultWorkspacePersistMaxFiles)),
+		"WORKSPACE_PERSIST_MAX_FILES",
+		1,
+		hands.MaxAllowedWorkspacePersistFiles,
+	)
 	if err != nil {
 		return Config{}, err
 	}

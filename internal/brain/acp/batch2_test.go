@@ -24,7 +24,7 @@ func TestBatch2PermissionPolicyStrictKindAndPrefix(t *testing.T) {
 		{OptionID: "allow-1", Name: "Allow once", Kind: "allow_once"},
 		{OptionID: "reject-1", Name: "Reject once", Kind: "reject_once"},
 	}
-	policy := NewPermissionPolicy([]string{"hands", "weather"})
+	policy := NewPermissionPolicyWithConfig([]string{"hands", "weather"}, DefaultPermissionPolicyConfig())
 
 	denied := []PermissionToolCall{
 		{Title: "Run hands/sandbox_exec", Kind: "execute"},
