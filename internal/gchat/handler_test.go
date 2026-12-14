@@ -466,7 +466,7 @@ func TestHandlerAuthRequiredPlanApprovalAndChatAPIMode(t *testing.T) {
 	t.Run("plan approve and reject", func(t *testing.T) {
 		agent := &stubAgentClient{
 			sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
-				if req.Metadata != nil {
+				if _, ok := req.Metadata["plan_decision"]; ok {
 					return A2ATask{
 						ID:        req.TaskID,
 						ContextID: req.ContextID,
@@ -811,5 +811,29 @@ func TestAppCommandIDStringAndNumericJSON(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestExecuteTurnScopesByChatUser checks that each Chat user gets their own A2A scope.
+func TestExecuteTurnScopesByChatUser(t *testing.T) {
+	var got A2ASendRequest
+	agent := &stubAgentClient{
+		sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+			got = req
+			return A2ATask{
+				ID:        "t1",
+				ContextID: "c1",
+				Status:    A2ATaskStatus{State: TaskStateCompleted},
+				Artifacts: []A2AArtifact{{Name: "response", Parts: []A2APart{{Text: "ok"}}}},
+			}, nil
+		},
+	}
+	h, _ := NewHandler(HandlerDeps{Config: validTestConfig(), Verifier: stubVerifier{}, Agent: agent})
+	postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
+		User:           &User{Name: "users/42", Email: "a@example.com"},
+		MessagePayload: &MessagePayload{Space: &Space{Name: "spaces/dm", Type: "DM", SingleUserBotDm: true}, Message: &IncomingMessage{Text: "hi"}},
+	}})
+	if got.Metadata["scope"] != "gchat:users/42" {
+		t.Errorf("scope = %v, want gchat:users/42", got.Metadata["scope"])
 	}
 }

@@ -398,6 +398,16 @@ func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, thr
 	if user != nil {
 		ownerName = user.Name
 	}
+	// Every Chat user reaches Brain as the adapter's one service account, so
+	// the A2A scope keeps each user's sessions and Memory Bank entries apart.
+	if ownerName != "" {
+		if req.Metadata == nil {
+			req.Metadata = map[string]any{}
+		}
+		if _, ok := req.Metadata["scope"]; !ok {
+			req.Metadata["scope"] = "gchat:" + ownerName
+		}
+	}
 	spaceName := ""
 	historyOff := false
 	if space != nil {
