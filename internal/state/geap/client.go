@@ -53,25 +53,31 @@ type sessionLockEntry struct {
 
 // Config configures the GEAP Sessions and Memory Bank REST client.
 type Config struct {
-	ProjectID     string
-	Location      string
-	AgentEngineID string
-	BaseURL       string
-	HTTPClient    *http.Client
-	Tokens        gcpauth.TokenProvider
+	ProjectID             string
+	Location              string
+	AgentEngineID         string
+	BaseURL               string
+	HTTPClient            *http.Client
+	Tokens                gcpauth.TokenProvider
+	SessionTTL            time.Duration
+	MemoryBankTTL         time.Duration
+	MemoryBankTTLOverride *time.Duration
 }
 
 // Client implements state.SessionStore and state.MemoryStore over the GEAP
 // (aiplatform.googleapis.com/v1beta1) REST API against a passive ReasoningEngine
 // resource (ADR-0004).
 type Client struct {
-	projectID     string
-	location      string
-	agentEngineID string
-	baseURL       string
-	httpClient    *http.Client
-	tokens        gcpauth.TokenProvider
-	pollInterval  time.Duration
+	projectID               string
+	location                string
+	agentEngineID           string
+	baseURL                 string
+	httpClient              *http.Client
+	tokens                  gcpauth.TokenProvider
+	pollInterval            time.Duration
+	sessionTTL              time.Duration
+	memoryBankTTL           time.Duration
+	patchGeneratedMemoryTTL bool
 
 	stateLockMu sync.Mutex
 	stateLocks  map[string]*sessionLockEntry
@@ -84,6 +90,22 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	if strings.TrimSpace(cfg.AgentEngineID) == "" {
 		return nil, fmt.Errorf("geap state client: agent_engine_id is required")
+	}
+	if err := state.ValidateSessionTTL(cfg.SessionTTL); err != nil {
+		return nil, fmt.Errorf("geap state client: %w", err)
+	}
+	if err := state.ValidateMemoryBankTTL(cfg.MemoryBankTTL); err != nil {
+		return nil, fmt.Errorf("geap state client: %w", err)
+	}
+	effectiveMemoryTTL := cfg.MemoryBankTTL
+	patchGeneratedMemoryTTL := false
+	if cfg.MemoryBankTTLOverride != nil {
+		override := *cfg.MemoryBankTTLOverride
+		if err := state.ValidateMemoryBankTTL(override); err != nil {
+			return nil, fmt.Errorf("geap state client: memory_bank_ttl override: %w", err)
+		}
+		effectiveMemoryTTL = override
+		patchGeneratedMemoryTTL = effectiveMemoryTTL > 0 && effectiveMemoryTTL != cfg.MemoryBankTTL
 	}
 	loc := strings.TrimSpace(cfg.Location)
 	if loc == "" {
@@ -102,14 +124,17 @@ func NewClient(cfg Config) (*Client, error) {
 		tokens = gcpauth.NewADCTokenProvider()
 	}
 	return &Client{
-		projectID:     cfg.ProjectID,
-		location:      loc,
-		agentEngineID: cfg.AgentEngineID,
-		baseURL:       baseURL,
-		httpClient:    httpClient,
-		tokens:        tokens,
-		pollInterval:  lroPollInterval,
-		stateLocks:    make(map[string]*sessionLockEntry),
+		projectID:               cfg.ProjectID,
+		location:                loc,
+		agentEngineID:           cfg.AgentEngineID,
+		baseURL:                 baseURL,
+		httpClient:              httpClient,
+		tokens:                  tokens,
+		pollInterval:            lroPollInterval,
+		sessionTTL:              cfg.SessionTTL,
+		memoryBankTTL:           effectiveMemoryTTL,
+		patchGeneratedMemoryTTL: patchGeneratedMemoryTTL,
+		stateLocks:              make(map[string]*sessionLockEntry),
 	}, nil
 }
 
@@ -182,9 +207,20 @@ func (e *apiError) Error() string {
 }
 
 type lroResponse struct {
-	Name  string         `json:"name"`
-	Done  bool           `json:"done"`
-	Error map[string]any `json:"error,omitempty"`
+	Name     string          `json:"name"`
+	Done     bool            `json:"done"`
+	Error    map[string]any  `json:"error,omitempty"`
+	Response json.RawMessage `json:"response,omitempty"`
+}
+
+func formatProtoDuration(d time.Duration) string {
+	if d%time.Second == 0 {
+		return fmt.Sprintf("%ds", int64(d/time.Second))
+	}
+	secs := int64(d / time.Second)
+	nanos := int64(d % time.Second)
+	frac := strings.TrimRight(fmt.Sprintf("%09d", nanos), "0")
+	return fmt.Sprintf("%d.%ss", secs, frac)
 }
 
 // CreateSession creates a new GEAP Session with caller-chosen sessionId and
@@ -222,9 +258,19 @@ func (c *Client) CreateSession(ctx context.Context, sess state.Session) error {
 		sessionState["owner_subject"] = owner
 		userID = owner
 	}
+	effectiveTTL := c.sessionTTL
+	if sess.TTL != 0 {
+		if err := state.ValidateSessionTTL(sess.TTL); err != nil {
+			return fmt.Errorf("geap create session %q: %w", sess.SessionID, err)
+		}
+		effectiveTTL = sess.TTL
+	}
 	body := map[string]any{
 		"userId":       userID,
 		"sessionState": sessionState,
+	}
+	if effectiveTTL > 0 {
+		body["ttl"] = formatProtoDuration(effectiveTTL)
 	}
 
 	raw, err := c.doJSON(ctx, http.MethodPost, endpoint, body)
@@ -244,6 +290,7 @@ type geapSessionDTO struct {
 	Name         string         `json:"name"`
 	UserID       string         `json:"userId"`
 	CreateTime   string         `json:"createTime"`
+	ExpireTime   string         `json:"expireTime"`
 	SessionState map[string]any `json:"sessionState"`
 }
 
@@ -454,6 +501,7 @@ func (c *Client) UpdateSessionState(ctx context.Context, sessionID string, patch
 
 func sessionFromDTO(sessionID string, dto geapSessionDTO) state.Session {
 	createdAt, _ := time.Parse(time.RFC3339, dto.CreateTime)
+	expiresAt, _ := time.Parse(time.RFC3339, dto.ExpireTime)
 	scope := stringFromState(dto.SessionState, "scope")
 	if scope == "" {
 		scope = dto.UserID
@@ -489,6 +537,7 @@ func sessionFromDTO(sessionID string, dto geapSessionDTO) state.Session {
 		LoadedSkills:        stringSliceFromState(dto.SessionState, "loaded_skills"),
 		LoadedMCPServers:    loadedMCPServers,
 		CreatedAt:           createdAt,
+		ExpiresAt:           expiresAt,
 		State:               extraState,
 	}
 }
@@ -587,6 +636,7 @@ type retrieveMemoriesResponse struct {
 			Name       string `json:"name"`
 			Fact       string `json:"fact"`
 			CreateTime string `json:"createTime"`
+			ExpireTime string `json:"expireTime"`
 		} `json:"memory"`
 	} `json:"retrievedMemories"`
 }
@@ -631,18 +681,69 @@ func (c *Client) RetrieveMemories(ctx context.Context, scope string, query strin
 			continue
 		}
 		createdAt, _ := time.Parse(time.RFC3339, item.Memory.CreateTime)
+		expiresAt, _ := time.Parse(time.RFC3339, item.Memory.ExpireTime)
 		out = append(out, state.Memory{
 			ID:        path.Base(strings.TrimRight(item.Memory.Name, "/")),
 			Scope:     scope,
 			Fact:      item.Memory.Fact,
 			CreatedAt: createdAt,
+			ExpiresAt: expiresAt,
 		})
 	}
 	return out, nil
 }
 
+// SyncMemoryBankTTL updates the passive ReasoningEngine's Memory Bank default
+// TTL (contextSpec.memoryBankConfig.ttlConfig.defaultTtl). Zero TTL is a no-op.
+// Requires aiplatform.reasoningEngines.update when invoked at runtime; callers
+// typically configure defaultTtl via scripts/setup_infra.sh and invoke this
+// method best-effort only when opted in.
+func (c *Client) SyncMemoryBankTTL(ctx context.Context, ttl time.Duration) error {
+	if err := state.ValidateMemoryBankTTL(ttl); err != nil {
+		return fmt.Errorf("geap sync memory bank ttl: %w", err)
+	}
+	if ttl == 0 {
+		return nil
+	}
+	endpoint := fmt.Sprintf("%s/%s?updateMask=%s", c.baseURL, c.engineParent(), url.QueryEscape("contextSpec.memoryBankConfig.ttlConfig"))
+	payload := map[string]any{
+		"contextSpec": map[string]any{
+			"memoryBankConfig": map[string]any{
+				"ttlConfig": map[string]any{
+					"defaultTtl": formatProtoDuration(ttl),
+				},
+			},
+		},
+	}
+	raw, err := c.doJSON(ctx, http.MethodPatch, endpoint, payload)
+	if err != nil {
+		return fmt.Errorf("geap sync memory bank ttl: %w", err)
+	}
+	var op lroResponse
+	if json.Unmarshal(raw, &op) == nil && strings.Contains(op.Name, "/operations/") {
+		if err := c.waitLRO(ctx, op); err != nil {
+			return fmt.Errorf("geap sync memory bank ttl operation: %w", err)
+		}
+	}
+	return nil
+}
+
+type generateMemoriesLROResponse struct {
+	GeneratedMemories []struct {
+		Action string `json:"action"`
+		Memory struct {
+			Name string `json:"name"`
+		} `json:"memory"`
+	} `json:"generatedMemories"`
+}
+
 // GenerateMemories triggers asynchronous LLM-driven memory extraction and
 // consolidation in GEAP Memory Bank for the provided conversation events.
+// When MemoryBankTTL is positive, revisionTtl is attached so revision history
+// does not outlive memories. When a profile overrides memory_bank_ttl to a
+// positive duration differing from the engine default, GenerateMemories waits
+// on the returned LRO and patches each CREATED/UPDATED memory with the
+// override TTL (ADR-0025).
 func (c *Client) GenerateMemories(ctx context.Context, scope string, events []state.TurnEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -678,43 +779,110 @@ func (c *Client) GenerateMemories(ctx context.Context, scope string, events []st
 			"events": directEvents,
 		},
 	}
+	if c.memoryBankTTL > 0 {
+		payload["revisionTtl"] = formatProtoDuration(c.memoryBankTTL)
+	}
 
-	if _, err := c.doJSON(ctx, http.MethodPost, endpoint, payload); err != nil {
+	raw, err := c.doJSON(ctx, http.MethodPost, endpoint, payload)
+	if err != nil {
 		return fmt.Errorf("geap generate memories: %w", err)
+	}
+	if !c.patchGeneratedMemoryTTL {
+		return nil
+	}
+
+	var op lroResponse
+	if err := json.Unmarshal(raw, &op); err != nil {
+		return fmt.Errorf("geap generate memories decode lro: %w", err)
+	}
+	if strings.Contains(op.Name, "/operations/") {
+		finalOp, err := c.waitLROResponse(ctx, op)
+		if err != nil {
+			return fmt.Errorf("geap generate memories operation: %w", err)
+		}
+		op = finalOp
+	}
+	if len(op.Response) == 0 {
+		return nil
+	}
+	var genResp generateMemoriesLROResponse
+	if err := json.Unmarshal(op.Response, &genResp); err != nil {
+		return fmt.Errorf("geap generate memories decode response: %w", err)
+	}
+	var patchErrs []error
+	for _, gm := range genResp.GeneratedMemories {
+		action := strings.ToUpper(strings.TrimSpace(gm.Action))
+		if action != "CREATED" && action != "UPDATED" {
+			continue
+		}
+		memName := strings.TrimSpace(gm.Memory.Name)
+		if memName == "" {
+			continue
+		}
+		if err := c.patchMemoryTTL(ctx, memName, c.memoryBankTTL); err != nil {
+			patchErrs = append(patchErrs, err)
+		}
+	}
+	return errors.Join(patchErrs...)
+}
+
+func (c *Client) patchMemoryTTL(ctx context.Context, memoryName string, ttl time.Duration) error {
+	trimmed := strings.TrimLeft(strings.TrimSpace(memoryName), "/")
+	if trimmed == "" || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "://") || !strings.Contains(trimmed, "/memories/") {
+		return fmt.Errorf("geap patch memory ttl: invalid memory resource name %q", memoryName)
+	}
+	endpoint := fmt.Sprintf("%s/%s?updateMask=ttl", c.baseURL, trimmed)
+	payload := map[string]any{
+		"ttl": formatProtoDuration(ttl),
+	}
+	raw, err := c.doJSON(ctx, http.MethodPatch, endpoint, payload)
+	if err != nil {
+		return fmt.Errorf("geap patch memory ttl %q: %w", trimmed, err)
+	}
+	var op lroResponse
+	if json.Unmarshal(raw, &op) == nil && strings.Contains(op.Name, "/operations/") {
+		if err := c.waitLRO(ctx, op); err != nil {
+			return fmt.Errorf("geap patch memory ttl %q operation: %w", trimmed, err)
+		}
 	}
 	return nil
 }
 
 func (c *Client) waitLRO(ctx context.Context, op lroResponse) error {
+	_, err := c.waitLROResponse(ctx, op)
+	return err
+}
+
+func (c *Client) waitLROResponse(ctx context.Context, op lroResponse) (lroResponse, error) {
 	for range lroMaxPolls {
 		if op.Done {
 			if len(op.Error) > 0 {
-				return fmt.Errorf("operation %s failed: %v", op.Name, op.Error)
+				return lroResponse{}, fmt.Errorf("operation %s failed: %v", op.Name, op.Error)
 			}
-			return nil
+			return op, nil
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return lroResponse{}, ctx.Err()
 		case <-time.After(c.pollInterval):
 		}
 		opURL := fmt.Sprintf("%s/%s", c.baseURL, strings.TrimLeft(op.Name, "/"))
 		raw, err := c.doJSON(ctx, http.MethodGet, opURL, nil)
 		if err != nil {
-			return err
+			return lroResponse{}, err
 		}
 		op = lroResponse{}
 		if err := json.Unmarshal(raw, &op); err != nil {
-			return fmt.Errorf("decode lro status: %w", err)
+			return lroResponse{}, fmt.Errorf("decode lro status: %w", err)
 		}
 	}
 	if op.Done {
 		if len(op.Error) > 0 {
-			return fmt.Errorf("operation %s failed: %v", op.Name, op.Error)
+			return lroResponse{}, fmt.Errorf("operation %s failed: %v", op.Name, op.Error)
 		}
-		return nil
+		return op, nil
 	}
-	return fmt.Errorf("operation %s did not complete within poll limit", op.Name)
+	return lroResponse{}, fmt.Errorf("operation %s did not complete within poll limit", op.Name)
 }
 
 func (c *Client) doJSON(ctx context.Context, method, reqURL string, body any) ([]byte, error) {

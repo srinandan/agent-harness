@@ -165,6 +165,7 @@ type CreateSessionRequest struct {
 	UseRegistry         bool
 	ExecutionMode       string
 	RequirePlanApproval bool
+	TTL                 time.Duration
 }
 
 // PlanDecision carries an explicit caller decision when resuming a paused
@@ -377,6 +378,11 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 	if err != nil {
 		return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
 	}
+	if req.TTL != 0 {
+		if err := state.ValidateSessionTTL(req.TTL); err != nil {
+			return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
+		}
+	}
 
 	owner := strings.TrimSpace(req.OwnerSubject)
 	if owner != "" && c.deps.MaxSessionsPerOwner > 0 {
@@ -443,6 +449,7 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 		LoadedSkills:        loadedSkills,
 		LoadedMCPServers:    mcpNames,
 		CreatedAt:           time.Now().UTC(),
+		TTL:                 req.TTL,
 		Events:              []state.TurnEvent{},
 	}
 	if err := c.deps.Sessions.CreateSession(ctx, sess); err != nil {

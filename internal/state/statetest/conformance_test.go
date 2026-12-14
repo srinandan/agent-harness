@@ -16,6 +16,7 @@ package statetest_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/state/statetest"
@@ -24,5 +25,11 @@ import (
 func TestInMemoryStoreConformance(t *testing.T) {
 	statetest.RunSessionStoreConformance(t, func(_ *testing.T) state.SessionStore {
 		return state.NewInMemoryStore()
+	})
+	statetest.RunSessionStoreTTLConformance(t, func(_ *testing.T, ttl time.Duration, now func() time.Time) state.SessionStore {
+		return state.NewInMemoryStoreWithOptions(state.InMemoryStoreOptions{
+			SessionTTL: ttl,
+			Now:        now,
+		})
 	})
 }

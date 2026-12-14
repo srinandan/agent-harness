@@ -233,3 +233,38 @@ func TestCoordinatorForwardsCloudRunIAMAndDeletesViaMetadata(t *testing.T) {
 		t.Fatalf("DeleteSession should use GetSessionMetadata and succeed, got %v", err)
 	}
 }
+
+func TestCoordinatorCreateSessionTTLValidationAndForwarding(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	store := state.NewInMemoryStoreWithOptions(state.InMemoryStoreOptions{
+		SessionTTL: state.DefaultSessionTTL,
+		Now:        func() time.Time { return now },
+	})
+	coord := New(Dependencies{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness:  brain.StubHarness{},
+	})
+
+	// Non-zero TTL below 24h minimum fails with KindInvalidRequest.
+	_, err := coord.CreateSession(ctx, CreateSessionRequest{Scope: "default", TTL: 12 * time.Hour})
+	var coordErr *Error
+	if !errors.As(err, &coordErr) || coordErr.Kind != KindInvalidRequest {
+		t.Fatalf("CreateSession(12h) err = %v, want KindInvalidRequest", err)
+	}
+
+	// Valid per-session TTL override (48h) is forwarded to SessionStore.
+	sess, err := coord.CreateSession(ctx, CreateSessionRequest{Scope: "default", TTL: 48 * time.Hour})
+	if err != nil {
+		t.Fatalf("CreateSession(48h): %v", err)
+	}
+	loaded, err := store.GetSession(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if loaded.ExpiresAt.Sub(loaded.CreatedAt) != 48*time.Hour {
+		t.Fatalf("session TTL = %s, want 48h", loaded.ExpiresAt.Sub(loaded.CreatedAt))
+	}
+}

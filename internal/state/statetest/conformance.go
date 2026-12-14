@@ -228,3 +228,84 @@ func RunSessionStoreConformance(t *testing.T, newStore func(t *testing.T) state.
 		}
 	})
 }
+
+// RunSessionStoreTTLConformance verifies SessionStore expiration parity across
+// implementations using a controllable fake clock.
+func RunSessionStoreTTLConformance(t *testing.T, newStore func(t *testing.T, ttl time.Duration, now func() time.Time) state.SessionStore) {
+	t.Helper()
+
+	t.Run("session expires after configured TTL and can be recreated", func(t *testing.T) {
+		ctx := context.Background()
+		cur := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+		store := newStore(t, 24*time.Hour, func() time.Time { return cur })
+
+		if err := store.CreateSession(ctx, state.Session{
+			SessionID:    "sess-ttl-1",
+			Scope:        "default",
+			OwnerSubject: "sub-alice",
+			CreatedAt:    cur,
+		}); err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+
+		got, err := store.GetSession(ctx, "sess-ttl-1")
+		if err != nil {
+			t.Fatalf("GetSession before expiry: %v", err)
+		}
+		if got.ExpiresAt.IsZero() {
+			t.Fatalf("expected non-zero ExpiresAt for TTL-backed session: %+v", got)
+		}
+
+		// Advance past TTL.
+		cur = cur.Add(25 * time.Hour)
+		if _, err := store.GetSession(ctx, "sess-ttl-1"); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("GetSession after expiry = %v, want ErrNotFound", err)
+		}
+		if err := store.AppendEvent(ctx, "sess-ttl-1", state.TurnEvent{Role: "user", Text: "after"}); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("AppendEvent after expiry = %v, want ErrNotFound", err)
+		}
+		if err := store.UpdateSessionState(ctx, "sess-ttl-1", map[string]any{"k": "v"}); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("UpdateSessionState after expiry = %v, want ErrNotFound", err)
+		}
+		listed, err := store.ListSessions(ctx, state.ListSessionsOptions{OwnerSubject: "sub-alice"})
+		if err != nil {
+			t.Fatalf("ListSessions after expiry: %v", err)
+		}
+		if len(listed.Sessions) != 0 {
+			t.Fatalf("expected expired session omitted from ListSessions, got %+v", listed.Sessions)
+		}
+
+		// Re-creating the expired session ID succeeds cleanly.
+		if err := store.CreateSession(ctx, state.Session{
+			SessionID:    "sess-ttl-1",
+			Scope:        "default",
+			OwnerSubject: "sub-alice",
+			CreatedAt:    cur,
+		}); err != nil {
+			t.Fatalf("re-CreateSession after expiry: %v", err)
+		}
+	})
+
+	t.Run("zero TTL disables session expiration", func(t *testing.T) {
+		ctx := context.Background()
+		cur := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+		store := newStore(t, 0, func() time.Time { return cur })
+
+		if err := store.CreateSession(ctx, state.Session{
+			SessionID: "sess-no-ttl",
+			Scope:     "default",
+			CreatedAt: cur,
+		}); err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+
+		cur = cur.Add(365 * 24 * time.Hour)
+		got, err := store.GetSession(ctx, "sess-no-ttl")
+		if err != nil {
+			t.Fatalf("GetSession with zero TTL after 1y: %v", err)
+		}
+		if !got.ExpiresAt.IsZero() {
+			t.Fatalf("expected zero ExpiresAt when TTL disabled, got %v", got.ExpiresAt)
+		}
+	})
+}

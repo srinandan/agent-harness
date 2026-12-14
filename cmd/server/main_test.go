@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/config"
 )
 
@@ -587,6 +588,66 @@ func TestBuildServerStaticMCPConfigGoogleIDTokenAndCloudRunIAM(t *testing.T) {
 	built, err := buildServer(ctx, cfg)
 	if err != nil {
 		t.Fatalf("buildServer with STATIC_MCP_CONFIG google_id_token failed: %v", err)
+	}
+	defer func() {
+		_ = built.apiServer.Close(ctx)
+		built.Close(ctx)
+	}()
+}
+
+func TestResolveStateTTLsProfileOverrides(t *testing.T) {
+	durPtr := func(d time.Duration) *time.Duration { return &d }
+	baseCfg := config.Config{
+		SessionTTL:    1440 * time.Hour,
+		MemoryBankTTL: 1440 * time.Hour,
+	}
+
+	// Nil profile inherits global defaults with nil override.
+	s, m, ov := resolveStateTTLs(baseCfg, nil)
+	if s != 1440*time.Hour || m != 1440*time.Hour || ov != nil {
+		t.Fatalf("nil profile: got (%s, %s, %v)", s, m, ov)
+	}
+
+	// Profile overriding both TTLs to custom durations.
+	s, m, ov = resolveStateTTLs(baseCfg, &brain.AgentProfile{
+		SessionTTL:    durPtr(720 * time.Hour),
+		MemoryBankTTL: durPtr(360 * time.Hour),
+	})
+	if s != 720*time.Hour || m != 360*time.Hour || ov == nil || *ov != 360*time.Hour {
+		t.Fatalf("custom profile override: got (%s, %s, %v)", s, m, ov)
+	}
+
+	// Profile explicitly disabling TTL with 0 overrides global 1440h default.
+	s, m, ov = resolveStateTTLs(baseCfg, &brain.AgentProfile{
+		SessionTTL:    durPtr(0),
+		MemoryBankTTL: durPtr(0),
+	})
+	if s != 0 || m != 0 || ov == nil || *ov != 0 {
+		t.Fatalf("zero profile override: got (%s, %s, %v)", s, m, ov)
+	}
+}
+
+func TestBuildServerGEAPSyncMemoryBankTTLBestEffort(t *testing.T) {
+	ctx := context.Background()
+	geapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "permission denied", http.StatusForbidden)
+	}))
+	defer geapSrv.Close()
+
+	cfg := baseStubConfig(t)
+	cfg.StateStoreMode = "geap"
+	cfg.GoogleCloudProject = "demo-proj"
+	cfg.GEAPLocation = "us-central1"
+	cfg.GEAPAgentEngineID = "999"
+	cfg.GEAPBaseURL = geapSrv.URL + "/v1beta1"
+	cfg.SessionTTL = 1440 * time.Hour
+	cfg.MemoryBankTTL = 1440 * time.Hour
+	cfg.GEAPSyncMemoryBankTTL = true
+
+	// Startup must NOT fail when SyncMemoryBankTTL hits 403 or missing ADC.
+	built, err := buildServer(ctx, cfg)
+	if err != nil {
+		t.Fatalf("buildServer should not fail on best-effort GEAP TTL sync error, got: %v", err)
 	}
 	defer func() {
 		_ = built.apiServer.Close(ctx)

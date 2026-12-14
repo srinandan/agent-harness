@@ -17,8 +17,39 @@ package state
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
+
+const (
+	// DefaultSessionTTL is the default session retention window (2 months / 60 days).
+	DefaultSessionTTL = 1440 * time.Hour
+	// MinSessionTTL is the minimum non-zero session TTL enforced by GEAP Sessions.
+	MinSessionTTL = 24 * time.Hour
+	// DefaultMemoryBankTTL is the default Memory Bank retention window (2 months / 60 days).
+	DefaultMemoryBankTTL = 1440 * time.Hour
+)
+
+// ValidateSessionTTL validates a session TTL duration. Zero disables session
+// expiration; non-zero values must be at least MinSessionTTL (24h).
+func ValidateSessionTTL(ttl time.Duration) error {
+	if ttl < 0 {
+		return fmt.Errorf("session TTL %s must be non-negative (0 disables expiration)", ttl)
+	}
+	if ttl > 0 && ttl < MinSessionTTL {
+		return fmt.Errorf("session TTL %s must be at least %s (or 0 to disable expiration)", ttl, MinSessionTTL)
+	}
+	return nil
+}
+
+// ValidateMemoryBankTTL validates a Memory Bank TTL duration. Zero disables
+// expiration; negative values are rejected.
+func ValidateMemoryBankTTL(ttl time.Duration) error {
+	if ttl < 0 {
+		return fmt.Errorf("memory bank TTL %s must be non-negative (0 disables expiration)", ttl)
+	}
+	return nil
+}
 
 // ErrNotFound indicates the requested session does not exist.
 var ErrNotFound = errors.New("session not found")
@@ -53,6 +84,8 @@ type Session struct {
 	LoadedSkills        []string       `json:"loaded_skills"`
 	LoadedMCPServers    []string       `json:"loaded_mcp_servers"`
 	CreatedAt           time.Time      `json:"created_at"`
+	ExpiresAt           time.Time      `json:"expires_at,omitzero"`
+	TTL                 time.Duration  `json:"-"`
 	Events              []TurnEvent    `json:"events"`
 	State               map[string]any `json:"-"`
 }
@@ -85,6 +118,7 @@ type Memory struct {
 	Scope     string    `json:"scope"`
 	Fact      string    `json:"fact"`
 	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
 // SessionStore persists short-term session metadata and chronological turn logs.

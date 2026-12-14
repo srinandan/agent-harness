@@ -28,6 +28,8 @@ REGION="${2:-${GOOGLE_CLOUD_LOCATION:-us-central1}}"
 SERVICE_NAME="${3:-${SERVICE_NAME:-agent-harness}}"
 AR_REPO="${AR_REPO:-agent-harness}"
 ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME:-agent-harness-state}"
+MEMORY_BANK_TTL="${MEMORY_BANK_TTL:-1440h}"
+MEMORY_BANK_TTL_SECONDS="${MEMORY_BANK_TTL_SECONDS:-}"
 SETUP_MODEL_ARMOR="${SETUP_MODEL_ARMOR:-true}"
 SETUP_SUPPLY_CHAIN="${SETUP_SUPPLY_CHAIN:-true}"
 MODEL_ARMOR_FLOOR_MODE="${MODEL_ARMOR_FLOOR_MODE:-inspect_and_block}"
@@ -38,6 +40,39 @@ if [[ -z "${PROJECT_ID}" ]]; then
   echo "Usage: $0 <PROJECT_ID> [REGION] [SERVICE_NAME]" >&2
   exit 1
 fi
+
+RESOLVED_MEMORY_BANK_TTL_SECONDS="$(MEMORY_BANK_TTL="${MEMORY_BANK_TTL}" MEMORY_BANK_TTL_SECONDS="${MEMORY_BANK_TTL_SECONDS}" python3 - <<'PY'
+import os, re, sys
+
+raw_secs = os.environ.get("MEMORY_BANK_TTL_SECONDS", "").strip()
+if raw_secs:
+    if not re.fullmatch(r"\d+", raw_secs):
+        sys.stderr.write(f"Invalid MEMORY_BANK_TTL_SECONDS={raw_secs!r}: must be a non-negative integer\n")
+        sys.exit(1)
+    print(int(raw_secs))
+    sys.exit(0)
+
+raw_dur = os.environ.get("MEMORY_BANK_TTL", "1440h").strip()
+if raw_dur in ("0", "0s"):
+    print(0)
+    sys.exit(0)
+
+units = {"h": 3600, "m": 60, "s": 1}
+pos = 0
+total = 0
+for match in re.finditer(r"(\d+)([hms])", raw_dur):
+    if match.start() != pos:
+        sys.stderr.write(f"Invalid MEMORY_BANK_TTL={raw_dur!r}: use Go duration units (h, m, s) or 0\n")
+        sys.exit(1)
+    total += int(match.group(1)) * units[match.group(2)]
+    pos = match.end()
+
+if pos == 0 or pos != len(raw_dur):
+    sys.stderr.write(f"Invalid MEMORY_BANK_TTL={raw_dur!r}: use Go duration units (h, m, s) or 0\n")
+    sys.exit(1)
+print(total)
+PY
+)"
 
 echo "==> [1/5] Enabling required Google Cloud APIs in ${PROJECT_ID}"
 APIS=(
@@ -87,22 +122,89 @@ for item in data.get('reasoningEngines', []):
         break
 ")"
 
+wait_geap_lro() {
+  local op_name="$1"
+  for _ in $(seq 1 60); do
+    local status_json done_flag
+    status_json="$(curl -fsSL \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "x-goog-user-project: ${PROJECT_ID}" \
+      "https://${REGION}-aiplatform.googleapis.com/v1beta1/${op_name}")"
+    done_flag="$(printf '%s' "${status_json}" | python3 -c "import json,sys; print(str(json.load(sys.stdin).get('done', False)).lower())")"
+    if [[ "${done_flag}" == "true" ]]; then
+      printf '%s' "${status_json}" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+if 'error' in d:
+    sys.stderr.write(json.dumps(d['error']) + '\n')
+    sys.exit(1)
+print(d.get('response', {}).get('name', ''))
+"
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
 if [[ -n "${EXISTING_ENGINE_NAME}" ]]; then
   ENGINE_ID="${EXISTING_ENGINE_NAME##*/}"
   echo "    Reusing existing GEAP Agent Runtime: ${ENGINE_ID}"
+  if (( RESOLVED_MEMORY_BANK_TTL_SECONDS > 0 )); then
+    echo "    Reconciling Memory Bank defaultTtl=${RESOLVED_MEMORY_BANK_TTL_SECONDS}s on reasoningEngines/${ENGINE_ID}"
+    PATCH_JSON="$(curl -fsSL -X PATCH \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "x-goog-user-project: ${PROJECT_ID}" \
+      -H "Content-Type: application/json" \
+      "${BASE_URL}/reasoningEngines/${ENGINE_ID}?updateMask=contextSpec.memoryBankConfig.ttlConfig" \
+      -d "{
+        \"contextSpec\": {
+          \"memoryBankConfig\": {
+            \"ttlConfig\": {
+              \"defaultTtl\": \"${RESOLVED_MEMORY_BANK_TTL_SECONDS}s\"
+            }
+          }
+        }
+      }")"
+    PATCH_OP="$(printf '%s' "${PATCH_JSON}" | python3 -c "import json,sys; print(json.load(sys.stdin).get('name',''))")"
+    if [[ "${PATCH_OP}" == *"/operations/"* ]]; then
+      if ! wait_geap_lro "${PATCH_OP}" >/dev/null; then
+        echo "Timed out waiting for Memory Bank TTL reconciliation on reasoningEngines/${ENGINE_ID}." >&2
+        exit 1
+      fi
+    fi
+  else
+    echo "    Skipping Memory Bank defaultTtl reconciliation (MEMORY_BANK_TTL disabled)"
+  fi
 else
+  CREATE_PAYLOAD="$(ENGINE_DISPLAY_NAME="${ENGINE_DISPLAY_NAME}" RESOLVED_MEMORY_BANK_TTL_SECONDS="${RESOLVED_MEMORY_BANK_TTL_SECONDS}" python3 - <<'PY'
+import json, os
+
+payload = {
+    "displayName": os.environ["ENGINE_DISPLAY_NAME"],
+    "description": "Passive GEAP Agent Runtime backing Sessions and Memory Bank for Agent Harness",
+    "spec": {
+        "identityType": "AGENT_IDENTITY",
+    },
+}
+ttl_secs = int(os.environ["RESOLVED_MEMORY_BANK_TTL_SECONDS"])
+if ttl_secs > 0:
+    payload["contextSpec"] = {
+        "memoryBankConfig": {
+            "ttlConfig": {
+                "defaultTtl": f"{ttl_secs}s",
+            }
+        }
+    }
+print(json.dumps(payload))
+PY
+)"
   OP_JSON="$(curl -fsSL -X POST \
     -H "Authorization: Bearer ${TOKEN}" \
     -H "x-goog-user-project: ${PROJECT_ID}" \
     -H "Content-Type: application/json" \
     "${BASE_URL}/reasoningEngines" \
-    -d "{
-      \"displayName\": \"${ENGINE_DISPLAY_NAME}\",
-      \"description\": \"Passive GEAP Agent Runtime backing Sessions and Memory Bank for Agent Harness\",
-      \"spec\": {
-        \"identityType\": \"AGENT_IDENTITY\"
-      }
-    }")"
+    -d "${CREATE_PAYLOAD}")"
 
   OP_NAME="$(printf '%s' "${OP_JSON}" | python3 -c "import json,sys; print(json.load(sys.stdin).get('name',''))")"
   if [[ -z "${OP_NAME}" ]]; then
@@ -111,32 +213,16 @@ else
   fi
 
   echo "    Waiting for Agent Runtime creation operation: ${OP_NAME}"
-  for _ in $(seq 1 60); do
-    STATUS_JSON="$(curl -fsSL \
-      -H "Authorization: Bearer ${TOKEN}" \
-      -H "x-goog-user-project: ${PROJECT_ID}" \
-      "https://${REGION}-aiplatform.googleapis.com/v1beta1/${OP_NAME}")"
-    DONE="$(printf '%s' "${STATUS_JSON}" | python3 -c "import json,sys; print(str(json.load(sys.stdin).get('done', False)).lower())")"
-    if [[ "${DONE}" == "true" ]]; then
-      ENGINE_NAME="$(printf '%s' "${STATUS_JSON}" | python3 -c "
-import json, sys
-d = json.load(sys.stdin)
-if 'error' in d:
-    sys.stderr.write(json.dumps(d['error']) + '\n')
-    sys.exit(1)
-print(d.get('response', {}).get('name', ''))
-")"
-      ENGINE_ID="${ENGINE_NAME##*/}"
-      break
-    fi
-    sleep 3
-  done
-
-  if [[ -z "${ENGINE_ID:-}" ]]; then
+  ENGINE_NAME="$(wait_geap_lro "${OP_NAME}")" || {
     echo "Timed out waiting for GEAP Agent Runtime creation." >&2
     exit 1
+  }
+  ENGINE_ID="${ENGINE_NAME##*/}"
+  if [[ -z "${ENGINE_ID:-}" ]]; then
+    echo "Failed to resolve created GEAP Agent Runtime ID." >&2
+    exit 1
   fi
-  echo "    Created GEAP Agent Runtime (AGENT_IDENTITY): ${ENGINE_ID}"
+  echo "    Created GEAP Agent Runtime (AGENT_IDENTITY, memoryBank defaultTtl=${RESOLVED_MEMORY_BANK_TTL_SECONDS}s): ${ENGINE_ID}"
 fi
 
 echo "==> [4/5] Granting least-privilege IAM roles to Cloud Run Agent Identity"
@@ -370,6 +456,7 @@ echo "Foundational infrastructure ready:"
 echo "  GOOGLE_CLOUD_PROJECT=${PROJECT_ID}"
 echo "  GOOGLE_CLOUD_LOCATION=${REGION}"
 echo "  GEAP_AGENT_ENGINE_ID=${ENGINE_ID}"
+echo "  MEMORY_BANK_TTL_SECONDS=${RESOLVED_MEMORY_BANK_TTL_SECONDS}"
 echo "  SERVICE_NAME=${SERVICE_NAME}"
 if [[ "${SETUP_MODEL_ARMOR}" == "true" ]]; then
   echo "  MODEL_ARMOR_TEMPLATE=${MA_TEMPLATE_NAME}"

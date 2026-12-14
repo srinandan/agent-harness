@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/outputschema"
+	"github.com/srinandan/agent-harness/internal/state"
 )
 
 // Config holds validated runtime settings for the control plane.
@@ -53,6 +54,9 @@ type Config struct {
 	GEAPAgentEngineID             string
 	GEAPLocation                  string
 	GEAPBaseURL                   string
+	SessionTTL                    time.Duration
+	MemoryBankTTL                 time.Duration
+	GEAPSyncMemoryBankTTL         bool
 	StaticSkillsDir               string
 	StaticSkillsDirExplicit       bool
 	StaticMCPConfig               string
@@ -166,6 +170,19 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	}
 	if stateMode == "geap" && (gcpProject == "" || geapEngineID == "") {
 		return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT and GEAP_AGENT_ENGINE_ID are required when STATE_STORE_MODE=geap")
+	}
+
+	sessionTTL, err := parseSessionTTL(envOrDefault(getenv, "SESSION_TTL", state.DefaultSessionTTL.String()))
+	if err != nil {
+		return Config{}, err
+	}
+	memoryBankTTL, err := parseMemoryBankTTL(envOrDefault(getenv, "MEMORY_BANK_TTL", state.DefaultMemoryBankTTL.String()))
+	if err != nil {
+		return Config{}, err
+	}
+	geapSyncMemoryBankTTL, err := parseBoolEnv(getenv, "GEAP_SYNC_MEMORY_BANK_TTL", false)
+	if err != nil {
+		return Config{}, err
 	}
 
 	otelMode := strings.ToLower(envOrDefault(getenv, "OTEL_MODE", "noop"))
@@ -356,6 +373,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		GEAPAgentEngineID:             geapEngineID,
 		GEAPLocation:                  envOrDefault(getenv, "GEAP_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1")),
 		GEAPBaseURL:                   strings.TrimSpace(getenv("GEAP_BASE_URL")),
+		SessionTTL:                    sessionTTL,
+		MemoryBankTTL:                 memoryBankTTL,
+		GEAPSyncMemoryBankTTL:         geapSyncMemoryBankTTL,
 		StaticSkillsDir:               envOrDefault(getenv, "STATIC_SKILLS_DIR", "./skills"),
 		StaticSkillsDirExplicit:       rawStaticSkillsDir != "",
 		StaticMCPConfig:               strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
@@ -546,6 +566,28 @@ func parsePositiveDuration(raw, key string) (time.Duration, error) {
 	d, err := time.ParseDuration(strings.TrimSpace(raw))
 	if err != nil || d <= 0 {
 		return 0, fmt.Errorf("invalid %s %q: must be a positive duration (e.g. 240s)", key, raw)
+	}
+	return d, nil
+}
+
+func parseSessionTTL(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, fmt.Errorf("invalid SESSION_TTL %q: must be a Go duration (e.g. 1440h, 24h, or 0 to disable)", raw)
+	}
+	if err := state.ValidateSessionTTL(d); err != nil {
+		return 0, fmt.Errorf("invalid SESSION_TTL %q: %w", raw, err)
+	}
+	return d, nil
+}
+
+func parseMemoryBankTTL(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, fmt.Errorf("invalid MEMORY_BANK_TTL %q: must be a Go duration (e.g. 1440h, 720h, or 0 to disable)", raw)
+	}
+	if err := state.ValidateMemoryBankTTL(d); err != nil {
+		return 0, fmt.Errorf("invalid MEMORY_BANK_TTL %q: %w", raw, err)
 	}
 	return d, nil
 }

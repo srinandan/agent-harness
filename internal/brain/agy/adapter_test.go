@@ -168,4 +168,21 @@ func TestAdapterStagesProfileIntoHomeAndRunsFakeAgyBinary(t *testing.T) {
 	if !strings.Contains(res.FinalText, "agy-ok: hello agy") {
 		t.Fatalf("unexpected reply: %q", res.FinalText)
 	}
+
+	// Staging a profile with harness-only TTL keys strips them before writing to disk.
+	parsed, err := brain.ParseAgentProfile([]byte("---\nname: ttl-staged\nsession_ttl: 720h\nmemory_bank_ttl: 360h\ntools: []\n---\n# Role\nHi.\n"), "ttl.md")
+	if err != nil {
+		t.Fatalf("ParseAgentProfile: %v", err)
+	}
+	ttlPath, err := stageAgentProfile(&parsed)
+	if err != nil {
+		t.Fatalf("stageAgentProfile: %v", err)
+	}
+	stagedBytes, err := os.ReadFile(ttlPath)
+	if err != nil {
+		t.Fatalf("read staged ttl profile: %v", err)
+	}
+	if strings.Contains(string(stagedBytes), "session_ttl") || strings.Contains(string(stagedBytes), "memory_bank_ttl") {
+		t.Fatalf("staged agy profile leaked TTL frontmatter keys:\n%s", string(stagedBytes))
+	}
 }

@@ -56,6 +56,9 @@ func TestLoadFromEnv(t *testing.T) {
 				if cfg.TurnTimeout != 240*time.Second || cfg.MaxToolCallsPerTurn != 25 || cfg.MaxTokensPerTurn != 0 {
 					t.Fatalf("unexpected budget defaults: timeout=%s maxTools=%d maxTokens=%d", cfg.TurnTimeout, cfg.MaxToolCallsPerTurn, cfg.MaxTokensPerTurn)
 				}
+				if cfg.SessionTTL != 1440*time.Hour || cfg.MemoryBankTTL != 1440*time.Hour || cfg.GEAPSyncMemoryBankTTL {
+					t.Fatalf("unexpected TTL defaults: session=%s memory=%s sync=%v", cfg.SessionTTL, cfg.MemoryBankTTL, cfg.GEAPSyncMemoryBankTTL)
+				}
 			},
 		},
 		{
@@ -503,6 +506,61 @@ func TestLoadFromEnv(t *testing.T) {
 				"HARNESS_OUTPUT_MAX_BYTES":   "65536",
 			},
 			wantErr: "invalid HARNESS_OUTPUT_MAX_BYTES",
+		},
+		{
+			name: "custom session and memory bank TTLs",
+			env: map[string]string{
+				"SESSION_TTL":               "720h",
+				"MEMORY_BANK_TTL":           "360h",
+				"GEAP_SYNC_MEMORY_BANK_TTL": "true",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.SessionTTL != 720*time.Hour || cfg.MemoryBankTTL != 360*time.Hour || !cfg.GEAPSyncMemoryBankTTL {
+					t.Fatalf("unexpected custom TTLs: session=%s memory=%s sync=%v", cfg.SessionTTL, cfg.MemoryBankTTL, cfg.GEAPSyncMemoryBankTTL)
+				}
+			},
+		},
+		{
+			name: "zero session and memory bank TTLs disable expiration",
+			env: map[string]string{
+				"SESSION_TTL":     "0",
+				"MEMORY_BANK_TTL": "0s",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.SessionTTL != 0 || cfg.MemoryBankTTL != 0 {
+					t.Fatalf("expected disabled TTLs (0), got session=%s memory=%s", cfg.SessionTTL, cfg.MemoryBankTTL)
+				}
+			},
+		},
+		{
+			name:    "session TTL below 24h minimum rejected",
+			env:     map[string]string{"SESSION_TTL": "12h"},
+			wantErr: "invalid SESSION_TTL",
+		},
+		{
+			name:    "negative session TTL rejected",
+			env:     map[string]string{"SESSION_TTL": "-24h"},
+			wantErr: "invalid SESSION_TTL",
+		},
+		{
+			name:    "malformed session TTL rejected",
+			env:     map[string]string{"SESSION_TTL": "2months"},
+			wantErr: "invalid SESSION_TTL",
+		},
+		{
+			name:    "negative memory bank TTL rejected",
+			env:     map[string]string{"MEMORY_BANK_TTL": "-1h"},
+			wantErr: "invalid MEMORY_BANK_TTL",
+		},
+		{
+			name:    "malformed memory bank TTL rejected",
+			env:     map[string]string{"MEMORY_BANK_TTL": "forever"},
+			wantErr: "invalid MEMORY_BANK_TTL",
+		},
+		{
+			name:    "invalid geap sync memory bank ttl bool",
+			env:     map[string]string{"GEAP_SYNC_MEMORY_BANK_TTL": "maybe"},
+			wantErr: "invalid GEAP_SYNC_MEMORY_BANK_TTL",
 		},
 	}
 

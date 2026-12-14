@@ -59,7 +59,12 @@ OP_JSON="$(curl -fsSL -X POST \
   -d "{
     \"displayName\": \"${SERVICE_NAME}-state\",
     \"description\": \"Passive GEAP Agent Runtime backing Sessions and Memory Bank for ${SERVICE_NAME}\",
-    \"spec\": { \"identityType\": \"AGENT_IDENTITY\" }
+    \"spec\": { \"identityType\": \"AGENT_IDENTITY\" },
+    \"contextSpec\": {
+      \"memoryBankConfig\": {
+        \"ttlConfig\": { \"defaultTtl\": \"5184000s\" }
+      }
+    }
   }")"
 # Extract the ReasoningEngine ID once the creation LRO finishes (or look up by displayName):
 GEAP_AGENT_ENGINE_ID="$(echo "${OP_JSON}" | jq -r '.name // empty' | sed -n 's|.*/reasoningEngines/\([^/]*\)/operations/.*|\1|p')"
@@ -82,8 +87,10 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --condition="expression=resource.name.startsWith('projects/${PROJECT_NUMBER}/locations/${REGION}/reasoningEngines/${GEAP_AGENT_ENGINE_ID}'),title=${SERVICE_NAME}-geap-state"
 ```
 
-3. **Tune memory and session ownership per role:**
+3. **Tune memory, TTL retention, and session ownership per role:**
    - Set `ASYNC_MEMORY_GENERATION=true` (default) for primary conversational agents that should build long-term user memories, and `ASYNC_MEMORY_GENERATION=false` for stateless reviewer, critic, or batch worker agents.
+   - Configure retention via `SESSION_TTL` and `MEMORY_BANK_TTL` (default `1440h` = 60 days; set `0` to disable; non-zero `SESSION_TTL` must be at least `24h`; see [ADR-0025](adr/0025-configurable-geap-session-and-memory-bank-ttl.md)). Re-running `make setup-infra MEMORY_BANK_TTL=720h` (or `MEMORY_BANK_TTL_SECONDS=...`) reconciles the `ReasoningEngine`'s `contextSpec.memoryBankConfig.ttlConfig.defaultTtl`; set `GEAP_SYNC_MEMORY_BANK_TTL=true` only if you want best-effort startup reconciliation and grant `aiplatform.reasoningEngines.update`.
+   - Individual agent profiles (`agents/*.md`) can override global defaults with `session_ttl` and `memory_bank_ttl` frontmatter keys (including `0` to disable expiration). When `memory_bank_ttl` overrides `MEMORY_BANK_TTL` to a different positive duration, the background memory worker automatically patches generated memories with the profile TTL.
    - In BFF topologies, sessions and memories bind to the calling Service Account's subject unless delegated end-user identity is enabled via `X-User-Assertion` (`OBO_TRUSTED_ASSERTION_SUBJECTS` + `OBO_USER_ASSERTION_JWT_AUDIENCE`).
 
 ### Option A production checklist (BFF, OAuth scopes, and skill discovery)

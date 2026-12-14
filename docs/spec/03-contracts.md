@@ -100,12 +100,15 @@ Response (`200 OK`):
   "scope": "default",
   "use_registry": true,
   "created_at": "2026-12-05T18:00:00Z",
+  "expires_at": "2027-02-03T18:00:00Z",
   "events": [
     {"role": "user", "text": "10-day weather for Tokyo in Celsius", "timestamp": "..."},
     {"role": "assistant", "text": "...", "timestamp": "..."}
   ]
 }
 ```
+
+`expires_at` is included when session TTL expiration is active (`SESSION_TTL`, default `1440h` / 60 days; omitted when TTL is `0`, see [ADR-0025](../adr/0025-configurable-geap-session-and-memory-bank-ttl.md)).
 
 ### `PUT /v1/sessions/{session_id}/files/{path...}`
 
@@ -421,6 +424,8 @@ The Go control plane exposes a loopback Streamable HTTP MCP server (`mcpServers`
 ---
 name: agent-harness-default
 description: "Short agent description"
+session_ttl: 1440h
+memory_bank_ttl: 1440h
 tools: []
 inheritMcp: true
 inheritCustomizations: false
@@ -434,4 +439,5 @@ inheritCustomizations: false
 ```
 
 - `name` must match `^[a-z0-9][a-z0-9_-]{0,63}$` and is reported as `"agent"` in `GET /v1/health`.
+- `session_ttl` and `memory_bank_ttl` *(optional, [ADR-0025](../adr/0025-configurable-geap-session-and-memory-bank-ttl.md))* accept Go durations (for example `720h` or `0` to disable expiration) and override the global `SESSION_TTL` / `MEMORY_BANK_TTL` defaults (`1440h`). Non-zero `session_ttl` must be at least `24h`. These control-plane keys are stripped before staging the profile for `agy`.
 - `tools: []` omits built-in host coding tools while `inheritMcp: true` (paired with `agy acp --process-per-session --agent <name>`) attaches dynamic session MCP servers (`hands`, `agentregistry`, and static MCP servers).

@@ -97,23 +97,56 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 
 	logger := tel.Logger
 
+	var agentProfile *brain.AgentProfile
+	agentName := "default"
+	agentDescription := "Headless Cloud Run agent harness with isolated sandboxed Hands."
+	if cfg.HarnessAgentFile != "" && cfg.HarnessBin != "stub" {
+		p, err := brain.LoadAgentProfile(cfg.HarnessAgentFile)
+		if err != nil {
+			rollback()
+			return nil, fmt.Errorf("load agent profile: %w", err)
+		}
+		agentProfile = &p
+		agentName = p.Name
+		if p.Description != "" {
+			agentDescription = p.Description
+		}
+	}
+
+	effectiveSessionTTL, effectiveMemoryBankTTL, memoryBankTTLOverride := resolveStateTTLs(cfg, agentProfile)
+
 	var sessionStore state.SessionStore
 	var memoryStore state.MemoryStore
 	if cfg.StateStoreMode == "geap" {
 		geapStore, err := geap.NewClient(geap.Config{
-			ProjectID:     cfg.GoogleCloudProject,
-			Location:      cfg.GEAPLocation,
-			AgentEngineID: cfg.GEAPAgentEngineID,
-			BaseURL:       cfg.GEAPBaseURL,
+			ProjectID:             cfg.GoogleCloudProject,
+			Location:              cfg.GEAPLocation,
+			AgentEngineID:         cfg.GEAPAgentEngineID,
+			BaseURL:               cfg.GEAPBaseURL,
+			SessionTTL:            effectiveSessionTTL,
+			MemoryBankTTL:         cfg.MemoryBankTTL,
+			MemoryBankTTLOverride: memoryBankTTLOverride,
 		})
 		if err != nil {
 			rollback()
 			return nil, fmt.Errorf("init geap state store: %w", err)
 		}
+		if cfg.GEAPSyncMemoryBankTTL && cfg.MemoryBankTTL > 0 {
+			syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
+			if syncErr := geapStore.SyncMemoryBankTTL(syncCtx, cfg.MemoryBankTTL); syncErr != nil {
+				logger.WarnContext(ctx, "geap memory bank default TTL sync failed; continuing startup", "memory_bank_ttl", cfg.MemoryBankTTL.String(), "error", syncErr)
+			} else {
+				logger.InfoContext(ctx, "synced geap memory bank default TTL", "memory_bank_ttl", cfg.MemoryBankTTL.String())
+			}
+			syncCancel()
+		}
 		sessionStore = geapStore
 		memoryStore = geapStore
 	} else {
-		memStore := state.NewInMemoryStore()
+		memStore := state.NewInMemoryStoreWithOptions(state.InMemoryStoreOptions{
+			SessionTTL:    effectiveSessionTTL,
+			MemoryBankTTL: effectiveMemoryBankTTL,
+		})
 		sessionStore = memStore
 		memoryStore = memStore
 	}
@@ -240,22 +273,6 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		return nil, fmt.Errorf("start hands MCP server: %w", err)
 	}
 	cleanups = append(cleanups, func(c context.Context) { _ = mcpServer.Close(c) })
-
-	var agentProfile *brain.AgentProfile
-	agentName := "default"
-	agentDescription := "Headless Cloud Run agent harness with isolated sandboxed Hands."
-	if cfg.HarnessAgentFile != "" && cfg.HarnessBin != "stub" {
-		p, err := brain.LoadAgentProfile(cfg.HarnessAgentFile)
-		if err != nil {
-			rollback()
-			return nil, fmt.Errorf("load agent profile: %w", err)
-		}
-		agentProfile = &p
-		agentName = p.Name
-		if p.Description != "" {
-			agentDescription = p.Description
-		}
-	}
 
 	permCfg := acp.DefaultPermissionPolicyConfig()
 	if outputSchema != nil {
@@ -501,6 +518,23 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		evalEnabled:       evaluator.Enabled(),
 		cleanups:          cleanups,
 	}, nil
+}
+
+func resolveStateTTLs(cfg config.Config, profile *brain.AgentProfile) (sessionTTL, memoryBankTTL time.Duration, memoryBankOverride *time.Duration) {
+	sessionTTL = cfg.SessionTTL
+	memoryBankTTL = cfg.MemoryBankTTL
+	if profile == nil {
+		return sessionTTL, memoryBankTTL, nil
+	}
+	if profile.SessionTTL != nil {
+		sessionTTL = *profile.SessionTTL
+	}
+	if profile.MemoryBankTTL != nil {
+		v := *profile.MemoryBankTTL
+		memoryBankTTL = v
+		memoryBankOverride = &v
+	}
+	return sessionTTL, memoryBankTTL, memoryBankOverride
 }
 
 func newHTTPServer(cfg config.Config, handler http.Handler, baseCtx context.Context) *http.Server {

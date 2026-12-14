@@ -52,21 +52,73 @@ func decodeMemCursor(tok string) (int64, string, error) {
 	return ns, sid, nil
 }
 
+// InMemoryStoreOptions configures optional expiration windows and clock
+// injection for InMemoryStore. Zero TTL disables expiration for that store.
+type InMemoryStoreOptions struct {
+	SessionTTL    time.Duration
+	MemoryBankTTL time.Duration
+	Now           func() time.Time
+}
+
 // InMemoryStore implements SessionStore and MemoryStore in memory for local
 // development and unit tests.
 type InMemoryStore struct {
-	mu       sync.RWMutex
-	sessions map[string]Session
-	memories map[string][]Memory
-	nextMem  int
+	mu            sync.RWMutex
+	sessions      map[string]Session
+	memories      map[string][]Memory
+	nextMem       int
+	sessionTTL    time.Duration
+	memoryBankTTL time.Duration
+	nowFn         func() time.Time
 }
 
-// NewInMemoryStore creates an empty in-memory session and memory store.
+// NewInMemoryStore creates an empty in-memory session and memory store with
+// expiration disabled.
 func NewInMemoryStore() *InMemoryStore {
-	return &InMemoryStore{
-		sessions: make(map[string]Session),
-		memories: make(map[string][]Memory),
+	return NewInMemoryStoreWithOptions(InMemoryStoreOptions{})
+}
+
+// NewInMemoryStoreWithOptions creates an empty in-memory session and memory
+// store with the supplied TTL and clock options.
+func NewInMemoryStoreWithOptions(opts InMemoryStoreOptions) *InMemoryStore {
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	sessionTTL := opts.SessionTTL
+	if sessionTTL < 0 {
+		sessionTTL = 0
+	}
+	memoryTTL := opts.MemoryBankTTL
+	if memoryTTL < 0 {
+		memoryTTL = 0
+	}
+	return &InMemoryStore{
+		sessions:      make(map[string]Session),
+		memories:      make(map[string][]Memory),
+		sessionTTL:    sessionTTL,
+		memoryBankTTL: memoryTTL,
+		nowFn:         nowFn,
+	}
+}
+
+func (s *InMemoryStore) now() time.Time {
+	if s.nowFn == nil {
+		return time.Now().UTC()
+	}
+	return s.nowFn().UTC()
+}
+
+func isExpired(expiresAt, now time.Time) bool {
+	return !expiresAt.IsZero() && !now.Before(expiresAt)
+}
+
+func (s *InMemoryStore) evictExpiredSession(sessionID string) {
+	s.mu.Lock()
+	if sess, ok := s.sessions[sessionID]; ok && isExpired(sess.ExpiresAt, s.now()) {
+		delete(s.sessions, sessionID)
+	}
+	s.mu.Unlock()
 }
 
 // CreateSession stores a new session record.
@@ -77,19 +129,35 @@ func (s *InMemoryStore) CreateSession(ctx context.Context, session Session) erro
 	if session.SessionID == "" {
 		return fmt.Errorf("create session: session_id is required")
 	}
+	if session.TTL < 0 {
+		return fmt.Errorf("create session %q: %w", session.SessionID, ValidateSessionTTL(session.TTL))
+	}
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, exists := s.sessions[session.SessionID]; exists {
-		return fmt.Errorf("create session %q: already exists", session.SessionID)
+	if existing, exists := s.sessions[session.SessionID]; exists {
+		if isExpired(existing.ExpiresAt, now) {
+			delete(s.sessions, session.SessionID)
+		} else {
+			return fmt.Errorf("create session %q: already exists", session.SessionID)
+		}
 	}
 	if session.CreatedAt.IsZero() {
-		session.CreatedAt = time.Now().UTC()
+		session.CreatedAt = now
+	}
+	ttl := s.sessionTTL
+	if session.TTL > 0 {
+		ttl = session.TTL
+	}
+	if session.ExpiresAt.IsZero() && ttl > 0 {
+		session.ExpiresAt = session.CreatedAt.Add(ttl)
 	}
 	if session.Events == nil {
 		session.Events = []TurnEvent{}
 	}
 	cp := cloneSession(session)
+	cp.TTL = 0
 	if len(cp.State) > 0 {
 		for k := range cp.State {
 			if IsReservedStateKey(k) {
@@ -109,14 +177,21 @@ func (s *InMemoryStore) GetSession(ctx context.Context, sessionID string) (Sessi
 	if err := ctx.Err(); err != nil {
 		return Session{}, fmt.Errorf("get session %q: %w", sessionID, err)
 	}
+	now := s.now()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	sess, ok := s.sessions[sessionID]
 	if !ok {
+		s.mu.RUnlock()
 		return Session{}, fmt.Errorf("get session %q: %w", sessionID, ErrNotFound)
 	}
-	return cloneSession(sess), nil
+	if isExpired(sess.ExpiresAt, now) {
+		s.mu.RUnlock()
+		s.evictExpiredSession(sessionID)
+		return Session{}, fmt.Errorf("get session %q: %w", sessionID, ErrNotFound)
+	}
+	cp := cloneSession(sess)
+	s.mu.RUnlock()
+	return cp, nil
 }
 
 // GetSessionMetadata retrieves session metadata and durable State without
@@ -125,11 +200,16 @@ func (s *InMemoryStore) GetSessionMetadata(ctx context.Context, sessionID string
 	if err := ctx.Err(); err != nil {
 		return Session{}, fmt.Errorf("get session %q: %w", sessionID, err)
 	}
+	now := s.now()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	sess, ok := s.sessions[sessionID]
 	if !ok {
+		s.mu.RUnlock()
+		return Session{}, fmt.Errorf("get session %q: %w", sessionID, ErrNotFound)
+	}
+	if isExpired(sess.ExpiresAt, now) {
+		s.mu.RUnlock()
+		s.evictExpiredSession(sessionID)
 		return Session{}, fmt.Errorf("get session %q: %w", sessionID, ErrNotFound)
 	}
 	cp := sess
@@ -137,6 +217,7 @@ func (s *InMemoryStore) GetSessionMetadata(ctx context.Context, sessionID string
 	cp.LoadedMCPServers = append([]string(nil), sess.LoadedMCPServers...)
 	cp.Events = nil
 	cp.State = cloneStateMap(sess.State)
+	s.mu.RUnlock()
 	return cp, nil
 }
 
@@ -167,9 +248,15 @@ func (s *InMemoryStore) ListSessions(ctx context.Context, opts ListSessionsOptio
 		cursorID = sid
 	}
 
+	now := s.now()
+	var expiredIDs []string
 	s.mu.RLock()
 	matched := make([]Session, 0, len(s.sessions))
 	for _, sess := range s.sessions {
+		if isExpired(sess.ExpiresAt, now) {
+			expiredIDs = append(expiredIDs, sess.SessionID)
+			continue
+		}
 		if opts.OwnerSubject != "" && sess.OwnerSubject != opts.OwnerSubject {
 			continue
 		}
@@ -181,6 +268,15 @@ func (s *InMemoryStore) ListSessions(ctx context.Context, opts ListSessionsOptio
 		matched = append(matched, cp)
 	}
 	s.mu.RUnlock()
+	if len(expiredIDs) > 0 {
+		s.mu.Lock()
+		for _, id := range expiredIDs {
+			if sess, ok := s.sessions[id]; ok && isExpired(sess.ExpiresAt, now) {
+				delete(s.sessions, id)
+			}
+		}
+		s.mu.Unlock()
+	}
 
 	sort.Slice(matched, func(i, j int) bool {
 		if !matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
@@ -226,11 +322,16 @@ func (s *InMemoryStore) UpdateSessionState(ctx context.Context, sessionID string
 			return fmt.Errorf("update session state %q: %w %q", sessionID, ErrReservedStateKey, k)
 		}
 	}
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	sess, ok := s.sessions[sessionID]
 	if !ok {
+		return fmt.Errorf("update session state %q: %w", sessionID, ErrNotFound)
+	}
+	if isExpired(sess.ExpiresAt, now) {
+		delete(s.sessions, sessionID)
 		return fmt.Errorf("update session state %q: %w", sessionID, ErrNotFound)
 	}
 	if sess.State == nil {
@@ -253,6 +354,7 @@ func (s *InMemoryStore) AppendEvent(ctx context.Context, sessionID string, event
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("append event to %q: %w", sessionID, err)
 	}
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -260,8 +362,12 @@ func (s *InMemoryStore) AppendEvent(ctx context.Context, sessionID string, event
 	if !ok {
 		return fmt.Errorf("append event to %q: %w", sessionID, ErrNotFound)
 	}
+	if isExpired(sess.ExpiresAt, now) {
+		delete(s.sessions, sessionID)
+		return fmt.Errorf("append event to %q: %w", sessionID, ErrNotFound)
+	}
 	if event.Timestamp.IsZero() {
-		event.Timestamp = time.Now().UTC()
+		event.Timestamp = now
 	}
 	sess.Events = append(sess.Events, event)
 	s.sessions[sessionID] = sess
@@ -274,13 +380,18 @@ func (s *InMemoryStore) DeleteSession(ctx context.Context, sessionID string) err
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("delete session %q: %w", sessionID, err)
 	}
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, ok := s.sessions[sessionID]; !ok {
+	sess, ok := s.sessions[sessionID]
+	if !ok {
 		return fmt.Errorf("delete session %q: %w", sessionID, ErrNotFound)
 	}
 	delete(s.sessions, sessionID)
+	if isExpired(sess.ExpiresAt, now) {
+		return fmt.Errorf("delete session %q: %w", sessionID, ErrNotFound)
+	}
 	return nil
 }
 
@@ -291,9 +402,25 @@ func (s *InMemoryStore) RetrieveMemories(_ context.Context, scope string, query 
 		limit = 5
 	}
 
+	now := s.now()
 	s.mu.RLock()
-	items := append([]Memory(nil), s.memories[scope]...)
+	raw := s.memories[scope]
+	items := make([]Memory, 0, len(raw))
+	hadExpired := false
+	for _, m := range raw {
+		if isExpired(m.ExpiresAt, now) {
+			hadExpired = true
+			continue
+		}
+		items = append(items, m)
+	}
 	s.mu.RUnlock()
+
+	if hadExpired {
+		s.mu.Lock()
+		s.pruneExpiredMemoriesLocked(scope, now)
+		s.mu.Unlock()
+	}
 
 	if len(items) == 0 {
 		return []Memory{}, nil
@@ -330,13 +457,20 @@ func (s *InMemoryStore) RetrieveMemories(_ context.Context, scope string, query 
 // GenerateMemories records distilled user statements from turn events as
 // deduplicated facts under scope.
 func (s *InMemoryStore) GenerateMemories(_ context.Context, scope string, events []TurnEvent) error {
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.pruneExpiredMemoriesLocked(scope, now)
 	existing := s.memories[scope]
 	seen := make(map[string]struct{}, len(existing))
 	for _, m := range existing {
 		seen[strings.ToLower(m.Fact)] = struct{}{}
+	}
+
+	var expiresAt time.Time
+	if s.memoryBankTTL > 0 {
+		expiresAt = now.Add(s.memoryBankTTL)
 	}
 
 	for _, ev := range events {
@@ -357,11 +491,30 @@ func (s *InMemoryStore) GenerateMemories(_ context.Context, scope string, events
 			ID:        fmt.Sprintf("mem_%04d", s.nextMem),
 			Scope:     scope,
 			Fact:      fact,
-			CreatedAt: time.Now().UTC(),
+			CreatedAt: now,
+			ExpiresAt: expiresAt,
 		})
 	}
 	s.memories[scope] = existing
 	return nil
+}
+
+func (s *InMemoryStore) pruneExpiredMemoriesLocked(scope string, now time.Time) {
+	items := s.memories[scope]
+	if len(items) == 0 {
+		return
+	}
+	kept := items[:0]
+	for _, m := range items {
+		if !isExpired(m.ExpiresAt, now) {
+			kept = append(kept, m)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.memories, scope)
+		return
+	}
+	s.memories[scope] = kept
 }
 
 func cloneSession(src Session) Session {

@@ -131,7 +131,7 @@ func stageAgentProfile(profile *brain.AgentProfile) (string, error) {
 		return "", fmt.Errorf("create agents dir %q: %w", agentsDir, err)
 	}
 	dst := filepath.Join(agentsDir, profile.Name+".md")
-	if err := os.WriteFile(dst, profile.Raw, 0o600); err != nil {
+	if err := os.WriteFile(dst, profile.StagedRaw(), 0o600); err != nil {
 		return "", fmt.Errorf("write agent profile %q: %w", dst, err)
 	}
 	return dst, nil

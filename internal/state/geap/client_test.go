@@ -821,3 +821,443 @@ func TestGEAPGetSessionMetadataSkipsEventsAndBoundedListEvents(t *testing.T) {
 		t.Fatalf("GetSession Events = %+v, want only user event", full.Events)
 	}
 }
+
+func TestClientTTLValidationAndFormatting(t *testing.T) {
+	neg := -time.Second
+	if _, err := NewClient(Config{ProjectID: "p", AgentEngineID: "1", SessionTTL: 12 * time.Hour}); err == nil {
+		t.Fatal("expected error for SessionTTL < 24h")
+	}
+	if _, err := NewClient(Config{ProjectID: "p", AgentEngineID: "1", SessionTTL: -time.Hour}); err == nil {
+		t.Fatal("expected error for negative SessionTTL")
+	}
+	if _, err := NewClient(Config{ProjectID: "p", AgentEngineID: "1", MemoryBankTTL: -time.Hour}); err == nil {
+		t.Fatal("expected error for negative MemoryBankTTL")
+	}
+	if _, err := NewClient(Config{ProjectID: "p", AgentEngineID: "1", MemoryBankTTLOverride: &neg}); err == nil {
+		t.Fatal("expected error for negative MemoryBankTTLOverride")
+	}
+
+	if got := formatProtoDuration(1440 * time.Hour); got != "5184000s" {
+		t.Fatalf("formatProtoDuration(1440h) = %q, want 5184000s", got)
+	}
+	if got := formatProtoDuration(1500 * time.Millisecond); got != "1.5s" {
+		t.Fatalf("formatProtoDuration(1500ms) = %q, want 1.5s", got)
+	}
+}
+
+func TestClientCreateSessionTTLOmitAndExpireTime(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	seenBodies := map[string]map[string]any{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == base+"/sessions":
+			sid := r.URL.Query().Get("sessionId")
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenBodies[sid] = body
+			_ = json.NewEncoder(w).Encode(map[string]any{"done": true})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-exp":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":       base + "/sessions/sess-exp",
+				"userId":     "default",
+				"createTime": "2026-12-14T00:00:00Z",
+				"expireTime": "2027-02-12T00:00:00Z",
+				"sessionState": map[string]any{
+					"scope": "default",
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/sessions/sess-exp/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"sessionEvents": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Default 2-month TTL (1440h = 5184000s) + per-session override (48h = 172800s).
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+		SessionTTL:    state.DefaultSessionTTL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	if err := client.CreateSession(ctx, state.Session{SessionID: "sess-default", Scope: "default"}); err != nil {
+		t.Fatalf("CreateSession default TTL: %v", err)
+	}
+	if seenBodies["sess-default"]["ttl"] != "5184000s" {
+		t.Fatalf("default ttl = %v, want 5184000s", seenBodies["sess-default"]["ttl"])
+	}
+
+	if err := client.CreateSession(ctx, state.Session{SessionID: "sess-override", Scope: "default", TTL: 48 * time.Hour}); err != nil {
+		t.Fatalf("CreateSession override TTL: %v", err)
+	}
+	if seenBodies["sess-override"]["ttl"] != "172800s" {
+		t.Fatalf("override ttl = %v, want 172800s", seenBodies["sess-override"]["ttl"])
+	}
+
+	if err := client.CreateSession(ctx, state.Session{SessionID: "sess-too-short", Scope: "default", TTL: 12 * time.Hour}); err == nil {
+		t.Fatal("expected error when Session.TTL < 24h")
+	}
+
+	got, err := client.GetSession(ctx, "sess-exp")
+	if err != nil {
+		t.Fatalf("GetSession expireTime: %v", err)
+	}
+	wantExp := time.Date(2027, 2, 12, 0, 0, 0, 0, time.UTC)
+	if !got.ExpiresAt.Equal(wantExp) {
+		t.Fatalf("ExpiresAt = %v, want %v", got.ExpiresAt, wantExp)
+	}
+
+	// Zero SessionTTL omits "ttl" field entirely.
+	zeroClient, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+		SessionTTL:    0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := zeroClient.CreateSession(ctx, state.Session{SessionID: "sess-no-ttl", Scope: "default"}); err != nil {
+		t.Fatalf("CreateSession zero TTL: %v", err)
+	}
+	if _, hasTTL := seenBodies["sess-no-ttl"]["ttl"]; hasTTL {
+		t.Fatalf("expected ttl omitted when SessionTTL=0, got %+v", seenBodies["sess-no-ttl"])
+	}
+}
+
+func TestClientGenerateMemoriesHybridTTLStrategy(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+
+	t.Run("default engine TTL sends revisionTtl and skips LRO poll and PATCH", func(t *testing.T) {
+		var gotRevisionTTL any
+		var lroPolls atomic.Int32
+		var patchCalls atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == base+"/memories:generate":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				gotRevisionTTL = body["revisionTtl"]
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/gen-default",
+					"done": false,
+				})
+			case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+				lroPolls.Add(1)
+				http.Error(w, "should not poll LRO on default TTL", http.StatusInternalServerError)
+			case r.Method == http.MethodPatch:
+				patchCalls.Add(1)
+				http.Error(w, "should not PATCH memories on default TTL", http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		// Both nil override and matching override equal to engine default must skip LRO poll + PATCH.
+		matching := state.DefaultMemoryBankTTL
+		for _, override := range []*time.Duration{nil, &matching} {
+			gotRevisionTTL = nil
+			client, err := NewClient(Config{
+				ProjectID:             "demo-proj",
+				Location:              "us-central1",
+				AgentEngineID:         "999",
+				BaseURL:               srv.URL + "/v1beta1",
+				HTTPClient:            srv.Client(),
+				Tokens:                gcpauth.StaticTokenProvider("tok"),
+				MemoryBankTTL:         state.DefaultMemoryBankTTL,
+				MemoryBankTTLOverride: override,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.GenerateMemories(context.Background(), "weather", []state.TurnEvent{{Role: "user", Text: "Prefer Celsius"}}); err != nil {
+				t.Fatalf("GenerateMemories(override=%v): %v", override, err)
+			}
+			if gotRevisionTTL != "5184000s" {
+				t.Fatalf("revisionTtl = %v, want 5184000s", gotRevisionTTL)
+			}
+		}
+		if lroPolls.Load() != 0 || patchCalls.Load() != 0 {
+			t.Fatalf("expected 0 LRO polls and 0 PATCH calls on default path, got polls=%d patches=%d", lroPolls.Load(), patchCalls.Load())
+		}
+	})
+
+	t.Run("zero memory bank TTL override disables revisionTtl and skips LRO poll", func(t *testing.T) {
+		var hasRevisionTTL bool
+		var lroPolls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == base+"/memories:generate":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				_, hasRevisionTTL = body["revisionTtl"]
+				_ = json.NewEncoder(w).Encode(map[string]any{"name": base + "/operations/gen-0", "done": false})
+			default:
+				lroPolls.Add(1)
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		zero := time.Duration(0)
+		client, err := NewClient(Config{
+			ProjectID:             "demo-proj",
+			Location:              "us-central1",
+			AgentEngineID:         "999",
+			BaseURL:               srv.URL + "/v1beta1",
+			HTTPClient:            srv.Client(),
+			Tokens:                gcpauth.StaticTokenProvider("tok"),
+			MemoryBankTTL:         state.DefaultMemoryBankTTL,
+			MemoryBankTTLOverride: &zero,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.GenerateMemories(context.Background(), "weather", []state.TurnEvent{{Role: "user", Text: "Keep forever"}}); err != nil {
+			t.Fatalf("GenerateMemories(zero override): %v", err)
+		}
+		if hasRevisionTTL || lroPolls.Load() != 0 {
+			t.Fatalf("expected no revisionTtl and no LRO poll when disabled, got hasRev=%v polls=%d", hasRevisionTTL, lroPolls.Load())
+		}
+	})
+
+	t.Run("profile memory_bank_ttl override polls LRO and patches CREATED and UPDATED memories only", func(t *testing.T) {
+		var gotRevisionTTL any
+		var lroPolls atomic.Int32
+		patched := map[string]string{}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == base+"/memories:generate":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				gotRevisionTTL = body["revisionTtl"]
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/gen-override",
+					"done": false,
+				})
+			case r.Method == http.MethodGet && r.URL.Path == base+"/operations/gen-override":
+				if lroPolls.Add(1) < 2 {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/gen-override",
+						"done": false,
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/gen-override",
+					"done": true,
+					"response": map[string]any{
+						"generatedMemories": []map[string]any{
+							{"action": "CREATED", "memory": map[string]any{"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/memories/mem-1"}},
+							{"action": "UPDATED", "memory": map[string]any{"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/memories/mem-2"}},
+							{"action": "DELETED", "memory": map[string]any{"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/memories/mem-3"}},
+						},
+					},
+				})
+			case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, base+"/memories/"):
+				if r.URL.Query().Get("updateMask") != "ttl" {
+					http.Error(w, "missing updateMask=ttl", http.StatusBadRequest)
+					return
+				}
+				var body struct {
+					TTL string `json:"ttl"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				patched[strings.TrimPrefix(r.URL.Path, base+"/memories/")] = body.TTL
+				_ = json.NewEncoder(w).Encode(map[string]any{"name": r.URL.Path})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		override := 720 * time.Hour // 30 days = 2592000s
+		client, err := NewClient(Config{
+			ProjectID:             "demo-proj",
+			Location:              "us-central1",
+			AgentEngineID:         "999",
+			BaseURL:               srv.URL + "/v1beta1",
+			HTTPClient:            srv.Client(),
+			Tokens:                gcpauth.StaticTokenProvider("tok"),
+			MemoryBankTTL:         state.DefaultMemoryBankTTL,
+			MemoryBankTTLOverride: &override,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.pollInterval = time.Millisecond
+
+		if err := client.GenerateMemories(context.Background(), "weather", []state.TurnEvent{{Role: "user", Text: "Short-lived preference"}}); err != nil {
+			t.Fatalf("GenerateMemories(override): %v", err)
+		}
+		if gotRevisionTTL != "2592000s" {
+			t.Fatalf("revisionTtl = %v, want 2592000s", gotRevisionTTL)
+		}
+		if lroPolls.Load() < 2 {
+			t.Fatalf("expected LRO polling, got %d polls", lroPolls.Load())
+		}
+		if len(patched) != 2 || patched["mem-1"] != "2592000s" || patched["mem-2"] != "2592000s" {
+			t.Fatalf("patched memories = %+v, want mem-1 and mem-2 with 2592000s", patched)
+		}
+		if _, touchedDeleted := patched["mem-3"]; touchedDeleted {
+			t.Fatalf("unexpected PATCH on DELETED memory mem-3")
+		}
+	})
+
+	t.Run("override patch rejects unsafe memory name and propagates HTTP errors", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == base+"/memories:generate":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/gen-err",
+					"done": true,
+					"response": map[string]any{
+						"generatedMemories": []map[string]any{
+							{"action": "CREATED", "memory": map[string]any{"name": "../evil/memories/mem-x"}},
+							{"action": "UPDATED", "memory": map[string]any{"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/memories/mem-fail"}},
+						},
+					},
+				})
+			case r.Method == http.MethodPatch && r.URL.Path == base+"/memories/mem-fail":
+				http.Error(w, "permission denied", http.StatusForbidden)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		override := 48 * time.Hour
+		client, err := NewClient(Config{
+			ProjectID:             "demo-proj",
+			Location:              "us-central1",
+			AgentEngineID:         "999",
+			BaseURL:               srv.URL + "/v1beta1",
+			HTTPClient:            srv.Client(),
+			Tokens:                gcpauth.StaticTokenProvider("tok"),
+			MemoryBankTTL:         state.DefaultMemoryBankTTL,
+			MemoryBankTTLOverride: &override,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = client.GenerateMemories(context.Background(), "weather", []state.TurnEvent{{Role: "user", Text: "fail test"}})
+		if err == nil || !strings.Contains(err.Error(), "invalid memory resource name") || !strings.Contains(err.Error(), "HTTP 403") {
+			t.Fatalf("expected joined invalid-name and 403 errors, got: %v", err)
+		}
+	})
+}
+
+func TestClientSyncMemoryBankTTLAndRetrieveExpireTime(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	var gotUpdateMask string
+	var gotDefaultTTL string
+	var patchCalls atomic.Int32
+	var lroPolls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == base:
+			patchCalls.Add(1)
+			gotUpdateMask = r.URL.Query().Get("updateMask")
+			var body struct {
+				ContextSpec struct {
+					MemoryBankConfig struct {
+						TTLConfig struct {
+							DefaultTTL string `json:"defaultTtl"`
+						} `json:"ttlConfig"`
+					} `json:"memoryBankConfig"`
+				} `json:"contextSpec"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotDefaultTTL = body.ContextSpec.MemoryBankConfig.TTLConfig.DefaultTTL
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/patch-ttl",
+				"done": false,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/operations/patch-ttl":
+			lroPolls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/patch-ttl",
+				"done": true,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/memories:retrieve":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"retrievedMemories": []map[string]any{{
+					"memory": map[string]any{
+						"name":       base + "/memories/mem-exp",
+						"fact":       "User likes dark mode.",
+						"createTime": "2026-12-14T00:00:00Z",
+						"expireTime": "2027-02-12T00:00:00Z",
+					},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL + "/v1beta1",
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.pollInterval = time.Millisecond
+
+	ctx := context.Background()
+	// Zero TTL is a no-op with zero HTTP calls.
+	if err := client.SyncMemoryBankTTL(ctx, 0); err != nil {
+		t.Fatalf("SyncMemoryBankTTL(0): %v", err)
+	}
+	if patchCalls.Load() != 0 {
+		t.Fatalf("SyncMemoryBankTTL(0) made %d calls, want 0", patchCalls.Load())
+	}
+	// Negative TTL rejected before hitting API.
+	if err := client.SyncMemoryBankTTL(ctx, -time.Minute); err == nil {
+		t.Fatal("expected error for negative SyncMemoryBankTTL")
+	}
+	// Positive TTL patches contextSpec.memoryBankConfig.ttlConfig and waits for LRO.
+	if err := client.SyncMemoryBankTTL(ctx, state.DefaultMemoryBankTTL); err != nil {
+		t.Fatalf("SyncMemoryBankTTL(1440h): %v", err)
+	}
+	if gotUpdateMask != "contextSpec.memoryBankConfig.ttlConfig" || gotDefaultTTL != "5184000s" || lroPolls.Load() != 1 {
+		t.Fatalf("SyncMemoryBankTTL mask=%q defaultTtl=%q lroPolls=%d", gotUpdateMask, gotDefaultTTL, lroPolls.Load())
+	}
+
+	mems, err := client.RetrieveMemories(ctx, "default", "dark mode", 5)
+	if err != nil || len(mems) != 1 {
+		t.Fatalf("RetrieveMemories = (%+v, %v)", mems, err)
+	}
+	wantExp := time.Date(2027, 2, 12, 0, 0, 0, 0, time.UTC)
+	if !mems[0].ExpiresAt.Equal(wantExp) {
+		t.Fatalf("Memory.ExpiresAt = %v, want %v", mems[0].ExpiresAt, wantExp)
+	}
+}

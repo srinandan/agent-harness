@@ -19,6 +19,9 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
+
+	"github.com/srinandan/agent-harness/internal/state"
 )
 
 var agentNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -26,11 +29,13 @@ var agentNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 // AgentProfile holds a parsed declarative Markdown agent profile (YAML
 // frontmatter plus system prompt Markdown body).
 type AgentProfile struct {
-	Name        string
-	Description string
-	Body        string
-	Raw         []byte
-	Path        string
+	Name          string
+	Description   string
+	SessionTTL    *time.Duration
+	MemoryBankTTL *time.Duration
+	Body          string
+	Raw           []byte
+	Path          string
 }
 
 // LoadAgentProfile reads and validates a declarative Markdown agent profile
@@ -68,6 +73,7 @@ func ParseAgentProfile(raw []byte, sourcePath string) (AgentProfile, error) {
 	}
 
 	var name, desc string
+	var sessionTTL, memoryBankTTL *time.Duration
 	for _, line := range lines[1:closingIdx] {
 		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") || strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
@@ -81,6 +87,26 @@ func ParseAgentProfile(raw []byte, sourcePath string) (AgentProfile, error) {
 			name = unquoteYAML(val)
 		case "description":
 			desc = unquoteYAML(val)
+		case "session_ttl":
+			rawTTL := unquoteYAML(val)
+			d, err := time.ParseDuration(rawTTL)
+			if err != nil {
+				return AgentProfile{}, fmt.Errorf("agent profile %q: invalid session_ttl %q: %w", sourcePath, rawTTL, err)
+			}
+			if err := state.ValidateSessionTTL(d); err != nil {
+				return AgentProfile{}, fmt.Errorf("agent profile %q: invalid session_ttl %q: %w", sourcePath, rawTTL, err)
+			}
+			sessionTTL = &d
+		case "memory_bank_ttl":
+			rawTTL := unquoteYAML(val)
+			d, err := time.ParseDuration(rawTTL)
+			if err != nil {
+				return AgentProfile{}, fmt.Errorf("agent profile %q: invalid memory_bank_ttl %q: %w", sourcePath, rawTTL, err)
+			}
+			if err := state.ValidateMemoryBankTTL(d); err != nil {
+				return AgentProfile{}, fmt.Errorf("agent profile %q: invalid memory_bank_ttl %q: %w", sourcePath, rawTTL, err)
+			}
+			memoryBankTTL = &d
 		}
 	}
 
@@ -97,12 +123,57 @@ func ParseAgentProfile(raw []byte, sourcePath string) (AgentProfile, error) {
 	copy(rawCopy, raw)
 
 	return AgentProfile{
-		Name:        name,
-		Description: desc,
-		Body:        body,
-		Raw:         rawCopy,
-		Path:        sourcePath,
+		Name:          name,
+		Description:   desc,
+		SessionTTL:    sessionTTL,
+		MemoryBankTTL: memoryBankTTL,
+		Body:          body,
+		Raw:           rawCopy,
+		Path:          sourcePath,
 	}, nil
+}
+
+// StagedRaw returns the profile bytes suitable for staging into an external
+// harness runtime (such as agy). Control-plane-only frontmatter keys
+// (session_ttl, memory_bank_ttl) are stripped while all other lines stay intact.
+func (p AgentProfile) StagedRaw() []byte {
+	if p.SessionTTL == nil && p.MemoryBankTTL == nil {
+		return p.Raw
+	}
+	sep := "\n"
+	if strings.Contains(string(p.Raw), "\r\n") {
+		sep = "\r\n"
+	}
+	normalized := strings.ReplaceAll(string(p.Raw), "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+		return p.Raw
+	}
+	closingIdx := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			closingIdx = i
+			break
+		}
+	}
+	if closingIdx == -1 {
+		return p.Raw
+	}
+	filtered := make([]string, 0, len(lines))
+	filtered = append(filtered, lines[0])
+	for _, line := range lines[1:closingIdx] {
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			if key, _, ok := strings.Cut(line, ":"); ok {
+				switch strings.TrimSpace(key) {
+				case "session_ttl", "memory_bank_ttl":
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, line)
+	}
+	filtered = append(filtered, lines[closingIdx:]...)
+	return []byte(strings.Join(filtered, sep))
 }
 
 func unquoteYAML(raw string) string {
