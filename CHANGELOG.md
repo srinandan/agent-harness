@@ -2,6 +2,14 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.9.2] - 2026-12-14
+
+### Changed
+- Bumped `internal/version.Version` to `0.9.2`.
+
+### Fixed
+- **Google Chat A2A scope isolation across DMs, shared Spaces, and `HISTORY_OFF` turns (#137, #139):** Added `resolveA2AScope` in `internal/gchat/handler.go` so each Google Chat turn passes an isolated A2A `metadata["scope"]` instead of falling back to Brain's shared `"default"` scope under the adapter's service account: `gchat:<user.Name>` for 1:1 DMs (trimmed, falling back to `gchat:<space.Name>` if blank), `gchat:<space.Name>` for multi-user Spaces (preventing private DM memories from leaking into or being polluted by shared Spaces), and `gchat:ephemeral:<localTaskID>` for `HISTORY_OFF` turns; preserves caller-supplied non-empty `metadata["scope"]` without mutating caller-owned maps.
+
 ## [v0.9.1] - 2026-12-14
 
 ### Added
