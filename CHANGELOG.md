@@ -2,6 +2,19 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.9.1] - 2026-12-14
+
+### Added
+- **Optional Google Chat companion adapter (`ADR-0021`, #127, #128, #129):** Added an opt-in, deployment-toggled (`GCHAT_ENABLED=true`, default `false`) companion Cloud Run service (`cmd/gchat-adapter`, `internal/gchat`, `deploy/Dockerfile.gchat`, `deploy/cloudbuild-gchat.yaml`, `deploy/gchat-service.yaml.tmpl`, `deploy/chat_app_config.yaml.tmpl`, `scripts/{build,deploy,configure,simulate}_gchat*.sh`) speaking pure A2A v1.0 to Brain with zero changes to `agent-harness-brain-base`, featuring Google Workspace Add-on OIDC verification (`strict_oidc` and `cloud_run_iam` modes), Agent Card auto-discovery, `/new`/`/help`/`/status` commands and threaded Space isolation, `chat_api` and `card_refresh` (15s default sync budget with elapsed-time **Check result** card) delivery modes, Card v2 renderers for `auth_required`, Plan-Execute-Review, `DataPart`, and `FilePart`, and an end-to-end simulator (`make gchat-smoke-test`); documented in `ADR-0021`, `docs/forking.md`, and `README.md`.
+
+### Changed
+- Bumped `internal/version.Version` to `0.9.1`.
+
+### Fixed
+- **Google Chat ProtoJSON `appCommandId` decoding & decode error logging (#130, #131):** Added `AppCommandMetadata.UnmarshalJSON` accepting `appCommandId` as either a ProtoJSON string (`"1"`) or JSON integer (`1`), logged a `WARN` with decode errors on `400 invalid json payload` without logging raw request bodies, and updated `scripts/simulate_gchat.sh` to send string IDs.
+- **Google Chat `chat_api` in-thread acknowledgement (#133, #134):** Posted `chat_api` acknowledgements via `ChatPoster.CreateMessage` (with thread targeting) while returning `{}` to the webhook, replacing the acknowledgement in place via `PatchMessage` when the turn completes (falling back cleanly to sync ack or new message creation on REST errors).
+- **Static MCP server isolation & per-skill IAM `403` fallback (#132, #135):** Listed `StaticTools` and `BoundTools` independently once each in `Coordinator.buildSessionMCPSpecs` so a failed Agent Registry bindings lookup (such as HTTP 403 `agentregistry.agents.list` under per-skill IAM) logs a warning without dropping `STATIC_MCP_CONFIG` servers, and updated `AgentRegistryProvider.GetSkill` to continue to `skills/private-<id>` when `skills/<id>` returns HTTP 403 while preserving fail-closed 403 errors if no candidate succeeds.
+
 ## [v0.9.0] - 2026-12-13
 
 ### Added
