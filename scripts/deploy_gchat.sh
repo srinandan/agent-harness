@@ -43,6 +43,14 @@ if [[ -z "${PROJECT_ID}" ]]; then
   exit 1
 fi
 
+TMP_FILES=()
+cleanup() {
+  if (( ${#TMP_FILES[@]} > 0 )); then
+    rm -f "${TMP_FILES[@]}"
+  fi
+}
+trap cleanup EXIT
+
 GCHAT_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-gchat:${TAG}"
 GCHAT_SA_NAME="${GCHAT_SA_NAME:-${GCHAT_SERVICE_NAME}-sa}"
 GCHAT_RUNTIME_SA="${GCHAT_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
@@ -95,6 +103,7 @@ if [[ "${IAP_ENABLED}" == "true" || "${BRAIN_IAP}" == "true" ]]; then
     --service="${SERVICE_NAME}" \
     --format=json)"
   IAP_TMP="$(mktemp -t gchat-iap-XXXXXX.json)"
+  TMP_FILES+=("${IAP_TMP}")
   IAP_SETTINGS_JSON="${IAP_SETTINGS_JSON}" ADAPTER_CLIENT_ID="${ADAPTER_CLIENT_ID}" python3 - <<'PY' > "${IAP_TMP}"
 import json, os
 doc = json.loads(os.environ["IAP_SETTINGS_JSON"])
@@ -154,12 +163,15 @@ GCHAT_HTTP_ENDPOINT="${EXISTING_URL:-https://pending.invalid}"
 render_and_replace() {
   local rendered
   rendered="$(mktemp -t gchat-service-XXXXXX.yaml)"
+  TMP_FILES+=("${rendered}")
   export GCHAT_SERVICE_NAME GCHAT_RUNTIME_SA GCHAT_IMAGE A2A_TARGET_URL A2A_IAP_AUDIENCE A2A_USE_CLOUD_RUN_IAM A2A_REQUEST_TIMEOUT GCHAT_OIDC_VERIFY GCHAT_HTTP_ENDPOINT GCHAT_ALLOWED_CALLER_EMAILS GCHAT_ASYNC_MODE GCHAT_SYNC_BUDGET GCHAT_MULTIUSER_SPACES GCHAT_WELCOME_MESSAGE GCHAT_CARD_TITLE
   python3 - <<'PY' > "${rendered}"
-import os
+import json, os, re
+
 with open("deploy/gchat-service.yaml.tmpl", "r", encoding="utf-8") as f:
     text = f.read()
-for key in (
+
+keys = {
     "GCHAT_SERVICE_NAME",
     "GCHAT_RUNTIME_SA",
     "GCHAT_IMAGE",
@@ -175,8 +187,15 @@ for key in (
     "GCHAT_MULTIUSER_SPACES",
     "GCHAT_WELCOME_MESSAGE",
     "GCHAT_CARD_TITLE",
-):
-    text = text.replace("${" + key + "}", os.environ.get(key, ""))
+}
+
+def replace_var(match):
+    key = match.group(1) or match.group(2)
+    if key not in keys:
+        return match.group(0)
+    return json.dumps(os.environ.get(key, ""))
+
+text = re.sub(r'"\$\{([A-Z0-9_]+)\}"|\$\{([A-Z0-9_]+)\}', replace_var, text)
 print(text, end="")
 PY
   gcloud run services replace "${rendered}" \

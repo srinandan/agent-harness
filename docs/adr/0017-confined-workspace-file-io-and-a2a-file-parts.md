@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Extended by [ADR-0026](0026-firestore-text-only-workspace-persistence.md) (opt-in Cloud Firestore persistence for UTF-8 text workspace files across container restarts and replicas, while binary files remain ephemeral).
 
 ## Context
 

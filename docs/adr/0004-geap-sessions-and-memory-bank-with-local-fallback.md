@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Extended by [ADR-0016](0016-durable-control-plane-state-in-session-state.md) (durable control-plane state in `sessionState`), [ADR-0019](0019-geap-owner-subject-userid-filtering.md) (GEAP `userId` server-side filtering), [ADR-0025](0025-configurable-geap-session-and-memory-bank-ttl.md) (configurable session and Memory Bank TTLs), and [ADR-0026](0026-firestore-text-only-workspace-persistence.md) (opt-in Cloud Firestore persistence for UTF-8 text workspace files).
 
 ## Context
 

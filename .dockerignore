@@ -1,5 +1,6 @@
 .git
 .github
+.jj
 .agent
 .agent-harness-local
 bin
@@ -9,6 +10,13 @@ docs
 scripts
 tmp
 workspaces
+__pycache__
+*.py[cod]
+.env
+.env.*
+!.env.example
+*-key.json
+*-credentials.json
 *.log
 *.out
 *.swp

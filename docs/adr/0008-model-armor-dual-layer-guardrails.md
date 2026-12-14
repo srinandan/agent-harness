@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Extended by [ADR-0014](0014-on-behalf-of-mcp-auth-and-loopback-proxy.md) and [ADR-0022](0022-registry-authoritative-mcp-tool-schemas.md) (Model Armor screening of remote MCP responses and Tier 2/3 live `tools/list` schemas), [ADR-0020](0020-configurable-structured-output-schemas.md) (screening of structured JSON output payloads), and [ADR-0026](0026-firestore-text-only-workspace-persistence.md) (screening of UTF-8 text workspace files before Firestore persistence).
 
 ## Context
 

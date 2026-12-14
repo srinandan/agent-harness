@@ -99,7 +99,13 @@ Response (`200 OK`):
 {
   "session_id": "sess-01J...",
   "scope": "default",
+  "owner_subject": "accounts.google.com:1234567890",
+  "model": "auto",
   "use_registry": true,
+  "execution_mode": "direct",
+  "require_plan_approval": false,
+  "loaded_skills": ["weather-briefing"],
+  "loaded_mcp_servers": ["hands", "agentregistry"],
   "created_at": "2026-12-05T18:00:00Z",
   "expires_at": "2027-02-03T18:00:00Z",
   "events": [
@@ -109,7 +115,7 @@ Response (`200 OK`):
 }
 ```
 
-`expires_at` is included when session TTL expiration is active (`SESSION_TTL`, default `1440h` / 60 days; omitted when TTL is `0`, see [ADR-0025](../adr/0025-configurable-geap-session-and-memory-bank-ttl.md)).
+Optional metadata fields (`owner_subject`, `model`, `execution_mode`, `require_plan_approval`) are omitted when empty/false. `expires_at` is included when session TTL expiration is active (`SESSION_TTL`, default `1440h` / 60 days; omitted when TTL is `0`, see [ADR-0025](../adr/0025-configurable-geap-session-and-memory-bank-ttl.md)).
 
 ### `PUT /v1/sessions/{session_id}/files/{path...}`
 
@@ -200,8 +206,8 @@ Read-only browser redirect target for IAP-fronted deployments (`IAP_ENABLED=true
 
 Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registry's schema validation.
 
-- When unauthenticated (no `Authorization` header, e.g., local dev or unauthenticated Cloud Run), the server returns the plain Agent Card with `capabilities.extendedAgentCard: false` and omits `securitySchemes` and `securityRequirements`.
-- When authenticated (`Authorization` header present, e.g., Cloud Run with `--no-allow-unauthenticated`), the server sets `capabilities.extendedAgentCard: true` and includes A2A v1.0 `securitySchemes` (`httpAuthSecurityScheme` for the detected HTTP auth scheme such as `Bearer`/`JWT`, never echoing the token) and `securityRequirements`.
+- When unauthenticated (neither a verified IAP/OIDC caller nor an `Authorization` header when caller verification is disabled), the server returns the plain Agent Card with `capabilities.extendedAgentCard: false` and omits `securitySchemes` and `securityRequirements`.
+- When authenticated — either via verified `X-Goog-IAP-JWT-Assertion` (when `IAP_VERIFY_JWT_AUDIENCE` is configured), verified `Authorization: Bearer <jwt>` (when `CALLER_VERIFY_JWT_AUDIENCE` / `A2A_VERIFY_JWT_AUDIENCE` is configured), or an `Authorization` header when no caller verifier is configured (e.g., Cloud Run with `--no-allow-unauthenticated`) — the server sets `capabilities.extendedAgentCard: true` and includes A2A v1.0 `securitySchemes` (`httpAuthSecurityScheme` for the detected HTTP auth scheme or `bearerAuth` for IAP-only callers, never echoing the token) and `securityRequirements`. When a verifier is configured and the request presents an invalid or missing token, the public Agent Card falls back to the unauthenticated card view.
 
 ```json
 {
@@ -253,7 +259,7 @@ Returns an A2A v1.0 Agent Card (`application/json`) compliant with Agent Registr
 
 ### `GET /extendedAgentCard`
 
-Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an `Authorization` header (returns `401 Unauthorized` with `WWW-Authenticate: Bearer` when absent or invalid) and returns richer detail about this agent itself: its own static skills enriched with `inputModes`/`outputModes` and runtime capability tags, plus an `agent-runtime-capabilities` self-description (never enumerating unrelated external catalog skills from Agent Registry).
+Authenticated A2A v1.0 Extended Agent Card endpoint. Requires an authenticated caller (`X-Goog-IAP-JWT-Assertion` when `IAP_VERIFY_JWT_AUDIENCE` is configured, `Authorization: Bearer <jwt>` when OIDC verification is configured, or an `Authorization` header when no verifier is configured; returns `401 Unauthorized` with `WWW-Authenticate: Bearer` when absent or invalid) and returns richer detail about this agent itself: its own static skills enriched with `inputModes`/`outputModes` and runtime capability tags, plus an `agent-runtime-capabilities` self-description (never enumerating unrelated external catalog skills from Agent Registry).
 
 Caller token verification behaves as follows (see [ADR-0015](../adr/0015-cloud-run-iap-caller-verification.md)):
 
@@ -377,14 +383,14 @@ type SessionMetadataStore interface {
     GetSessionMetadata(ctx context.Context, sessionID string) (Session, error)
 }
 
-// internal/gcpauth
-type IDTokenProvider interface {
-    IDToken(ctx context.Context, audience string) (token string, expiresAt time.Time, err error)
-}
-
 type MemoryStore interface {
     RetrieveMemories(ctx context.Context, scope string, query string, limit int) ([]Memory, error)
     GenerateMemories(ctx context.Context, scope string, events []TurnEvent) error
+}
+
+// internal/gcpauth
+type IDTokenProvider interface {
+    IDToken(ctx context.Context, audience string) (token string, expiresAt time.Time, err error)
 }
 
 // internal/guardrails

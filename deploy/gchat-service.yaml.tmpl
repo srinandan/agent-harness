@@ -35,6 +35,22 @@ spec:
           image: ${GCHAT_IMAGE}
           ports:
             - containerPort: 8080
+          startupProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+            initialDelaySeconds: 0
+            timeoutSeconds: 3
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+            initialDelaySeconds: 10
+            timeoutSeconds: 3
+            periodSeconds: 30
+            failureThreshold: 3
           resources:
             limits:
               cpu: "1"

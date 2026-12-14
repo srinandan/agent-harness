@@ -15,7 +15,7 @@ We compared two sandbox layouts: running `agy acp` itself inside each Cloud Run 
 Adopt a strict Brain and Hands split:
 
 - The Brain runs in the main Cloud Run container (`sandboxLauncher: true`), hosting the Go control plane and `agy acp`. It owns model calls, planning, session context, memory, and provider discovery, while the Go ACP client denies every host permission request for local shell or filesystem execution.
-- Hands run as ephemeral Cloud Run Sandboxes launched via `sandbox run` against a preconfigured template (such as `hands-python`) mounted to an isolated per-session `subPath` on the shared in-memory `emptyDir` volume. Hands hold zero model or cloud-admin credentials.
+- Hands run as ephemeral Cloud Run Sandboxes launched via `sandbox do` against a preconfigured template (such as `hands-python`) mounted to an isolated per-session `subPath` on the shared in-memory `emptyDir` volume. Hands hold zero model or cloud-admin credentials.
 - The Go control plane bridges the two layers through a local Hands MCP server (`sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `stage_skill`) attached to each ACP session via `mcpServers`. Because every ACP harness supports MCP, the isolation boundary survives swapping `agy` for another harness.
 
 ## Alternatives considered
@@ -28,4 +28,4 @@ Relying solely on ACP `terminal/create` callbacks does not hold across harnesses
 
 Model credentials and GCP IAM identities never enter untrusted execution containers. Sandbox runs stay bounded by per-call timeouts and confined to `/workspaces/<session_id>`. A `hands.Executor` Go interface also lets local development and unit tests swap in `LocalExecutor` (`HANDS_MODE=local`) without needing Cloud Run Sandbox locally.
 
-The main container takes on two extra responsibilities: creating each resolved `subPath` directory before calling `sandbox run` (since Cloud Run `subPath` mounts do not create directories automatically), and validating `session_id` and every relative path against traversal.
+The main container takes on two extra responsibilities: creating each resolved `subPath` directory before calling `sandbox do` (since Cloud Run `subPath` mounts do not create directories automatically), and validating `session_id` and every relative path against traversal.

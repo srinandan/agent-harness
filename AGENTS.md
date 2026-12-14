@@ -33,19 +33,19 @@ internal/
   coordinator/     Transport-agnostic session lifecycle, turn loop, Plan-Execute-Review, trajectories
   eval/            Deterministic + sampled GEAP LLM-as-judge evaluators and reviewers
   gchat/           Optional Google Chat Workspace Add-on handler, A2A v1.0 client, Card v2 renderers (ADR-0021)
-  gcpauth/         ADC token source helper + pure-Go Google OIDC RS256 JWKS verifier
-  guardrails/      Guardrail seam + Model Armor REST client
-  hands/           HandsExecutor seam (Cloud Run Sandbox CLI + *os.Root local) + Hands MCP server
-  mcpproxy/        Loopback MCP Auth Proxy (dual-identity credential brokering, schema inliner)
+  gcpauth/         ADC token source helper, metadata ID token provider, pure-Go OIDC/IAP JWKS verifiers
+  guardrails/      Guardrail seam + Model Armor REST client (modelarmor/)
+  hands/           HandsExecutor seam (Cloud Run Sandbox CLI + *os.Root local), Hands MCP server, Firestore WorkspaceStore (ADR-0026)
+  mcpproxy/        Loopback MCP Auth Proxy (dual-identity credential brokering, $defs inliner, ADR-0022 Registry schema enforcement)
   outputschema/    Configurable Draft 2020-12 JSON Schema structured output validator (ADR-0020)
-  providers/       SkillProvider & ToolProvider seams (static/local + Agent Registry)
-  state/           SessionStore & MemoryStore seams (GEAP Sessions/Memory Bank + in-memory)
-  telemetry/       OpenTelemetry GenAI spans, metrics, and Cloud Logging trace correlation
+  providers/       SkillProvider & ToolProvider seams (static/local + Agent Registry bindings & TOOL_SPEC)
+  state/           SessionStore & MemoryStore seams (GEAP Sessions/Memory Bank + TTLs ADR-0025, in-memory, statetest/)
+  telemetry/       OpenTelemetry GenAI & harness spans, metrics, and Cloud Logging trace correlation
   version/         Build-time semantic version
 skills/            Runtime skills for the deployed harness (minimal weather sample)
-deploy/            Dockerfiles, Cloud Run service YAML, MCP configs, monitoring dashboard
-scripts/           Bash/gcloud helpers for setup, skill registration, deploy, and smoke tests
-docs/{spec,adr}/   Spec-driven design and Architecture Decision Records
+deploy/            Dockerfiles (brain, hands, gchat), Cloud Build configs, Cloud Run YAML templates, MCP configs, monitoring dashboard
+scripts/           Bash/gcloud helpers (setup_infra, setup_iap, setup_maps_mcp, build*, deploy*, configure_gchat_app, register_skills, smoke_test, simulate_gchat, clean)
+docs/{spec,adr}/   Spec-driven design and ADRs (0001–0022, 0025–0026; 0023–0024 reserved)
 .agent/skills/     Engineering-practice skills for coding agents
 ```
 
@@ -62,9 +62,15 @@ make lint          # gofmt check, go vet ./..., and golangci-lint run ./... (.go
 make test          # go test -race ./...
 make coverage      # generates coverage.out and prints per-function coverage
 
+# License header check
+make license-check # verify Apache-2.0 headers with addlicense
+
 # Run locally (local in-memory state + local hands fallback)
 make local-build
 make local-run
+make local-run-stub  # zero GCP / zero agy offline stub
+make local-run-gchat # optional Google Chat adapter on :8081 targeting localhost:8080
+make local-clean     # remove bin/ and coverage artifacts
 ```
 
 ## Branching and PR workflow
@@ -86,14 +92,19 @@ make check
 Use the Makefile targets for cloud infrastructure setup and deployments instead of running ad-hoc `gcloud run deploy` or `gcloud builds submit` commands directly:
 
 ```bash
-make setup-infra      # Enable APIs, create Artifact Registry & GEAP Agent Runtime, grant Agent Identity IAM
+make setup-infra      # Enable APIs, create Artifact Registry, GEAP Agent Runtime, Model Armor, Firestore TTL & Agent Identity IAM
 make setup-all        # Alias for make setup-infra
 make setup-iap        # Provision native Cloud Run IAP access and smoke-test Service Account
-make build            # Build and push Brain & Hands images to Artifact Registry
-make deploy           # Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1 scale)
+make setup-maps-mcp   # Provision restricted Google Maps API key, Auth Manager provider & Agent Registry binding
+make build            # Build and push Brain & Hands images (plus gchat when GCHAT_ENABLED=true) to Artifact Registry
+make deploy           # Deploy Cloud Run service (functional-type=agent, agent-identity, 0..1 scale; plus gchat when GCHAT_ENABLED=true)
 make register-skills  # Register sample runtime skills in Agent Registry
-make smoke-test       # Run end-to-end API curl smoke test (10-day weather sample)
-make clean            # Delete deployed Cloud Run service in GCP
+make smoke-test       # Run end-to-end API curl smoke test (10-day weather sample + Model Armor checks)
+make gchat-build      # Build and push optional Google Chat companion adapter image (ADR-0021)
+make gchat-deploy     # Deploy optional private Google Chat companion adapter service
+make gchat-configure  # Provision or update Google Workspace Add-on Chat app config via gcloud
+make gchat-smoke-test # Simulate Workspace Add-on Chat interactions against deployed adapter
+make clean            # Delete deployed Cloud Run service(s) in GCP
 ```
 
 ## Before writing code

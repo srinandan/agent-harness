@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Supersedes the in-memory-only task tracking trade-off in [ADR-0010](0010-a2a-protocol-endpoint-and-agent-card.md).
+Accepted. Supersedes the in-memory-only task tracking trade-off in [ADR-0010](0010-a2a-protocol-endpoint-and-agent-card.md). Extended by [ADR-0019](0019-geap-owner-subject-userid-filtering.md) (GEAP `userId` server-side filtering), [ADR-0025](0025-configurable-geap-session-and-memory-bank-ttl.md) (configurable session TTLs), and [ADR-0026](0026-firestore-text-only-workspace-persistence.md) (opt-in Cloud Firestore persistence for UTF-8 text workspace files alongside GEAP `sessionState`).
 
 ## Context
 

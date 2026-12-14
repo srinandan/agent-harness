@@ -26,6 +26,22 @@ spec:
           sandboxLauncher: true
           ports:
             - containerPort: 8080
+          startupProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+            initialDelaySeconds: 0
+            timeoutSeconds: 3
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+            initialDelaySeconds: 10
+            timeoutSeconds: 3
+            periodSeconds: 30
+            failureThreshold: 3
           resources:
             limits:
               cpu: "2"
@@ -41,6 +57,18 @@ spec:
               value: "${HARNESS_MODEL}"
             - name: HARNESS_AGENT_FILE
               value: "${HARNESS_AGENT_FILE}"
+            - name: HARNESS_OUTPUT_SCHEMA_FILE
+              value: "${HARNESS_OUTPUT_SCHEMA_FILE}"
+            - name: HARNESS_OUTPUT_SCHEMA_MODE
+              value: "${HARNESS_OUTPUT_SCHEMA_MODE}"
+            - name: HARNESS_OUTPUT_ARTIFACT_NAME
+              value: "${HARNESS_OUTPUT_ARTIFACT_NAME}"
+            - name: HARNESS_OUTPUT_TOOL_NAME
+              value: "${HARNESS_OUTPUT_TOOL_NAME}"
+            - name: HARNESS_OUTPUT_MAX_RETRIES
+              value: "${HARNESS_OUTPUT_MAX_RETRIES}"
+            - name: HARNESS_OUTPUT_MAX_BYTES
+              value: "${HARNESS_OUTPUT_MAX_BYTES}"
             - name: HARNESS_MAX_ACTIVE_SESSIONS
               value: "${HARNESS_MAX_ACTIVE_SESSIONS}"
             - name: HARNESS_SESSION_MAX_AGE
@@ -161,11 +189,13 @@ spec:
             - name: MODEL_ARMOR_SCREEN_TOOL_OUTPUT
               value: "true"
             - name: ASYNC_MEMORY_GENERATION
-              value: "true"
+              value: "${ASYNC_MEMORY_GENERATION}"
             - name: EVAL_ENABLED
               value: "${EVAL_ENABLED}"
             - name: EVAL_SAMPLE_RATE
               value: "${EVAL_SAMPLE_RATE}"
+            - name: EVAL_SAMPLE_ON_ANOMALY
+              value: "${EVAL_SAMPLE_ON_ANOMALY}"
             - name: EVAL_JUDGE_MODEL
               value: "${EVAL_JUDGE_MODEL}"
             - name: EVAL_JUDGE_LOCATION

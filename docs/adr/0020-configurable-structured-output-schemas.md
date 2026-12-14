@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Extended by [ADR-0021](0021-optional-google-chat-adapter.md) (Card v2 rendering of A2A `DataPart` artifacts in the optional Google Chat companion adapter).
 
 ## Context
 

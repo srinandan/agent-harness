@@ -31,9 +31,9 @@ Applies whenever a Registry-backed server provides vetted tools where every tool
 
 1. **Local MCP handshake:** `mcpproxy` handles `initialize` and `notifications/initialized` locally without contacting upstream or acquiring OBO/ID tokens, caching the client's `initialize` parameters per `(sessionID, serverName)`.
 2. **Offline `tools/list`:** `mcpproxy` synthesizes the JSON-RPC `ListToolsResult` directly from the Registry spec, applies `inlineToolsListSchemaRefs` (`internal/mcpproxy/schema.go`) so OneMCP/ESF `$defs`/`$ref` schemas stay compatible with `agy acp`, and returns it without touching upstream.
-3. **Strict `tools/call` allowlist:** Before acquiring credentials or contacting upstream, `mcpproxy` validates `params.name` against the vetted tool allowlist and fails closed (`HTTP 403` + JSON-RPC error `-32003`) for any absent or malformed tool name.
+3. **Strict `tools/call` allowlist:** Before acquiring credentials or contacting upstream, `mcpproxy` validates `params.name` against the vetted tool allowlist and fails closed via `writeProxyError` (`HTTP 200` with MCP `result.isError: true` on `tools/call`, JSON-RPC `error.code: -32001` on non-`tools/call` methods such as `tools/list`, and `HTTP 403` only for non-JSON-RPC requests) for any absent or malformed tool name.
 4. **Lazy upstream initialization:** On the first allowed `tools/call` for `(sessionID, serverName)`, `mcpproxy` serializes a one-time upstream `initialize` + `notifications/initialized` handshake (capturing any upstream `Mcp-Session-Id` header and forwarding it on subsequent requests). If upstream later rejects the session (`HTTP 404`), `mcpproxy` clears the initialized marker so the next call re-initializes cleanly.
-5. **Optional audit-mode drift check (`MCP_SCHEMA_AUDIT_DRIFT=true`):** After the lazy upstream handshake succeeds, `mcpproxy` runs a single non-blocking background `tools/list` probe (once per session/server) to compare live upstream tools against the Registry spec and emit structured `mcp_schema_drift` warnings and OTel `agent_harness.mcp.schema_drift` counters without ever exposing unvetted descriptions to the Brain.
+5. **Optional audit-mode drift check (`MCP_SCHEMA_AUDIT_DRIFT=true`):** After the lazy upstream handshake succeeds, `mcpproxy` runs a single non-blocking background `tools/list` probe (once per session/server) to compare live upstream tools against the Registry spec and emit structured `mcp_schema_drift` warnings and OTel `harness.mcp.schema.drift` counters without ever exposing unvetted descriptions to the Brain.
 
 ### Tier 2 — Hybrid enforcement (`McpServer.tools[]` without `inputSchema`)
 
@@ -45,7 +45,7 @@ Applies when a Registry-backed server exposes `McpServer.tools[]` (`name`, `desc
    - Overwrites top-level `description` and `annotations` (when present in Registry) with the vetted Registry values, recording `description_changed` / `annotations_changed` drift whenever upstream diverged.
    - Runs `inlineToolsListSchemaRefs` on the filtered payload.
    - Screens the resulting payload (covering live `inputSchema` property descriptions) through Model Armor when guardrails are active, failing closed if blocked.
-   - Fails closed (`HTTP 502` / JSON-RPC error) if a Tier 2 `tools/list` response cannot be parsed or exceeds buffer limits so unvetted tools can never leak past the filter.
+   - Fails closed (`HTTP 200` with JSON-RPC `error.code: -32001` via `writeProxyError`, or `HTTP 502` for non-JSON-RPC requests) if a Tier 2 `tools/list` response cannot be parsed or exceeds buffer limits so unvetted tools can never leak past the filter.
 3. **Forward promotion:** Because `AgentRegistryProvider` parses `inputSchema` and `outputSchema` on `McpServer.Tool` if present, any `McpServer` automatically upgrades from Tier 2 to Tier 1 as soon as Agent Registry exposes `inputSchema` on `McpServer.Tool`.
 
 ### Tier 3 — Empty-spec Registry server & non-Registry pass-through
@@ -53,14 +53,14 @@ Applies when a Registry-backed server exposes `McpServer.tools[]` (`name`, `desc
 - **Non-Registry servers** (Agent Registry disabled, `STATIC_MCP_CONFIG`, or the hosted `agentregistry` catalog MCP): Bypass Registry schema enforcement and proxy `tools/list` directly to upstream (preserving `$defs` inlining and Model Armor screening).
 - **Registry-backed servers with neither `TOOL_SPEC` nor `McpServer.tools[]`** (e.g., `NO_SPEC` manual registrations): Controlled by `MCP_SCHEMA_EMPTY_SPEC_POLICY`:
   - `fallback_screened` (default): Logs a warning and falls back to live `tools/list` screened through Model Armor (when enabled) with `$defs` inlining.
-  - `deny`: Strict production mode — fails closed (`HTTP 403` + JSON-RPC error) on both `tools/list` and `tools/call`.
+  - `deny`: Strict production mode — fails closed via `writeProxyError` (`HTTP 200` with MCP `result.isError: true` on `tools/call` and JSON-RPC `error.code: -32001` on `tools/list`; `HTTP 403` for non-JSON-RPC requests).
 
 ### Discovery & configuration
 
 - **`AGENT_REGISTRY_FETCH_SERVICE_SPECS`** (bool, default `true`): When enabled, `AgentRegistryProvider` inspects `McpServer.attributes["agentregistry.googleapis.com/system/RuntimeReference"].uri` for bound MCP servers and fetches `GET /v1/{service_name}` (bounded to 256 KiB; `TOOL_SPEC` capped at 150 KiB) to retrieve `Service.mcpServerSpec.content`. Missing `agentregistry.services.get` IAM (`403`), `404`, or `NO_SPEC` degrades gracefully with a warning to Tier 2 (`McpServer.tools[]`) or Tier 3 (`none`).
 - **`MCP_SCHEMA_EMPTY_SPEC_POLICY`**: `"fallback_screened"` (default) or `"deny"`.
 - **`MCP_SCHEMA_AUDIT_DRIFT`** (bool, default `false`): Enables background live `tools/list` drift auditing on Tier 1 servers (Tier 2 always logs drift observed during live `tools/list` filtering/pinning).
-- **Telemetry (`internal/telemetry/genai.go`):** Adds low-cardinality counters `agent_harness.mcp.schema_decisions` (`mcp.server`, `mcp.schema_tier`, `outcome`) and `agent_harness.mcp.schema_drift` (`mcp.server`, `mcp.drift_type`).
+- **Telemetry (`internal/telemetry/genai.go`):** Adds low-cardinality counters `harness.mcp.schema.decisions` (`mcp.server`, `mcp.schema_tier`, `outcome`) and `harness.mcp.schema.drift` (`mcp.server`, `mcp.drift_type`).
 
 ## Alternatives considered
 

@@ -55,6 +55,9 @@ jobs:
       - name: Check license headers
         run: make license-check
 
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
+
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
@@ -68,6 +71,14 @@ jobs:
             make local-build
           else
             echo "No Go source files yet — skipping build and tests."
+          fi
+
+      - name: Verify Brain Base Docker build
+        run: |
+          if [ -f "deploy/Dockerfile.brain" ]; then
+            docker build --target base -t agent-harness-brain-base-ci -f deploy/Dockerfile.brain .
+          else
+            echo "No deploy/Dockerfile.brain yet — skipping."
           fi
 
       - name: Verify Brain Docker build
@@ -84,4 +95,12 @@ jobs:
             docker build -t agent-harness-hands-ci -f deploy/Dockerfile.hands .
           else
             echo "No deploy/Dockerfile.hands yet — skipping."
+          fi
+
+      - name: Verify Google Chat Adapter Docker build
+        run: |
+          if [ -f "deploy/Dockerfile.gchat" ]; then
+            docker build -t agent-harness-gchat-ci -f deploy/Dockerfile.gchat .
+          else
+            echo "No deploy/Dockerfile.gchat yet — skipping."
           fi

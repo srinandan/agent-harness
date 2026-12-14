@@ -15,7 +15,7 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 ## Architecture
 
 ```text
-  API Caller (curl / A2A client / downstream app)
+  API Caller (curl / A2A client / optional Google Chat adapter / downstream app)
                | REST+SSE (/v1/sessions) & A2A (/a2a, /.well-known/agent-card.json)
                v
   +-------------------------------------------------------------------------------+
@@ -23,10 +23,10 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
   |                                                                               |
   |   Go Control Plane Server (:8080)                                             |
   |     - REST/SSE API, Session Coordinator & OTel GenAI Telemetry                |
-  |     - Guardrail Seam (zero-leak prompt & response screening)                  |
+  |     - Guardrail Seam (zero-leak prompt, tool, workspace & response screening) |
   |     - ACP Client (JSON-RPC stdio, host shell denied)                          |
   |     - Local Hands MCP Server (sandbox CLI, skill staging & output schema)     |
-  |     - Loopback MCP Auth Proxy (per-request ADC / Auth Manager / OBO auth)     |
+  |     - Loopback MCP Auth Proxy (ADC / Auth Manager / OBO + ADR-0022 schemas)   |
   |     - Pluggable Providers & State Adapters                                    |
   |         |                  |                 |                      |         |
   |   [ACP stdio]      [Guardrail Seam]  [MCP Proxy & Reg.]   [Session/Memory]    |
@@ -40,15 +40,15 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
   |   |  +------------+  |     |                 |                      |         |
   |   +--------|---------+     |                 |                      |         |
   +------------|---------------|-----------------|----------------------|---------+
-               | sandbox run   |                 |                      |
+               | sandbox do    |                 |                      |
                | (subPath)     v                 v                      v
                v        +--------------+  +------------------+  +--------------------+
        +--------------+ | Model Armor  |  | Agent Registry   |  | GEAP Sessions &    |
-       |    Hands     | | Template+DLP |  | Bindings/Skills  |  | Memory Bank (REST) |
-       |  Cloud Run   | | + Floor Set. |  | & Auth Manager / |  | + Local In-Memory  |
-       |   Sandbox    | | (+ Noop dev) |  | Data-Plane MCPs  |  +--------------------+
-       |(zero secrets)| +--------------+  +------------------+
-       +--------------+
+       |    Hands     | | Template+DLP |  | Bindings/Skills/ |  | Memory Bank (TTL)  |
+       |  Cloud Run   | | + Floor Set. |  | Tool Specs &     |  | + Firestore Text   |
+       |   Sandbox    | | (+ Noop dev) |  | Auth Manager /   |  |   Workspace Files  |
+       |(zero secrets)| +--------------+  | Data-Plane MCPs  |  | (+ Local Fallback) |
+       +--------------+                   +------------------+  +--------------------+
 ```
 
 ## Capabilities

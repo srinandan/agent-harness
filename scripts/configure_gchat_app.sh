@@ -66,29 +66,40 @@ trap 'rm -f "${CONFIG_TMP}"' EXIT
 
 export GCHAT_APP_NAME GCHAT_APP_DESCRIPTION GCHAT_MULTIUSER_SPACES GCHAT_HTTP_ENDPOINT GCHAT_TEST_USERS
 python3 - <<'PY' > "${CONFIG_TMP}"
-import os
+import json, os, re, sys
 
 with open("deploy/chat_app_config.yaml.tmpl", "r", encoding="utf-8") as f:
     text = f.read()
+
+multiuser_raw = os.environ.get("GCHAT_MULTIUSER_SPACES", "false").strip().lower()
+if multiuser_raw not in ("true", "false"):
+    sys.stderr.write(f"ERROR: invalid GCHAT_MULTIUSER_SPACES={multiuser_raw!r} (must be true or false)\n")
+    sys.exit(1)
 
 users = [u.strip() for u in os.environ.get("GCHAT_TEST_USERS", "").split(",") if u.strip()]
 if users:
     lines = ["  allowlistedTestingPrincipals:"]
     for u in users:
-        lines.append(f'    - "{u}"')
+        lines.append(f"    - {json.dumps(u)}")
     users_block = "\n".join(lines)
 else:
     users_block = ""
 
-for key, val in {
-    "GCHAT_APP_NAME": os.environ["GCHAT_APP_NAME"],
-    "GCHAT_APP_DESCRIPTION": os.environ["GCHAT_APP_DESCRIPTION"],
-    "GCHAT_MULTIUSER_SPACES": os.environ["GCHAT_MULTIUSER_SPACES"],
-    "GCHAT_HTTP_ENDPOINT": os.environ["GCHAT_HTTP_ENDPOINT"],
+replacements = {
+    "GCHAT_APP_NAME": json.dumps(os.environ["GCHAT_APP_NAME"]),
+    "GCHAT_APP_DESCRIPTION": json.dumps(os.environ["GCHAT_APP_DESCRIPTION"]),
+    "GCHAT_MULTIUSER_SPACES": multiuser_raw,
+    "GCHAT_HTTP_ENDPOINT": json.dumps(os.environ["GCHAT_HTTP_ENDPOINT"]),
     "GCHAT_TEST_USERS_BLOCK": users_block,
-}.items():
-    text = text.replace("${" + key + "}", val)
+}
 
+def replace_var(match):
+    key = match.group(1) or match.group(2)
+    if key not in replacements:
+        return match.group(0)
+    return replacements[key]
+
+text = re.sub(r'"\$\{([A-Z0-9_]+)\}"|\$\{([A-Z0-9_]+)\}', replace_var, text)
 print(text, end="")
 PY
 

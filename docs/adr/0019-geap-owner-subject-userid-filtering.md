@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Extends [ADR-0004](0004-geap-sessions-and-memory-bank-with-local-fallback.md) and [ADR-0016](0016-durable-control-plane-state-in-session-state.md).
+Accepted. Extends [ADR-0004](0004-geap-sessions-and-memory-bank-with-local-fallback.md) and [ADR-0016](0016-durable-control-plane-state-in-session-state.md); extended by [ADR-0025](0025-configurable-geap-session-and-memory-bank-ttl.md) (configurable GEAP TTLs) and [ADR-0026](0026-firestore-text-only-workspace-persistence.md) (owner-scoped Firestore text workspace persistence).
 
 ## Context
 

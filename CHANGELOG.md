@@ -2,6 +2,20 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [Unreleased]
+
+### Added
+- **Registry-authoritative MCP tool schemas (`ADR-0022`, #148):** Implemented 3-tier Registry-authoritative MCP tool schema enforcement in `internal/providers` and `internal/mcpproxy` (`AGENT_REGISTRY_FETCH_SERVICE_SPECS`, `MCP_SCHEMA_EMPTY_SPEC_POLICY`, `MCP_SCHEMA_AUDIT_DRIFT`) with Tier 1 offline `tools/list` + lazy upstream initialization from `Service.mcpServerSpec.content` (`TOOL_SPEC`) or `McpServer.tools[].inputSchema`, Tier 2 `McpServer.tools[]` allowlisting + description/annotation pinning + Model Armor screening, Tier 3 configurable empty-spec fallback/deny, OTel counters (`harness.mcp.schema.decisions`, `harness.mcp.schema.drift`), and Cloud Monitoring dashboard tiles.
+- **Opt-in Cloud Firestore text-only workspace persistence (`ADR-0026`, #147):** Added `hands.WorkspaceStore` and `FirestoreWorkspaceStore` (`WORKSPACE_PERSISTENCE_*` / `WORKSPACE_FIRESTORE_*` env vars; active by default in GEAP mode with automatic ephemeral no-op fallback in `memory` mode) persisting Model Armor-screened UTF-8 text workspace files across container restarts and replicas with `owner_subject` enforcement and Firestore `expireAt` TTL provisioning in `scripts/setup_infra.sh`.
+- **Configurable GEAP Session & Memory Bank TTLs (`ADR-0025`, #146):** Added `SESSION_TTL`, `MEMORY_BANK_TTL` (default `1440h` / 60 days; `0` disables), `GEAP_SYNC_MEMORY_BANK_TTL`, and per-profile `session_ttl`/`memory_bank_ttl` frontmatter overrides across `internal/state`, `internal/state/geap`, `internal/brain`, and `scripts/setup_infra.sh`.
+- **Cloud Run health probes & CI checks:** Added `startupProbe` and `livenessProbe` on `/v1/health` to `deploy/service.yaml.tmpl` and `deploy/gchat-service.yaml.tmpl`, added `deploy/Dockerfile.gchat`, `deploy/Dockerfile.brain --target base`, and `bash -n scripts/*.sh` checks to `.github/workflows/ci.yml`, tightened `.golangci.yaml` `depguard` `brain-isolation` rules, and expanded `.dockerignore` (`.jj`, `__pycache__`, `.env*`, `*-key.json`).
+
+### Changed
+- **Deploy, `.env.example`, and documentation parity:** Wired `HARNESS_OUTPUT_*` (ADR-0020), `EVAL_SAMPLE_ON_ANOMALY`, and `ASYNC_MEMORY_GENERATION` through `Makefile`, `scripts/deploy.sh`, `deploy/service.yaml.tmpl`, and `.env.example`; reconciled code/doc contradictions across `docs/adr/0002`, `0009`, `0021`, `0022`, `docs/spec/01-functional.md`, `02-architecture.md`, `03-contracts.md`, `README.md`, `AGENTS.md`, and `agents/default.md`; added cross-reference status notes on older ADRs (`0004`, `0006`, `0008`, `0016`, `0017`, `0019`, `0020`).
+
+### Fixed
+- **Shell script hardening (`scripts/*.sh`):** Replaced unescaped YAML template string replacement with YAML-safe quoting (`json.dumps`) in `scripts/deploy.sh`, `scripts/deploy_gchat.sh`, and `scripts/configure_gchat_app.sh`; replaced raw shell variable interpolation inside `python3 -c` with environment variables in `scripts/setup_infra.sh`, `scripts/deploy.sh`, and `scripts/setup_maps_mcp.sh`; checked HTTP `404` explicitly before creating DLP/Model Armor templates in `scripts/setup_infra.sh`; added `trap` temp-file cleanup in `scripts/deploy_gchat.sh`; deleted `${GCHAT_SERVICE_NAME}` when `GCHAT_ENABLED=true` in `scripts/clean.sh`; and fixed step numbering in `scripts/smoke_test.sh`.
+
 ## [v0.9.2] - 2026-12-14
 
 ### Changed

@@ -43,7 +43,7 @@ if [[ "${BASE_URL}" == https://* ]]; then
   AUTH_HEADER=(-H "Authorization: Bearer ${ID_TOKEN}")
 fi
 
-echo "==> [1/4] Checking ${BASE_URL}/v1/health and /.well-known/agent-card.json"
+echo "==> [1/6] Checking ${BASE_URL}/v1/health and /.well-known/agent-card.json"
 HEALTH_JSON="$(curl -fsSL "${AUTH_HEADER[@]}" "${BASE_URL}/v1/health")"
 echo "${HEALTH_JSON}"
 MA_ENABLED="$(printf '%s' "${HEALTH_JSON}" | python3 -c "import json,sys; print(str(json.load(sys.stdin).get('model_armor_enabled', False)).lower())")"
@@ -56,7 +56,7 @@ print('    Agent Card:', c['name'], '->', c['supportedInterfaces'][0]['url'])
 "
 echo ""
 
-echo "==> [2/4] Session 1: 10-day Tokyo forecast + unit preference (Celsius)"
+echo "==> [2/6] Session 1: 10-day Tokyo forecast + unit preference (Celsius)"
 SESS1_JSON="$(curl -fsSL -X POST "${AUTH_HEADER[@]}" \
   -H "Content-Type: application/json" \
   -d "{\"scope\":\"${SCOPE}\",\"use_registry\":true}" \
@@ -70,7 +70,7 @@ curl -fsSL -N -X POST "${AUTH_HEADER[@]}" \
   "${BASE_URL}/v1/sessions/${SESS1_ID}/messages"
 echo ""
 
-echo "==> [3/4] Session 2: 10-day London forecast (verifying cross-session memory recall)"
+echo "==> [3/6] Session 2: 10-day London forecast (verifying cross-session memory recall)"
 SESS2_JSON="$(curl -fsSL -X POST "${AUTH_HEADER[@]}" \
   -H "Content-Type: application/json" \
   -d "{\"scope\":\"${SCOPE}\",\"use_registry\":true}" \
@@ -84,7 +84,7 @@ curl -fsSL -N -X POST "${AUTH_HEADER[@]}" \
   "${BASE_URL}/v1/sessions/${SESS2_ID}/messages"
 echo ""
 
-echo "==> [4/4] Cleaning up smoke-test sessions via DELETE /v1/sessions/{id}"
+echo "==> [4/6] Cleaning up smoke-test sessions via DELETE /v1/sessions/{id}"
 for sid in "${SESS1_ID}" "${SESS2_ID}"; do
   DEL_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE "${AUTH_HEADER[@]}" "${BASE_URL}/v1/sessions/${sid}")"
   if [[ "${DEL_CODE}" != "204" ]]; then
@@ -138,4 +138,7 @@ if [[ "${MA_ENABLED}" == "true" && "${SKIP_GUARDRAIL_SMOKE:-false}" != "true" ]]
   fi
   curl -sS -o /dev/null -X DELETE "${AUTH_HEADER[@]}" "${BASE_URL}/v1/sessions/${MA_SESS_ID}" || true
   echo ""
+else
+  echo "==> [5/6] Skipping Model Armor prompt guardrail verification (model_armor_enabled=${MA_ENABLED}, SKIP_GUARDRAIL_SMOKE=${SKIP_GUARDRAIL_SMOKE:-false})"
+  echo "==> [6/6] Skipping Model Armor response guardrail verification (model_armor_enabled=${MA_ENABLED}, SKIP_GUARDRAIL_SMOKE=${SKIP_GUARDRAIL_SMOKE:-false})"
 fi

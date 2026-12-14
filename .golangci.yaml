@@ -38,6 +38,20 @@ linters:
               desc: "internal/brain must depend on seam interfaces, not GEAP REST clients"
             - pkg: "github.com/srinandan/agent-harness/internal/guardrails/modelarmor"
               desc: "internal/brain must depend on seam interfaces, not vendor guardrail clients"
+            - pkg: "github.com/srinandan/agent-harness/internal/hands"
+              desc: "internal/brain must stay decoupled from Hands execution and workspace stores"
+            - pkg: "github.com/srinandan/agent-harness/internal/mcpproxy"
+              desc: "internal/brain must stay decoupled from the loopback MCP auth proxy"
+            - pkg: "github.com/srinandan/agent-harness/internal/coordinator"
+              desc: "internal/brain must not import coordinator (prevents dependency inversion)"
+            - pkg: "github.com/srinandan/agent-harness/internal/api"
+              desc: "internal/brain must stay decoupled from HTTP/A2A transport handlers"
+            - pkg: "github.com/srinandan/agent-harness/internal/gcpauth"
+              desc: "internal/brain must stay decoupled from GCP auth helpers"
+            - pkg: "github.com/srinandan/agent-harness/internal/eval/vertex"
+              desc: "internal/brain must stay decoupled from Vertex AI judge evaluators"
+            - pkg: "github.com/srinandan/agent-harness/internal/gchat"
+              desc: "internal/brain must stay decoupled from the optional Google Chat adapter"
   exclusions:
     generated: lax
     presets:

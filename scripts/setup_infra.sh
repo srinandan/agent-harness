@@ -121,14 +121,15 @@ EXISTING_ENGINE_NAME="$(curl -fsSL \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "x-goog-user-project: ${PROJECT_ID}" \
   "${BASE_URL}/reasoningEngines" \
-  | python3 -c "
-import json, sys
+  | ENGINE_DISPLAY_NAME="${ENGINE_DISPLAY_NAME}" python3 -c '
+import json, os, sys
+target = os.environ["ENGINE_DISPLAY_NAME"]
 data = json.load(sys.stdin)
-for item in data.get('reasoningEngines', []):
-    if item.get('displayName') == '${ENGINE_DISPLAY_NAME}':
-        print(item.get('name', ''))
+for item in data.get("reasoningEngines", []):
+    if item.get("displayName") == target:
+        print(item.get("name", ""))
         break
-")"
+')"
 
 wait_geap_lro() {
   local op_name="$1"
@@ -405,13 +406,16 @@ if [[ "${SETUP_MODEL_ARMOR}" == "true" ]]; then
       -H "Content-Type: application/json" \
       "${DLP_BASE}/${DLP_INSPECT_TEMPLATE_ID}" \
       -d "{\"inspectTemplate\": ${DLP_INSPECT_OBJ}, \"updateMask\": \"displayName,description,inspectConfig\"}" >/dev/null
-  else
+  elif [[ "${DLP_STATUS}" == "404" ]]; then
     curl -fsSL -X POST \
       -H "Authorization: Bearer ${TOKEN}" \
       -H "x-goog-user-project: ${PROJECT_ID}" \
       -H "Content-Type: application/json" \
       "${DLP_BASE}" \
       -d "{\"templateId\": \"${DLP_INSPECT_TEMPLATE_ID}\", \"inspectTemplate\": ${DLP_INSPECT_OBJ}}" >/dev/null
+  else
+    echo "ERROR: Unexpected HTTP ${DLP_STATUS} checking DLP inspect template ${DLP_TEMPLATE_NAME} (expected 200 or 404)" >&2
+    exit 1
   fi
 
   MA_BASE="https://modelarmor.${REGION}.rep.googleapis.com/v1"
@@ -459,13 +463,16 @@ if [[ "${SETUP_MODEL_ARMOR}" == "true" ]]; then
       -H "Content-Type: application/json" \
       "${MA_BASE}/${MA_TEMPLATE_NAME}?updateMask=filterConfig,templateMetadata" \
       -d "${MA_PAYLOAD}" >/dev/null
-  else
+  elif [[ "${MA_STATUS}" == "404" ]]; then
     curl -fsSL -X POST \
       -H "Authorization: Bearer ${TOKEN}" \
       -H "x-goog-user-project: ${PROJECT_ID}" \
       -H "Content-Type: application/json" \
       "${MA_BASE}/projects/${PROJECT_ID}/locations/${REGION}/templates?template_id=${MODEL_ARMOR_TEMPLATE_ID}" \
       -d "${MA_PAYLOAD}" >/dev/null
+  else
+    echo "ERROR: Unexpected HTTP ${MA_STATUS} checking Model Armor template ${MA_TEMPLATE_NAME} (expected 200 or 404)" >&2
+    exit 1
   fi
 else
   echo "==> [5/6] Skipping Model Armor provisioning (SETUP_MODEL_ARMOR=${SETUP_MODEL_ARMOR})"

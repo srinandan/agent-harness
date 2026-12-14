@@ -148,16 +148,17 @@ fi
 TARGET_MCP_URN="$(gcloud agent-registry mcp-servers list \
   --project="${PROJECT_ID}" \
   --location="${REGION}" \
-  --format="json" | python3 -c "
-import json, sys
+  --format="json" | MCP_SERVICE_ID="${MCP_SERVICE_ID}" python3 -c '
+import json, os, sys
+mcp_service_id = os.environ["MCP_SERVICE_ID"]
 items = json.load(sys.stdin)
 for item in items:
-    name = item.get('name', '')
-    urls = [iface.get('url', '') for iface in item.get('interfaces', [])]
-    if name.endswith('/${MCP_SERVICE_ID}') or 'https://mapstools.googleapis.com/mcp' in urls:
-        print(item.get('mcpServerId', ''))
+    name = item.get("name", "")
+    urls = [iface.get("url", "") for iface in item.get("interfaces", [])]
+    if name.endswith("/" + mcp_service_id) or "https://mapstools.googleapis.com/mcp" in urls:
+        print(item.get("mcpServerId", ""))
         break
-")"
+')"
 
 if [[ -z "${TARGET_MCP_URN}" ]]; then
   echo "    WARNING: Could not resolve urn:mcp:... for ${MCP_SERVICE_ID} yet; skipping Binding creation." >&2
@@ -167,18 +168,18 @@ if [[ -z "${SOURCE_AGENT_URN}" ]]; then
   SOURCE_AGENT_URN="$(gcloud agent-registry agents list \
     --project="${PROJECT_ID}" \
     --location="${REGION}" \
-    --format="json" | python3 -c "
-import json, sys
+    --format="json" | SERVICE_NAME="${SERVICE_NAME}" python3 -c '
+import json, os, sys
 items = json.load(sys.stdin)
-svc = '${SERVICE_NAME}'
+svc = os.environ["SERVICE_NAME"]
 for item in items:
-    attrs = item.get('attributes', {})
-    ref = attrs.get('agentregistry.googleapis.com/system/RuntimeReference', {})
-    uri = ref.get('uri', '') if isinstance(ref, dict) else ''
-    if uri.rstrip('/').endswith('/services/' + svc) or item.get('displayName') == svc or item.get('name', '').endswith('/' + svc):
-        print(item.get('agentId', ''))
+    attrs = item.get("attributes", {})
+    ref = attrs.get("agentregistry.googleapis.com/system/RuntimeReference", {})
+    uri = ref.get("uri", "") if isinstance(ref, dict) else ""
+    if uri.rstrip("/").endswith("/services/" + svc) or item.get("displayName") == svc or item.get("name", "").endswith("/" + svc):
+        print(item.get("agentId", ""))
         break
-")"
+')"
 fi
 
 echo "==> [6/6] Ensuring Agent Registry Binding '${BINDING_ID}' (Agent -> Google Maps MCP -> Auth Manager)"

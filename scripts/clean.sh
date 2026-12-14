@@ -13,12 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Deletes the deployed Cloud Run service in GCP.
+# Deletes the deployed Cloud Run service(s) in GCP.
 set -euo pipefail
 
 PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
 REGION="${2:-${GOOGLE_CLOUD_LOCATION:-us-central1}}"
 SERVICE_NAME="${3:-${SERVICE_NAME:-agent-harness}}"
+GCHAT_ENABLED="${GCHAT_ENABLED:-false}"
+GCHAT_SERVICE_NAME="${GCHAT_SERVICE_NAME:-${SERVICE_NAME}-gchat}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
   echo "Usage: $0 <PROJECT_ID> [REGION] [SERVICE_NAME]" >&2
@@ -30,3 +32,11 @@ gcloud run services delete "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
   --quiet
+
+if [[ "${GCHAT_ENABLED}" == "true" ]]; then
+  echo "==> Deleting Google Chat adapter Cloud Run service ${GCHAT_SERVICE_NAME} in ${PROJECT_ID}/${REGION}"
+  gcloud run services delete "${GCHAT_SERVICE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --quiet
+fi

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Extended by [ADR-0008](0008-model-armor-dual-layer-guardrails.md) (`roles/modelarmor.user`), [ADR-0016](0016-durable-control-plane-state-in-session-state.md) (resource-scoped `roles/aiplatform.agentContextEditor` on the passive `ReasoningEngine`), [ADR-0021](0021-optional-google-chat-adapter.md) (dedicated runtime SA for the optional Google Chat companion adapter), and [ADR-0026](0026-firestore-text-only-workspace-persistence.md) (`roles/datastore.user` when Firestore workspace persistence is enabled).
 
 ## Context
 
