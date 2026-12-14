@@ -112,7 +112,10 @@ func TestCloudRunIAMWithOBODualHeaders(t *testing.T) {
 		if err != nil {
 			t.Fatalf("proxy call: %v", err)
 		}
-		defer func() { _ = resp.Body.Close() }()
+		defer func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d, want 200", resp.StatusCode)
 		}
@@ -193,6 +196,7 @@ func TestCloudRunIAMStandaloneAndNoActiveTurnDenied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("proxy call: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp2.Body)
 	_ = resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp2.StatusCode)
@@ -253,7 +257,10 @@ func TestGoogleIDTokenModeIAPAndRetryOn401(t *testing.T) {
 		if err != nil {
 			t.Fatalf("proxy call: %v", err)
 		}
-		defer func() { _ = resp.Body.Close() }()
+		defer func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
 		return resp.StatusCode
 	}
 
@@ -387,6 +394,7 @@ func TestProxyIDTokenErrorsRetryAndSimultaneousAudiences(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, _ = io.Copy(io.Discard, resp2.Body)
 		_ = resp2.Body.Close()
 		if resp2.StatusCode != http.StatusOK || gotAuth != "Bearer id-tok-1" {
 			t.Fatalf("bound status=%d auth=%q, want 200 Bearer id-tok-1", resp2.StatusCode, gotAuth)
@@ -441,7 +449,10 @@ func TestProxyIDTokenErrorsRetryAndSimultaneousAudiences(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = resp.Body.Close() }()
+			defer func() {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}()
 			return resp.StatusCode
 		}
 
@@ -523,7 +534,10 @@ func TestProxyModelArmorMultiContentEncodingAndJSONObjectKeys(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = resp.Body.Close() }()
+		defer func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
 		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), "Model Armor") || strings.Contains(string(body), "POISON_INJECTION") {
 			t.Fatalf("expected Model Armor block for identity+gzip injection, got status=%d body=%s", resp.StatusCode, string(body))
@@ -678,6 +692,7 @@ func TestProxySecurityHardeningHeaders202AndSSRF(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 
 		for _, raw := range []string{
@@ -730,6 +745,7 @@ func TestProxySecurityHardeningHeaders202AndSSRF(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, _ = io.Copy(io.Discard, respEmpty.Body)
 		_ = respEmpty.Body.Close()
 		if respEmpty.StatusCode != http.StatusAccepted || calls.Load() != 0 {
 			t.Fatalf("empty 202 status=%d guardrail_calls=%d, want 202 and 0", respEmpty.StatusCode, calls.Load())

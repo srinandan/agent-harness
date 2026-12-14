@@ -15,6 +15,7 @@
 package mcpproxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"strings"
@@ -23,6 +24,11 @@ import (
 const (
 	maxSchemaRefDepth     = 16
 	maxSchemaVisitedNodes = 2048
+)
+
+var (
+	defsNeedle        = []byte(`"$defs"`)
+	definitionsNeedle = []byte(`"definitions"`)
 )
 
 // inlineToolsListSchemaRefs dereferences JSON Schema `$defs`/`definitions` and
@@ -34,7 +40,7 @@ const (
 // Returns (rewrittenJSON, true) only when at least one tool's `inputSchema`
 // was modified; otherwise returns (raw, false) untouched.
 func inlineToolsListSchemaRefs(raw []byte) ([]byte, bool) {
-	if !strings.Contains(string(raw), `"$defs"`) && !strings.Contains(string(raw), `"definitions"`) {
+	if !bytes.Contains(raw, defsNeedle) && !bytes.Contains(raw, definitionsNeedle) {
 		return raw, false
 	}
 
@@ -42,13 +48,27 @@ func inlineToolsListSchemaRefs(raw []byte) ([]byte, bool) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return raw, false
 	}
+	if !inlineToolsListDocRefs(doc) {
+		return raw, false
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+// inlineToolsListDocRefs inlines `$defs`/`definitions` in-place across every
+// tool's `inputSchema` inside an already-parsed tools/list JSON-RPC document,
+// avoiding redundant marshal/unmarshal round-trips in Tier 1 and Tier 2 paths.
+func inlineToolsListDocRefs(doc map[string]any) bool {
 	result, ok := doc["result"].(map[string]any)
 	if !ok {
-		return raw, false
+		return false
 	}
 	tools, ok := result["tools"].([]any)
 	if !ok || len(tools) == 0 {
-		return raw, false
+		return false
 	}
 
 	changed := false
@@ -67,14 +87,7 @@ func inlineToolsListSchemaRefs(raw []byte) ([]byte, bool) {
 			changed = true
 		}
 	}
-	if !changed {
-		return raw, false
-	}
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return raw, false
-	}
-	return out, true
+	return changed
 }
 
 func inlineSchemaDefs(schema map[string]any) (map[string]any, bool) {
@@ -163,29 +176,43 @@ func resolveSchemaNode(node any, defs map[string]any, depth int, active map[stri
 	}
 }
 
+// stripLocalRefFallback recursively walks nested maps and slices to remove
+// dangling local `$ref` pointers and `$defs`/`definitions` blocks whenever
+// expansion stops due to recursion cycles, depth limits, or node budgets.
 func stripLocalRefFallback(node any) any {
-	m, ok := node.(map[string]any)
-	if !ok {
-		return node
-	}
-	ref, hasRef := m["$ref"].(string)
-	if !hasRef {
-		return node
-	}
-	if _, isLocal := localDefName(ref); !isLocal {
-		return node
-	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		if k == "$ref" || k == "$defs" || k == "definitions" {
-			continue
+	switch v := node.(type) {
+	case map[string]any:
+		strippedRef := false
+		if ref, hasRef := v["$ref"].(string); hasRef {
+			if _, isLocal := localDefName(ref); isLocal {
+				strippedRef = true
+			}
 		}
-		out[k] = v
+		out := make(map[string]any, len(v))
+		for k, val := range v {
+			if k == "$defs" || k == "definitions" {
+				continue
+			}
+			if strippedRef && k == "$ref" {
+				continue
+			}
+			out[k] = stripLocalRefFallback(val)
+		}
+		if strippedRef {
+			if _, hasType := out["type"]; !hasType {
+				out["type"] = "object"
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, elem := range v {
+			out[i] = stripLocalRefFallback(elem)
+		}
+		return out
+	default:
+		return node
 	}
-	if _, hasType := out["type"]; !hasType {
-		out["type"] = "object"
-	}
-	return out
 }
 
 func localDefName(ref string) (string, bool) {

@@ -32,6 +32,33 @@ import (
 	"time"
 )
 
+var (
+	testRSAKeysOnce sync.Once
+	testRSAKey1     *rsa.PrivateKey
+	testRSAKey2     *rsa.PrivateKey
+	testRSAWeakKey  *rsa.PrivateKey
+)
+
+func getTestRSAKeys(t *testing.T) (key1, key2, weak *rsa.PrivateKey) {
+	t.Helper()
+	testRSAKeysOnce.Do(func() {
+		var err error
+		testRSAKey1, err = rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			panic(err)
+		}
+		testRSAKey2, err = rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			panic(err)
+		}
+		testRSAWeakKey, err = rsa.GenerateKey(rand.Reader, 1024)
+		if err != nil {
+			panic(err)
+		}
+	})
+	return testRSAKey1, testRSAKey2, testRSAWeakKey
+}
+
 func signTestJWT(t *testing.T, key *rsa.PrivateKey, header, claims map[string]any) string {
 	t.Helper()
 	hb, err := json.Marshal(header)
@@ -69,14 +96,7 @@ func rsaJWK(kid string, pub *rsa.PublicKey) map[string]any {
 }
 
 func TestGoogleOIDCVerifier(t *testing.T) {
-	key1, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key2, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	key1, key2, _ := getTestRSAKeys(t)
 
 	var (
 		jwksMu   sync.RWMutex
@@ -129,8 +149,8 @@ func TestGoogleOIDCVerifier(t *testing.T) {
 		t.Fatalf("VerifyClaims = %+v, want sub=12345 email=alice@example.com", claims)
 	}
 	// Second verification should hit cached JWKS (no additional HTTP request).
-	if err := verifier.Verify(ctx, validTok); err != nil {
-		t.Fatalf("cached Verify failed: %v", err)
+	if _, err := verifier.VerifyClaims(ctx, validTok); err != nil {
+		t.Fatalf("cached VerifyClaims failed: %v", err)
 	}
 	if fetches.Load() != 1 {
 		t.Fatalf("expected 1 JWKS fetch (cached), got %d", fetches.Load())
@@ -146,7 +166,7 @@ func TestGoogleOIDCVerifier(t *testing.T) {
 			"exp": now.Add(5 * time.Minute).Unix(),
 		},
 	)
-	if err := verifier.Verify(ctx, arrayAudTok); err != nil {
+	if _, err := verifier.VerifyClaims(ctx, arrayAudTok); err != nil {
 		t.Fatalf("array aud token failed: %v", err)
 	}
 
@@ -195,9 +215,9 @@ func TestGoogleOIDCVerifier(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := verifier.Verify(ctx, tc.token)
+			_, err := verifier.VerifyClaims(ctx, tc.token)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("Verify(%s) = %v, want substring %q", tc.name, err, tc.wantErr)
+				t.Fatalf("VerifyClaims(%s) = %v, want substring %q", tc.name, err, tc.wantErr)
 			}
 		})
 	}
@@ -257,20 +277,13 @@ func TestNewGoogleOIDCVerifierValidation(t *testing.T) {
 	}
 
 	// Reject weak RSA keys (< 2048 bits) in JWKS.
-	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
-	if err != nil {
-		t.Fatal(err)
-	}
+	strongKey, _, weakKey := getTestRSAKeys(t)
 	weakJWK := rsaJWK("weak-kid", &weakKey.PublicKey)
 	if _, err := parseRSAPublicKey(weakJWK["n"].(string), weakJWK["e"].(string)); err == nil || !strings.Contains(err.Error(), "too small") {
 		t.Fatalf("parseRSAPublicKey(1024-bit) = %v, want modulus too small error", err)
 	}
 
 	// Concurrent initial verification must coalesce onto a single JWKS fetch.
-	strongKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var fetches atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fetches.Add(1)
@@ -305,7 +318,7 @@ func TestNewGoogleOIDCVerifierValidation(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := v.Verify(context.Background(), tok); err != nil {
+			if _, err := v.VerifyClaims(context.Background(), tok); err != nil {
 				errs <- err
 			}
 		}()

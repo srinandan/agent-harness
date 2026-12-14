@@ -195,51 +195,6 @@ func (c *CompositeSkillProvider) GetSkill(ctx context.Context, skillID string) (
 	return Skill{}, fmt.Errorf("skill %q: %w", skillID, ErrSkillNotFound)
 }
 
-// CompositeToolProvider merges multiple ToolProviders in order; later
-// providers override earlier ones on name collision.
-type CompositeToolProvider struct {
-	providers []ToolProvider
-	logger    *slog.Logger
-}
-
-// NewCompositeToolProvider creates a merged ToolProvider.
-func NewCompositeToolProvider(logger *slog.Logger, providers ...ToolProvider) *CompositeToolProvider {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	return &CompositeToolProvider{providers: providers, logger: logger}
-}
-
-// ListMCPServers returns deterministically sorted merged MCP server configs.
-func (c *CompositeToolProvider) ListMCPServers(ctx context.Context) ([]MCPServerConfig, error) {
-	byName := make(map[string]MCPServerConfig)
-	for _, p := range c.providers {
-		if p == nil {
-			continue
-		}
-		items, err := p.ListMCPServers(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, srv := range items {
-			if _, exists := byName[srv.Name]; exists {
-				c.logger.Info("mcp_server_override", "server", srv.Name, "url", srv.URL)
-			}
-			byName[srv.Name] = srv
-		}
-	}
-	names := make([]string, 0, len(byName))
-	for name := range byName {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	out := make([]MCPServerConfig, 0, len(names))
-	for _, name := range names {
-		out = append(out, byName[name])
-	}
-	return out, nil
-}
-
 // StageSkill writes a single skill bundle into `.agents/skills/<skill_name>/`
 // inside the session's confined workspace and returns its staged metadata and
 // SKILL.md content for the Brain.

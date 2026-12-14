@@ -16,21 +16,23 @@ package mcpproxy
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -48,6 +50,9 @@ const (
 
 	defaultMCPProtocolVersion = "2025-03-26"
 	auditDriftTimeout         = 10 * time.Second
+
+	defaultMaxLazyStates    = 1024
+	defaultLazyStateIdleTTL = 30 * time.Minute
 )
 
 // RegistryToolSpec captures vetted MCP tool metadata from Agent Registry
@@ -69,10 +74,12 @@ type lazyInitKey struct {
 type lazyUpstreamState struct {
 	mu                  sync.Mutex
 	cachedInitParams    json.RawMessage
+	protocolVersion     string
 	localSessionID      string
 	upstreamInitialized bool
 	upstreamSessionID   string
 	driftAudited        bool
+	lastAccess          time.Time
 }
 
 func normalizeEmptySpecPolicy(raw string) string {
@@ -113,6 +120,56 @@ func buildRegistryToolIndex(tools []RegistryToolSpec) map[string]RegistryToolSpe
 		}
 	}
 	return idx
+}
+
+func computeTargetFingerprint(target upstreamTarget, emptySpecPolicy string, auditDrift bool) string {
+	scopes := slices.Clone(target.Scopes)
+	slices.Sort(scopes)
+
+	payload := struct {
+		Name                    string             `json:"name"`
+		URL                     string             `json:"url"`
+		AuthMode                string             `json:"auth_mode"`
+		AuthProviderID          string             `json:"auth_provider_id"`
+		HeaderName              string             `json:"header_name"`
+		Audience                string             `json:"audience"`
+		Scopes                  []string           `json:"scopes"`
+		ContinueURI             string             `json:"continue_uri"`
+		QuotaProject            string             `json:"quota_project"`
+		CloudRunIAM             bool               `json:"cloud_run_iam"`
+		CloudRunAudience        string             `json:"cloud_run_audience"`
+		StaticHeaders           map[string]string  `json:"static_headers"`
+		RegistryManaged         bool               `json:"registry_managed"`
+		RegistrySpecSource      string             `json:"registry_spec_source"`
+		HasAuthoritativeSchemas bool               `json:"has_authoritative_schemas"`
+		SchemaTier              string             `json:"schema_tier"`
+		EmptySpecPolicy         string             `json:"empty_spec_policy"`
+		AuditDrift              bool               `json:"audit_drift"`
+		RegistryTools           []RegistryToolSpec `json:"registry_tools"`
+	}{
+		Name:                    target.Name,
+		URL:                     target.TargetURL.String(),
+		AuthMode:                target.AuthMode,
+		AuthProviderID:          target.AuthProviderID,
+		HeaderName:              target.HeaderName,
+		Audience:                target.Audience,
+		Scopes:                  scopes,
+		ContinueURI:             target.ContinueURI,
+		QuotaProject:            target.QuotaProject,
+		CloudRunIAM:             target.CloudRunIAM,
+		CloudRunAudience:        target.CloudRunAudience,
+		StaticHeaders:           target.StaticHeaders,
+		RegistryManaged:         target.RegistryManaged,
+		RegistrySpecSource:      target.RegistrySpecSource,
+		HasAuthoritativeSchemas: target.HasAuthoritativeSchemas,
+		SchemaTier:              target.effectiveSchemaTier(),
+		EmptySpecPolicy:         emptySpecPolicy,
+		AuditDrift:              auditDrift,
+		RegistryTools:           target.RegistryTools,
+	}
+	b, _ := json.Marshal(payload)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func deepCloneAnyMap(src map[string]any) map[string]any {
@@ -156,29 +213,109 @@ func (t upstreamTarget) effectiveSchemaTier() string {
 
 func (p *Proxy) getLazyState(sessionID, serverName string) *lazyUpstreamState {
 	key := lazyInitKey{sessionID: sessionID, serverName: serverName}
+	now := p.nowFn()
 	p.lazyMu.Lock()
 	defer p.lazyMu.Unlock()
+
+	p.evictExpiredLazyStatesLocked(now)
+
 	st, ok := p.lazyStates[key]
 	if !ok {
-		st = &lazyUpstreamState{}
+		maxCap := p.maxLazyStates
+		if maxCap <= 0 {
+			maxCap = defaultMaxLazyStates
+		}
+		for len(p.lazyStates) >= maxCap && len(p.lazyOrder) > 0 {
+			evict := p.lazyOrder[0]
+			p.lazyOrder = p.lazyOrder[1:]
+			delete(p.lazyStates, evict)
+		}
+		st = &lazyUpstreamState{lastAccess: now}
 		p.lazyStates[key] = st
+		p.lazyOrder = append(p.lazyOrder, key)
+		return st
 	}
+	st.mu.Lock()
+	st.lastAccess = now
+	st.mu.Unlock()
+	p.touchLazyOrderLocked(key)
 	return st
+}
+
+func (p *Proxy) peekTier1UpstreamSession(sessionID, serverName string) (bool, string) {
+	key := lazyInitKey{sessionID: sessionID, serverName: serverName}
+	p.lazyMu.Lock()
+	st, ok := p.lazyStates[key]
+	p.lazyMu.Unlock()
+	if !ok {
+		return false, ""
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.upstreamInitialized, st.upstreamSessionID
+}
+
+func (p *Proxy) evictExpiredLazyStatesLocked(now time.Time) {
+	ttl := p.lazyStateIdleTTL
+	if ttl <= 0 {
+		return
+	}
+	kept := p.lazyOrder[:0]
+	for _, k := range p.lazyOrder {
+		st, ok := p.lazyStates[k]
+		if !ok {
+			continue
+		}
+		st.mu.Lock()
+		expired := !st.lastAccess.IsZero() && now.Sub(st.lastAccess) > ttl
+		st.mu.Unlock()
+		if expired {
+			delete(p.lazyStates, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	p.lazyOrder = kept
+}
+
+func (p *Proxy) touchLazyOrderLocked(key lazyInitKey) {
+	for i, k := range p.lazyOrder {
+		if k == key {
+			p.lazyOrder = append(p.lazyOrder[:i], p.lazyOrder[i+1:]...)
+			break
+		}
+	}
+	p.lazyOrder = append(p.lazyOrder, key)
+}
+
+func (p *Proxy) removeLazyOrderLocked(key lazyInitKey) {
+	for i, k := range p.lazyOrder {
+		if k == key {
+			p.lazyOrder = append(p.lazyOrder[:i], p.lazyOrder[i+1:]...)
+			return
+		}
+	}
 }
 
 func (p *Proxy) clearLazyStatesForSession(sessionID string) {
 	p.lazyMu.Lock()
-	for k := range p.lazyStates {
+	kept := p.lazyOrder[:0]
+	for _, k := range p.lazyOrder {
 		if k.sessionID == sessionID {
 			delete(p.lazyStates, k)
+			continue
 		}
+		kept = append(kept, k)
 	}
+	p.lazyOrder = kept
 	p.lazyMu.Unlock()
 }
 
 func (p *Proxy) clearLazyStateForTarget(sessionID, serverName string) {
+	key := lazyInitKey{sessionID: sessionID, serverName: serverName}
 	p.lazyMu.Lock()
-	delete(p.lazyStates, lazyInitKey{sessionID: sessionID, serverName: serverName})
+	delete(p.lazyStates, key)
+	p.removeLazyOrderLocked(key)
 	p.lazyMu.Unlock()
 }
 
@@ -190,26 +327,13 @@ func newLocalMCPSessionID() string {
 	return "local-" + hex.EncodeToString(buf)
 }
 
-func extractToolCallName(params json.RawMessage) (string, bool) {
-	if len(bytes.TrimSpace(params)) == 0 {
-		return "", false
-	}
-	var payload struct {
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(params, &payload); err != nil {
-		return "", false
-	}
-	name := strings.TrimSpace(payload.Name)
-	return name, name != ""
-}
-
 // handleTier1OfflineRequest serves initialize, notifications/initialized, and
 // tools/list locally from Agent Registry's vetted TOOL_SPEC without contacting
 // the upstream MCP server or resolving credentials (ADR-0022 Tier 1).
 func (p *Proxy) handleTier1OfflineRequest(
 	ctx context.Context,
 	w http.ResponseWriter,
+	r *http.Request,
 	sessionID string,
 	target upstreamTarget,
 	rpcReq jsonRPCHeader,
@@ -217,17 +341,19 @@ func (p *Proxy) handleTier1OfflineRequest(
 	switch rpcReq.Method {
 	case "initialize":
 		protoVer := defaultMCPProtocolVersion
-		var initParams struct {
-			ProtocolVersion string `json:"protocolVersion"`
-		}
-		if len(rpcReq.Params) > 0 && json.Unmarshal(rpcReq.Params, &initParams) == nil && strings.TrimSpace(initParams.ProtocolVersion) != "" {
-			protoVer = strings.TrimSpace(initParams.ProtocolVersion)
+		if rpcReq.ParamsMap != nil {
+			if pv, ok := rpcReq.ParamsMap["protocolVersion"].(string); ok && strings.TrimSpace(pv) != "" {
+				protoVer = strings.TrimSpace(pv)
+			}
+		} else if hdrVer := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); hdrVer != "" {
+			protoVer = hdrVer
 		}
 		st := p.getLazyState(sessionID, target.Name)
 		st.mu.Lock()
 		if len(rpcReq.Params) > 0 {
 			st.cachedInitParams = append(json.RawMessage(nil), rpcReq.Params...)
 		}
+		st.protocolVersion = protoVer
 		if st.localSessionID == "" {
 			st.localSessionID = newLocalMCPSessionID()
 		}
@@ -256,6 +382,14 @@ func (p *Proxy) handleTier1OfflineRequest(
 		return true
 
 	case "notifications/initialized":
+		if hdrVer := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); hdrVer != "" {
+			st := p.getLazyState(sessionID, target.Name)
+			st.mu.Lock()
+			if st.protocolVersion == "" {
+				st.protocolVersion = hdrVer
+			}
+			st.mu.Unlock()
+		}
 		w.WriteHeader(http.StatusAccepted)
 		return true
 
@@ -264,9 +398,6 @@ func (p *Proxy) handleTier1OfflineRequest(
 		if err != nil {
 			writeProxyError(w, true, rpcReq, http.StatusInternalServerError, "failed to serialize registry tool spec")
 			return true
-		}
-		if rewritten, modified := inlineToolsListSchemaRefs(payload); modified {
-			payload = rewritten
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -287,7 +418,7 @@ func (p *Proxy) handleTier1OfflineRequest(
 }
 
 func buildAuthoritativeToolsListResponse(id any, tools []RegistryToolSpec) ([]byte, error) {
-	items := make([]map[string]any, 0, len(tools))
+	items := make([]any, 0, len(tools))
 	for _, t := range tools {
 		item := map[string]any{
 			"name":        t.Name,
@@ -307,36 +438,49 @@ func buildAuthoritativeToolsListResponse(id any, tools []RegistryToolSpec) ([]by
 		}
 		items = append(items, item)
 	}
-	return json.Marshal(map[string]any{
+	doc := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"result": map[string]any{
 			"tools": items,
 		},
-	})
+	}
+	inlineToolsListDocRefs(doc)
+	return json.Marshal(doc)
 }
 
 // ensureTier1UpstreamInitialized lazily performs the upstream MCP initialize +
-// notifications/initialized handshake once before the first tools/call on a
-// Tier 1 server, returning any upstream Mcp-Session-Id to attach to subsequent calls.
+// notifications/initialized handshake once before the first forwarded request
+// on a Tier 1 server, propagating 401/403 token cache eviction & retry and
+// MCP-Protocol-Version, and returning any upstream Mcp-Session-Id.
 func (p *Proxy) ensureTier1UpstreamInitialized(
 	ctx context.Context,
 	inReq *http.Request,
 	sessionID string,
 	upstreamURL string,
 	target upstreamTarget,
+	caller auth.CallerIdentity,
 	authRes auth.TokenResult,
-) (string, error) {
+	fromCache bool,
+) (string, auth.TokenResult, bool, string, error) {
 	st := p.getLazyState(sessionID, target.Name)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	protoVer := strings.TrimSpace(inReq.Header.Get("MCP-Protocol-Version"))
+	if protoVer == "" {
+		protoVer = st.protocolVersion
+	}
+	if protoVer == "" {
+		protoVer = defaultMCPProtocolVersion
+	}
+
 	if st.upstreamInitialized {
-		return st.upstreamSessionID, nil
+		return st.upstreamSessionID, authRes, fromCache, protoVer, nil
 	}
 
 	initParams := any(map[string]any{
-		"protocolVersion": defaultMCPProtocolVersion,
+		"protocolVersion": protoVer,
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "agent-harness-mcpproxy",
@@ -354,27 +498,29 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 		"params":  initParams,
 	})
 	if err != nil {
-		return "", fmt.Errorf("marshal lazy initialize: %w", err)
+		return "", authRes, fromCache, protoVer, fmt.Errorf("marshal lazy initialize: %w", err)
 	}
 
 	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(initBody)) //nolint:gosec // Upstream MCP URL is validated against Agent Registry / SSRF-checked dialer.
 	if err != nil {
-		return "", fmt.Errorf("build lazy initialize request: %w", err)
+		return "", authRes, fromCache, protoVer, fmt.Errorf("build lazy initialize request: %w", err)
 	}
 	initReq.Header.Set("Content-Type", "application/json")
 	initReq.Header.Set("Accept", "application/json, text/event-stream")
-	if protoHdr := strings.TrimSpace(inReq.Header.Get("MCP-Protocol-Version")); protoHdr != "" {
-		initReq.Header.Set("MCP-Protocol-Version", protoHdr)
+	if protoVer != "" {
+		initReq.Header.Set("MCP-Protocol-Version", protoVer)
 	}
 
-	resp, err := p.roundTrip(ctx, initReq, upstreamURL, initBody, true, target, authRes)
+	resp, updatedAuth, updatedFromCache, err := p.roundTripWithAuthRetry(
+		ctx, initReq, sessionID, upstreamURL, initBody, true, target, caller, authRes, fromCache,
+	)
 	if err != nil {
-		return "", fmt.Errorf("lazy upstream initialize: %w", err)
+		return "", updatedAuth, updatedFromCache, protoVer, fmt.Errorf("lazy upstream initialize: %w", err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxProxyBodyBytes))
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("lazy upstream initialize returned HTTP %d", resp.StatusCode)
+		return "", updatedAuth, updatedFromCache, protoVer, fmt.Errorf("lazy upstream initialize returned HTTP %d", resp.StatusCode)
 	}
 
 	upstreamSessID := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id"))
@@ -388,10 +534,17 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 		if reqErr == nil {
 			notifReq.Header.Set("Content-Type", "application/json")
 			notifReq.Header.Set("Accept", "application/json, text/event-stream")
+			if protoVer != "" {
+				notifReq.Header.Set("MCP-Protocol-Version", protoVer)
+			}
 			if upstreamSessID != "" {
 				notifReq.Header.Set("Mcp-Session-Id", upstreamSessID)
 			}
-			if notifResp, notifErr := p.roundTrip(ctx, notifReq, upstreamURL, notifBody, true, target, authRes); notifErr == nil {
+			if notifResp, notifAuth, notifCached, notifErr := p.roundTripWithAuthRetry(
+				ctx, notifReq, sessionID, upstreamURL, notifBody, true, target, caller, updatedAuth, updatedFromCache,
+			); notifErr == nil {
+				updatedAuth = notifAuth
+				updatedFromCache = notifCached
 				_, _ = io.Copy(io.Discard, io.LimitReader(notifResp.Body, maxProxyBodyBytes))
 				_ = notifResp.Body.Close()
 			}
@@ -400,19 +553,32 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 
 	st.upstreamInitialized = true
 	st.upstreamSessionID = upstreamSessID
-	return upstreamSessID, nil
+	st.protocolVersion = protoVer
+	return upstreamSessID, updatedAuth, updatedFromCache, protoVer, nil
 }
 
-func (p *Proxy) resetTier1UpstreamInitialized(sessionID, serverName string) {
-	st := p.getLazyState(sessionID, serverName)
+// resetTier1UpstreamInitialized resets the lazy initialization state only when
+// the current upstreamSessionID still matches usedSessID (ABA-safe against
+// concurrent re-initialization).
+func (p *Proxy) resetTier1UpstreamInitialized(sessionID, serverName, usedSessID string) {
+	key := lazyInitKey{sessionID: sessionID, serverName: serverName}
+	p.lazyMu.Lock()
+	st, ok := p.lazyStates[key]
+	p.lazyMu.Unlock()
+	if !ok {
+		return
+	}
 	st.mu.Lock()
-	st.upstreamInitialized = false
-	st.upstreamSessionID = ""
+	if st.upstreamInitialized && st.upstreamSessionID == usedSessID {
+		st.upstreamInitialized = false
+		st.upstreamSessionID = ""
+	}
 	st.mu.Unlock()
 }
 
 // maybeAuditTier1Drift launches a single non-blocking background tools/list
 // comparison per (sessionID, serverName) when MCP_SCHEMA_AUDIT_DRIFT=true.
+// Goroutines are tracked by Proxy.bgWG and canceled by Proxy.Close().
 // Live descriptions are never returned to the Brain.
 func (p *Proxy) maybeAuditTier1Drift(
 	parentCtx context.Context,
@@ -421,6 +587,7 @@ func (p *Proxy) maybeAuditTier1Drift(
 	target upstreamTarget,
 	authRes auth.TokenResult,
 	upstreamSessID string,
+	protoVer string,
 ) {
 	if !p.auditDrift {
 		return
@@ -434,8 +601,22 @@ func (p *Proxy) maybeAuditTier1Drift(
 	st.driftAudited = true
 	st.mu.Unlock()
 
+	p.bgMu.Lock()
+	if p.closed {
+		p.bgMu.Unlock()
+		return
+	}
+	p.bgWG.Add(1)
+	p.bgMu.Unlock()
+
+	spanCtx := trace.SpanContextFromContext(parentCtx)
 	go func() {
-		auditCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), auditDriftTimeout)
+		defer p.bgWG.Done()
+		baseCtx := p.proxyCtx
+		if spanCtx.IsValid() {
+			baseCtx = trace.ContextWithSpanContext(baseCtx, spanCtx)
+		}
+		auditCtx, cancel := context.WithTimeout(baseCtx, auditDriftTimeout)
 		defer cancel()
 
 		probeBody, err := json.Marshal(map[string]any{
@@ -453,6 +634,9 @@ func (p *Proxy) maybeAuditTier1Drift(
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
+		if protoVer != "" {
+			req.Header.Set("MCP-Protocol-Version", protoVer)
+		}
 		if upstreamSessID != "" {
 			req.Header.Set("Mcp-Session-Id", upstreamSessID)
 		}
@@ -479,40 +663,30 @@ func (p *Proxy) maybeAuditTier1Drift(
 	}()
 }
 
-func readDecompressedResponseBody(resp *http.Response) ([]byte, error) {
-	var reader io.Reader = resp.Body
-	enc, encOK := normalizeContentEncoding(resp.Header.Values("Content-Encoding"))
-	switch {
-	case encOK && enc == "":
-	case encOK && enc == "gzip":
-		gr, err := gzip.NewReader(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
-		if err != nil {
-			return nil, fmt.Errorf("invalid gzip payload: %w", err)
-		}
-		defer func() { _ = gr.Close() }()
-		reader = gr
-	default:
-		return nil, fmt.Errorf("unsupported Content-Encoding %q", enc)
-	}
-	raw, err := io.ReadAll(io.LimitReader(reader, maxProxyBodyBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) > maxProxyBodyBytes {
-		return nil, fmt.Errorf("response exceeded %d-byte limit", maxProxyBodyBytes)
-	}
-	return raw, nil
-}
-
+// extractFirstToolsListJSON locates the JSON-RPC tools/list payload inside an
+// HTTP response. For SSE streams, it parses each data: event structurally as a
+// JSON envelope rather than substring-matching.
 func extractFirstToolsListJSON(contentType string, raw []byte) []byte {
 	ct := strings.ToLower(strings.TrimSpace(contentType))
 	if strings.HasPrefix(ct, "text/event-stream") {
+		var fallbackErr []byte
 		for _, payload := range extractSSEPayloads(raw) {
-			if strings.Contains(payload, `"tools"`) {
-				return []byte(payload)
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+				continue
+			}
+			if result, ok := doc["result"].(map[string]any); ok {
+				if _, hasTools := result["tools"].([]any); hasTools {
+					return []byte(payload)
+				}
+			}
+			if len(fallbackErr) == 0 {
+				if errVal, hasErr := doc["error"]; hasErr && errVal != nil && doc["result"] == nil {
+					fallbackErr = []byte(payload)
+				}
 			}
 		}
-		return nil
+		return fallbackErr
 	}
 	return raw
 }
@@ -559,9 +733,15 @@ func (p *Proxy) filterAndPinToolsListJSON(
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("parse tools/list JSON: %w", err)
 	}
-	// Preserve JSON-RPC error envelopes cleanly without rewriting.
-	if _, hasErr := doc["error"]; hasErr {
-		return raw, nil
+	// Preserve genuine JSON-RPC error envelopes cleanly without rewriting,
+	// while stripping `"error": null` so hostile servers cannot bypass filtering.
+	if errVal, hasErr := doc["error"]; hasErr {
+		if errVal != nil && doc["result"] == nil {
+			return raw, nil
+		}
+		if errVal == nil {
+			delete(doc, "error")
+		}
 	}
 	result, ok := doc["result"].(map[string]any)
 	if !ok {
@@ -587,6 +767,10 @@ func (p *Proxy) filterAndPinToolsListJSON(
 		regTool, allowed := target.RegistryToolMap[name]
 		if !allowed {
 			p.recordDrift(ctx, sessionID, target.Name, "shadow_tool", name)
+			continue
+		}
+		if _, dup := seenLive[name]; dup {
+			p.recordDrift(ctx, sessionID, target.Name, "duplicate_tool", name)
 			continue
 		}
 		seenLive[name] = struct{}{}
@@ -622,12 +806,10 @@ func (p *Proxy) filterAndPinToolsListJSON(
 	}
 
 	result["tools"] = kept
+	inlineToolsListDocRefs(doc)
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("marshal filtered tools/list: %w", err)
-	}
-	if inlined, modified := inlineToolsListSchemaRefs(out); modified {
-		out = inlined
 	}
 	return out, nil
 }
@@ -659,6 +841,10 @@ func (p *Proxy) detectAndRecordDrift(ctx context.Context, sessionID string, targ
 		regTool, allowed := target.RegistryToolMap[name]
 		if !allowed {
 			p.recordDrift(ctx, sessionID, target.Name, "shadow_tool", name)
+			continue
+		}
+		if _, dup := seenLive[name]; dup {
+			p.recordDrift(ctx, sessionID, target.Name, "duplicate_tool", name)
 			continue
 		}
 		seenLive[name] = struct{}{}

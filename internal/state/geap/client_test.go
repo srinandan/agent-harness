@@ -15,12 +15,16 @@
 package geap
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -487,13 +491,14 @@ func TestSessionUseRegistryPersistenceAndFallback(t *testing.T) {
 }
 
 func TestWaitLROChecksFinalPollResult(t *testing.T) {
+	const wantPolls = 6
 	polls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		polls++
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"name": "projects/demo-proj/locations/us-central1/operations/op-final",
-			"done": polls >= lroMaxPolls,
+			"done": polls >= wantPolls,
 		})
 	}))
 	defer srv.Close()
@@ -510,12 +515,16 @@ func TestWaitLROChecksFinalPollResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	client.pollInterval = time.Millisecond
+	client.lroMaxPollInterval = 8 * time.Millisecond
 
 	if err := client.waitLRO(context.Background(), lroResponse{
 		Name: "projects/demo-proj/locations/us-central1/operations/op-final",
 		Done: false,
 	}); err != nil {
-		t.Fatalf("waitLRO failed even though final poll (%d) returned done=true: %v", lroMaxPolls, err)
+		t.Fatalf("waitLRO failed even though poll %d returned done=true: %v", wantPolls, err)
+	}
+	if polls != wantPolls {
+		t.Fatalf("polls = %d, want %d", polls, wantPolls)
 	}
 }
 
@@ -1042,6 +1051,7 @@ func TestClientGenerateMemoriesHybridTTLStrategy(t *testing.T) {
 	t.Run("profile memory_bank_ttl override polls LRO and patches CREATED and UPDATED memories only", func(t *testing.T) {
 		var gotRevisionTTL any
 		var lroPolls atomic.Int32
+		var patchMu sync.Mutex
 		patched := map[string]string{}
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1083,7 +1093,9 @@ func TestClientGenerateMemoriesHybridTTLStrategy(t *testing.T) {
 					TTL string `json:"ttl"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
+				patchMu.Lock()
 				patched[strings.TrimPrefix(r.URL.Path, base+"/memories/")] = body.TTL
+				patchMu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]any{"name": r.URL.Path})
 			default:
 				http.NotFound(w, r)
@@ -1259,5 +1271,199 @@ func TestClientSyncMemoryBankTTLAndRetrieveExpireTime(t *testing.T) {
 	wantExp := time.Date(2027, 2, 12, 0, 0, 0, 0, time.UTC)
 	if !mems[0].ExpiresAt.Equal(wantExp) {
 		t.Fatalf("Memory.ExpiresAt = %v, want %v", mems[0].ExpiresAt, wantExp)
+	}
+}
+
+func TestWaitLROExponentialBackoffAndDeadlineCutoff(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		timestamps []time.Time
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		timestamps = append(timestamps, time.Now())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"name": "projects/demo-proj/locations/us-central1/operations/op-slow",
+			"done": false,
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       srv.URL,
+		HTTPClient:    srv.Client(),
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.pollInterval = 10 * time.Millisecond
+	client.lroMaxPollInterval = 40 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Millisecond)
+	defer cancel()
+
+	_, err = client.waitLROResponse(ctx, lroResponse{
+		Name: "projects/demo-proj/locations/us-central1/operations/op-slow",
+		Done: false,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waitLROResponse err = %v, want DeadlineExceeded", err)
+	}
+	mu.Lock()
+	pollCount := len(timestamps)
+	mu.Unlock()
+	// With 10ms + 20ms + 40ms = 70ms (next wait 40ms exceeds 95ms), we expect 2-4 polls, not 9+ linear polls.
+	if pollCount < 2 || pollCount > 5 {
+		t.Fatalf("backoff poll count = %d, want between 2 and 5", pollCount)
+	}
+
+	// Default timeout ceiling also stops polling when ctx has no deadline.
+	client.lroDefaultTimeout = 35 * time.Millisecond
+	_, err = client.waitLROResponse(context.Background(), lroResponse{
+		Name: "projects/demo-proj/locations/us-central1/operations/op-slow",
+		Done: false,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waitLROResponse default ceiling err = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestGEAPResourceNameRegexValidation(t *testing.T) {
+	client, err := NewClient(Config{
+		ProjectID:     "demo-proj",
+		Location:      "us-central1",
+		AgentEngineID: "999",
+		BaseURL:       "http://127.0.0.1:1",
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	badMemories := []string{
+		"",
+		"projects/p/locations/l/reasoningEngines/e/memories/m1?extra=1",
+		"projects/p/locations/l/reasoningEngines/e/memories/m1#frag",
+		"projects/p/locations/l/reasoningEngines/../memories/m1",
+		"projects/p/locations/l/reasoningEngines/e/memories/m1 m2",
+		"projects/p/locations/l/reasoningEngines/e/sessions/s1",
+		"https://evil.example/memories/m1",
+	}
+	for _, name := range badMemories {
+		if err := client.patchMemoryTTL(context.Background(), name, 24*time.Hour); err == nil || !strings.Contains(err.Error(), "invalid memory resource name") {
+			t.Fatalf("patchMemoryTTL(%q) = %v, want invalid memory resource name", name, err)
+		}
+	}
+
+	badOps := []string{
+		"",
+		"projects/p/locations/l/operations/op1?foo=bar",
+		"projects/p/locations/l/operations/op1#frag",
+		"projects/p/locations/l/../operations/op1",
+		"projects/p/locations/l/operations/op 1",
+		"https://evil.example/operations/op1",
+		"projects/p/locations/l/reasoningEngines/e/memories/m1",
+	}
+	for _, opName := range badOps {
+		if _, err := client.waitLROResponse(context.Background(), lroResponse{Name: opName, Done: false}); err == nil || !strings.Contains(err.Error(), "invalid operation resource name") {
+			t.Fatalf("waitLROResponse(%q) = %v, want invalid operation resource name", opName, err)
+		}
+	}
+}
+
+func TestNewClientZeroMemoryBankTTLOverrideWarns(t *testing.T) {
+	var logBuf bytes.Buffer
+	zero := time.Duration(0)
+	_, err := NewClient(Config{
+		ProjectID:             "demo-proj",
+		Location:              "us-central1",
+		AgentEngineID:         "999",
+		Tokens:                gcpauth.StaticTokenProvider("tok"),
+		MemoryBankTTL:         state.DefaultMemoryBankTTL,
+		MemoryBankTTLOverride: &zero,
+		Logger:                slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "memory_bank_ttl=0s") || !strings.Contains(logBuf.String(), "engine default TTL") {
+		t.Fatalf("expected warning log for zero override against positive engine default, got %q", logBuf.String())
+	}
+}
+
+func TestGenerateMemoriesParallelPatchTTL(t *testing.T) {
+	const base = "/v1beta1/projects/demo-proj/locations/us-central1/reasoningEngines/999"
+	const numMemories = 10
+
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		patchCount  atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == base+"/memories:generate":
+			gen := make([]map[string]any, numMemories)
+			for i := range numMemories {
+				gen[i] = map[string]any{
+					"action": "CREATED",
+					"memory": map[string]any{
+						"name": fmt.Sprintf("projects/demo-proj/locations/us-central1/reasoningEngines/999/memories/mem-%d", i),
+					},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":     "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/gen-par",
+				"done":     true,
+				"response": map[string]any{"generatedMemories": gen},
+			})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, base+"/memories/"):
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			inFlight.Add(-1)
+			patchCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": r.URL.Path})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	override := 48 * time.Hour
+	client, err := NewClient(Config{
+		ProjectID:             "demo-proj",
+		Location:              "us-central1",
+		AgentEngineID:         "999",
+		BaseURL:               srv.URL + "/v1beta1",
+		HTTPClient:            srv.Client(),
+		Tokens:                gcpauth.StaticTokenProvider("tok"),
+		MemoryBankTTL:         state.DefaultMemoryBankTTL,
+		MemoryBankTTLOverride: &override,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.GenerateMemories(context.Background(), "weather", []state.TurnEvent{{Role: "user", Text: "parallel"}}); err != nil {
+		t.Fatalf("GenerateMemories parallel patch: %v", err)
+	}
+	if got := patchCount.Load(); got != numMemories {
+		t.Fatalf("patchCount = %d, want %d", got, numMemories)
+	}
+	peak := maxInFlight.Load()
+	if peak < 2 || peak > maxMemoryPatchWorkers {
+		t.Fatalf("max concurrent memory PATCHes = %d, want in [2, %d]", peak, maxMemoryPatchWorkers)
 	}
 }

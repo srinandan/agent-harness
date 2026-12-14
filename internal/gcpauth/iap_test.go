@@ -25,10 +25,33 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+var (
+	testECKeysOnce sync.Once
+	testECKey1     *ecdsa.PrivateKey
+	testECKey2     *ecdsa.PrivateKey
+)
+
+func getTestECKeys(t *testing.T) (*ecdsa.PrivateKey, *ecdsa.PrivateKey) {
+	t.Helper()
+	testECKeysOnce.Do(func() {
+		var err error
+		testECKey1, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		testECKey2, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+	})
+	return testECKey1, testECKey2
+}
 
 func signES256JWT(t *testing.T, priv *ecdsa.PrivateKey, header map[string]any, payload map[string]any) string {
 	t.Helper()
@@ -68,14 +91,7 @@ func encodeP256Coords(t *testing.T, pub *ecdsa.PublicKey) (string, string) {
 }
 
 func TestIAPVerifier_VerifyClaimsAndRejections(t *testing.T) {
-	priv1, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate P-256 key 1: %v", err)
-	}
-	priv2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate P-256 key 2: %v", err)
-	}
+	priv1, priv2 := getTestECKeys(t)
 
 	x1, y1 := encodeP256Coords(t, &priv1.PublicKey)
 	x2, y2 := encodeP256Coords(t, &priv2.PublicKey)
@@ -152,8 +168,8 @@ func TestIAPVerifier_VerifyClaimsAndRejections(t *testing.T) {
 	if claims.Subject != "accounts.google.com:114548187492005631208" || claims.Email != "alice@example.com" {
 		t.Fatalf("VerifyClaims = %+v, want sub+email", claims)
 	}
-	if err := v.Verify(context.Background(), validTok); err != nil {
-		t.Fatalf("Verify valid token failed: %v", err)
+	if _, err := v.VerifyClaims(context.Background(), validTok); err != nil {
+		t.Fatalf("cached VerifyClaims valid token failed: %v", err)
 	}
 	if got := jwksHits.Load(); got != 1 {
 		t.Fatalf("expected 1 cached JWKS fetch, got %d", got)
@@ -218,10 +234,7 @@ func TestIAPVerifier_VerifyClaimsAndRejections(t *testing.T) {
 }
 
 func TestIAPVerifier_JWKSErrors(t *testing.T) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
+	priv, _ := getTestECKeys(t)
 	now := time.Now()
 	const aud = "/projects/1/locations/us-central1/services/s"
 	tok := signES256JWT(t, priv,

@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -160,15 +161,6 @@ func TestCompositeProvidersOverridePrecedence(t *testing.T) {
 	gotBeta, err := comp.GetSkill(ctx, "beta")
 	if err != nil || gotBeta.Source != "static" {
 		t.Fatalf("Composite GetSkill(beta) = (%+v, %v)", gotBeta, err)
-	}
-
-	tComp := NewCompositeToolProvider(nil,
-		fakeToolProvider{servers: []MCPServerConfig{{Name: "mcp1", URL: "https://old"}}},
-		fakeToolProvider{servers: []MCPServerConfig{{Name: "mcp1", URL: "https://new"}, {Name: "mcp2", URL: "https://two"}}},
-	)
-	gotTools, err := tComp.ListMCPServers(ctx)
-	if err != nil || len(gotTools) != 2 || gotTools[0].URL != "https://new" {
-		t.Fatalf("Composite ListMCPServers = (%+v, %v)", gotTools, err)
 	}
 }
 
@@ -552,12 +544,6 @@ func (f fakeSkillProvider) GetSkill(_ context.Context, skillID string) (Skill, e
 	return Skill{}, ErrSkillNotFound
 }
 
-type fakeToolProvider struct{ servers []MCPServerConfig }
-
-func (f fakeToolProvider) ListMCPServers(_ context.Context) ([]MCPServerConfig, error) {
-	return f.servers, nil
-}
-
 func TestShortRevisionIDAndStaticDigestProvenance(t *testing.T) {
 	cases := []struct {
 		name string
@@ -711,5 +697,174 @@ func TestAgentRegistryGetSkillForbiddenFallbackToPrivate(t *testing.T) {
 	// First 403, second 404 -> preserves 403 rather than masking as not found.
 	if _, err := p.GetSkill(context.Background(), "denied-first"); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("expected 403 when first candidate is 403 and second is 404, got %v", err)
+	}
+}
+
+func TestStaticProvidersMtimeCaching(t *testing.T) {
+	ctx := context.Background()
+	past := time.Now().Add(-5 * time.Second)
+
+	// StaticToolProvider caches parsed JSON when mtime+size are unchanged.
+	mcpFile := filepath.Join(t.TempDir(), "mcp.json")
+	if err := os.WriteFile(mcpFile, []byte(`[{"name":"docs","url":"https://docs.example/mcp","headers":{"X-Test":"1"}}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(mcpFile, past, past); err != nil {
+		t.Fatal(err)
+	}
+	tp := NewStaticToolProvider(mcpFile)
+	s1, err := tp.ListMCPServers(ctx)
+	if err != nil || len(s1) != 1 {
+		t.Fatalf("first ListMCPServers = (%+v, %v)", s1, err)
+	}
+	// Mutate returned slice to verify clone isolation.
+	s1[0].Headers["X-Test"] = "mutated"
+	s2, err := tp.ListMCPServers(ctx)
+	if err != nil || s2[0].Headers["X-Test"] != "1" {
+		t.Fatalf("cached ListMCPServers = (%+v, %v)", s2, err)
+	}
+	if got := tp.loads.Load(); got != 1 {
+		t.Fatalf("StaticToolProvider disk loads = %d, want 1 (cached)", got)
+	}
+	// Updating file invalidates cache.
+	if err := os.WriteFile(mcpFile, []byte(`[{"name":"docs2","url":"https://docs2.example/mcp"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := tp.ListMCPServers(ctx)
+	if err != nil || len(s3) != 1 || s3[0].Name != "docs2" {
+		t.Fatalf("post-edit ListMCPServers = (%+v, %v)", s3, err)
+	}
+	if got := tp.loads.Load(); got != 2 {
+		t.Fatalf("StaticToolProvider disk loads after edit = %d, want 2", got)
+	}
+
+	// StaticSkillProvider caches per-skill bundles by file mtime+size.
+	skillsRoot := t.TempDir()
+	skillDir := filepath.Join(skillsRoot, "alpha")
+	if err := os.MkdirAll(skillDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	skillMD := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(skillMD, []byte("# Alpha v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(skillMD, past, past); err != nil {
+		t.Fatal(err)
+	}
+	sp := NewStaticSkillProvider(skillsRoot)
+	l1, err := sp.ListSkills(ctx)
+	if err != nil || len(l1) != 1 {
+		t.Fatalf("first ListSkills = (%+v, %v)", l1, err)
+	}
+	// Mutating returned bytes must not corrupt cached bundle.
+	l1[0].Files["SKILL.md"][0] = 'X'
+	l2, err := sp.GetSkill(ctx, "alpha")
+	if err != nil || string(l2.Files["SKILL.md"]) != "# Alpha v1" {
+		t.Fatalf("cached GetSkill = (%q, %v)", string(l2.Files["SKILL.md"]), err)
+	}
+	if got := sp.loads.Load(); got != 1 {
+		t.Fatalf("StaticSkillProvider disk loads = %d, want 1 (cached)", got)
+	}
+	// Editing file invalidates cache.
+	if err := os.WriteFile(skillMD, []byte("# Alpha v2 updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l3, err := sp.ListSkills(ctx)
+	if err != nil || len(l3) != 1 || string(l3[0].Files["SKILL.md"]) != "# Alpha v2 updated" {
+		t.Fatalf("post-edit ListSkills = (%+v, %v)", l3, err)
+	}
+	if got := sp.loads.Load(); got != 2 {
+		t.Fatalf("StaticSkillProvider disk loads after edit = %d, want 2", got)
+	}
+}
+
+func TestAgentRegistrySingleflightAndBoundedParallelism(t *testing.T) {
+	zipBytes := buildTestZip(t, map[string]string{"SKILL.md": "# Parallel Skill"})
+	var (
+		revCalls      atomic.Int32
+		toolSpecCalls atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/revisions/") && r.URL.Query().Get("alt") == "media":
+			revCalls.Add(1)
+			time.Sleep(30 * time.Millisecond)
+			_, _ = w.Write(zipBytes)
+		case strings.Contains(r.URL.Path, "/services/shared-svc"):
+			toolSpecCalls.Add(1)
+			time.Sleep(30 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "projects/demo/locations/global/services/shared-svc",
+				"mcpServerSpec": map[string]any{
+					"type": "TOOL_SPEC",
+					"content": map[string]any{
+						"tools": []any{
+							map[string]any{
+								"name":        "ping",
+								"inputSchema": map[string]any{"type": "object"},
+							},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:       "demo",
+		Location:        "global",
+		BaseURL:         srv.URL,
+		BindingsBaseURL: srv.URL,
+		HTTPClient:      srv.Client(),
+		Tokens:          gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const concurrency = 8
+	revName := "projects/demo/locations/global/skills/s1/revisions/rev-sf"
+	svcName := "projects/demo/locations/global/services/shared-svc"
+
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrency*2)
+	for range concurrency {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			files, err := p.fetchRevisionFiles(context.Background(), revName)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if string(files["SKILL.md"]) != "# Parallel Skill" {
+				errs <- fmt.Errorf("unexpected SKILL.md: %q", string(files["SKILL.md"]))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			tools, auth, err := p.fetchServiceToolSpec(context.Background(), svcName)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !auth || len(tools) != 1 || tools[0].Name != "ping" {
+				errs <- fmt.Errorf("unexpected toolSpec: auth=%v tools=%+v", auth, tools)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent fetch failed: %v", err)
+	}
+	if got := revCalls.Load(); got != 1 {
+		t.Fatalf("revision downloads = %d, want 1 (singleflight)", got)
+	}
+	if got := toolSpecCalls.Load(); got != 1 {
+		t.Fatalf("service toolSpec GETs = %d, want 1 (singleflight)", got)
 	}
 }

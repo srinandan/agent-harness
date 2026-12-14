@@ -23,21 +23,51 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 )
 
+// mtimeSafetyWindow guards against same-tick coarse filesystem mtime collisions
+// ("racy git" hazard) when a file is rewritten with the same byte length within
+// milliseconds of being cached.
+const mtimeSafetyWindow = 50 * time.Millisecond
+
+type staticFileStat struct {
+	rel     string
+	modUnix int64
+	size    int64
+}
+
+type cachedStaticSkill struct {
+	stats    []staticFileStat
+	newest   time.Time
+	cachedAt time.Time
+	skill    Skill
+}
+
 // StaticSkillProvider loads predetermined skills from a local directory where
-// each immediate subdirectory contains a SKILL.md file.
+// each immediate subdirectory contains a SKILL.md file, caching loaded bundles
+// by per-file mtime and size to avoid repeated disk reads and SHA-256 hashing.
 type StaticSkillProvider struct {
 	rootDir string
+
+	mu    sync.Mutex
+	cache map[string]cachedStaticSkill
+	loads atomic.Int64
 }
 
 // NewStaticSkillProvider creates a local directory skill provider.
 func NewStaticSkillProvider(rootDir string) *StaticSkillProvider {
-	return &StaticSkillProvider{rootDir: rootDir}
+	return &StaticSkillProvider{
+		rootDir: rootDir,
+		cache:   make(map[string]cachedStaticSkill),
+	}
 }
 
 // ListSkills reads all skill subdirectories under rootDir. If rootDir does not
@@ -55,6 +85,7 @@ func (p *StaticSkillProvider) ListSkills(_ context.Context) ([]Skill, error) {
 	}
 
 	var skills []Skill
+	seen := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
@@ -63,19 +94,23 @@ func (p *StaticSkillProvider) ListSkills(_ context.Context) ([]Skill, error) {
 		if _, err := os.Stat(filepath.Join(skillDir, "SKILL.md")); err != nil {
 			continue
 		}
-		files, err := loadSkillDirFiles(skillDir)
+		sk, err := p.loadCachedSkill(entry.Name(), skillDir)
 		if err != nil {
 			return nil, fmt.Errorf("load static skill %q: %w", entry.Name(), err)
 		}
-		digest := computeBundleDigest(files)
-		skills = append(skills, Skill{
-			Name:       entry.Name(),
-			Revision:   digest,
-			RevisionID: ShortRevisionID(digest),
-			Source:     "static",
-			Files:      files,
-		})
+		seen[entry.Name()] = struct{}{}
+		skills = append(skills, sk)
 	}
+
+	// Prune cache entries for directories that were removed.
+	p.mu.Lock()
+	for name := range p.cache {
+		if _, ok := seen[name]; !ok {
+			delete(p.cache, name)
+		}
+	}
+	p.mu.Unlock()
+
 	sort.Slice(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
 	return skills, nil
 }
@@ -89,22 +124,111 @@ func (p *StaticSkillProvider) GetSkill(_ context.Context, skillID string) (Skill
 	skillDir := filepath.Join(p.rootDir, id)
 	if _, err := os.Stat(filepath.Join(skillDir, "SKILL.md")); err != nil {
 		if os.IsNotExist(err) {
+			p.mu.Lock()
+			delete(p.cache, id)
+			p.mu.Unlock()
 			return Skill{}, fmt.Errorf("static skill %q: %w", skillID, ErrSkillNotFound)
 		}
 		return Skill{}, fmt.Errorf("stat static skill %q: %w", skillID, err)
 	}
-	files, err := loadSkillDirFiles(skillDir)
+	sk, err := p.loadCachedSkill(id, skillDir)
 	if err != nil {
 		return Skill{}, fmt.Errorf("load static skill %q: %w", id, err)
 	}
+	return sk, nil
+}
+
+func (p *StaticSkillProvider) loadCachedSkill(name, skillDir string) (Skill, error) {
+	stats, newest, err := statSkillDirFiles(skillDir)
+	if err != nil {
+		return Skill{}, err
+	}
+
+	p.mu.Lock()
+	if cached, ok := p.cache[name]; ok &&
+		cached.cachedAt.Sub(cached.newest) >= mtimeSafetyWindow &&
+		slices.Equal(cached.stats, stats) {
+		sk := cloneSkill(cached.skill)
+		p.mu.Unlock()
+		return sk, nil
+	}
+	p.mu.Unlock()
+
+	files, err := loadSkillDirFiles(skillDir)
+	if err != nil {
+		return Skill{}, err
+	}
+	p.loads.Add(1)
 	digest := computeBundleDigest(files)
-	return Skill{
-		Name:       id,
+	sk := Skill{
+		Name:       name,
 		Revision:   digest,
 		RevisionID: ShortRevisionID(digest),
 		Source:     "static",
 		Files:      files,
-	}, nil
+	}
+
+	p.mu.Lock()
+	p.cache[name] = cachedStaticSkill{
+		stats:    stats,
+		newest:   newest,
+		cachedAt: time.Now(),
+		skill:    cloneSkill(sk),
+	}
+	p.mu.Unlock()
+	return sk, nil
+}
+
+func cloneSkill(sk Skill) Skill {
+	cp := sk
+	if sk.Files != nil {
+		cp.Files = cloneFileMap(sk.Files)
+	}
+	return cp
+}
+
+func statSkillDirFiles(dir string) ([]staticFileStat, time.Time, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer func() { _ = root.Close() }()
+
+	var stats []staticFileStat
+	var newest time.Time
+	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if rel != "." && strings.HasPrefix(d.Name(), ".") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 || strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mt := info.ModTime()
+		if mt.After(newest) {
+			newest = mt
+		}
+		stats = append(stats, staticFileStat{
+			rel:     rel,
+			modUnix: mt.UnixNano(),
+			size:    info.Size(),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	sort.Slice(stats, func(i, j int) bool { return stats[i].rel < stats[j].rel })
+	return stats, newest, nil
 }
 
 func computeBundleDigest(files map[string][]byte) string {
@@ -154,9 +278,19 @@ func loadSkillDirFiles(dir string) (map[string][]byte, error) {
 	return files, err
 }
 
-// StaticToolProvider loads predetermined MCP server specs from a JSON file.
+// StaticToolProvider loads predetermined MCP server specs from a JSON file,
+// caching parsed specs by file path, modification time, and size.
 type StaticToolProvider struct {
 	configPath string
+
+	mu            sync.Mutex
+	cachedPath    string
+	cachedModTime time.Time
+	cachedSize    int64
+	cachedAt      time.Time
+	cachedSpecs   []MCPServerConfig
+	hasCache      bool
+	loads         atomic.Int64
 }
 
 // NewStaticToolProvider creates a JSON-file backed MCP ToolProvider.
@@ -169,6 +303,25 @@ func (p *StaticToolProvider) ListMCPServers(_ context.Context) ([]MCPServerConfi
 	if strings.TrimSpace(p.configPath) == "" {
 		return []MCPServerConfig{}, nil
 	}
+	info, err := os.Stat(p.configPath)
+	if err != nil {
+		return nil, fmt.Errorf("read static MCP config %q: %w", p.configPath, err)
+	}
+	modTime := info.ModTime()
+	size := info.Size()
+
+	p.mu.Lock()
+	if p.hasCache &&
+		p.cachedPath == p.configPath &&
+		p.cachedModTime.Equal(modTime) &&
+		p.cachedSize == size &&
+		p.cachedAt.Sub(p.cachedModTime) >= mtimeSafetyWindow {
+		cloned := cloneMCPConfigs(p.cachedSpecs)
+		p.mu.Unlock()
+		return cloned, nil
+	}
+	p.mu.Unlock()
+
 	data, err := os.ReadFile(p.configPath)
 	if err != nil {
 		return nil, fmt.Errorf("read static MCP config %q: %w", p.configPath, err)
@@ -191,5 +344,16 @@ func (p *StaticToolProvider) ListMCPServers(_ context.Context) ([]MCPServerConfi
 			specs[i].AuthMode = norm
 		}
 	}
+	p.loads.Add(1)
+
+	p.mu.Lock()
+	p.cachedPath = p.configPath
+	p.cachedModTime = modTime
+	p.cachedSize = size
+	p.cachedAt = time.Now()
+	p.cachedSpecs = cloneMCPConfigs(specs)
+	p.hasCache = true
+	p.mu.Unlock()
+
 	return specs, nil
 }

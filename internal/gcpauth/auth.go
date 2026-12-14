@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 
 	"golang.org/x/oauth2"
@@ -35,22 +36,55 @@ type TokenProvider interface {
 // (Cloud Run metadata server / Agent Identity, GOOGLE_APPLICATION_CREDENTIALS,
 // or local gcloud ADC).
 type ADCTokenProvider struct {
+	scopes          []string
+	tokenSourceFunc func(context.Context, ...string) (oauth2.TokenSource, error)
+
 	mu  sync.Mutex
 	src oauth2.TokenSource
 }
 
 // NewADCTokenProvider creates a lazily initialized ADC token provider.
-func NewADCTokenProvider() *ADCTokenProvider {
-	return &ADCTokenProvider{}
+// When no scopes are provided, it defaults to cloud-platform scope.
+func NewADCTokenProvider(scopes ...string) *ADCTokenProvider {
+	cleaned := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		cleaned = []string{cloudPlatformScope}
+	}
+	return &ADCTokenProvider{
+		scopes:          cleaned,
+		tokenSourceFunc: google.DefaultTokenSource,
+	}
 }
 
 // AccessToken returns a valid OAuth2 bearer token using ADC.
 func (p *ADCTokenProvider) AccessToken(ctx context.Context) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("resolve google ADC token source: %w", err)
+		}
+	}
 	p.mu.Lock()
 	src := p.src
 	if src == nil {
+		fn := p.tokenSourceFunc
+		if fn == nil {
+			fn = google.DefaultTokenSource
+		}
+		scopes := p.scopes
+		if len(scopes) == 0 {
+			scopes = []string{cloudPlatformScope}
+		}
 		var err error
-		src, err = google.DefaultTokenSource(ctx, cloudPlatformScope)
+		// Always bind the long-lived cached oauth2.TokenSource to
+		// context.Background() rather than the first caller's short-lived
+		// request context so subsequent token refreshes after ~1h do not
+		// fail permanently with context.Canceled.
+		src, err = fn(context.Background(), scopes...)
 		if err != nil {
 			p.mu.Unlock()
 			return "", fmt.Errorf("resolve google ADC token source: %w", err)

@@ -24,9 +24,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,12 +40,19 @@ import (
 )
 
 const (
-	maxResponseBytes      = 8 << 20  // 8 MiB default response cap
-	maxSingleSessionBytes = 16 << 20 // 16 MiB cap for single GetSession so oversized legacy sessions remain readable/deletable (D-1)
-	maxGEAPListPageSize   = 20       // keep ListSessions pages safely under 8 MiB (D-1)
-	maxGEAPEventsPageSize = 10       // keep /events pages bounded even with large :appendEvent stateDelta snapshots
-	lroPollInterval       = 200 * time.Millisecond
-	lroMaxPolls           = 25
+	maxResponseBytes       = 8 << 20  // 8 MiB default response cap
+	maxSingleSessionBytes  = 16 << 20 // 16 MiB cap for single GetSession so oversized legacy sessions remain readable/deletable (D-1)
+	maxGEAPListPageSize    = 20       // keep ListSessions pages safely under 8 MiB (D-1)
+	maxGEAPEventsPageSize  = 10       // keep /events pages bounded even with large :appendEvent stateDelta snapshots
+	lroInitialPollInterval = 200 * time.Millisecond
+	lroMaxPollInterval     = 2 * time.Second
+	lroDefaultTimeout      = 30 * time.Second
+	maxMemoryPatchWorkers  = 6
+)
+
+var (
+	geapMemoryNamePattern = regexp.MustCompile(`^projects/[a-zA-Z0-9._-]+/locations/[a-zA-Z0-9._-]+/reasoningEngines/[a-zA-Z0-9._-]+/memories/[a-zA-Z0-9._-]+$`)
+	geapOpNamePattern     = regexp.MustCompile(`^projects/[a-zA-Z0-9._-]+/locations/[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+)*/operations/[a-zA-Z0-9._-]+$`)
 )
 
 type sessionLockEntry struct {
@@ -59,6 +68,7 @@ type Config struct {
 	BaseURL               string
 	HTTPClient            *http.Client
 	Tokens                gcpauth.TokenProvider
+	Logger                *slog.Logger
 	SessionTTL            time.Duration
 	MemoryBankTTL         time.Duration
 	MemoryBankTTLOverride *time.Duration
@@ -74,7 +84,10 @@ type Client struct {
 	baseURL                 string
 	httpClient              *http.Client
 	tokens                  gcpauth.TokenProvider
+	logger                  *slog.Logger
 	pollInterval            time.Duration
+	lroMaxPollInterval      time.Duration
+	lroDefaultTimeout       time.Duration
 	sessionTTL              time.Duration
 	memoryBankTTL           time.Duration
 	patchGeneratedMemoryTTL bool
@@ -97,6 +110,10 @@ func NewClient(cfg Config) (*Client, error) {
 	if err := state.ValidateMemoryBankTTL(cfg.MemoryBankTTL); err != nil {
 		return nil, fmt.Errorf("geap state client: %w", err)
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	effectiveMemoryTTL := cfg.MemoryBankTTL
 	patchGeneratedMemoryTTL := false
 	if cfg.MemoryBankTTLOverride != nil {
@@ -106,6 +123,11 @@ func NewClient(cfg Config) (*Client, error) {
 		}
 		effectiveMemoryTTL = override
 		patchGeneratedMemoryTTL = effectiveMemoryTTL > 0 && effectiveMemoryTTL != cfg.MemoryBankTTL
+		if effectiveMemoryTTL == 0 && cfg.MemoryBankTTL > 0 {
+			logger.Warn("geap profile configures memory_bank_ttl=0s while engine default TTL is positive; GEAP engine default TTL will still apply to generated memories",
+				"engine_default_ttl", cfg.MemoryBankTTL.String(),
+			)
+		}
 	}
 	loc := strings.TrimSpace(cfg.Location)
 	if loc == "" {
@@ -130,7 +152,10 @@ func NewClient(cfg Config) (*Client, error) {
 		baseURL:                 baseURL,
 		httpClient:              httpClient,
 		tokens:                  tokens,
-		pollInterval:            lroPollInterval,
+		logger:                  logger,
+		pollInterval:            lroInitialPollInterval,
+		lroMaxPollInterval:      lroMaxPollInterval,
+		lroDefaultTimeout:       lroDefaultTimeout,
 		sessionTTL:              cfg.SessionTTL,
 		memoryBankTTL:           effectiveMemoryTTL,
 		patchGeneratedMemoryTTL: patchGeneratedMemoryTTL,
@@ -809,7 +834,7 @@ func (c *Client) GenerateMemories(ctx context.Context, scope string, events []st
 	if err := json.Unmarshal(op.Response, &genResp); err != nil {
 		return fmt.Errorf("geap generate memories decode response: %w", err)
 	}
-	var patchErrs []error
+	toPatch := make([]string, 0, len(genResp.GeneratedMemories))
 	for _, gm := range genResp.GeneratedMemories {
 		action := strings.ToUpper(strings.TrimSpace(gm.Action))
 		if action != "CREATED" && action != "UPDATED" {
@@ -819,17 +844,54 @@ func (c *Client) GenerateMemories(ctx context.Context, scope string, events []st
 		if memName == "" {
 			continue
 		}
-		if err := c.patchMemoryTTL(ctx, memName, c.memoryBankTTL); err != nil {
-			patchErrs = append(patchErrs, err)
-		}
+		toPatch = append(toPatch, memName)
 	}
+	if len(toPatch) == 0 {
+		return nil
+	}
+
+	patchErrs := make([]error, len(toPatch))
+	workers := min(maxMemoryPatchWorkers, len(toPatch))
+	jobs := make(chan int, len(toPatch))
+	for i := range toPatch {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				patchErrs[idx] = c.patchMemoryTTL(ctx, toPatch[idx], c.memoryBankTTL)
+			}
+		}()
+	}
+	wg.Wait()
 	return errors.Join(patchErrs...)
 }
 
-func (c *Client) patchMemoryTTL(ctx context.Context, memoryName string, ttl time.Duration) error {
+func validateGEAPMemoryName(memoryName string) (string, error) {
 	trimmed := strings.TrimLeft(strings.TrimSpace(memoryName), "/")
-	if trimmed == "" || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "://") || !strings.Contains(trimmed, "/memories/") {
-		return fmt.Errorf("geap patch memory ttl: invalid memory resource name %q", memoryName)
+	if trimmed == "" || strings.Contains(trimmed, "..") || !geapMemoryNamePattern.MatchString(trimmed) {
+		return "", fmt.Errorf("geap patch memory ttl: invalid memory resource name %q", memoryName)
+	}
+	return trimmed, nil
+}
+
+func validateGEAPOperationName(opName string) (string, error) {
+	trimmed := strings.TrimLeft(strings.TrimSpace(opName), "/")
+	if trimmed == "" || strings.Contains(trimmed, "..") || !geapOpNamePattern.MatchString(trimmed) {
+		return "", fmt.Errorf("geap operation: invalid operation resource name %q", opName)
+	}
+	return trimmed, nil
+}
+
+func (c *Client) patchMemoryTTL(ctx context.Context, memoryName string, ttl time.Duration) error {
+	trimmed, err := validateGEAPMemoryName(memoryName)
+	if err != nil {
+		return err
 	}
 	endpoint := fmt.Sprintf("%s/%s?updateMask=ttl", c.baseURL, trimmed)
 	payload := map[string]any{
@@ -854,20 +916,52 @@ func (c *Client) waitLRO(ctx context.Context, op lroResponse) error {
 }
 
 func (c *Client) waitLROResponse(ctx context.Context, op lroResponse) (lroResponse, error) {
-	for range lroMaxPolls {
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := c.lroDefaultTimeout
+		if timeout <= 0 {
+			timeout = lroDefaultTimeout
+		}
+		waitCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	interval := c.pollInterval
+	if interval <= 0 {
+		interval = lroInitialPollInterval
+	}
+	maxInterval := c.lroMaxPollInterval
+	if maxInterval <= 0 {
+		maxInterval = lroMaxPollInterval
+	}
+	if maxInterval < interval {
+		maxInterval = interval
+	}
+
+	for {
 		if op.Done {
 			if len(op.Error) > 0 {
 				return lroResponse{}, fmt.Errorf("operation %s failed: %v", op.Name, op.Error)
 			}
 			return op, nil
 		}
-		select {
-		case <-ctx.Done():
-			return lroResponse{}, ctx.Err()
-		case <-time.After(c.pollInterval):
+		trimmedOp, err := validateGEAPOperationName(op.Name)
+		if err != nil {
+			return lroResponse{}, err
 		}
-		opURL := fmt.Sprintf("%s/%s", c.baseURL, strings.TrimLeft(op.Name, "/"))
-		raw, err := c.doJSON(ctx, http.MethodGet, opURL, nil)
+		timer := time.NewTimer(interval)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return lroResponse{}, fmt.Errorf("operation %s did not complete before deadline: %w", op.Name, waitCtx.Err())
+		case <-timer.C:
+		}
+		if interval < maxInterval {
+			interval = min(interval*2, maxInterval)
+		}
+		opURL := fmt.Sprintf("%s/%s", c.baseURL, trimmedOp)
+		raw, err := c.doJSON(waitCtx, http.MethodGet, opURL, nil)
 		if err != nil {
 			return lroResponse{}, err
 		}
@@ -876,13 +970,6 @@ func (c *Client) waitLROResponse(ctx context.Context, op lroResponse) (lroRespon
 			return lroResponse{}, fmt.Errorf("decode lro status: %w", err)
 		}
 	}
-	if op.Done {
-		if len(op.Error) > 0 {
-			return lroResponse{}, fmt.Errorf("operation %s failed: %v", op.Name, op.Error)
-		}
-		return op, nil
-	}
-	return lroResponse{}, fmt.Errorf("operation %s did not complete within poll limit", op.Name)
 }
 
 func (c *Client) doJSON(ctx context.Context, method, reqURL string, body any) ([]byte, error) {

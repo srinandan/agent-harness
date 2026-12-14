@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -157,6 +158,7 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, _ = io.Copy(io.Discard, unauthResp.Body)
 	_ = unauthResp.Body.Close()
 	if unauthResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("missing proxy token status = %d, want 401", unauthResp.StatusCode)
@@ -197,6 +199,7 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 
 	// 1. Platform MCP gets Agent Identity ADC + quota project, stripping inbound headers.
 	r1 := postViaProxy(platSpec, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	_, _ = io.Copy(io.Discard, r1.Body)
 	_ = r1.Body.Close()
 	if r1.StatusCode != http.StatusOK {
 		t.Fatalf("platform proxy status = %d, want 200", r1.StatusCode)
@@ -215,8 +218,10 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 
 	// 2. Data-plane MCP gets Alice's OBO token (and caches second call).
 	r2 := postViaProxy(dataSpec, `{"jsonrpc":"2.0","id":2,"method":"tools/call"}`)
+	_, _ = io.Copy(io.Discard, r2.Body)
 	_ = r2.Body.Close()
 	r3 := postViaProxy(dataSpec, `{"jsonrpc":"2.0","id":3,"method":"tools/call"}`)
+	_, _ = io.Copy(io.Discard, r3.Body)
 	_ = r3.Body.Close()
 	unbindAlice()
 	turnSpan.End("gemini-4-hydrogen-medium", "done", nil)
@@ -238,6 +243,7 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 		Caller: auth.CallerIdentity{Subject: "user-bob"},
 	})
 	r4 := postViaProxy(dataSpecBob, `{"jsonrpc":"2.0","id":4,"method":"tools/call"}`)
+	_, _ = io.Copy(io.Discard, r4.Body)
 	_ = r4.Body.Close()
 	unbindBob()
 

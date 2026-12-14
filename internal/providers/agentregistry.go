@@ -46,7 +46,64 @@ const (
 	maxToolSpecBytes                    = 150 * 1024 // 150 KiB Agent Registry TOOL_SPEC cap (ADR-0022)
 	defaultMaxCachedRevisions           = 64
 	defaultBindingsCacheTTL             = 60 * time.Second
+	maxRegistryFetchWorkers             = 6
 )
+
+type singleflightCall[T any] struct {
+	done chan struct{}
+	val  T
+	err  error
+}
+
+type singleflightGroup[T any] struct {
+	mu    sync.Mutex
+	calls map[string]*singleflightCall[T]
+}
+
+func (g *singleflightGroup[T]) Do(ctx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*singleflightCall[T])
+	}
+	if c, ok := g.calls[key]; ok {
+		g.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.val, c.err
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		}
+	}
+	c := &singleflightCall[T]{done: make(chan struct{})}
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			delete(g.calls, key)
+			g.mu.Unlock()
+			close(c.done)
+		}()
+		c.val, c.err = fn(context.WithoutCancel(ctx))
+	}()
+
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+}
+
+type serviceToolSpecResult struct {
+	tools         []RegistryToolSpec
+	authoritative bool
+}
 
 var (
 	skillShortIDPattern    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
@@ -104,6 +161,9 @@ type AgentRegistryProvider struct {
 	cacheMu    sync.Mutex
 	cache      map[string]map[string][]byte // immutable revision name -> extracted files
 	cacheOrder []string                     // LRU order (oldest first)
+
+	revisionSF singleflightGroup[map[string][]byte]
+	toolSpecSF singleflightGroup[serviceToolSpecResult]
 }
 
 // NewAgentRegistryProvider constructs an Agent Registry dynamic provider.
@@ -208,10 +268,10 @@ type arSkill struct {
 }
 
 // ListSkills fetches all enabled skills and downloads their immutable revision
-// ZIP archives from Agent Registry.
+// ZIP archives from Agent Registry using a bounded worker pool.
 func (p *AgentRegistryProvider) ListSkills(ctx context.Context) ([]Skill, error) {
 	endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/skills", p.baseURL, p.projectID, p.location)
-	var out []Skill
+	var enabled []arSkill
 	pageToken := ""
 
 	for {
@@ -223,26 +283,67 @@ func (p *AgentRegistryProvider) ListSkills(ctx context.Context) ([]Skill, error)
 			if item.TargetState == "TARGET_STATE_DISABLED" || item.DefaultRevision == "" {
 				continue
 			}
-			files, err := p.fetchRevisionFiles(ctx, item.DefaultRevision)
-			if err != nil {
-				return nil, fmt.Errorf("fetch skill revision %q: %w", item.DefaultRevision, err)
-			}
-			out = append(out, Skill{
-				Name:        normalizeSkillName(shortResourceID(item.Name)),
-				UID:         item.UID,
-				SkillID:     item.SkillID,
-				DisplayName: item.DisplayName,
-				Description: item.Description,
-				Revision:    item.DefaultRevision,
-				RevisionID:  ShortRevisionID(item.DefaultRevision),
-				Source:      "agent-registry",
-				Files:       files,
-			})
+			enabled = append(enabled, item)
 		}
 		if page.NextPageToken == "" {
 			break
 		}
 		pageToken = page.NextPageToken
+	}
+	if len(enabled) == 0 {
+		return nil, nil
+	}
+
+	out := make([]Skill, len(enabled))
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	workers := min(maxRegistryFetchWorkers, len(enabled))
+	jobs := make(chan int, len(enabled))
+	for i := range enabled {
+		jobs <- i
+	}
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				item := enabled[idx]
+				files, err := p.fetchRevisionFiles(workCtx, item.DefaultRevision)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("fetch skill revision %q: %w", item.DefaultRevision, err)
+						cancel()
+					})
+					return
+				}
+				out[idx] = Skill{
+					Name:        normalizeSkillName(shortResourceID(item.Name)),
+					UID:         item.UID,
+					SkillID:     item.SkillID,
+					DisplayName: item.DisplayName,
+					Description: item.Description,
+					Revision:    item.DefaultRevision,
+					RevisionID:  ShortRevisionID(item.DefaultRevision),
+					Source:      "agent-registry",
+					Files:       files,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }
@@ -482,7 +583,12 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 		return nil, err
 	}
 
-	out := make([]MCPServerConfig, 0, len(mcpBindings))
+	type resolvedBinding struct {
+		binding arBinding
+		srv     arMCPServer
+		httpURL string
+	}
+	candidates := make([]resolvedBinding, 0, len(mcpBindings))
 	for _, b := range mcpBindings {
 		targetURN := strings.TrimSpace(b.Target.Identifier)
 		srv, ok := serversByURN[targetURN]
@@ -493,34 +599,61 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 		if httpURL == "" {
 			continue
 		}
-		tools, specSource, authoritative := p.resolveMCPServerTools(ctx, srv)
-		spec := MCPServerConfig{
-			Name:                    boundMCPServerName(srv),
-			URL:                     httpURL,
-			CloudRunIAM:             isCloudRunHost(httpURL),
-			RegistryManaged:         true,
-			RegistrySpecSource:      specSource,
-			HasAuthoritativeSchemas: authoritative,
-			RegistryTools:           tools,
+		candidates = append(candidates, resolvedBinding{
+			binding: b,
+			srv:     srv,
+			httpURL: httpURL,
+		})
+	}
+
+	out := make([]MCPServerConfig, len(candidates))
+	if len(candidates) > 0 {
+		workers := min(maxRegistryFetchWorkers, len(candidates))
+		jobs := make(chan int, len(candidates))
+		for i := range candidates {
+			jobs <- i
 		}
-		if b.AuthProviderBinding != nil && strings.TrimSpace(b.AuthProviderBinding.AuthProvider) != "" {
-			spec.AuthProviderID = strings.TrimSpace(b.AuthProviderBinding.AuthProvider)
-			spec.Scopes = append([]string(nil), b.AuthProviderBinding.Scopes...)
-			spec.ContinueURI = strings.TrimSpace(b.AuthProviderBinding.ContinueURI)
-			if len(spec.Scopes) > 0 || spec.ContinueURI != "" {
-				spec.AuthMode = "obo"
-			} else {
-				spec.AuthMode = "auth_manager"
-				p.logger.WarnContext(ctx, "agent registry binding has no scopes or continue_uri; classified as agent-scoped auth_manager (pass --auth-provider-binding-scopes for per-user 3LO OBO)",
-					"server_name", spec.Name,
-					"auth_provider_id", spec.AuthProviderID,
-				)
-			}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					c := candidates[idx]
+					tools, specSource, authoritative := p.resolveMCPServerTools(ctx, c.srv)
+					spec := MCPServerConfig{
+						Name:                    boundMCPServerName(c.srv),
+						URL:                     c.httpURL,
+						CloudRunIAM:             isCloudRunHost(c.httpURL),
+						RegistryManaged:         true,
+						RegistrySpecSource:      specSource,
+						HasAuthoritativeSchemas: authoritative,
+						RegistryTools:           tools,
+					}
+					if c.binding.AuthProviderBinding != nil && strings.TrimSpace(c.binding.AuthProviderBinding.AuthProvider) != "" {
+						spec.AuthProviderID = strings.TrimSpace(c.binding.AuthProviderBinding.AuthProvider)
+						spec.Scopes = append([]string(nil), c.binding.AuthProviderBinding.Scopes...)
+						spec.ContinueURI = strings.TrimSpace(c.binding.AuthProviderBinding.ContinueURI)
+						if len(spec.Scopes) > 0 || spec.ContinueURI != "" {
+							spec.AuthMode = "obo"
+						} else {
+							spec.AuthMode = "auth_manager"
+							p.logger.WarnContext(ctx, "agent registry binding has no scopes or continue_uri; classified as agent-scoped auth_manager (pass --auth-provider-binding-scopes for per-user 3LO OBO)",
+								"server_name", spec.Name,
+								"auth_provider_id", spec.AuthProviderID,
+							)
+						}
+					}
+					out[idx] = spec
+				}
+			}()
 		}
-		out = append(out, spec)
+		wg.Wait()
 	}
 	p.storeBindingsCache(out)
-	return cloneMCPConfigs(out), nil
+	return out, nil
 }
 
 func (p *AgentRegistryProvider) storeBindingsCache(items []MCPServerConfig) {
@@ -645,30 +778,42 @@ func extractServiceResourceName(attrs map[string]json.RawMessage) (string, bool)
 }
 
 func (p *AgentRegistryProvider) fetchServiceToolSpec(ctx context.Context, serviceResource string) ([]RegistryToolSpec, bool, error) {
-	endpoint := fmt.Sprintf("%s/%s", p.bindingsBaseURL, serviceResource)
-	body, err := p.doGet(ctx, endpoint)
+	res, err := p.toolSpecSF.Do(ctx, serviceResource, func(sfCtx context.Context) (serviceToolSpecResult, error) {
+		endpoint := fmt.Sprintf("%s/%s", p.bindingsBaseURL, serviceResource)
+		body, err := p.doGet(sfCtx, endpoint)
+		if err != nil {
+			return serviceToolSpecResult{}, err
+		}
+		var svc arService
+		if err := json.Unmarshal(body, &svc); err != nil {
+			return serviceToolSpecResult{}, fmt.Errorf("decode service %s: %w", serviceResource, err)
+		}
+		if svc.MCPServerSpec == nil || !strings.EqualFold(strings.TrimSpace(svc.MCPServerSpec.Type), "TOOL_SPEC") {
+			return serviceToolSpecResult{}, nil
+		}
+		rawSpec := bytes.TrimSpace(svc.MCPServerSpec.Content)
+		if len(rawSpec) == 0 || bytes.Equal(rawSpec, []byte("null")) {
+			return serviceToolSpecResult{}, nil
+		}
+		if len(rawSpec) > maxToolSpecBytes {
+			return serviceToolSpecResult{}, fmt.Errorf("service %s TOOL_SPEC exceeds %d-byte cap (%d bytes)", serviceResource, maxToolSpecBytes, len(rawSpec))
+		}
+		tools, err := parseToolSpecContent(rawSpec)
+		if err != nil {
+			return serviceToolSpecResult{}, fmt.Errorf("parse service %s TOOL_SPEC: %w", serviceResource, err)
+		}
+		return serviceToolSpecResult{
+			tools:         tools,
+			authoritative: allToolsHaveInputSchema(tools),
+		}, nil
+	})
 	if err != nil {
 		return nil, false, err
 	}
-	var svc arService
-	if err := json.Unmarshal(body, &svc); err != nil {
-		return nil, false, fmt.Errorf("decode service %s: %w", serviceResource, err)
-	}
-	if svc.MCPServerSpec == nil || !strings.EqualFold(strings.TrimSpace(svc.MCPServerSpec.Type), "TOOL_SPEC") {
+	if len(res.tools) == 0 {
 		return nil, false, nil
 	}
-	rawSpec := bytes.TrimSpace(svc.MCPServerSpec.Content)
-	if len(rawSpec) == 0 || bytes.Equal(rawSpec, []byte("null")) {
-		return nil, false, nil
-	}
-	if len(rawSpec) > maxToolSpecBytes {
-		return nil, false, fmt.Errorf("service %s TOOL_SPEC exceeds %d-byte cap (%d bytes)", serviceResource, maxToolSpecBytes, len(rawSpec))
-	}
-	tools, err := parseToolSpecContent(rawSpec)
-	if err != nil {
-		return nil, false, fmt.Errorf("parse service %s TOOL_SPEC: %w", serviceResource, err)
-	}
-	return tools, allToolsHaveInputSchema(tools), nil
+	return cloneRegistryTools(res.tools), res.authoritative, nil
 }
 
 func parseToolSpecContent(raw []byte) ([]RegistryToolSpec, error) {
@@ -895,26 +1040,41 @@ func (p *AgentRegistryProvider) fetchRevisionFiles(ctx context.Context, revision
 	}
 	p.cacheMu.Unlock()
 
-	mediaURL := fmt.Sprintf("%s/%s?alt=media", p.baseURL, rev)
-	body, err := p.doGet(ctx, mediaURL)
-	if err != nil {
-		return nil, err
-	}
-	files, err := extractZipSafely(body)
-	if err != nil {
-		return nil, err
-	}
+	files, err := p.revisionSF.Do(ctx, rev, func(sfCtx context.Context) (map[string][]byte, error) {
+		p.cacheMu.Lock()
+		if cached, ok := p.cache[rev]; ok {
+			p.touchCacheOrderLocked(rev)
+			cloned := cloneFileMap(cached)
+			p.cacheMu.Unlock()
+			return cloned, nil
+		}
+		p.cacheMu.Unlock()
 
-	p.cacheMu.Lock()
-	if _, exists := p.cache[rev]; !exists && len(p.cacheOrder) >= p.maxCachedRevisions {
-		evict := p.cacheOrder[0]
-		p.cacheOrder = p.cacheOrder[1:]
-		delete(p.cache, evict)
+		mediaURL := fmt.Sprintf("%s/%s?alt=media", p.baseURL, rev)
+		body, err := p.doGet(sfCtx, mediaURL)
+		if err != nil {
+			return nil, err
+		}
+		extracted, err := extractZipSafely(body)
+		if err != nil {
+			return nil, err
+		}
+
+		p.cacheMu.Lock()
+		if _, exists := p.cache[rev]; !exists && len(p.cacheOrder) >= p.maxCachedRevisions {
+			evict := p.cacheOrder[0]
+			p.cacheOrder = p.cacheOrder[1:]
+			delete(p.cache, evict)
+		}
+		p.cache[rev] = cloneFileMap(extracted)
+		p.touchCacheOrderLocked(rev)
+		p.cacheMu.Unlock()
+		return extracted, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	p.cache[rev] = cloneFileMap(files)
-	p.touchCacheOrderLocked(rev)
-	p.cacheMu.Unlock()
-	return files, nil
+	return cloneFileMap(files), nil
 }
 
 func (p *AgentRegistryProvider) touchCacheOrderLocked(revision string) {
