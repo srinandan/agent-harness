@@ -15,10 +15,18 @@
 package gchat
 
 import (
+	"container/list"
 	"errors"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	// DefaultMaxSessions bounds in-memory SessionStore entries via LRU eviction.
+	DefaultMaxSessions = 4096
+	// DefaultSessionTTL bounds how long an idle SessionStore entry stays cached.
+	DefaultSessionTTL = 24 * time.Hour
 )
 
 var (
@@ -32,17 +40,54 @@ type sessionKey struct {
 	threadName string
 }
 
-// SessionStore partitions A2A contextId mappings by (tenant, space, thread) for
-// shared spaces and by (tenant, space) with explicit /new resets for 1:1 DMs.
-type SessionStore struct {
-	mu      sync.Mutex
-	entries map[sessionKey]string
+type sessionEntry struct {
+	key          sessionKey
+	contextID    string
+	pendingOwner string
+	lastAccess   time.Time
 }
 
-// NewSessionStore creates an empty in-memory SessionStore.
+// SessionStore partitions A2A contextId mappings (and any pending plan/consent
+// owner) by (tenant, space, thread) for shared spaces and by (tenant, space)
+// with explicit /new resets for 1:1 DMs. Entries are bounded by LRU capacity
+// and idle TTL, and guarded against stale writes racing with PurgeSpace.
+type SessionStore struct {
+	mu                sync.Mutex
+	entries           map[sessionKey]*list.Element
+	lru               *list.List // front = most recently used, back = least recently used
+	maxEntries        int
+	idleTTL           time.Duration
+	nowFn             func() time.Time
+	purgeSeq          uint64
+	spacePurgeSeq     map[string]uint64
+	evictedPurgeFloor uint64
+}
+
+// NewSessionStore creates a bounded in-memory SessionStore with default LRU
+// capacity and idle TTL.
 func NewSessionStore() *SessionStore {
+	return NewSessionStoreWithOptions(DefaultMaxSessions, DefaultSessionTTL, nil)
+}
+
+// NewSessionStoreWithOptions creates a bounded, idle-TTL-evicted SessionStore.
+// Non-positive maxEntries or idleTTL fall back to DefaultMaxSessions / DefaultSessionTTL.
+func NewSessionStoreWithOptions(maxEntries int, idleTTL time.Duration, nowFn func() time.Time) *SessionStore {
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxSessions
+	}
+	if idleTTL <= 0 {
+		idleTTL = DefaultSessionTTL
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &SessionStore{
-		entries: make(map[sessionKey]string),
+		entries:       make(map[sessionKey]*list.Element),
+		lru:           list.New(),
+		maxEntries:    maxEntries,
+		idleTTL:       idleTTL,
+		nowFn:         nowFn,
+		spacePurgeSeq: make(map[string]uint64),
 	}
 }
 
@@ -75,10 +120,43 @@ func makeSessionKey(space *Space, user *User, threadName string) sessionKey {
 	}
 }
 
+func isHistoryOff(space *Space) bool {
+	return space != nil && strings.EqualFold(strings.TrimSpace(space.SpaceHistoryState), HistoryStateOff)
+}
+
+// SpaceEpoch returns the current purge generation for spaceName. Callers
+// snapshotting this before an asynchronous turn can pass it to SetIfEpoch /
+// SetPendingOwnerIfEpoch so an in-flight turn cannot re-insert stale state
+// after PurgeSpace runs.
+func (s *SessionStore) SpaceEpoch(spaceName string) uint64 {
+	target := strings.TrimSpace(spaceName)
+	if target == "" {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.spaceEpochLocked(target)
+}
+
+func (s *SessionStore) spaceEpochLocked(spaceName string) uint64 {
+	if seq, ok := s.spacePurgeSeq[spaceName]; ok {
+		return seq
+	}
+	return s.evictedPurgeFloor
+}
+
+// Len returns the number of active non-expired session entries.
+func (s *SessionStore) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneExpiredLocked(s.nowFn())
+	return s.lru.Len()
+}
+
 // Get returns the active A2A contextId for this conversation, if any.
 // Always returns empty when HISTORY_OFF is enabled on the space.
 func (s *SessionStore) Get(space *Space, user *User, threadName string) string {
-	if space != nil && strings.EqualFold(strings.TrimSpace(space.SpaceHistoryState), HistoryStateOff) {
+	if isHistoryOff(space) {
 		return ""
 	}
 	key := makeSessionKey(space, user, threadName)
@@ -87,26 +165,140 @@ func (s *SessionStore) Get(space *Space, user *User, threadName string) string {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.entries[key]
+	now := s.nowFn()
+	s.pruneExpiredLocked(now)
+	elem, ok := s.entries[key]
+	if !ok {
+		return ""
+	}
+	entry := elem.Value.(*sessionEntry)
+	entry.lastAccess = now
+	s.lru.MoveToFront(elem)
+	return entry.contextID
 }
 
 // Set records the active A2A contextId for this conversation.
 // Does not persist anything when HISTORY_OFF is enabled on the space.
 func (s *SessionStore) Set(space *Space, user *User, threadName, contextID string) {
-	if space != nil && strings.EqualFold(strings.TrimSpace(space.SpaceHistoryState), HistoryStateOff) {
-		return
+	s.setContext(space, user, threadName, contextID, false, 0)
+}
+
+// SetIfEpoch records the active A2A contextId only if the space has not been
+// purged since expectedEpoch was snapshotted.
+func (s *SessionStore) SetIfEpoch(space *Space, user *User, threadName, contextID string, expectedEpoch uint64) bool {
+	return s.setContext(space, user, threadName, contextID, true, expectedEpoch)
+}
+
+func (s *SessionStore) setContext(space *Space, user *User, threadName, contextID string, checkEpoch bool, expectedEpoch uint64) bool {
+	if isHistoryOff(space) {
+		return false
 	}
 	ctxID := strings.TrimSpace(contextID)
 	key := makeSessionKey(space, user, threadName)
 	if key.spaceName == "" || ctxID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowFn()
+	s.pruneExpiredLocked(now)
+	if checkEpoch && s.spaceEpochLocked(key.spaceName) != expectedEpoch {
+		return false
+	}
+	if elem, ok := s.entries[key]; ok {
+		entry := elem.Value.(*sessionEntry)
+		entry.contextID = ctxID
+		entry.lastAccess = now
+		s.lru.MoveToFront(elem)
+		return true
+	}
+	s.evictIfFullLocked()
+	elem := s.lru.PushFront(&sessionEntry{
+		key:        key,
+		contextID:  ctxID,
+		lastAccess: now,
+	})
+	s.entries[key] = elem
+	return true
+}
+
+// PendingOwner returns the Chat user resource name (users/...) that owns a
+// pending plan approval or authorization consent in this conversation, if any.
+func (s *SessionStore) PendingOwner(space *Space, user *User, threadName string) string {
+	if isHistoryOff(space) {
+		return ""
+	}
+	key := makeSessionKey(space, user, threadName)
+	if key.spaceName == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneExpiredLocked(s.nowFn())
+	elem, ok := s.entries[key]
+	if !ok {
+		return ""
+	}
+	return elem.Value.(*sessionEntry).pendingOwner
+}
+
+// SetPendingOwnerIfEpoch records the owner of a pending plan/consent for this
+// conversation unless the space was purged since expectedEpoch.
+func (s *SessionStore) SetPendingOwnerIfEpoch(space *Space, user *User, threadName, ownerUserName string, expectedEpoch uint64) bool {
+	if isHistoryOff(space) {
+		return false
+	}
+	owner := strings.TrimSpace(ownerUserName)
+	key := makeSessionKey(space, user, threadName)
+	if key.spaceName == "" || owner == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowFn()
+	s.pruneExpiredLocked(now)
+	if s.spaceEpochLocked(key.spaceName) != expectedEpoch {
+		return false
+	}
+	if elem, ok := s.entries[key]; ok {
+		entry := elem.Value.(*sessionEntry)
+		entry.pendingOwner = owner
+		entry.lastAccess = now
+		s.lru.MoveToFront(elem)
+		return true
+	}
+	s.evictIfFullLocked()
+	elem := s.lru.PushFront(&sessionEntry{
+		key:          key,
+		pendingOwner: owner,
+		lastAccess:   now,
+	})
+	s.entries[key] = elem
+	return true
+}
+
+// ClearPendingOwner clears any pending plan/consent owner for this conversation.
+func (s *SessionStore) ClearPendingOwner(space *Space, user *User, threadName string) {
+	key := makeSessionKey(space, user, threadName)
+	if key.spaceName == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.entries[key] = ctxID
+	elem, ok := s.entries[key]
+	if !ok {
+		return
+	}
+	entry := elem.Value.(*sessionEntry)
+	entry.pendingOwner = ""
+	if entry.contextID == "" {
+		s.lru.Remove(elem)
+		delete(s.entries, key)
+	}
 }
 
-// Reset clears the active A2A contextId for this conversation (used by /new).
+// Reset clears the active A2A contextId and any pending owner for this
+// conversation (used by /new).
 func (s *SessionStore) Reset(space *Space, user *User, threadName string) {
 	key := makeSessionKey(space, user, threadName)
 	if key.spaceName == "" {
@@ -114,11 +306,15 @@ func (s *SessionStore) Reset(space *Space, user *User, threadName string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.entries, key)
+	if elem, ok := s.entries[key]; ok {
+		s.lru.Remove(elem)
+		delete(s.entries, key)
+	}
 }
 
 // PurgeSpace removes every stored session mapping belonging to spaceName
-// (called on removedFromSpacePayload regardless of which user removed the app).
+// (called on removedFromSpacePayload regardless of which user removed the app)
+// and advances the space's purge epoch so in-flight turns cannot re-insert stale entries.
 func (s *SessionStore) PurgeSpace(spaceName string) int {
 	target := strings.TrimSpace(spaceName)
 	if target == "" {
@@ -126,14 +322,62 @@ func (s *SessionStore) PurgeSpace(spaceName string) int {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.purgeSeq++
+	s.spacePurgeSeq[target] = s.purgeSeq
+	if len(s.spacePurgeSeq) > s.maxEntries {
+		var oldestSpace string
+		var oldestSeq uint64
+		for sp, seq := range s.spacePurgeSeq {
+			if oldestSpace == "" || seq < oldestSeq {
+				oldestSpace = sp
+				oldestSeq = seq
+			}
+		}
+		if oldestSpace != "" {
+			delete(s.spacePurgeSeq, oldestSpace)
+			if oldestSeq > s.evictedPurgeFloor {
+				s.evictedPurgeFloor = oldestSeq
+			}
+		}
+	}
+
 	removed := 0
-	for k := range s.entries {
+	for k, elem := range s.entries {
 		if k.spaceName == target {
+			s.lru.Remove(elem)
 			delete(s.entries, k)
 			removed++
 		}
 	}
 	return removed
+}
+
+func (s *SessionStore) pruneExpiredLocked(now time.Time) {
+	cutoff := now.Add(-s.idleTTL)
+	for {
+		back := s.lru.Back()
+		if back == nil {
+			return
+		}
+		entry := back.Value.(*sessionEntry)
+		if !entry.lastAccess.Before(cutoff) {
+			return
+		}
+		s.lru.Remove(back)
+		delete(s.entries, entry.key)
+	}
+}
+
+func (s *SessionStore) evictIfFullLocked() {
+	for s.lru.Len() >= s.maxEntries {
+		back := s.lru.Back()
+		if back == nil {
+			return
+		}
+		entry := back.Value.(*sessionEntry)
+		s.lru.Remove(back)
+		delete(s.entries, entry.key)
+	}
 }
 
 // TaskRecord tracks an in-flight or recently completed Chat-initiated A2A turn
@@ -149,6 +393,8 @@ type TaskRecord struct {
 	A2AState      string
 	PendingPrompt string
 	Done          bool
+	Acted         bool
+	ActedAction   string
 	Result        *OutgoingMessage
 	ErrMessage    string
 	CreatedAt     time.Time
@@ -235,10 +481,7 @@ func (t *TaskTracker) Complete(localID string, a2aTask A2ATask, msg OutgoingMess
 	rec.Result = &msgCopy
 	rec.ErrMessage = errMessage
 	rec.UpdatedAt = t.nowFn()
-	if !rec.Done {
-		rec.Done = true
-		close(rec.ready)
-	}
+	closeReadyLocked(rec)
 }
 
 // Get returns a snapshot copy of a non-expired TaskRecord.
@@ -251,15 +494,45 @@ func (t *TaskTracker) Get(localID string) (TaskRecord, bool) {
 	if !ok {
 		return TaskRecord{}, false
 	}
-	cp := *rec
-	if rec.Result != nil {
-		msgCopy := *rec.Result
-		cp.Result = &msgCopy
-	}
-	return cp, true
+	return snapshotRecord(rec), true
 }
 
-// PurgeSpace removes all task records belonging to spaceName.
+// ClaimAction atomically marks a non-expired TaskRecord as acted upon for
+// one-shot card actions (plan approve, plan reject, auth resume) so concurrent
+// or duplicate button clicks cannot fire duplicate RPCs to Brain.
+func (t *TaskTracker) ClaimAction(localID, action string) (rec TaskRecord, found bool, claimed bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.pruneLocked()
+	r, ok := t.records[strings.TrimSpace(localID)]
+	if !ok {
+		return TaskRecord{}, false, false
+	}
+	if r.Acted {
+		return snapshotRecord(r), true, false
+	}
+	r.Acted = true
+	r.ActedAction = strings.TrimSpace(action)
+	r.UpdatedAt = t.nowFn()
+	return snapshotRecord(r), true, true
+}
+
+// ReleaseAction clears a previously claimed action (used when a transient
+// downstream failure occurs before the action took effect so the user can retry).
+func (t *TaskTracker) ReleaseAction(localID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if r, ok := t.records[strings.TrimSpace(localID)]; ok {
+		r.Acted = false
+		r.ActedAction = ""
+		r.UpdatedAt = t.nowFn()
+	}
+}
+
+// PurgeSpace removes all task records belonging to spaceName and safely
+// unblocks any goroutines waiting on rec.ready without double-closing.
 func (t *TaskTracker) PurgeSpace(spaceName string) int {
 	target := strings.TrimSpace(spaceName)
 	if target == "" {
@@ -270,6 +543,7 @@ func (t *TaskTracker) PurgeSpace(spaceName string) int {
 	removed := 0
 	for id, rec := range t.records {
 		if rec.SpaceName == target {
+			closeReadyLocked(rec)
 			delete(t.records, id)
 			removed++
 		}
@@ -281,6 +555,7 @@ func (t *TaskTracker) pruneLocked() {
 	cutoff := t.nowFn().Add(-t.ttl)
 	for id, rec := range t.records {
 		if rec.UpdatedAt.Before(cutoff) {
+			closeReadyLocked(rec)
 			delete(t.records, id)
 		}
 	}
@@ -303,4 +578,20 @@ func (t *TaskTracker) evictOldestCompletedLocked() bool {
 	}
 	delete(t.records, oldestID)
 	return true
+}
+
+func closeReadyLocked(rec *TaskRecord) {
+	if !rec.Done {
+		rec.Done = true
+		close(rec.ready)
+	}
+}
+
+func snapshotRecord(rec *TaskRecord) TaskRecord {
+	cp := *rec
+	if rec.Result != nil {
+		msgCopy := *rec.Result
+		cp.Result = &msgCopy
+	}
+	return cp
 }

@@ -17,11 +17,14 @@ package gchat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 )
@@ -206,5 +209,64 @@ func TestRESTChatClient(t *testing.T) {
 	}
 	if err := client.PatchMessage(context.Background(), "spaces/AAA", OutgoingMessage{}); err == nil {
 		t.Fatalf("expected error on invalid message name")
+	}
+}
+
+type ctxCheckingTokenSource struct {
+	ctx   context.Context
+	calls atomic.Int32
+}
+
+func (s *ctxCheckingTokenSource) Token() (*oauth2.Token, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
+	n := s.calls.Add(1)
+	if n == 1 {
+		return &oauth2.Token{AccessToken: "tok-1"}, nil
+	}
+	return &oauth2.Token{AccessToken: "tok-2"}, nil
+}
+
+func TestChatBotTokenProviderSurvivesFirstRequestCtxCancel(t *testing.T) {
+	var initCalls atomic.Int32
+	var capturedSrcCtx context.Context
+
+	prov := &ChatBotTokenProvider{
+		sourceFn: func(ctx context.Context, scopes ...string) (oauth2.TokenSource, error) {
+			initCalls.Add(1)
+			capturedSrcCtx = ctx
+			if len(scopes) != 1 || scopes[0] != chatBotScope {
+				t.Errorf("unexpected scopes: %v", scopes)
+			}
+			return &ctxCheckingTokenSource{ctx: ctx}, nil
+		},
+	}
+
+	// First request uses a short-lived context (like 5s ackCtx) that gets canceled immediately.
+	reqCtx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	tok1, err := prov.AccessToken(reqCtx1)
+	cancel1()
+	if err != nil || tok1 != "tok-1" {
+		t.Fatalf("first AccessToken: tok=%q err=%v", tok1, err)
+	}
+	if capturedSrcCtx == nil || capturedSrcCtx.Err() != nil {
+		t.Fatalf("token source captured canceled request context: err=%v", capturedSrcCtx.Err())
+	}
+
+	// Subsequent refresh after first request context is canceled must still succeed.
+	tok2, err := prov.AccessToken(context.Background())
+	if err != nil || tok2 != "tok-2" {
+		t.Fatalf("second AccessToken after first ctx cancel: tok=%q err=%v", tok2, err)
+	}
+	if initCalls.Load() != 1 {
+		t.Fatalf("expected DefaultTokenSource to be initialized once, got %d", initCalls.Load())
+	}
+
+	// An already-canceled caller context fails fast.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := prov.AccessToken(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for already-canceled ctx, got %v", err)
 	}
 }

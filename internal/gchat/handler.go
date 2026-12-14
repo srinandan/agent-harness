@@ -28,26 +28,29 @@ import (
 
 // Handler serves Google Workspace Add-on Chat webhooks and /v1/health.
 type Handler struct {
-	cfg      Config
-	verifier RequestVerifier
-	agent    AgentClient
-	poster   ChatPoster
-	sessions *SessionStore
-	tasks    *TaskTracker
-	logger   *slog.Logger
+	cfg        Config
+	verifier   RequestVerifier
+	agent      AgentClient
+	poster     ChatPoster
+	sessions   *SessionStore
+	tasks      *TaskTracker
+	logger     *slog.Logger
+	baseCtx    context.Context
+	cancelBase context.CancelFunc
 
 	bgWG sync.WaitGroup
 }
 
 // HandlerDeps collects collaborators for NewHandler.
 type HandlerDeps struct {
-	Config   Config
-	Verifier RequestVerifier
-	Agent    AgentClient
-	Poster   ChatPoster
-	Sessions *SessionStore
-	Tasks    *TaskTracker
-	Logger   *slog.Logger
+	Config      Config
+	Verifier    RequestVerifier
+	Agent       AgentClient
+	Poster      ChatPoster
+	Sessions    *SessionStore
+	Tasks       *TaskTracker
+	Logger      *slog.Logger
+	BaseContext context.Context
 }
 
 // NewHandler constructs a Google Chat Workspace Add-on HTTP handler.
@@ -73,20 +76,47 @@ func NewHandler(deps HandlerDeps) (*Handler, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	parentCtx := deps.BaseContext
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	baseCtx, cancelBase := context.WithCancel(parentCtx)
 	return &Handler{
-		cfg:      deps.Config,
-		verifier: deps.Verifier,
-		agent:    deps.Agent,
-		poster:   deps.Poster,
-		sessions: sessions,
-		tasks:    tasks,
-		logger:   logger,
+		cfg:        deps.Config,
+		verifier:   deps.Verifier,
+		agent:      deps.Agent,
+		poster:     deps.Poster,
+		sessions:   sessions,
+		tasks:      tasks,
+		logger:     logger,
+		baseCtx:    baseCtx,
+		cancelBase: cancelBase,
 	}, nil
 }
 
-// Wait blocks until all background A2A turns finish (useful on shutdown and tests).
-func (h *Handler) Wait() {
-	h.bgWG.Wait()
+// CancelBackground cancels the base context for all in-flight background A2A
+// turns so shutdown completes promptly.
+func (h *Handler) CancelBackground() {
+	h.cancelBase()
+}
+
+// Wait blocks until all background A2A turns finish or ctx expires.
+func (h *Handler) Wait(ctx context.Context) error {
+	if ctx == nil {
+		h.bgWG.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		h.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Routes returns an http.Handler mounting /v1/health and the webhook root /.
@@ -259,6 +289,24 @@ func (h *Handler) handleMessage(ctx context.Context, user *User, p *MessagePaylo
 		}), false
 	}
 
+	// Enforce pending plan/consent ownership in shared spaces so a non-owner
+	// cannot type "@bot approve" (or reject/revise) in plain text to bypass
+	// card-button owner enforcement.
+	if pendingOwner := h.sessions.PendingOwner(p.Space, user, threadName); pendingOwner != "" {
+		callerName := ""
+		if user != nil {
+			callerName = strings.TrimSpace(user.Name)
+		}
+		if callerName == "" || callerName != pendingOwner {
+			h.logger.Warn("denied non-owner plain-text message while approval pending")
+			return BuildSyncCreate(OutgoingMessage{
+				Text:         "A plan or authorization request is pending in this thread. Only the user who started it can approve, reject, or continue it.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(threadName),
+			}), false
+		}
+	}
+
 	a2aReq := A2ASendRequest{
 		ContextID: h.sessions.Get(p.Space, user, threadName),
 		Text:      prompt,
@@ -333,14 +381,29 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 				Thread:       threadRef(rec.ThreadName),
 			}), false
 		}
-		return h.executeTurn(ctx, p.Space, user, rec.ThreadName, A2ASendRequest{
-			ContextID: rec.A2AContextID,
-			TaskID:    rec.A2ATaskID,
+		claimedRec, found, claimed := h.tasks.ClaimAction(localTaskID, actionPlanApprove)
+		if !found {
+			return BuildSyncUpdate(OutgoingMessage{
+				Text:         "This task has expired. Please send your message again.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(threadName),
+			}), false
+		}
+		if !claimed {
+			return BuildSyncCreate(OutgoingMessage{
+				Text:         "This action has already been submitted.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(claimedRec.ThreadName),
+			}), false
+		}
+		return h.executeTurnWithRelease(ctx, p.Space, user, claimedRec.ThreadName, A2ASendRequest{
+			ContextID: claimedRec.A2AContextID,
+			TaskID:    claimedRec.A2ATaskID,
 			Text:      "Approve plan",
 			Metadata: map[string]any{
 				"plan_decision": map[string]any{"decision": "approve"},
 			},
-		}, true)
+		}, true, func() { h.tasks.ReleaseAction(localTaskID) })
 
 	case actionPlanReject:
 		if rec.A2ATaskID == "" {
@@ -350,20 +413,37 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 				Thread:       threadRef(rec.ThreadName),
 			}), false
 		}
+		claimedRec, found, claimed := h.tasks.ClaimAction(localTaskID, actionPlanReject)
+		if !found {
+			return BuildSyncUpdate(OutgoingMessage{
+				Text:         "This task has expired. Please send your message again.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(threadName),
+			}), false
+		}
+		if !claimed {
+			return BuildSyncCreate(OutgoingMessage{
+				Text:         "This action has already been submitted.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(claimedRec.ThreadName),
+			}), false
+		}
 		callCtx, cancel := context.WithTimeout(ctx, h.cfg.SyncBudget)
 		defer cancel()
-		if _, err := h.agent.CancelTask(callCtx, rec.A2ATaskID); err != nil {
+		if _, err := h.agent.CancelTask(callCtx, claimedRec.A2ATaskID); err != nil {
+			h.tasks.ReleaseAction(localTaskID)
 			h.logger.Warn("cancel task failed", "error", err)
 			return BuildSyncUpdate(OutgoingMessage{
 				Text:         "Failed to cancel the pending plan. Please try again.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
-				Thread:       threadRef(rec.ThreadName),
+				Thread:       threadRef(claimedRec.ThreadName),
 			}), false
 		}
+		h.sessions.ClearPendingOwner(p.Space, user, claimedRec.ThreadName)
 		return BuildSyncUpdate(OutgoingMessage{
 			Text:         "Plan rejected and task canceled.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
-			Thread:       threadRef(rec.ThreadName),
+			Thread:       threadRef(claimedRec.ThreadName),
 		}), false
 
 	case actionAuthResume:
@@ -374,15 +454,30 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 				Thread:       threadRef(rec.ThreadName),
 			}), false
 		}
-		resumeText := rec.PendingPrompt
+		claimedRec, found, claimed := h.tasks.ClaimAction(localTaskID, actionAuthResume)
+		if !found {
+			return BuildSyncUpdate(OutgoingMessage{
+				Text:         "This task has expired. Please send your message again.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(threadName),
+			}), false
+		}
+		if !claimed {
+			return BuildSyncCreate(OutgoingMessage{
+				Text:         "This action has already been submitted.",
+				MarkupSyntax: MarkupSyntaxMarkdown,
+				Thread:       threadRef(claimedRec.ThreadName),
+			}), false
+		}
+		resumeText := claimedRec.PendingPrompt
 		if resumeText == "" {
 			resumeText = "Continue"
 		}
-		return h.executeTurn(ctx, p.Space, user, rec.ThreadName, A2ASendRequest{
-			ContextID: rec.A2AContextID,
-			TaskID:    rec.A2ATaskID,
+		return h.executeTurnWithRelease(ctx, p.Space, user, claimedRec.ThreadName, A2ASendRequest{
+			ContextID: claimedRec.A2AContextID,
+			TaskID:    claimedRec.A2ATaskID,
 			Text:      resumeText,
-		}, true)
+		}, true, func() { h.tasks.ReleaseAction(localTaskID) })
 
 	default:
 		return BuildSyncUpdate(OutgoingMessage{
@@ -394,6 +489,10 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 }
 
 func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, threadName string, req A2ASendRequest, isUpdate bool) (SyncResponse, bool) {
+	return h.executeTurnWithRelease(ctx, space, user, threadName, req, isUpdate, nil)
+}
+
+func (h *Handler) executeTurnWithRelease(ctx context.Context, space *Space, user *User, threadName string, req A2ASendRequest, isUpdate bool, onRejected func()) (SyncResponse, bool) {
 	ownerName := ""
 	if user != nil {
 		ownerName = strings.TrimSpace(user.Name)
@@ -405,8 +504,12 @@ func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, thr
 		historyOff = strings.EqualFold(strings.TrimSpace(space.SpaceHistoryState), HistoryStateOff)
 	}
 
+	spaceEpoch := h.sessions.SpaceEpoch(spaceName)
 	rec, err := h.tasks.Create(ownerName, spaceName, threadName, req.Text, historyOff)
 	if err != nil {
+		if onRejected != nil {
+			onRejected()
+		}
 		return wrapSync(isUpdate, OutgoingMessage{
 			Text:         "Too many requests are currently in flight. Please retry in a moment.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
@@ -454,7 +557,7 @@ func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, thr
 		h.bgWG.Add(1)
 		go func() {
 			defer h.bgWG.Done()
-			h.runBackgroundAndPost(space, user, threadName, rec.LocalID, cardTitle, req, ackName)
+			h.runBackgroundAndPost(space, user, ownerName, threadName, rec.LocalID, cardTitle, req, ackName, spaceEpoch)
 		}()
 		if ackName != "" {
 			return SyncResponse{}, false
@@ -462,12 +565,13 @@ func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, thr
 		return wrapSync(isUpdate, ack), false
 	}
 
-	// card_refresh mode: run turn in a detached background context so it survives
-	// past the synchronous webhook deadline, while waiting up to SyncBudget.
+	// card_refresh mode: run turn in a shutdown-aware background context so it
+	// survives past the synchronous webhook deadline while still canceling cleanly
+	// on SIGTERM, and wait up to SyncBudget.
 	h.bgWG.Add(1)
 	go func() {
 		defer h.bgWG.Done()
-		h.runBackgroundTurn(space, user, threadName, rec.LocalID, cardTitle, req)
+		h.runBackgroundTurn(space, user, ownerName, threadName, rec.LocalID, cardTitle, req, spaceEpoch)
 	}()
 
 	timer := time.NewTimer(h.cfg.SyncBudget)
@@ -490,8 +594,8 @@ func (h *Handler) executeTurn(ctx context.Context, space *Space, user *User, thr
 	}
 }
 
-func (h *Handler) runBackgroundTurn(space *Space, user *User, threadName, localID, cardTitle string, req A2ASendRequest) OutgoingMessage {
-	bgCtx, cancel := context.WithTimeout(context.Background(), h.cfg.A2ARequestTimeout)
+func (h *Handler) runBackgroundTurn(space *Space, user *User, ownerName, threadName, localID, cardTitle string, req A2ASendRequest, spaceEpoch uint64) OutgoingMessage {
+	bgCtx, cancel := context.WithTimeout(h.baseCtx, h.cfg.A2ARequestTimeout)
 	defer cancel()
 
 	task, err := h.agent.SendMessage(bgCtx, req)
@@ -507,7 +611,13 @@ func (h *Handler) runBackgroundTurn(space *Space, user *User, threadName, localI
 	}
 
 	if task.ContextID != "" {
-		h.sessions.Set(space, user, threadName, task.ContextID)
+		h.sessions.SetIfEpoch(space, user, threadName, task.ContextID, spaceEpoch)
+	}
+	switch task.Status.State {
+	case TaskStateInputRequired, TaskStateAuthRequired:
+		h.sessions.SetPendingOwnerIfEpoch(space, user, threadName, ownerName, spaceEpoch)
+	default:
+		h.sessions.ClearPendingOwner(space, user, threadName)
 	}
 	msg := RenderTaskOutcome(task, h.cfg.ActionEndpoint(), cardTitle, localID, threadName)
 	h.tasks.Complete(localID, task, msg, "")
@@ -517,12 +627,12 @@ func (h *Handler) runBackgroundTurn(space *Space, user *User, threadName, localI
 // runBackgroundAndPost runs the turn and posts its result. If ackName names a
 // posted acknowledgement, the result replaces it, and a new message is posted
 // only if that update fails.
-func (h *Handler) runBackgroundAndPost(space *Space, user *User, threadName, localID, cardTitle string, req A2ASendRequest, ackName string) {
-	msg := h.runBackgroundTurn(space, user, threadName, localID, cardTitle, req)
-	if space == nil || strings.TrimSpace(space.Name) == "" {
+func (h *Handler) runBackgroundAndPost(space *Space, user *User, ownerName, threadName, localID, cardTitle string, req A2ASendRequest, ackName string, spaceEpoch uint64) {
+	msg := h.runBackgroundTurn(space, user, ownerName, threadName, localID, cardTitle, req, spaceEpoch)
+	if space == nil || strings.TrimSpace(space.Name) == "" || h.baseCtx.Err() != nil {
 		return
 	}
-	postCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	postCtx, cancel := context.WithTimeout(h.baseCtx, 20*time.Second)
 	defer cancel()
 	if ackName != "" {
 		err := h.poster.PatchMessage(postCtx, ackName, msg)

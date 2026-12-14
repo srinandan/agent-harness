@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -59,6 +60,18 @@ type VerifierConfig struct {
 }
 
 // Verifier enforces OIDC Bearer authentication in strict_oidc, cloud_run_iam, or none mode.
+//
+// Security model for cloud_run_iam mode:
+//   - Requires running on Cloud Run (K_SERVICE must be non-empty) so a local
+//     process or non-Cloud-Run proxy cannot accidentally trust GFE-stripped tokens.
+//   - Cloud Run GFE verifies the Authorization Bearer OIDC token against IAM
+//     (roles/run.invoker) and replaces its signature with SIGNATURE_REMOVED_BY_GOOGLE.
+//   - IMPORTANT: Cloud Run also allows callers holding roles/run.invoker to
+//     authenticate via X-Serverless-Authorization, in which case Cloud Run strips
+//     X-Serverless-Authorization and forwards Authorization untouched. Therefore
+//     cloud_run_iam mode relies on granting roles/run.invoker ONLY to trusted
+//     Google Workspace Add-ons / explicitly approved service accounts. When
+//     broader invoker bindings exist, use strict_oidc mode instead.
 type Verifier struct {
 	mode          string
 	audience      string
@@ -89,6 +102,9 @@ func NewVerifier(cfg VerifierConfig) (*Verifier, error) {
 	case OIDCVerifyNone:
 		return v, nil
 	case OIDCVerifyStrict, OIDCVerifyCloudRunIAM:
+		if v.mode == OIDCVerifyCloudRunIAM && strings.TrimSpace(os.Getenv("K_SERVICE")) == "" {
+			return nil, errors.New("gchat verifier: cloud_run_iam mode requires Cloud Run runtime (K_SERVICE must be set)")
+		}
 		if v.audience == "" {
 			return nil, errors.New("gchat verifier: audience is required")
 		}
@@ -128,6 +144,9 @@ func (v *Verifier) VerifyRequest(ctx context.Context, r *http.Request) (gcpauth.
 		err    error
 	)
 	if v.mode == OIDCVerifyCloudRunIAM && hasGFEStrippedSignature(rawToken) {
+		if strings.TrimSpace(r.Header.Get("X-Serverless-Authorization")) != "" {
+			return gcpauth.VerifiedClaims{}, &AuthError{Code: "unexpected_serverless_auth_header"}
+		}
 		claims, err = v.verifyGFEStrippedClaims(rawToken)
 	} else {
 		claims, err = v.oidc.VerifyClaims(ctx, rawToken)
@@ -162,6 +181,12 @@ func hasGFEStrippedSignature(rawToken string) bool {
 	return len(parts) == 3 && parts[2] == gfeStrippedSignature
 }
 
+type strippedJWTHeader struct {
+	Alg string `json:"alg"`
+	Kid string `json:"kid"`
+	Typ string `json:"typ"`
+}
+
 type strippedJWTClaims struct {
 	Iss           string           `json:"iss"`
 	Aud           strippedAudience `json:"aud"`
@@ -188,13 +213,27 @@ func (a *strippedAudience) UnmarshalJSON(data []byte) error {
 	return errors.New("invalid aud claim")
 }
 
-// verifyGFEStrippedClaims validates JWT claims after Cloud Run GFE has verified
-// the Google OIDC signature and IAM binding and replaced the signature with
-// SIGNATURE_REMOVED_BY_GOOGLE.
+// verifyGFEStrippedClaims validates JWT header and claims after Cloud Run GFE
+// has verified the Google OIDC RS256 signature and IAM binding and replaced the
+// signature with SIGNATURE_REMOVED_BY_GOOGLE.
 func (v *Verifier) verifyGFEStrippedClaims(rawToken string) (gcpauth.VerifiedClaims, error) {
 	parts := strings.Split(strings.TrimSpace(rawToken), ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] != gfeStrippedSignature {
 		return gcpauth.VerifiedClaims{}, &AuthError{Code: "invalid_jwt_format"}
+	}
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return gcpauth.VerifiedClaims{}, &AuthError{Code: "invalid_jwt_header"}
+	}
+	var hdr strippedJWTHeader
+	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
+		return gcpauth.VerifiedClaims{}, &AuthError{Code: "invalid_jwt_header"}
+	}
+	if hdr.Alg != "RS256" {
+		return gcpauth.VerifiedClaims{}, &AuthError{Code: "unsupported_jwt_alg"}
+	}
+	if strings.TrimSpace(hdr.Kid) == "" {
+		return gcpauth.VerifiedClaims{}, &AuthError{Code: "missing_jwt_kid"}
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {

@@ -171,10 +171,13 @@ func TestVerifierStrictAndCloudRunIAM(t *testing.T) {
 		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 	}
 
-	makeStrippedToken := func(claims map[string]any) string {
-		hdr, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": "k1", "typ": "JWT"})
+	makeStrippedTokenWithHeader := func(header, claims map[string]any) string {
+		hdr, _ := json.Marshal(header)
 		pl, _ := json.Marshal(claims)
 		return base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pl) + "." + gfeStrippedSignature
+	}
+	makeStrippedToken := func(claims map[string]any) string {
+		return makeStrippedTokenWithHeader(map[string]any{"alg": "RS256", "kid": "k1", "typ": "JWT"}, claims)
 	}
 
 	validClaims := func() map[string]any {
@@ -199,6 +202,19 @@ func TestVerifierStrictAndCloudRunIAM(t *testing.T) {
 		t.Fatalf("NewVerifier strict: %v", err)
 	}
 
+	// cloud_run_iam must fail construction when K_SERVICE is unset (not on Cloud Run).
+	t.Setenv("K_SERVICE", "")
+	if _, err := NewVerifier(VerifierConfig{
+		Mode:          OIDCVerifyCloudRunIAM,
+		Audience:      aud,
+		AllowedEmails: []string{allowedSA},
+		JWKSURL:       jwksSrv.URL,
+		Now:           func() time.Time { return now },
+	}); err == nil || !strings.Contains(err.Error(), "K_SERVICE") {
+		t.Fatalf("expected cloud_run_iam without K_SERVICE to fail, got %v", err)
+	}
+
+	t.Setenv("K_SERVICE", "gchat-adapter")
 	iamVerifier, err := NewVerifier(VerifierConfig{
 		Mode:          OIDCVerifyCloudRunIAM,
 		Audience:      aud,
@@ -260,6 +276,20 @@ func TestVerifierStrictAndCloudRunIAM(t *testing.T) {
 			"iss": "https://accounts.google.com", "aud": aud, "sub": "1",
 			"email": allowedSA, "email_verified": true, "exp": now.Add(-5 * time.Minute).Unix(),
 		})},
+		{"alg none stripped token", "Bearer " + makeStrippedTokenWithHeader(
+			map[string]any{"alg": "none", "kid": "k1", "typ": "JWT"},
+			validClaims(),
+		)},
+		{"alg HS256 stripped token", "Bearer " + makeStrippedTokenWithHeader(
+			map[string]any{"alg": "HS256", "kid": "k1", "typ": "JWT"},
+			validClaims(),
+		)},
+		{"missing kid stripped token", "Bearer " + makeStrippedTokenWithHeader(
+			map[string]any{"alg": "RS256", "typ": "JWT"},
+			validClaims(),
+		)},
+		{"malformed header stripped token", "Bearer !!!." + base64.RawURLEncoding.EncodeToString([]byte(`{}`)) + "." + gfeStrippedSignature},
+		{"alg none full token", "Bearer " + base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","kid":"k1"}`)) + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://accounts.google.com"}`)) + ".c2ln"},
 	}
 
 	for _, tc := range negCases {
@@ -278,6 +308,16 @@ func TestVerifierStrictAndCloudRunIAM(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("rejects X-Serverless-Authorization with stripped token", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.Header.Set("Authorization", "Bearer "+makeStrippedToken(validClaims()))
+		r.Header.Set("X-Serverless-Authorization", "Bearer caller-token")
+		_, err := iamVerifier.VerifyRequest(context.Background(), r)
+		if err == nil || !strings.Contains(err.Error(), "unexpected_serverless_auth_header") {
+			t.Fatalf("expected unexpected_serverless_auth_header, got %v", err)
+		}
+	})
 }
 
 func validTestConfig() Config {

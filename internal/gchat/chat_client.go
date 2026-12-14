@@ -45,8 +45,9 @@ type ChatPoster interface {
 
 // ChatBotTokenProvider supplies ADC OAuth2 tokens scoped strictly to chat.bot.
 type ChatBotTokenProvider struct {
-	mu  sync.Mutex
-	src oauth2.TokenSource
+	mu       sync.Mutex
+	src      oauth2.TokenSource
+	sourceFn func(ctx context.Context, scopes ...string) (oauth2.TokenSource, error)
 }
 
 // NewChatBotTokenProvider creates a lazily initialized chat.bot token provider.
@@ -56,11 +57,24 @@ func NewChatBotTokenProvider() *ChatBotTokenProvider {
 
 // AccessToken returns an OAuth2 access token with the chat.bot scope.
 func (p *ChatBotTokenProvider) AccessToken(ctx context.Context) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("fetch chat.bot access token: %w", err)
+		}
+	}
+
 	p.mu.Lock()
 	src := p.src
 	if src == nil {
+		sourceFn := p.sourceFn
+		if sourceFn == nil {
+			sourceFn = google.DefaultTokenSource
+		}
 		var err error
-		src, err = google.DefaultTokenSource(ctx, chatBotScope)
+		// Use context.Background() so the cached TokenSource does not capture
+		// the first caller's short-lived request context (e.g. a 5s ackCtx),
+		// which would permanently break token refreshes after ~1h.
+		src, err = sourceFn(context.Background(), chatBotScope)
 		if err != nil {
 			p.mu.Unlock()
 			return "", fmt.Errorf("resolve chat.bot ADC token source: %w", err)

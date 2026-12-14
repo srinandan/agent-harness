@@ -36,7 +36,6 @@ const (
 	maxA2AResponseBodyBytes = 8 << 20 // 8 MiB response cap
 	idTokenRefreshMargin    = 2 * time.Minute
 
-	TaskStateWorking       = "TASK_STATE_WORKING"
 	TaskStateCompleted     = "TASK_STATE_COMPLETED"
 	TaskStateFailed        = "TASK_STATE_FAILED"
 	TaskStateCanceled      = "TASK_STATE_CANCELED"

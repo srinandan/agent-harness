@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -383,7 +384,9 @@ func TestHandlerCardRefreshAndButtonAuthz(t *testing.T) {
 
 	// Unblock background A2A turn and wait for completion.
 	close(release)
-	h.Wait()
+	if err := h.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
 
 	// Verify elapsed-time rendering helper shows seconds when >= 1s.
 	elapsedCard := RenderWorkingCard(cfg.HTTPEndpoint, "Slow Bot", taskID, "", 32*time.Second)
@@ -507,9 +510,26 @@ func TestHandlerAuthRequiredPlanApprovalAndChatAPIMode(t *testing.T) {
 			t.Fatalf("expected Plan executed, got %q", approved.Text)
 		}
 
-		// Reject plan triggers CancelTask.
-		rec = postEvent(t, h.Routes(), Event{
+		// Duplicate action on an already-acted task is rejected without firing another RPC.
+		recDup := postEvent(t, h.Routes(), Event{
 			CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanReject, "task_id": localID}},
+			Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+		})
+		dupMsg := decodeSync(t, recDup).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+		if !strings.Contains(dupMsg.Text, "already been submitted") || len(agent.canceled) != 0 {
+			t.Fatalf("expected duplicate action rejection without cancel RPC, got %+v canceled=%v", dupMsg, agent.canceled)
+		}
+
+		// Reject a fresh pending plan triggers CancelTask.
+		rec2 := postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
+			User:           alice,
+			MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "plan it again"}},
+		}})
+		planMsg2 := decodeSync(t, rec2).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+		localID2 := planMsg2.CardsV2[0].Card.Sections[0].Widgets[1].ButtonList.Buttons[0].OnClick.Action.Parameters[1].Value
+
+		rec = postEvent(t, h.Routes(), Event{
+			CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanReject, "task_id": localID2}},
 			Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
 		})
 		rejected := decodeSync(t, rec).HostAppDataAction.ChatDataAction.UpdateMessageAction.Message
@@ -549,7 +569,9 @@ func TestHandlerAuthRequiredPlanApprovalAndChatAPIMode(t *testing.T) {
 		if sync := decodeSync(t, rec); sync.HostAppDataAction != nil {
 			t.Fatalf("expected an empty sync response, got %+v", sync.HostAppDataAction)
 		}
-		h.Wait()
+		if err := h.Wait(context.Background()); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
 		if len(poster.posted) != 1 || !strings.Contains(poster.posted[0].Text, "Working") || poster.spaces[0] != "spaces/DM3" {
 			t.Fatalf("expected one working ack in spaces/DM3, got spaces=%v posted=%+v", poster.spaces, poster.posted)
 		}
@@ -580,7 +602,9 @@ func TestHandlerAuthRequiredPlanApprovalAndChatAPIMode(t *testing.T) {
 			User:           alice,
 			MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "hello async"}},
 		}})
-		h.Wait()
+		if err := h.Wait(context.Background()); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
 		ack := decodeSync(t, rec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
 		if !strings.Contains(ack.Text, "Working") {
 			t.Fatalf("expected the sync working ack, got %q", ack.Text)
@@ -966,4 +990,496 @@ func TestExecuteTurnA2AScopeIsolation(t *testing.T) {
 			t.Fatalf("got scope = %v, want custom-scope", got.Metadata["scope"])
 		}
 	})
+}
+
+func TestRenderTaskOutcomeSanitizesMentions(t *testing.T) {
+	markdown := "Hi <users/all> and <users/123456> and <chat-user data-user=\"users/all\">team</chat-user>, see **bold**, `code`, and:\n- item 1\n- [docs](https://example.com)"
+
+	t.Run("completed task strips mentions and preserves markdown", func(t *testing.T) {
+		out := RenderTaskOutcome(A2ATask{
+			ID:     "t1",
+			Status: A2ATaskStatus{State: TaskStateCompleted},
+			Artifacts: []A2AArtifact{{
+				Name:  "response",
+				Parts: []A2APart{{Text: markdown}},
+			}},
+		}, "", "Bot", "gt1", "")
+		if strings.Contains(out.Text, "<users/all>") || strings.Contains(out.Text, "<users/123456>") || strings.Contains(out.Text, "<chat-user") {
+			t.Fatalf("completed task leaked raw Chat mention: %q", out.Text)
+		}
+		if !strings.Contains(out.Text, "**bold**") || !strings.Contains(out.Text, "`code`") || !strings.Contains(out.Text, "[docs](https://example.com)") {
+			t.Fatalf("completed task broke normal markdown: %q", out.Text)
+		}
+	})
+
+	t.Run("failed task strips mentions", func(t *testing.T) {
+		out := RenderTaskOutcome(A2ATask{
+			ID: "t2",
+			Status: A2ATaskStatus{
+				State:   TaskStateFailed,
+				Message: &A2AMessage{Parts: []A2APart{{Text: "Failed for <users/all> with **details**"}}},
+			},
+			Metadata: map[string]any{"error_code": "err_<users/all>"},
+		}, "", "Bot", "gt2", "")
+		if strings.Contains(out.Text, "<users/all>") {
+			t.Fatalf("failed task leaked raw Chat mention: %q", out.Text)
+		}
+		if !strings.Contains(out.Text, "**details**") {
+			t.Fatalf("failed task broke normal markdown: %q", out.Text)
+		}
+	})
+
+	t.Run("rejected task strips mentions and falls back when only mention", func(t *testing.T) {
+		out := RenderTaskOutcome(A2ATask{
+			ID: "t3",
+			Status: A2ATaskStatus{
+				State:   TaskStateRejected,
+				Message: &A2AMessage{Parts: []A2APart{{Text: "Blocked <USERS/ALL> request"}}},
+			},
+		}, "", "Bot", "gt3", "")
+		if strings.Contains(strings.ToLower(out.Text), "users/all") {
+			t.Fatalf("rejected task leaked raw Chat mention: %q", out.Text)
+		}
+
+		onlyMention := RenderTaskOutcome(A2ATask{
+			ID: "t4",
+			Status: A2ATaskStatus{
+				State:   TaskStateRejected,
+				Message: &A2AMessage{Parts: []A2APart{{Text: "<users/all>"}}},
+			},
+		}, "", "Bot", "gt4", "")
+		if !strings.Contains(onlyMention.Text, "guardrails") {
+			t.Fatalf("expected fallback rejected text when sanitized text is empty, got %q", onlyMention.Text)
+		}
+	})
+}
+
+func TestSharedSpacePlainTextApprovalOwnerEnforcement(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.MultiuserSpaces = true
+
+	var sendCalls atomic.Int32
+	agent := &stubAgentClient{
+		card: AgentCard{Name: "Space Bot"},
+		sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+			sendCalls.Add(1)
+			switch req.Text {
+			case "deploy production":
+				return A2ATask{
+					ID:        "task_plan_shared",
+					ContextID: "ctx_shared_1",
+					Status: A2ATaskStatus{
+						State:   TaskStateInputRequired,
+						Message: &A2AMessage{Parts: []A2APart{{Text: "Plan: deploy v2"}}},
+					},
+				}, nil
+			case "approve":
+				return A2ATask{
+					ID:        "task_plan_shared",
+					ContextID: "ctx_shared_1",
+					Status:    A2ATaskStatus{State: TaskStateCompleted},
+					Artifacts: []A2AArtifact{{Name: "response", Parts: []A2APart{{Text: "Deployment complete"}}}},
+				}, nil
+			default:
+				return A2ATask{
+					ID:        "task_normal",
+					ContextID: "ctx_shared_1",
+					Status:    A2ATaskStatus{State: TaskStateCompleted},
+					Artifacts: []A2AArtifact{{Name: "response", Parts: []A2APart{{Text: "Normal reply: " + req.Text}}}},
+				}, nil
+			}
+		},
+	}
+
+	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	routes := h.Routes()
+
+	space := &Space{Name: "spaces/TEAM_OPS", SpaceType: "SPACE", Customer: "customers/C01", SingleUserBotDm: false}
+	thread := &Thread{Name: "spaces/TEAM_OPS/threads/th1"}
+	alice := &User{Name: "users/alice", DisplayName: "Alice", DomainID: "dom1"}
+	bob := &User{Name: "users/bob", DisplayName: "Bob", DomainID: "dom1"}
+
+	// 1. Alice triggers a plan awaiting approval.
+	rec := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: alice,
+		MessagePayload: &MessagePayload{
+			Space:   space,
+			Message: &IncomingMessage{Text: "@Bot deploy production", ArgumentText: "deploy production", Thread: thread},
+		},
+	}})
+	_ = decodeSync(t, rec)
+	if sendCalls.Load() != 1 {
+		t.Fatalf("expected 1 Brain call, got %d", sendCalls.Load())
+	}
+
+	// 2. Bob tries to approve, reject, or revise in plain text -> all must be blocked without calling Brain.
+	for _, attempt := range []string{"approve", "yes", "cancel", "revise to drop db"} {
+		recBob := postEvent(t, routes, Event{Chat: &ChatEvent{
+			User: bob,
+			MessagePayload: &MessagePayload{
+				Space:   space,
+				Message: &IncomingMessage{Text: "@Bot " + attempt, ArgumentText: attempt, Thread: thread},
+			},
+		}})
+		msg := decodeSync(t, recBob).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+		if !strings.Contains(msg.Text, "Only the user who started it") {
+			t.Fatalf("expected owner enforcement notice for Bob's %q, got %q", attempt, msg.Text)
+		}
+	}
+	if sendCalls.Load() != 1 {
+		t.Fatalf("Brain must not be called for non-owner plain-text attempts, got %d calls", sendCalls.Load())
+	}
+
+	// 3. Alice (the owner) types "@Bot approve" -> succeeds and clears pending owner.
+	recAlice := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: alice,
+		MessagePayload: &MessagePayload{
+			Space:   space,
+			Message: &IncomingMessage{Text: "@Bot approve", ArgumentText: "approve", Thread: thread},
+		},
+	}})
+	approvedMsg := decodeSync(t, recAlice).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	if approvedMsg.Text != "Deployment complete" {
+		t.Fatalf("expected Alice's plain-text approve to succeed, got %q", approvedMsg.Text)
+	}
+	if sendCalls.Load() != 2 {
+		t.Fatalf("expected 2 Brain calls after Alice's approve, got %d", sendCalls.Load())
+	}
+
+	// 4. After plan resolution, Bob can send normal turns in the same thread.
+	recBobAfter := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: bob,
+		MessagePayload: &MessagePayload{
+			Space:   space,
+			Message: &IncomingMessage{Text: "@Bot status check", ArgumentText: "status check", Thread: thread},
+		},
+	}})
+	bobReply := decodeSync(t, recBobAfter).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	if bobReply.Text != "Normal reply: status check" {
+		t.Fatalf("expected Bob's post-resolution turn to succeed, got %q", bobReply.Text)
+	}
+}
+
+func TestDuplicateButtonClicksGuarded(t *testing.T) {
+	cfg := validTestConfig()
+	release := make(chan struct{})
+	var approveCalls atomic.Int32
+	var cancelCalls atomic.Int32
+	var failFirstCancel atomic.Bool
+	failFirstCancel.Store(true)
+
+	agent := &stubAgentClient{
+		sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+			if _, ok := req.Metadata["plan_decision"]; ok {
+				approveCalls.Add(1)
+				<-release
+				return A2ATask{
+					ID:        req.TaskID,
+					ContextID: req.ContextID,
+					Status:    A2ATaskStatus{State: TaskStateCompleted},
+					Artifacts: []A2AArtifact{{Name: "response", Parts: []A2APart{{Text: "Executed once"}}}},
+				}, nil
+			}
+			return A2ATask{
+				ID:        "task_dup_1",
+				ContextID: "ctx_dup",
+				Status:    A2ATaskStatus{State: TaskStateInputRequired},
+			}, nil
+		},
+		cancelFn: func(_ context.Context, taskID string) (A2ATask, error) {
+			cancelCalls.Add(1)
+			if failFirstCancel.Swap(false) {
+				return A2ATask{}, errors.New("transient cancel error")
+			}
+			return A2ATask{ID: taskID, Status: A2ATaskStatus{State: TaskStateCanceled}}, nil
+		},
+	}
+
+	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	routes := h.Routes()
+	dm := &Space{Name: "spaces/DM_DUP", SingleUserBotDm: true}
+	alice := &User{Name: "users/alice", DomainID: "dom1"}
+
+	// Create pending plan card.
+	rec := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:           alice,
+		MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "plan"}},
+	}})
+	planMsg := decodeSync(t, rec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	localID := planMsg.CardsV2[0].Card.Sections[0].Widgets[1].ButtonList.Buttons[0].OnClick.Action.Parameters[1].Value
+
+	// Fire 5 concurrent Approve clicks under -race; exactly 1 should hit Brain.
+	const clicks = 5
+	var wg sync.WaitGroup
+	dupNotices := atomic.Int32{}
+	wg.Add(clicks)
+	for range clicks {
+		go func() {
+			defer wg.Done()
+			r := postEvent(t, routes, Event{
+				CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanApprove, "task_id": localID}},
+				Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+			})
+			body := r.Body.String()
+			if strings.Contains(body, "already been submitted") {
+				dupNotices.Add(1)
+			}
+		}()
+	}
+	// Let all goroutines race into ClaimAction, then release the single winning RPC.
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if approveCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 approve RPC to Brain, got %d", approveCalls.Load())
+	}
+	if dupNotices.Load() != clicks-1 {
+		t.Fatalf("expected %d duplicate notices, got %d", clicks-1, dupNotices.Load())
+	}
+
+	// Verify transient CancelTask failure releases action so retry succeeds, and second cancel is blocked.
+	rec2 := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:           alice,
+		MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "plan 2"}},
+	}})
+	planMsg2 := decodeSync(t, rec2).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	localID2 := planMsg2.CardsV2[0].Card.Sections[0].Widgets[1].ButtonList.Buttons[0].OnClick.Action.Parameters[1].Value
+
+	rFail := postEvent(t, routes, Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanReject, "task_id": localID2}},
+		Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+	})
+	if !strings.Contains(rFail.Body.String(), "Failed to cancel") {
+		t.Fatalf("expected transient cancel error message, got %s", rFail.Body.String())
+	}
+	rRetry := postEvent(t, routes, Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanReject, "task_id": localID2}},
+		Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+	})
+	if !strings.Contains(rRetry.Body.String(), "canceled") {
+		t.Fatalf("expected retry cancel to succeed, got %s", rRetry.Body.String())
+	}
+	rDupCancel := postEvent(t, routes, Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanReject, "task_id": localID2}},
+		Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+	})
+	if !strings.Contains(rDupCancel.Body.String(), "already been submitted") {
+		t.Fatalf("expected second cancel after success to be blocked, got %s", rDupCancel.Body.String())
+	}
+	if cancelCalls.Load() != 2 {
+		t.Fatalf("expected 2 CancelTask calls (1 failed + 1 retry), got %d", cancelCalls.Load())
+	}
+}
+
+func TestPurgeSpaceRaceUnblocksReadyAndPreventsStaleSession(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.SyncBudget = 5 * time.Second // Long enough to prove PurgeSpace unblocks rec.ready immediately.
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	agent := &stubAgentClient{
+		sendFn: func(_ context.Context, _ A2ASendRequest) (A2ATask, error) {
+			close(started)
+			<-release
+			return A2ATask{
+				ID:        "task_stale",
+				ContextID: "ctx_stale_after_purge",
+				Status:    A2ATaskStatus{State: TaskStateInputRequired},
+			}, nil
+		},
+	}
+
+	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	routes := h.Routes()
+	space := &Space{Name: "spaces/PURGE_RACE", SingleUserBotDm: true}
+	user := &User{Name: "users/alice", DomainID: "dom1"}
+
+	turnDone := make(chan time.Duration, 1)
+	go func() {
+		t0 := time.Now()
+		_ = postEvent(t, routes, Event{Chat: &ChatEvent{
+			User:           user,
+			MessagePayload: &MessagePayload{Space: space, Message: &IncomingMessage{Text: "slow turn"}},
+		}})
+		turnDone <- time.Since(t0)
+	}()
+
+	<-started
+	// Remove app from space while turn is in flight -> must unblock executeTurn immediately.
+	_ = postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:                    user,
+		RemovedFromSpacePayload: &RemovedFromSpacePayload{Space: space},
+	}})
+
+	select {
+	case elapsed := <-turnDone:
+		if elapsed >= 2*time.Second {
+			t.Fatalf("executeTurn took %v; expected immediate unblock on PurgeSpace", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("executeTurn hung after PurgeSpace instead of unblocking rec.ready")
+	}
+
+	// Now let the in-flight background turn finish -> must NOT panic (no double-close)
+	// and must NOT re-insert the stale session or pending owner.
+	close(release)
+	if err := h.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if got := h.sessions.Get(space, user, ""); got != "" {
+		t.Fatalf("stale session re-inserted after PurgeSpace: %q", got)
+	}
+	if owner := h.sessions.PendingOwner(space, user, ""); owner != "" {
+		t.Fatalf("stale pending owner re-inserted after PurgeSpace: %q", owner)
+	}
+
+	// Concurrent PurgeSpace + Complete stress test under -race (no double-close panic).
+	tracker := NewTaskTracker(64, time.Minute, nil)
+	for range 25 {
+		rec, err := tracker.Create("users/a", "spaces/RACE", "", "hi", false)
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			tracker.Complete(rec.LocalID, A2ATask{ID: "t1"}, OutgoingMessage{Text: "ok"}, "")
+		}()
+		go func() {
+			defer wg.Done()
+			tracker.PurgeSpace("spaces/RACE")
+		}()
+		wg.Wait()
+	}
+}
+
+func TestSessionStoreLRUAndTTLEviction(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	store := NewSessionStoreWithOptions(2, 10*time.Minute, func() time.Time { return now })
+
+	s1 := &Space{Name: "spaces/S1", SingleUserBotDm: true}
+	s2 := &Space{Name: "spaces/S2", SingleUserBotDm: true}
+	s3 := &Space{Name: "spaces/S3", SingleUserBotDm: true}
+	u := &User{Name: "users/1", DomainID: "dom1"}
+
+	store.Set(s1, u, "", "ctx1")
+	now = now.Add(1 * time.Minute)
+	store.Set(s2, u, "", "ctx2")
+
+	// Access s1 so s2 becomes least recently used.
+	now = now.Add(1 * time.Minute)
+	if got := store.Get(s1, u, ""); got != "ctx1" {
+		t.Fatalf("expected ctx1, got %q", got)
+	}
+
+	// Inserting s3 evicts s2 (LRU), keeping s1 and s3.
+	now = now.Add(1 * time.Minute)
+	store.Set(s3, u, "", "ctx3")
+	if store.Len() != 2 {
+		t.Fatalf("expected Len=2, got %d", store.Len())
+	}
+	if got := store.Get(s2, u, ""); got != "" {
+		t.Fatalf("expected s2 to be LRU-evicted, got %q", got)
+	}
+	if got := store.Get(s1, u, ""); got != "ctx1" {
+		t.Fatalf("expected s1 to remain, got %q", got)
+	}
+
+	// Advance past idleTTL (10m) -> all idle entries expire.
+	now = now.Add(11 * time.Minute)
+	if store.Len() != 0 {
+		t.Fatalf("expected Len=0 after TTL expiry, got %d", store.Len())
+	}
+	if got := store.Get(s1, u, ""); got != "" {
+		t.Fatalf("expected s1 expired after TTL, got %q", got)
+	}
+
+	// Purging more than maxEntries spaces bounds spacePurgeSeq and advances floor safely.
+	epOld := store.SpaceEpoch("spaces/OLD")
+	store.PurgeSpace("spaces/P1")
+	store.PurgeSpace("spaces/P2")
+	store.PurgeSpace("spaces/P3")
+	if ok := store.SetIfEpoch(&Space{Name: "spaces/OLD", SingleUserBotDm: true}, u, "", "stale", epOld); ok {
+		t.Fatalf("expected SetIfEpoch with evicted epoch to fail closed")
+	}
+}
+
+func TestHandlerCancelBackgroundAndBoundedWait(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.SyncBudget = 20 * time.Millisecond
+
+	canceledCh := make(chan struct{})
+	agent := &stubAgentClient{
+		sendFn: func(ctx context.Context, _ A2ASendRequest) (A2ATask, error) {
+			<-ctx.Done()
+			close(canceledCh)
+			return A2ATask{}, ctx.Err()
+		},
+	}
+
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	h, err := NewHandler(HandlerDeps{
+		Config:      cfg,
+		Verifier:    stubVerifier{},
+		Agent:       agent,
+		BaseContext: baseCtx,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	dm := &Space{Name: "spaces/DM_SHUT", SingleUserBotDm: true}
+	user := &User{Name: "users/alice", DomainID: "dom1"}
+	_ = postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
+		User:           user,
+		MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "long turn"}},
+	}})
+
+	// Canceling background turns unblocks the in-flight A2A RPC and Wait returns nil promptly.
+	h.CancelBackground()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
+	defer cancelWait()
+	if err := h.Wait(waitCtx); err != nil {
+		t.Fatalf("expected Wait to succeed after CancelBackground, got %v", err)
+	}
+	select {
+	case <-canceledCh:
+	default:
+		t.Fatalf("expected agent SendMessage context to be canceled")
+	}
+
+	// If an agent ignores context cancellation, Wait(ctx) must still respect ctx deadline.
+	releaseStuck := make(chan struct{})
+	defer close(releaseStuck)
+	stuckAgent := &stubAgentClient{
+		sendFn: func(_ context.Context, _ A2ASendRequest) (A2ATask, error) {
+			<-releaseStuck
+			return A2ATask{}, errors.New("stuck")
+		},
+	}
+	hStuck, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: stuckAgent})
+	if err != nil {
+		t.Fatalf("NewHandler stuck: %v", err)
+	}
+	_ = postEvent(t, hStuck.Routes(), Event{Chat: &ChatEvent{
+		User:           user,
+		MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "stuck turn"}},
+	}})
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelShort()
+	if err := hStuck.Wait(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on stuck Wait, got %v", err)
+	}
 }

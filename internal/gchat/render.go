@@ -253,7 +253,7 @@ func RenderTaskOutcome(task A2ATask, actionURL, cardTitle, localTaskID, threadNa
 	case TaskStateInputRequired:
 		return renderPlanApprovalCard(task, actionURL, title, localTaskID, threadName)
 	case TaskStateRejected:
-		msg := extractTaskText(task)
+		msg := SanitizeMarkdownEcho(extractTaskText(task))
 		if msg == "" {
 			msg = "Request blocked by safety guardrails."
 		}
@@ -379,7 +379,7 @@ func renderPlanApprovalCard(task A2ATask, actionURL, cardTitle, localTaskID, thr
 	}
 
 	return OutgoingMessage{
-		FallbackText: "Plan approval required: " + truncateRunes(planText, 200),
+		FallbackText: "Plan approval required: " + truncateRunes(SanitizeMarkdownEcho(planText), 200),
 		MarkupSyntax: MarkupSyntaxMarkdown,
 		Thread:       threadRef(threadName),
 		CardsV2: []CardV2{
@@ -404,7 +404,7 @@ func renderFailedTask(task A2ATask, threadName string) OutgoingMessage {
 			errCode = strings.TrimSpace(v)
 		}
 	}
-	msg := extractTaskText(task)
+	msg := SanitizeMarkdownEcho(extractTaskText(task))
 	if msg == "" {
 		msg = "The agent could not complete your request."
 	}
@@ -419,7 +419,7 @@ func renderFailedTask(task A2ATask, threadName string) OutgoingMessage {
 }
 
 func renderCompletedTask(task A2ATask, cardTitle, localTaskID, threadName string) OutgoingMessage {
-	text := extractTaskText(task)
+	text := SanitizeMarkdownEcho(extractTaskText(task))
 	var sections []CardSection
 
 	for _, art := range task.Artifacts {

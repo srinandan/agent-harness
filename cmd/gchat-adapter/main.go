@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,19 +29,32 @@ import (
 	"github.com/srinandan/agent-harness/internal/gchat"
 )
 
+const (
+	// Cloud Run enforces a 10s SIGTERM -> SIGKILL grace period; keep the entire
+	// HTTP drain + background turn drain inside a single 9s budget.
+	defaultShutdownBudget     = 9 * time.Second
+	defaultHTTPShutdownBudget = 4 * time.Second
+)
+
 func main() {
-	if err := run(); err != nil {
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(sigCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "gchat-adapter exited with error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(ctx context.Context) error {
 	cfg, err := gchat.LoadConfig()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	return runWithConfig(ctx, cfg, nil, defaultShutdownBudget, defaultHTTPShutdownBudget)
+}
 
+func buildApp(ctx context.Context, cfg gchat.Config) (*http.Server, *gchat.Handler, *slog.Logger, error) {
 	logger := newLogger(cfg.LogLevel)
 	slog.SetDefault(logger)
 
@@ -51,7 +65,7 @@ func run() error {
 		JWKSURL:       cfg.OIDCJWKSURL,
 	})
 	if err != nil {
-		return fmt.Errorf("init verifier: %w", err)
+		return nil, nil, nil, fmt.Errorf("init verifier: %w", err)
 	}
 
 	a2aClient, err := gchat.NewHTTPA2AClient(gchat.A2AClientConfig{
@@ -61,7 +75,7 @@ func run() error {
 		HTTPClient:     &http.Client{Timeout: cfg.A2ARequestTimeout},
 	})
 	if err != nil {
-		return fmt.Errorf("init a2a client: %w", err)
+		return nil, nil, nil, fmt.Errorf("init a2a client: %w", err)
 	}
 
 	var poster gchat.ChatPoster
@@ -70,14 +84,15 @@ func run() error {
 	}
 
 	handler, err := gchat.NewHandler(gchat.HandlerDeps{
-		Config:   cfg,
-		Verifier: verifier,
-		Agent:    a2aClient,
-		Poster:   poster,
-		Logger:   logger,
+		Config:      cfg,
+		Verifier:    verifier,
+		Agent:       a2aClient,
+		Poster:      poster,
+		Logger:      logger,
+		BaseContext: ctx,
 	})
 	if err != nil {
-		return fmt.Errorf("init handler: %w", err)
+		return nil, nil, nil, fmt.Errorf("init handler: %w", err)
 	}
 
 	srv := &http.Server{
@@ -88,19 +103,54 @@ func run() error {
 		WriteTimeout:      35 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	return srv, handler, logger, nil
+}
 
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+func runWithConfig(ctx context.Context, cfg gchat.Config, ln net.Listener, shutdownBudget, httpShutdownBudget time.Duration) error {
+	srv, handler, logger, err := buildApp(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer handler.CancelBackground()
+
+	return serve(ctx, srv, handler, logger, cfg, ln, shutdownBudget, httpShutdownBudget)
+}
+
+func serve(
+	ctx context.Context,
+	srv *http.Server,
+	handler *gchat.Handler,
+	logger *slog.Logger,
+	cfg gchat.Config,
+	ln net.Listener,
+	shutdownBudget time.Duration,
+	httpShutdownBudget time.Duration,
+) error {
+	if shutdownBudget <= 0 {
+		shutdownBudget = defaultShutdownBudget
+	}
+	if httpShutdownBudget <= 0 || httpShutdownBudget > shutdownBudget {
+		httpShutdownBudget = shutdownBudget / 2
+	}
+
+	if ln == nil {
+		var lc net.ListenConfig
+		var err error
+		ln, err = lc.Listen(ctx, "tcp", srv.Addr)
+		if err != nil {
+			return fmt.Errorf("listen %s: %w", srv.Addr, err)
+		}
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("gchat-adapter listening",
-			"addr", srv.Addr,
+			"addr", ln.Addr().String(),
 			"async_mode", cfg.AsyncMode,
 			"oidc_verify_mode", cfg.OIDCVerifyMode,
 			"multiuser_spaces", cfg.MultiuserSpaces,
 		)
-		if serveErr := srv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
 		}
 		close(errCh)
@@ -109,15 +159,31 @@ func run() error {
 	select {
 	case serveErr := <-errCh:
 		return serveErr
-	case <-sigCtx.Done():
-		logger.Info("shutting down gchat-adapter")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutCtx); err != nil {
-			return fmt.Errorf("http shutdown: %w", err)
+	case <-ctx.Done():
+		logger.Info("shutting down gchat-adapter", "budget", shutdownBudget)
+		// Cancel in-flight background turns immediately so they drain within the
+		// Cloud Run 10s SIGTERM grace window.
+		handler.CancelBackground()
+
+		shutCtx, cancelShut := context.WithTimeout(context.Background(), shutdownBudget)
+		defer cancelShut()
+
+		httpCtx, cancelHTTP := context.WithTimeout(shutCtx, httpShutdownBudget)
+		defer cancelHTTP()
+
+		var shutErr error
+		if err := srv.Shutdown(httpCtx); err != nil {
+			logger.Warn("http shutdown did not complete cleanly", "error", err)
+			_ = srv.Close()
+			shutErr = fmt.Errorf("http shutdown: %w", err)
 		}
-		handler.Wait()
-		return nil
+		if err := handler.Wait(shutCtx); err != nil {
+			logger.Warn("background turn drain exceeded shutdown budget", "error", err)
+			if shutErr == nil {
+				shutErr = fmt.Errorf("drain background turns: %w", err)
+			}
+		}
+		return shutErr
 	}
 }
 
