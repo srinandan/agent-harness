@@ -71,6 +71,7 @@ type Dependencies struct {
 	Sessions                    state.SessionStore
 	Memories                    state.MemoryStore
 	Hands                       hands.Executor
+	WorkspaceStore              hands.WorkspaceStore
 	HandsMCP                    HandsBridge
 	MCPProxy                    MCPProxyBridge
 	Harness                     brain.Harness
@@ -139,20 +140,21 @@ func (e *Error) Unwrap() error { return e.Err }
 
 // HealthStatus summarizes active runtime configuration for health endpoints.
 type HealthStatus struct {
-	Status             string `json:"status"`
-	Harness            string `json:"harness"`
-	Agent              string `json:"agent"`
-	Model              string `json:"model"`
-	HandsMode          string `json:"hands_mode"`
-	StateMode          string `json:"state_mode"`
-	OTelMode           string `json:"otel_mode"`
-	ModelArmorEnabled  bool   `json:"model_armor_enabled"`
-	EvalEnabled        bool   `json:"eval_enabled"`
-	MCPProxyEnabled    bool   `json:"mcp_proxy_enabled"`
-	OBOProvider        string `json:"obo_provider"`
-	OutputSchemaMode   string `json:"output_schema_mode,omitempty"`
-	OutputArtifactName string `json:"output_artifact_name,omitempty"`
-	DynamicDiscovery   bool   `json:"-"`
+	Status                      string `json:"status"`
+	Harness                     string `json:"harness"`
+	Agent                       string `json:"agent"`
+	Model                       string `json:"model"`
+	HandsMode                   string `json:"hands_mode"`
+	StateMode                   string `json:"state_mode"`
+	OTelMode                    string `json:"otel_mode"`
+	ModelArmorEnabled           bool   `json:"model_armor_enabled"`
+	EvalEnabled                 bool   `json:"eval_enabled"`
+	MCPProxyEnabled             bool   `json:"mcp_proxy_enabled"`
+	OBOProvider                 string `json:"obo_provider"`
+	OutputSchemaMode            string `json:"output_schema_mode,omitempty"`
+	OutputArtifactName          string `json:"output_artifact_name,omitempty"`
+	WorkspacePersistenceEnabled bool   `json:"workspace_persistence_enabled"`
+	DynamicDiscovery            bool   `json:"-"`
 }
 
 // CreateSessionRequest holds inputs for creating a new session.
@@ -297,6 +299,9 @@ func New(deps Dependencies) *Coordinator {
 	if deps.Reviewer == nil {
 		deps.Reviewer = eval.NewHeuristicReviewer(nil)
 	}
+	if deps.WorkspaceStore == nil {
+		deps.WorkspaceStore = hands.NoopWorkspaceStore{}
+	}
 	return &Coordinator{
 		deps:          deps,
 		memSem:        make(chan struct{}, maxConcurrentMemoryJobs),
@@ -346,20 +351,21 @@ func (c *Coordinator) Health() HealthStatus {
 		oboProvider = c.deps.MCPProxy.OBOProviderName()
 	}
 	return HealthStatus{
-		Status:             "ok",
-		Harness:            c.deps.Harness.Name(),
-		Agent:              agentName,
-		Model:              model,
-		HandsMode:          c.deps.HandsMode,
-		StateMode:          c.deps.StateMode,
-		OTelMode:           otelMode,
-		ModelArmorEnabled:  c.deps.Guardrail.Enabled(),
-		EvalEnabled:        c.deps.Evaluator.Enabled(),
-		MCPProxyEnabled:    c.hasMCPProxy(),
-		OBOProvider:        oboProvider,
-		OutputSchemaMode:   c.outputSchemaMode(),
-		OutputArtifactName: c.outputArtifactName(),
-		DynamicDiscovery:   c.deps.RegistryMCP != nil,
+		Status:                      "ok",
+		Harness:                     c.deps.Harness.Name(),
+		Agent:                       agentName,
+		Model:                       model,
+		HandsMode:                   c.deps.HandsMode,
+		StateMode:                   c.deps.StateMode,
+		OTelMode:                    otelMode,
+		ModelArmorEnabled:           c.deps.Guardrail.Enabled(),
+		EvalEnabled:                 c.deps.Evaluator.Enabled(),
+		MCPProxyEnabled:             c.hasMCPProxy(),
+		OBOProvider:                 oboProvider,
+		OutputSchemaMode:            c.outputSchemaMode(),
+		OutputArtifactName:          c.outputArtifactName(),
+		WorkspacePersistenceEnabled: c.deps.WorkspaceStore.Enabled(),
+		DynamicDiscovery:            c.deps.RegistryMCP != nil,
 	}
 }
 
@@ -599,6 +605,9 @@ func (c *Coordinator) DeleteSession(ctx context.Context, sessionID string, calle
 			c.deps.Logger.WarnContext(ctx, "close harness session failed", "session_id", sessionID, "error", err)
 		}
 	}
+	if err := c.deps.WorkspaceStore.Delete(ctx, sessionID, sess.OwnerSubject); err != nil {
+		c.deps.Logger.WarnContext(ctx, "delete persisted workspace failed", "session_id", sessionID, "error", err)
+	}
 	if err := c.deps.Hands.RemoveWorkspace(ctx, sessionID); err != nil {
 		c.deps.Logger.WarnContext(ctx, "remove session workspace failed", "session_id", sessionID, "error", err)
 	}
@@ -646,6 +655,16 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 
 	turnCtx := ctx
 	message := req.Message
+
+	workDir, err := c.deps.Hands.PrepareWorkspace(turnCtx, sess.SessionID)
+	if err != nil {
+		return sess, TurnOutcome{}, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare workspace", Err: err}
+	}
+	baseline, err := c.hydrateWorkspace(turnCtx, sess, workDir)
+	if err != nil {
+		return sess, TurnOutcome{}, err
+	}
+
 	if req.BeforeExecute != nil {
 		var cleanup func()
 		turnCtx, message, cleanup, err = req.BeforeExecute(turnCtx, sess, message)
@@ -657,10 +676,7 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 		}
 	}
 
-	workDir, memories, err := c.prepareTurn(turnCtx, sess, message)
-	if err != nil {
-		return sess, TurnOutcome{}, err
-	}
+	memories := c.prepareTurnContext(turnCtx, sess, message)
 
 	if req.BeforeStream != nil {
 		if err := req.BeforeStream(sess); err != nil {
@@ -668,7 +684,7 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 		}
 	}
 
-	outcome := c.executeTurn(turnCtx, sess, workDir, message, req.Options, memories, cb)
+	outcome := c.executeTurnWithBaseline(turnCtx, sess, workDir, baseline, message, req.Options, memories, cb)
 	if req.AfterExecute != nil {
 		req.AfterExecute(sess, outcome)
 	}
@@ -683,22 +699,43 @@ func (c *Coordinator) prepareTurn(ctx context.Context, sess state.Session, messa
 	if err != nil {
 		return "", nil, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare workspace", Err: err}
 	}
+	return workDir, c.prepareTurnContext(ctx, sess, message), nil
+}
+
+// prepareTurnContext re-stages any loaded skills missing after a container cold
+// start (P-2) and retrieves tenant-scoped long-term memories.
+func (c *Coordinator) prepareTurnContext(ctx context.Context, sess state.Session, message string) []state.Memory {
 	c.ensureSessionSkillsStaged(ctx, sess)
 	memories, memErr := c.deps.Memories.RetrieveMemories(ctx, MemoryScopeForSession(sess), message, 5)
 	if memErr != nil {
 		c.deps.Logger.WarnContext(ctx, "memory retrieval failed", "session_id", sess.SessionID, "error", memErr)
-		memories = nil
+		return nil
 	}
-	return workDir, memories, nil
+	return memories
 }
 
-// executeTurn runs a single turn in either `direct` or `plan_execute_review`
-// execution mode, enforcing Model Armor zero-leak screening, OTel telemetry,
-// trajectory capture, and async memory/eval workers.
+// executeTurn runs a single turn with an empty workspace snapshot baseline.
 func (c *Coordinator) executeTurn(
 	ctx context.Context,
 	sess state.Session,
 	workDir string,
+	message string,
+	opts TurnOptions,
+	memories []state.Memory,
+	cb TurnCallbacks,
+) TurnOutcome {
+	return c.executeTurnWithBaseline(ctx, sess, workDir, hands.WorkspaceSnapshot{}, message, opts, memories, cb)
+}
+
+// executeTurnWithBaseline runs a single turn in either `direct` or
+// `plan_execute_review` execution mode, enforcing Model Armor zero-leak
+// screening, OTel telemetry, trajectory capture, workspace persistence flush,
+// and async memory/eval workers.
+func (c *Coordinator) executeTurnWithBaseline(
+	ctx context.Context,
+	sess state.Session,
+	workDir string,
+	baseline hands.WorkspaceSnapshot,
 	message string,
 	opts TurnOptions,
 	memories []state.Memory,
@@ -718,7 +755,7 @@ func (c *Coordinator) executeTurn(
 		}
 	}
 	if mode == ExecutionModePlanExecuteReview || hasPending {
-		return c.executePlanExecuteReviewTurn(ctx, sess, workDir, message, opts, memories, cb)
+		return c.executePlanExecuteReviewTurn(ctx, sess, workDir, baseline, message, opts, memories, cb)
 	}
 
 	requestedModel := c.resolveRequestedModel(sess, opts.OverrideModel)
@@ -781,17 +818,24 @@ func (c *Coordinator) executeTurn(
 	})
 
 	if class, failOutcome := c.classifyPhaseResult(ctx, parentCtx, sess.SessionID, requestedModel, brain.TokenUsage{}, phase, budget, recorder, turnSpan, nil, "harness turn"); class != phaseOK {
-		if class != phaseConsentRequired {
-			turnSpan.End(requestedModel, "", failOutcome.Err)
-			trajStatus := "error"
-			switch class {
-			case phaseBusy:
-				trajStatus = "busy"
-			case phaseBudgetExceeded:
-				trajStatus = "budget_exceeded"
+		if class == phaseConsentRequired {
+			if block, blocked := c.flushWorkspaceOnTurn(ctx, genAI, sess, workDir, baseline); blocked {
+				block.SessionID = sess.SessionID
+				block.Model = failOutcome.Model
+				block.Usage = failOutcome.Usage
+				return block
 			}
-			failOutcome.Trajectory = recorder.finish(trajStatus, requestedModel, "", failOutcome.Usage, failOutcome.Err)
+			return failOutcome
 		}
+		turnSpan.End(requestedModel, "", failOutcome.Err)
+		trajStatus := "error"
+		switch class {
+		case phaseBusy:
+			trajStatus = "busy"
+		case phaseBudgetExceeded:
+			trajStatus = "budget_exceeded"
+		}
+		failOutcome.Trajectory = recorder.finish(trajStatus, requestedModel, "", failOutcome.Usage, failOutcome.Err)
 		return failOutcome
 	}
 
@@ -836,6 +880,8 @@ func (c *Coordinator) executeTurn(
 		turnSpan:           turnSpan,
 		recorder:           recorder,
 		sess:               sess,
+		workDir:            workDir,
+		baseline:           baseline,
 		resolvedModel:      outCheck.resolvedModel,
 		promptForScreening: message,
 		userEvent:          userEvent,
@@ -845,6 +891,13 @@ func (c *Coordinator) executeTurn(
 		bufferedTextDeltas: outCheck.bufferedDeltas,
 		cb:                 cb,
 	})
+}
+
+func (c *Coordinator) isTurnActive(sessionID string) bool {
+	c.turnLockMu.Lock()
+	_, busy := c.activeTurns[sessionID]
+	c.turnLockMu.Unlock()
+	return busy
 }
 
 // AcquireSessionTurn serializes concurrent turns and deletions on sessionID.

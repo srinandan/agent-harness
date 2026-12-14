@@ -27,7 +27,8 @@ Returns `200 OK` once the HTTP server is ready to accept traffic. Use `/v1/healt
   "eval_enabled": false,
   "mcp_proxy_enabled": true,
   "obo_provider": "auth_manager",
-  "output_schema_mode": "none"
+  "output_schema_mode": "none",
+  "workspace_persistence_enabled": true
 }
 ```
 
@@ -112,21 +113,21 @@ Response (`200 OK`):
 
 ### `PUT /v1/sessions/{session_id}/files/{path...}`
 
-Uploads raw file bytes (max 10 MiB per file) into the session's confined workspace via `Hands.WriteFile` (`*os.Root` + traversal/symlink rejection). Writes under `.agents/` are rejected with `400 Bad Request` so staged skills cannot be tampered with via file upload.
+Uploads raw file bytes (max 10 MiB per file) into the session's confined workspace via `Hands.WriteFile` (`*os.Root` + traversal/symlink rejection). Writes under `.agents/` are rejected with `400 Bad Request` so staged skills cannot be tampered with via file upload. When `WorkspaceStore` is enabled (`WORKSPACE_PERSISTENCE_ENABLED=true` in GEAP mode), UTF-8 text files within `WORKSPACE_PERSIST_MAX_FILE_BYTES` are screened through Model Armor and flushed to Firestore (returning `403 guardrail_blocked` fail-closed on a guardrail hit); binary files and larger text uploads remain available ephemerally in the local workspace volume.
 
 - Returns `200 OK` with `{"session_id": "...", "path": "...", "bytes": N}`.
-- Returns `400 Bad Request` on invalid session ID or unsafe path, `403 Forbidden` on cross-owner access, `404 Not Found` if the session does not exist, and `413 Request Entity Too Large` if the body exceeds 10 MiB.
+- Returns `400 Bad Request` on invalid session ID or unsafe path, `403 Forbidden` on cross-owner access or Model Armor guardrail block, `404 Not Found` if the session does not exist, and `413 Request Entity Too Large` if the body exceeds 10 MiB.
 
 ### `GET /v1/sessions/{session_id}/files/{path...}`
 
-Downloads a file (max 10 MiB) from the session's confined workspace via `Hands.ReadFile`, setting `Content-Type`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
+Downloads a file (max 10 MiB) from the session's confined workspace via `Hands.ReadFile`, setting `Content-Type`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`. When `WorkspaceStore` is enabled and no turn is active on the session, persisted UTF-8 text files are hydrated from Firestore before reading so cold restarts and multi-replica reads succeed seamlessly.
 
 - Returns `200 OK` with raw file bytes.
 - Returns `400 Bad Request` on invalid path/traversal, `403 Forbidden` on cross-owner access, `404 Not Found` when the session or file does not exist, and `413 Request Entity Too Large` if the file exceeds 10 MiB.
 
 ### `DELETE /v1/sessions/{session_id}`
 
-Closes any active ACP session worker for `session_id`, removes its isolated per-session workspace directory, and deletes the session record from `SessionStore`.
+Closes any active ACP session worker for `session_id`, deletes persisted workspace documents from `WorkspaceStore` (enforcing `ownerSubject`), removes its isolated per-session workspace directory, and deletes the session record from `SessionStore`.
 
 - Returns `204 No Content` on success.
 - Returns `400 Bad Request` on invalid `session_id` format.
@@ -315,6 +316,20 @@ type Executor interface {
 // Optional interface implemented by executors that support bounded file reads.
 type BoundedFileReader interface {
     ReadFileBounded(ctx context.Context, sessionID string, relPath string, maxBytes int64) ([]byte, error)
+}
+
+// ContentScreener screens UTF-8 workspace file content before durable persistence.
+type ContentScreener interface {
+    ScreenWorkspaceFile(ctx context.Context, relPath, content string) error
+}
+
+// WorkspaceStore persists and hydrates per-session UTF-8 text workspace files
+// across container restarts and replicas (ADR-0026).
+type WorkspaceStore interface {
+    Enabled() bool
+    Hydrate(ctx context.Context, sessionID, ownerSubject, sessionDir string) (WorkspaceSnapshot, error)
+    Flush(ctx context.Context, sessionID, ownerSubject, sessionDir string, baseline WorkspaceSnapshot, screener ContentScreener) (FlushResult, error)
+    Delete(ctx context.Context, sessionID, ownerSubject string) error
 }
 
 // internal/coordinator

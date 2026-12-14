@@ -21,6 +21,8 @@
 #   4. Grants least-privilege IAM roles to the Cloud Run SPIFFE Agent Identity
 #   5. Configures Model Armor dual-layer guardrails (Layer 1 Floor Settings +
 #      Layer 2 regional DLP inspect template and Model Armor template)
+#   6. Ensures Cloud Firestore Native database + expireAt TTL policy for
+#      text-only workspace persistence (ADR-0026) when enabled
 set -euo pipefail
 
 PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
@@ -32,6 +34,9 @@ MEMORY_BANK_TTL="${MEMORY_BANK_TTL:-1440h}"
 MEMORY_BANK_TTL_SECONDS="${MEMORY_BANK_TTL_SECONDS:-}"
 SETUP_MODEL_ARMOR="${SETUP_MODEL_ARMOR:-true}"
 SETUP_SUPPLY_CHAIN="${SETUP_SUPPLY_CHAIN:-true}"
+WORKSPACE_PERSISTENCE_ENABLED="${WORKSPACE_PERSISTENCE_ENABLED:-true}"
+WORKSPACE_FIRESTORE_DATABASE="${WORKSPACE_FIRESTORE_DATABASE:-(default)}"
+WORKSPACE_FIRESTORE_LOCATION="${WORKSPACE_FIRESTORE_LOCATION:-${REGION}}"
 MODEL_ARMOR_FLOOR_MODE="${MODEL_ARMOR_FLOOR_MODE:-inspect_and_block}"
 MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-agent-harness}"
 DLP_INSPECT_TEMPLATE_ID="${DLP_INSPECT_TEMPLATE_ID:-agent-harness-secrets}"
@@ -74,7 +79,7 @@ print(total)
 PY
 )"
 
-echo "==> [1/5] Enabling required Google Cloud APIs in ${PROJECT_ID}"
+echo "==> [1/6] Enabling required Google Cloud APIs in ${PROJECT_ID}"
 APIS=(
   run.googleapis.com
   artifactregistry.googleapis.com
@@ -92,9 +97,12 @@ APIS=(
 if [[ "${SETUP_SUPPLY_CHAIN}" == "true" ]]; then
   APIS+=(containerscanning.googleapis.com)
 fi
+if [[ "${WORKSPACE_PERSISTENCE_ENABLED}" == "true" ]]; then
+  APIS+=(firestore.googleapis.com)
+fi
 gcloud services enable "${APIS[@]}" --project="${PROJECT_ID}"
 
-echo "==> [2/5] Ensuring Artifact Registry repository ${AR_REPO} in ${REGION}"
+echo "==> [2/6] Ensuring Artifact Registry repository ${AR_REPO} in ${REGION}"
 if ! gcloud artifacts repositories describe "${AR_REPO}" \
   --project="${PROJECT_ID}" \
   --location="${REGION}" >/dev/null 2>&1; then
@@ -105,7 +113,7 @@ if ! gcloud artifacts repositories describe "${AR_REPO}" \
     --description="Agent Harness Brain and Hands container images"
 fi
 
-echo "==> [3/5] Provisioning passive GEAP Agent Runtime (identityType=AGENT_IDENTITY) in ${REGION}"
+echo "==> [3/6] Provisioning passive GEAP Agent Runtime (identityType=AGENT_IDENTITY) in ${REGION}"
 TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)"
 BASE_URL="https://${REGION}-aiplatform.googleapis.com/v1beta1/projects/${PROJECT_ID}/locations/${REGION}"
 
@@ -225,7 +233,7 @@ PY
   echo "    Created GEAP Agent Runtime (AGENT_IDENTITY, memoryBank defaultTtl=${RESOLVED_MEMORY_BANK_TTL_SECONDS}s): ${ENGINE_ID}"
 fi
 
-echo "==> [4/5] Granting least-privilege IAM roles to Cloud Run Agent Identity"
+echo "==> [4/6] Granting least-privilege IAM roles to Cloud Run Agent Identity"
 PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
 ORG_ID="$(gcloud projects get-ancestors "${PROJECT_ID}" --format='json' | python3 -c "
 import json, sys
@@ -240,7 +248,19 @@ if [[ -z "${ORG_ID}" ]]; then
 else
   AGENT_PRINCIPAL="principal://agents.global.org-${ORG_ID}.system.id.goog/resources/run/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
   echo "    Cloud Run Agent Identity principal: ${AGENT_PRINCIPAL}"
-  for role in roles/aiplatform.user roles/agentregistry.viewer roles/mcp.toolUser roles/modelarmor.user roles/logging.logWriter roles/telemetry.writer roles/serviceusage.serviceUsageConsumer; do
+  AGENT_ROLES=(
+    roles/aiplatform.user
+    roles/agentregistry.viewer
+    roles/mcp.toolUser
+    roles/modelarmor.user
+    roles/logging.logWriter
+    roles/telemetry.writer
+    roles/serviceusage.serviceUsageConsumer
+  )
+  if [[ "${WORKSPACE_PERSISTENCE_ENABLED}" == "true" ]]; then
+    AGENT_ROLES+=(roles/datastore.user)
+  fi
+  for role in "${AGENT_ROLES[@]}"; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
       --member="${AGENT_PRINCIPAL}" \
       --role="${role}" \
@@ -286,7 +306,7 @@ fi
 
 MA_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${REGION}/templates/${MODEL_ARMOR_TEMPLATE_ID}"
 if [[ "${SETUP_MODEL_ARMOR}" == "true" ]]; then
-  echo "==> [5/5] Provisioning Model Armor dual-layer guardrails (Layer 1 Floor Settings + Layer 2 regional template)"
+  echo "==> [5/6] Provisioning Model Armor dual-layer guardrails (Layer 1 Floor Settings + Layer 2 regional template)"
 
   case "${MODEL_ARMOR_FLOOR_MODE}" in
     inspect_and_block)
@@ -448,7 +468,43 @@ if [[ "${SETUP_MODEL_ARMOR}" == "true" ]]; then
       -d "${MA_PAYLOAD}" >/dev/null
   fi
 else
-  echo "==> [5/5] Skipping Model Armor provisioning (SETUP_MODEL_ARMOR=${SETUP_MODEL_ARMOR})"
+  echo "==> [5/6] Skipping Model Armor provisioning (SETUP_MODEL_ARMOR=${SETUP_MODEL_ARMOR})"
+fi
+
+if [[ "${WORKSPACE_PERSISTENCE_ENABLED}" == "true" ]]; then
+  echo "==> [6/6] Ensuring Firestore database ${WORKSPACE_FIRESTORE_DATABASE} and expireAt TTL policy (ADR-0026)"
+  if ! gcloud firestore databases describe \
+    --database="${WORKSPACE_FIRESTORE_DATABASE}" \
+    --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud firestore databases create \
+      --database="${WORKSPACE_FIRESTORE_DATABASE}" \
+      --location="${WORKSPACE_FIRESTORE_LOCATION}" \
+      --type=firestore-native \
+      --project="${PROJECT_ID}" \
+      --quiet
+    echo "    Created Firestore Native database ${WORKSPACE_FIRESTORE_DATABASE} in ${WORKSPACE_FIRESTORE_LOCATION}"
+  else
+    echo "    Reusing existing Firestore database ${WORKSPACE_FIRESTORE_DATABASE}"
+  fi
+
+  TTL_STATE="$(gcloud firestore fields describe expireAt \
+    --collection-group=files \
+    --database="${WORKSPACE_FIRESTORE_DATABASE}" \
+    --project="${PROJECT_ID}" \
+    --format='value(ttlConfig.state)' 2>/dev/null || true)"
+  if [[ "${TTL_STATE}" == "ACTIVE" || "${TTL_STATE}" == "CREATING" ]]; then
+    echo "    Firestore TTL policy on files.expireAt is already ${TTL_STATE}"
+  else
+    gcloud firestore fields ttls update expireAt \
+      --collection-group=files \
+      --database="${WORKSPACE_FIRESTORE_DATABASE}" \
+      --project="${PROJECT_ID}" \
+      --enable-ttl \
+      --quiet >/dev/null
+    echo "    Enabled Firestore TTL policy on collection group 'files' field 'expireAt'"
+  fi
+else
+  echo "==> [6/6] Skipping Firestore workspace persistence provisioning (WORKSPACE_PERSISTENCE_ENABLED=${WORKSPACE_PERSISTENCE_ENABLED})"
 fi
 
 echo ""
@@ -458,6 +514,10 @@ echo "  GOOGLE_CLOUD_LOCATION=${REGION}"
 echo "  GEAP_AGENT_ENGINE_ID=${ENGINE_ID}"
 echo "  MEMORY_BANK_TTL_SECONDS=${RESOLVED_MEMORY_BANK_TTL_SECONDS}"
 echo "  SERVICE_NAME=${SERVICE_NAME}"
+echo "  WORKSPACE_PERSISTENCE_ENABLED=${WORKSPACE_PERSISTENCE_ENABLED}"
+if [[ "${WORKSPACE_PERSISTENCE_ENABLED}" == "true" ]]; then
+  echo "  WORKSPACE_FIRESTORE_DATABASE=${WORKSPACE_FIRESTORE_DATABASE}"
+fi
 if [[ "${SETUP_MODEL_ARMOR}" == "true" ]]; then
   echo "  MODEL_ARMOR_TEMPLATE=${MA_TEMPLATE_NAME}"
 fi

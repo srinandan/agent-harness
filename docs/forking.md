@@ -93,6 +93,14 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
    - Individual agent profiles (`agents/*.md`) can override global defaults with `session_ttl` and `memory_bank_ttl` frontmatter keys (including `0` to disable expiration). When `memory_bank_ttl` overrides `MEMORY_BANK_TTL` to a different positive duration, the background memory worker automatically patches generated memories with the profile TTL.
    - In BFF topologies, sessions and memories bind to the calling Service Account's subject unless delegated end-user identity is enabled via `X-User-Assertion` (`OBO_TRUSTED_ASSERTION_SUBJECTS` + `OBO_USER_ASSERTION_JWT_AUDIENCE`).
 
+### Text-only workspace persistence (Firestore, ADR-0026)
+
+By default (`WORKSPACE_PERSISTENCE_ENABLED=true`), Cloud Run deployments (`STATE_STORE_MODE=geap` with `GOOGLE_CLOUD_PROJECT` set) persist UTF-8 text workspace files across container restarts and scale-to-zero using Cloud Firestore REST API v1, while local `STATE_STORE_MODE=memory` runs automatically fall back to ephemeral storage.
+
+- **Isolate collections across apps:** Downstream apps sharing a GCP project and `(default)` Firestore database should set a distinct `WORKSPACE_FIRESTORE_COLLECTION` (default `workspaces`, for example `<service-name>-workspaces`) or dedicated `WORKSPACE_FIRESTORE_DATABASE` so session workspaces never collide.
+- **IAM and TTL:** `make setup-infra` enables `firestore.googleapis.com`, provisions the `(default)` Firestore Native database if absent, grants `roles/datastore.user` to the Cloud Run Agent Identity, and enables the Firestore TTL policy on collection group `files`, field `expireAt`. Tune retention with `WORKSPACE_FIRESTORE_TTL` (default `1440h` = 60 days; set `0` to disable `expireAt`), per-file text cap with `WORKSPACE_PERSIST_MAX_FILE_BYTES` (default `262144` = 256 KiB, max `524288`), and file-count cap with `WORKSPACE_PERSIST_MAX_FILES` (default `50`, max `500`).
+- **Disable persistence:** Set `WORKSPACE_PERSISTENCE_ENABLED=false` during `make setup-infra` and `make deploy` if your agent uses strictly ephemeral workspaces.
+
 ### Option A production checklist (BFF, OAuth scopes, and skill discovery)
 
 - **BFF 3LO OAuth callback proxy:** When the agent sits behind private Cloud Run IAP and a separate BFF calls it as a Service Account, set the Auth Manager provider's `--three-legged-oauth-default-continue-uri` to the BFF (for example `https://<bff-host>/auth/callback`). Have the BFF validate CSRF state and `POST` to the agent's `/v1/auth/finalize` under the BFF's IAP Service Account identity, preserving pending prompt context in a short-lived `HttpOnly` cookie when Cloud Run URL aliases differ.

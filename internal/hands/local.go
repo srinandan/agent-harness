@@ -156,6 +156,10 @@ func writeWorkspaceFile(root, sessionID, relPath string, data []byte) error {
 	if err != nil {
 		return err
 	}
+	return writeWorkspaceFileInDir(dir, relPath, data)
+}
+
+func writeWorkspaceFileInDir(dir, relPath string, data []byte) error {
 	if _, err := ResolvePath(dir, relPath); err != nil {
 		return err
 	}

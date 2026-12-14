@@ -25,6 +25,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
@@ -193,6 +194,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 	ctx context.Context,
 	sess state.Session,
 	workDir string,
+	baseline hands.WorkspaceSnapshot,
 	message string,
 	opts TurnOptions,
 	memories []state.Memory,
@@ -297,10 +299,17 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 			budget:           budget,
 		})
 		if class, failOutcome := c.classifyPhaseResult(ctx, parentCtx, sess.SessionID, requestedModel, totalUsage, phase, budget, recorder, turnSpan, endPlanSpan, "plan phase"); class != phaseOK {
-			if class != phaseConsentRequired {
-				turnSpan.End(requestedModel, "", failOutcome.Err)
-				failOutcome.Trajectory = recorder.finish(trajectoryStatusForPhase(class), requestedModel, "", failOutcome.Usage, failOutcome.Err)
+			if class == phaseConsentRequired {
+				if block, blocked := c.flushWorkspaceOnTurn(ctx, genAI, sess, workDir, baseline); blocked {
+					block.SessionID = sess.SessionID
+					block.Model = failOutcome.Model
+					block.Usage = failOutcome.Usage
+					return block
+				}
+				return failOutcome
 			}
+			turnSpan.End(requestedModel, "", failOutcome.Err)
+			failOutcome.Trajectory = recorder.finish(trajectoryStatusForPhase(class), requestedModel, "", failOutcome.Usage, failOutcome.Err)
 			return failOutcome
 		}
 
@@ -337,7 +346,7 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		}
 
 		if requireApproval {
-			return c.pauseForPlanApproval(ctx, sess.SessionID, goal, plan, maxIter, resolvedModel, totalUsage, recorder, turnSpan)
+			return c.pauseForPlanApproval(ctx, genAI, sess, workDir, baseline, goal, plan, maxIter, resolvedModel, totalUsage, recorder, turnSpan)
 		}
 	}
 
@@ -409,6 +418,12 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		})
 		if class, failOutcome := c.classifyPhaseResult(ctx, parentCtx, sess.SessionID, resolvedModel, totalUsage, phase, budget, recorder, turnSpan, endExecSpan, "execute phase"); class != phaseOK {
 			if class == phaseConsentRequired {
+				if block, blocked := c.flushWorkspaceOnTurn(ctx, genAI, sess, workDir, baseline); blocked {
+					block.SessionID = sess.SessionID
+					block.Model = failOutcome.Model
+					block.Usage = failOutcome.Usage
+					return block
+				}
 				return failOutcome
 			}
 			// Preserve the last completed candidate if a later revision
@@ -522,6 +537,8 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		turnSpan:           turnSpan,
 		recorder:           recorder,
 		sess:               sess,
+		workDir:            workDir,
+		baseline:           baseline,
 		resolvedModel:      outCheck.resolvedModel,
 		promptForScreening: goal,
 		userEvent:          userEvent,
@@ -575,7 +592,11 @@ func (c *Coordinator) cancelPendingPlanTurn(
 
 func (c *Coordinator) pauseForPlanApproval(
 	ctx context.Context,
-	sessionID, goal string,
+	genAI *telemetry.GenAI,
+	sess state.Session,
+	workDir string,
+	baseline hands.WorkspaceSnapshot,
+	goal string,
 	plan eval.Plan,
 	maxIter int,
 	resolvedModel string,
@@ -583,6 +604,16 @@ func (c *Coordinator) pauseForPlanApproval(
 	recorder *trajectoryRecorder,
 	turnSpan *telemetry.AgentTurnSpan,
 ) TurnOutcome {
+	sessionID := sess.SessionID
+	if block, blocked := c.flushWorkspaceOnTurn(ctx, genAI, sess, workDir, baseline); blocked {
+		recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
+		turnSpan.End(resolvedModel, "", nil)
+		block.SessionID = sessionID
+		block.Model = resolvedModel
+		block.Usage = totalUsage
+		block.Trajectory = recorder.finish("guardrail_blocked", resolvedModel, "", totalUsage, nil)
+		return block
+	}
 	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	saveErr := c.savePendingPlan(persistCtx, sessionID, PendingPlan{
 		OriginalGoal:        goal,

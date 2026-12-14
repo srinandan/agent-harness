@@ -56,13 +56,14 @@ func main() {
 }
 
 type builtServer struct {
-	apiServer         *api.Server
-	logger            *slog.Logger
-	harnessName       string
-	agentName         string
-	modelArmorEnabled bool
-	evalEnabled       bool
-	cleanups          []func(context.Context)
+	apiServer                   *api.Server
+	logger                      *slog.Logger
+	harnessName                 string
+	agentName                   string
+	modelArmorEnabled           bool
+	evalEnabled                 bool
+	workspacePersistenceEnabled bool
+	cleanups                    []func(context.Context)
 }
 
 func (b *builtServer) Close(ctx context.Context) {
@@ -157,6 +158,25 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		handsExec = hands.NewCloudRunSandboxExecutor(cfg.WorkspaceRoot, cfg.SandboxBin, cfg.SandboxTemplate, cfg.SandboxAllowEgress)
 	default:
 		handsExec = hands.NewLocalExecutor(cfg.WorkspaceRoot)
+	}
+
+	var workspaceStore hands.WorkspaceStore = hands.NoopWorkspaceStore{}
+	if cfg.WorkspacePersistenceActive() {
+		fsStore, err := hands.NewFirestoreWorkspaceStore(hands.FirestoreStoreConfig{
+			ProjectID:    cfg.GoogleCloudProject,
+			Database:     cfg.WorkspaceFirestoreDatabase,
+			Collection:   cfg.WorkspaceFirestoreCollection,
+			BaseURL:      cfg.WorkspaceFirestoreBaseURL,
+			TTL:          cfg.WorkspaceFirestoreTTL,
+			MaxFileBytes: cfg.WorkspacePersistMaxFileBytes,
+			MaxFiles:     cfg.WorkspacePersistMaxFiles,
+			Logger:       logger,
+		})
+		if err != nil {
+			rollback()
+			return nil, fmt.Errorf("init firestore workspace store: %w", err)
+		}
+		workspaceStore = fsStore
 	}
 
 	// A-3: Validate explicitly configured STATIC_SKILLS_DIR and STATIC_MCP_CONFIG
@@ -465,6 +485,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		Sessions:                    sessionStore,
 		Memories:                    memoryStore,
 		Hands:                       handsExec,
+		WorkspaceStore:              workspaceStore,
 		HandsMCP:                    mcpServer,
 		MCPProxy:                    mcpProxy,
 		Harness:                     harness,
@@ -510,13 +531,14 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	})
 
 	return &builtServer{
-		apiServer:         apiServer,
-		logger:            logger,
-		harnessName:       harness.Name(),
-		agentName:         agentName,
-		modelArmorEnabled: guardrail.Enabled(),
-		evalEnabled:       evaluator.Enabled(),
-		cleanups:          cleanups,
+		apiServer:                   apiServer,
+		logger:                      logger,
+		harnessName:                 harness.Name(),
+		agentName:                   agentName,
+		modelArmorEnabled:           guardrail.Enabled(),
+		evalEnabled:                 evaluator.Enabled(),
+		workspacePersistenceEnabled: workspaceStore.Enabled(),
+		cleanups:                    cleanups,
 	}, nil
 }
 
@@ -575,7 +597,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		srv.logger.Info("server listening", "addr", listenAddress, "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "harness", srv.harnessName, "agent", srv.agentName, "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", srv.modelArmorEnabled, "eval_enabled", srv.evalEnabled, "eval_sample_rate", cfg.EvalSampleRate)
+		srv.logger.Info("server listening", "addr", listenAddress, "port", cfg.Port, "hands_mode", cfg.HandsMode, "state_mode", cfg.StateStoreMode, "workspace_persistence_enabled", srv.workspacePersistenceEnabled, "harness", srv.harnessName, "agent", srv.agentName, "model", cfg.HarnessModel, "otel_mode", cfg.OTelMode, "model_armor_enabled", srv.modelArmorEnabled, "eval_enabled", srv.evalEnabled, "eval_sample_rate", cfg.EvalSampleRate)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

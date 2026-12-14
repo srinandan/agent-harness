@@ -16,8 +16,11 @@ package coordinator
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/srinandan/agent-harness/internal/guardrails"
+	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
@@ -105,4 +108,49 @@ func guardrailErrorMessage(stage guardrails.Stage) string {
 		return "Response blocked because guardrail screening failed (fail-closed)."
 	}
 	return "Request blocked because guardrail screening failed (fail-closed)."
+}
+
+func (c *Coordinator) workspaceFileScreener(genAI *telemetry.GenAI, sessionID string) hands.ContentScreener {
+	if c.deps.Guardrail == nil || !c.deps.Guardrail.Enabled() {
+		return nil
+	}
+	return hands.ContentScreenerFunc(func(ctx context.Context, relPath, content string) error {
+		if strings.TrimSpace(content) == "" {
+			return nil
+		}
+		checkCtx, endCheck := genAI.StartGuardrailCheck(ctx, telemetry.GuardrailCheckParams{
+			SessionID: sessionID,
+			Stage:     string(guardrails.StageToolOutput),
+		})
+		decision, err := c.deps.Guardrail.ScreenToolOutput(checkCtx, "workspace_persist:"+relPath, content)
+		if err != nil {
+			if c.deps.GuardrailFailOpen {
+				endCheck("fail_open", nil, err)
+				c.deps.Logger.WarnContext(ctx, "workspace persistence guardrail screening failed; allowing (fail-open)",
+					"session_id", sessionID, "path", relPath, "error", err)
+				return nil
+			}
+			endCheck("error", nil, err)
+			c.deps.Logger.ErrorContext(ctx, "workspace persistence guardrail screening failed; blocking (fail-closed)",
+				"session_id", sessionID, "path", relPath, "error", err)
+			return fmt.Errorf("%w: guardrail screening error: %v", hands.ErrWorkspaceContentBlocked, err)
+		}
+		if !decision.Allowed {
+			matched := decision.MatchedFilters
+			if matched == nil {
+				matched = []string{}
+			}
+			endCheck("blocked", matched, nil)
+			c.deps.Logger.WarnContext(ctx, "guardrail blocked workspace file persistence",
+				"session_id", sessionID,
+				"path", relPath,
+				"template", decision.Template,
+				"matched_filters", matched,
+				"reason", decision.Reason,
+			)
+			return fmt.Errorf("%w: %s", hands.ErrWorkspaceContentBlocked, decision.Reason)
+		}
+		endCheck("allowed", nil, nil)
+		return nil
+	})
 }

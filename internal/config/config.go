@@ -114,6 +114,24 @@ type Config struct {
 	MaxTokensPerTurn              int
 	MaxWorkspaceBytesPerSession   int64
 	MaxSessionsPerOwner           int
+	WorkspacePersistenceEnabled   bool
+	WorkspaceFirestoreDatabase    string
+	WorkspaceFirestoreCollection  string
+	WorkspaceFirestoreBaseURL     string
+	WorkspaceFirestoreTTL         time.Duration
+	WorkspacePersistMaxFileBytes  int64
+	WorkspacePersistMaxFiles      int
+}
+
+// WorkspacePersistenceActive reports whether Firestore-backed workspace
+// persistence should be enabled for this runtime configuration. It is active
+// only when WORKSPACE_PERSISTENCE_ENABLED=true, STATE_STORE_MODE=geap, and
+// GOOGLE_CLOUD_PROJECT is set, automatically falling back to an ephemeral
+// no-op store in local memory mode or when explicitly disabled.
+func (c Config) WorkspacePersistenceActive() bool {
+	return c.WorkspacePersistenceEnabled &&
+		c.StateStoreMode == "geap" &&
+		strings.TrimSpace(c.GoogleCloudProject) != ""
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -345,6 +363,31 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+
+	wsPersistEnabled, err := parseBoolEnv(getenv, "WORKSPACE_PERSISTENCE_ENABLED", true)
+	if err != nil {
+		return Config{}, err
+	}
+	wsFirestoreDB, err := parseFirestoreSegment(envOrDefault(getenv, "WORKSPACE_FIRESTORE_DATABASE", "(default)"), "WORKSPACE_FIRESTORE_DATABASE")
+	if err != nil {
+		return Config{}, err
+	}
+	wsFirestoreCollection, err := parseFirestoreSegment(envOrDefault(getenv, "WORKSPACE_FIRESTORE_COLLECTION", "workspaces"), "WORKSPACE_FIRESTORE_COLLECTION")
+	if err != nil {
+		return Config{}, err
+	}
+	wsFirestoreTTL, err := parseNonNegativeDuration(envOrDefault(getenv, "WORKSPACE_FIRESTORE_TTL", "1440h"), "WORKSPACE_FIRESTORE_TTL")
+	if err != nil {
+		return Config{}, err
+	}
+	wsPersistMaxFileBytes, err := parseBoundedInt64(envOrDefault(getenv, "WORKSPACE_PERSIST_MAX_FILE_BYTES", "262144"), "WORKSPACE_PERSIST_MAX_FILE_BYTES", 1, 524288)
+	if err != nil {
+		return Config{}, err
+	}
+	wsPersistMaxFiles, err := parseBoundedInt(envOrDefault(getenv, "WORKSPACE_PERSIST_MAX_FILES", "50"), "WORKSPACE_PERSIST_MAX_FILES", 1, 500)
+	if err != nil {
+		return Config{}, err
+	}
 	rawStaticSkillsDir := strings.TrimSpace(getenv("STATIC_SKILLS_DIR"))
 
 	return Config{
@@ -433,6 +476,13 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		MaxTokensPerTurn:              maxTokensPerTurn,
 		MaxWorkspaceBytesPerSession:   int64(maxWorkspaceBytes),
 		MaxSessionsPerOwner:           maxSessionsPerOwner,
+		WorkspacePersistenceEnabled:   wsPersistEnabled,
+		WorkspaceFirestoreDatabase:    wsFirestoreDB,
+		WorkspaceFirestoreCollection:  wsFirestoreCollection,
+		WorkspaceFirestoreBaseURL:     strings.TrimSpace(getenv("WORKSPACE_FIRESTORE_BASE_URL")),
+		WorkspaceFirestoreTTL:         wsFirestoreTTL,
+		WorkspacePersistMaxFileBytes:  wsPersistMaxFileBytes,
+		WorkspacePersistMaxFiles:      wsPersistMaxFiles,
 	}, nil
 }
 
@@ -592,6 +642,41 @@ func parseMemoryBankTTL(raw string) (time.Duration, error) {
 	return d, nil
 }
 
+func parseNonNegativeDuration(raw, key string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be a non-negative duration (e.g. 1440h, 0)", key, raw)
+	}
+	return d, nil
+}
+
+func parseBoundedInt(raw, key string, minVal, maxVal int) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < minVal || n > maxVal {
+		return 0, fmt.Errorf("invalid %s %q: must be an integer between %d and %d", key, raw, minVal, maxVal)
+	}
+	return n, nil
+}
+
+func parseBoundedInt64(raw, key string, minVal, maxVal int64) (int64, error) {
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || n < minVal || n > maxVal {
+		return 0, fmt.Errorf("invalid %s %q: must be an integer between %d and %d", key, raw, minVal, maxVal)
+	}
+	return n, nil
+}
+
+func parseFirestoreSegment(raw, key string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "/\\?# \t\r\n") {
+		return "", fmt.Errorf("invalid %s %q: must be a single Firestore path segment", key, raw)
+	}
+	return s, nil
+}
 func parseSessionMaxAge(raw string) (time.Duration, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "0" || trimmed == "0s" {

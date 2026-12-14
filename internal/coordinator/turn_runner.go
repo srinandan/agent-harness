@@ -378,6 +378,8 @@ type finishTurnParams struct {
 	turnSpan           *telemetry.AgentTurnSpan
 	recorder           *trajectoryRecorder
 	sess               state.Session
+	workDir            string
+	baseline           hands.WorkspaceSnapshot
 	resolvedModel      string
 	promptForScreening string
 	userEvent          state.TurnEvent
@@ -419,6 +421,17 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 		block.Usage = p.usage
 		block.Trajectory = p.recorder.finish("guardrail_blocked", p.resolvedModel, "", p.usage, nil)
 		return block
+	}
+
+	if wsBlock, wsBlocked := c.flushWorkspaceOnTurn(ctx, p.genAI, p.sess, p.workDir, p.baseline); wsBlocked {
+		c.evictWarmHarnessSession(p.sess.SessionID)
+		p.recorder.recordGuardrailBlock(wsBlock.BlockStage, wsBlock.BlockReason, wsBlock.BlockFilters)
+		p.turnSpan.End(p.resolvedModel, "", nil)
+		wsBlock.SessionID = p.sess.SessionID
+		wsBlock.Model = p.resolvedModel
+		wsBlock.Usage = p.usage
+		wsBlock.Trajectory = p.recorder.finish("guardrail_blocked", p.resolvedModel, "", p.usage, nil)
+		return wsBlock
 	}
 
 	// Persist completed turn history on a short detached context so turns that

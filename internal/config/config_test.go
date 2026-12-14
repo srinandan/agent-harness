@@ -59,6 +59,12 @@ func TestLoadFromEnv(t *testing.T) {
 				if cfg.SessionTTL != 1440*time.Hour || cfg.MemoryBankTTL != 1440*time.Hour || cfg.GEAPSyncMemoryBankTTL {
 					t.Fatalf("unexpected TTL defaults: session=%s memory=%s sync=%v", cfg.SessionTTL, cfg.MemoryBankTTL, cfg.GEAPSyncMemoryBankTTL)
 				}
+				if !cfg.WorkspacePersistenceEnabled || cfg.WorkspacePersistenceActive() {
+					t.Fatalf("unexpected workspace persistence defaults: enabled=%v active=%v", cfg.WorkspacePersistenceEnabled, cfg.WorkspacePersistenceActive())
+				}
+				if cfg.WorkspaceFirestoreDatabase != "(default)" || cfg.WorkspaceFirestoreCollection != "workspaces" || cfg.WorkspaceFirestoreTTL != 1440*time.Hour || cfg.WorkspacePersistMaxFileBytes != 262144 || cfg.WorkspacePersistMaxFiles != 50 {
+					t.Fatalf("unexpected workspace persistence settings: %+v", cfg)
+				}
 			},
 		},
 		{
@@ -561,6 +567,111 @@ func TestLoadFromEnv(t *testing.T) {
 			name:    "invalid geap sync memory bank ttl bool",
 			env:     map[string]string{"GEAP_SYNC_MEMORY_BANK_TTL": "maybe"},
 			wantErr: "invalid GEAP_SYNC_MEMORY_BANK_TTL",
+		},
+		{
+			name: "workspace persistence active in geap mode with project",
+			env: map[string]string{
+				"STATE_STORE_MODE":                 "geap",
+				"GOOGLE_CLOUD_PROJECT":             "demo-proj",
+				"GEAP_AGENT_ENGINE_ID":             "123456",
+				"WORKSPACE_FIRESTORE_DATABASE":     "agent-ws",
+				"WORKSPACE_FIRESTORE_COLLECTION":   "session_workspaces",
+				"WORKSPACE_FIRESTORE_BASE_URL":     "https://firestore.example/v1",
+				"WORKSPACE_FIRESTORE_TTL":          "720h",
+				"WORKSPACE_PERSIST_MAX_FILE_BYTES": "131072",
+				"WORKSPACE_PERSIST_MAX_FILES":      "25",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if !cfg.WorkspacePersistenceEnabled || !cfg.WorkspacePersistenceActive() {
+					t.Fatalf("expected workspace persistence active, got enabled=%v active=%v", cfg.WorkspacePersistenceEnabled, cfg.WorkspacePersistenceActive())
+				}
+				if cfg.WorkspaceFirestoreDatabase != "agent-ws" ||
+					cfg.WorkspaceFirestoreCollection != "session_workspaces" ||
+					cfg.WorkspaceFirestoreBaseURL != "https://firestore.example/v1" ||
+					cfg.WorkspaceFirestoreTTL != 720*time.Hour ||
+					cfg.WorkspacePersistMaxFileBytes != 131072 ||
+					cfg.WorkspacePersistMaxFiles != 25 {
+					t.Fatalf("unexpected workspace persistence config: %+v", cfg)
+				}
+			},
+		},
+		{
+			name: "workspace persistence falls back to noop in memory mode even with project",
+			env: map[string]string{
+				"STATE_STORE_MODE":              "memory",
+				"GOOGLE_CLOUD_PROJECT":          "demo-proj",
+				"WORKSPACE_PERSISTENCE_ENABLED": "true",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if !cfg.WorkspacePersistenceEnabled || cfg.WorkspacePersistenceActive() {
+					t.Fatalf("expected enabled=true active=false in memory mode, got enabled=%v active=%v", cfg.WorkspacePersistenceEnabled, cfg.WorkspacePersistenceActive())
+				}
+			},
+		},
+		{
+			name: "workspace persistence explicitly disabled in geap mode",
+			env: map[string]string{
+				"STATE_STORE_MODE":              "geap",
+				"GOOGLE_CLOUD_PROJECT":          "demo-proj",
+				"GEAP_AGENT_ENGINE_ID":          "123456",
+				"WORKSPACE_PERSISTENCE_ENABLED": "false",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.WorkspacePersistenceEnabled || cfg.WorkspacePersistenceActive() {
+					t.Fatalf("expected disabled workspace persistence, got enabled=%v active=%v", cfg.WorkspacePersistenceEnabled, cfg.WorkspacePersistenceActive())
+				}
+			},
+		},
+		{
+			name: "workspace persistence ttl zero disables expireAt",
+			env: map[string]string{
+				"WORKSPACE_FIRESTORE_TTL": "0",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.WorkspaceFirestoreTTL != 0 {
+					t.Fatalf("WorkspaceFirestoreTTL = %v, want 0", cfg.WorkspaceFirestoreTTL)
+				}
+			},
+		},
+		{
+			name:    "invalid workspace persistence enabled bool",
+			env:     map[string]string{"WORKSPACE_PERSISTENCE_ENABLED": "maybe"},
+			wantErr: "invalid WORKSPACE_PERSISTENCE_ENABLED",
+		},
+		{
+			name:    "invalid workspace firestore database with slash",
+			env:     map[string]string{"WORKSPACE_FIRESTORE_DATABASE": "bad/db"},
+			wantErr: "invalid WORKSPACE_FIRESTORE_DATABASE",
+		},
+		{
+			name:    "invalid workspace firestore collection with traversal",
+			env:     map[string]string{"WORKSPACE_FIRESTORE_COLLECTION": ".."},
+			wantErr: "invalid WORKSPACE_FIRESTORE_COLLECTION",
+		},
+		{
+			name:    "negative workspace firestore ttl rejected",
+			env:     map[string]string{"WORKSPACE_FIRESTORE_TTL": "-1h"},
+			wantErr: "invalid WORKSPACE_FIRESTORE_TTL",
+		},
+		{
+			name:    "workspace persist max file bytes exceeds 512 KiB ceiling",
+			env:     map[string]string{"WORKSPACE_PERSIST_MAX_FILE_BYTES": "1048576"},
+			wantErr: "invalid WORKSPACE_PERSIST_MAX_FILE_BYTES",
+		},
+		{
+			name:    "workspace persist max file bytes zero rejected",
+			env:     map[string]string{"WORKSPACE_PERSIST_MAX_FILE_BYTES": "0"},
+			wantErr: "invalid WORKSPACE_PERSIST_MAX_FILE_BYTES",
+		},
+		{
+			name:    "workspace persist max files out of range",
+			env:     map[string]string{"WORKSPACE_PERSIST_MAX_FILES": "501"},
+			wantErr: "invalid WORKSPACE_PERSIST_MAX_FILES",
+		},
+		{
+			name:    "workspace persist max files zero rejected",
+			env:     map[string]string{"WORKSPACE_PERSIST_MAX_FILES": "0"},
+			wantErr: "invalid WORKSPACE_PERSIST_MAX_FILES",
 		},
 	}
 

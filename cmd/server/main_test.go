@@ -594,7 +594,6 @@ func TestBuildServerStaticMCPConfigGoogleIDTokenAndCloudRunIAM(t *testing.T) {
 		built.Close(ctx)
 	}()
 }
-
 func TestResolveStateTTLsProfileOverrides(t *testing.T) {
 	durPtr := func(d time.Duration) *time.Duration { return &d }
 	baseCfg := config.Config{
@@ -653,4 +652,65 @@ func TestBuildServerGEAPSyncMemoryBankTTLBestEffort(t *testing.T) {
 		_ = built.apiServer.Close(ctx)
 		built.Close(ctx)
 	}()
+}
+
+func TestBuildServerWorkspacePersistenceAutoFallbackAndToggle(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("memory mode auto-falls back to noop even when enabled", func(t *testing.T) {
+		cfg := baseStubConfig(t)
+		cfg.StateStoreMode = "memory"
+		cfg.GoogleCloudProject = "demo-proj"
+		cfg.WorkspacePersistenceEnabled = true
+
+		built, err := buildServer(ctx, cfg)
+		if err != nil {
+			t.Fatalf("buildServer failed: %v", err)
+		}
+		defer func() {
+			_ = built.apiServer.Close(ctx)
+			built.Close(ctx)
+		}()
+		if built.workspacePersistenceEnabled {
+			t.Fatal("expected workspacePersistenceEnabled=false in memory mode")
+		}
+		rec := httptest.NewRecorder()
+		built.apiServer.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+		if !strings.Contains(rec.Body.String(), `"workspace_persistence_enabled":false`) {
+			t.Fatalf("health = %s, want workspace_persistence_enabled:false", rec.Body.String())
+		}
+	})
+
+	t.Run("geap mode with project wires Firestore store and toggle disables it", func(t *testing.T) {
+		for _, enabled := range []bool{true, false} {
+			cfg := baseStubConfig(t)
+			cfg.StateStoreMode = "geap"
+			cfg.GoogleCloudProject = "demo-proj"
+			cfg.GEAPAgentEngineID = "eng-123"
+			cfg.GEAPBaseURL = "https://geap.example/v1beta1"
+			cfg.WorkspacePersistenceEnabled = enabled
+			cfg.WorkspaceFirestoreDatabase = "(default)"
+			cfg.WorkspaceFirestoreCollection = "workspaces"
+			cfg.WorkspaceFirestoreBaseURL = "https://firestore.example/v1"
+			cfg.WorkspaceFirestoreTTL = 1440 * time.Hour
+			cfg.WorkspacePersistMaxFileBytes = 262144
+			cfg.WorkspacePersistMaxFiles = 50
+
+			built, err := buildServer(ctx, cfg)
+			if err != nil {
+				t.Fatalf("buildServer(enabled=%v) failed: %v", enabled, err)
+			}
+			if built.workspacePersistenceEnabled != enabled {
+				t.Fatalf("workspacePersistenceEnabled = %v, want %v", built.workspacePersistenceEnabled, enabled)
+			}
+			rec := httptest.NewRecorder()
+			built.apiServer.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+			want := fmt.Sprintf(`"workspace_persistence_enabled":%v`, enabled)
+			if !strings.Contains(rec.Body.String(), want) {
+				t.Fatalf("health = %s, want %s", rec.Body.String(), want)
+			}
+			_ = built.apiServer.Close(ctx)
+			built.Close(ctx)
+		}
+	})
 }

@@ -21,10 +21,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
+	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/state"
+	"github.com/srinandan/agent-harness/internal/telemetry"
 )
+
+const workspaceFlushTimeout = 15 * time.Second
 
 // WriteSessionFile writes raw bytes (up to MaxWorkspaceFileBytes) into relPath
 // inside sessionID's confined workspace, serializing against session deletion
@@ -39,14 +45,19 @@ func (c *Coordinator) WriteSessionFile(ctx context.Context, sessionID, relPath s
 	}
 	defer releaseTurn()
 
-	return c.WriteSessionFileLocked(ctx, sessionID, relPath, data, caller)
+	return c.writeSessionFile(ctx, sessionID, relPath, data, caller, true)
 }
 
 // WriteSessionFileLocked writes raw bytes into relPath inside sessionID's
 // confined workspace for callers that already hold AcquireSessionTurn (e.g.,
-// A2A inline FilePart staging).
+// A2A inline FilePart staging, whose turn-end flush persists staged files).
 func (c *Coordinator) WriteSessionFileLocked(ctx context.Context, sessionID, relPath string, data []byte, caller auth.CallerIdentity) (string, error) {
-	if _, err := c.GetSessionMetadata(ctx, sessionID, caller); err != nil {
+	return c.writeSessionFile(ctx, sessionID, relPath, data, caller, false)
+}
+
+func (c *Coordinator) writeSessionFile(ctx context.Context, sessionID, relPath string, data []byte, caller auth.CallerIdentity, flushAfterWrite bool) (string, error) {
+	sess, err := c.GetSessionMetadata(ctx, sessionID, caller)
+	if err != nil {
 		return "", err
 	}
 	if len(data) > MaxWorkspaceFileBytes {
@@ -56,8 +67,32 @@ func (c *Coordinator) WriteSessionFileLocked(ctx context.Context, sessionID, rel
 	if err != nil {
 		return "", &Error{Code: "invalid_path", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
 	}
+
+	var (
+		workDir  string
+		baseline hands.WorkspaceSnapshot
+	)
+	if flushAfterWrite && c.deps.WorkspaceStore.Enabled() {
+		dir, dirErr := c.deps.Hands.PrepareWorkspace(ctx, sessionID)
+		if dirErr != nil {
+			c.deps.Logger.ErrorContext(ctx, "prepare workspace before write failed", "session_id", sessionID, "path", cleanRel, "error", dirErr)
+			return "", &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare workspace", Err: dirErr}
+		}
+		workDir = dir
+		snap, hydErr := c.hydrateWorkspace(ctx, sess, workDir)
+		if hydErr != nil {
+			return "", hydErr
+		}
+		baseline = snap
+	}
+
 	if c.deps.MaxWorkspaceBytesPerSession > 0 {
-		if dir, dirErr := c.deps.Hands.PrepareWorkspace(ctx, sessionID); dirErr == nil {
+		dir := workDir
+		var dirErr error
+		if dir == "" {
+			dir, dirErr = c.deps.Hands.PrepareWorkspace(ctx, sessionID)
+		}
+		if dirErr == nil {
 			used, sizeErr := hands.WorkspaceDirSize(dir)
 			var existingSize int64
 			if resolved, resErr := hands.ResolvePath(dir, cleanRel); resErr == nil {
@@ -81,18 +116,50 @@ func (c *Coordinator) WriteSessionFileLocked(ctx context.Context, sessionID, rel
 		c.deps.Logger.ErrorContext(ctx, "write session file failed", "session_id", sessionID, "path", cleanRel, "error", err)
 		return "", &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to write workspace file", Err: err}
 	}
+
+	if flushAfterWrite && c.deps.WorkspaceStore.Enabled() {
+		res, flushErr := c.deps.WorkspaceStore.Flush(ctx, sess.SessionID, sess.OwnerSubject, workDir, baseline, c.workspaceFileScreener(c.genAI(), sess.SessionID))
+		if flushErr != nil {
+			switch {
+			case errors.Is(flushErr, hands.ErrWorkspaceContentBlocked):
+				if _, existed := baseline.Files[cleanRel]; !existed {
+					if resolved, resErr := hands.ResolvePath(workDir, cleanRel); resErr == nil {
+						_ = os.Remove(resolved)
+					}
+				}
+				return "", &Error{Code: "guardrail_blocked", Kind: KindForbidden, Message: "workspace file blocked by Model Armor guardrail", Err: flushErr}
+			case errors.Is(flushErr, hands.ErrWorkspaceTenantMismatch):
+				return "", &Error{Code: "forbidden", Kind: KindForbidden, Message: "workspace belongs to a different caller", Err: flushErr}
+			default:
+				c.deps.Logger.WarnContext(ctx, "workspace persistence flush after write failed", "session_id", sessionID, "path", cleanRel, "error", flushErr)
+			}
+		} else if res.Written > 0 || res.Deleted > 0 {
+			c.deps.Logger.DebugContext(ctx, "workspace persisted after file write", "session_id", sessionID, "written", res.Written, "deleted", res.Deleted)
+		}
+	}
 	return cleanRel, nil
 }
 
 // ReadSessionFile reads raw bytes (up to MaxWorkspaceFileBytes) from relPath
 // inside sessionID's confined workspace after verifying ownership.
 func (c *Coordinator) ReadSessionFile(ctx context.Context, sessionID, relPath string, caller auth.CallerIdentity) ([]byte, string, error) {
-	if _, err := c.GetSessionMetadata(ctx, sessionID, caller); err != nil {
+	sess, err := c.GetSessionMetadata(ctx, sessionID, caller)
+	if err != nil {
 		return nil, "", err
 	}
 	cleanRel, err := sanitizeWorkspaceRelPath(relPath, false)
 	if err != nil {
 		return nil, "", &Error{Code: "invalid_path", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
+	}
+	if c.deps.WorkspaceStore.Enabled() && !c.isTurnActive(sessionID) {
+		dir, dirErr := c.deps.Hands.PrepareWorkspace(ctx, sessionID)
+		if dirErr != nil {
+			c.deps.Logger.ErrorContext(ctx, "prepare workspace before read failed", "session_id", sessionID, "path", cleanRel, "error", dirErr)
+			return nil, "", &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare workspace", Err: dirErr}
+		}
+		if _, hydErr := c.hydrateWorkspace(ctx, sess, dir); hydErr != nil {
+			return nil, "", hydErr
+		}
 	}
 	var data []byte
 	if br, ok := c.deps.Hands.(hands.BoundedFileReader); ok {
@@ -138,4 +205,66 @@ func sanitizeWorkspaceRelPath(raw string, forbidAgentsDir bool) (string, error) 
 		return "", errors.New("writes under .agents/ are not permitted")
 	}
 	return slashed, nil
+}
+
+func (c *Coordinator) genAI() *telemetry.GenAI {
+	if c.deps.Telemetry == nil {
+		return nil
+	}
+	return c.deps.Telemetry.GenAI
+}
+
+func (c *Coordinator) hydrateWorkspace(ctx context.Context, sess state.Session, workDir string) (hands.WorkspaceSnapshot, error) {
+	if !c.deps.WorkspaceStore.Enabled() {
+		return hands.WorkspaceSnapshot{}, nil
+	}
+	snap, err := c.deps.WorkspaceStore.Hydrate(ctx, sess.SessionID, sess.OwnerSubject, workDir)
+	if err != nil {
+		if errors.Is(err, hands.ErrWorkspaceTenantMismatch) {
+			return hands.WorkspaceSnapshot{}, &Error{Code: "forbidden", Kind: KindForbidden, Message: "workspace belongs to a different caller", Err: err}
+		}
+		c.deps.Logger.ErrorContext(ctx, "hydrate workspace failed", "session_id", sess.SessionID, "error", err)
+		return hands.WorkspaceSnapshot{}, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to hydrate session workspace", Err: err}
+	}
+	return snap, nil
+}
+
+func (c *Coordinator) flushWorkspaceOnTurn(
+	ctx context.Context,
+	genAI *telemetry.GenAI,
+	sess state.Session,
+	workDir string,
+	baseline hands.WorkspaceSnapshot,
+) (TurnOutcome, bool) {
+	if !c.deps.WorkspaceStore.Enabled() || strings.TrimSpace(workDir) == "" {
+		return TurnOutcome{}, false
+	}
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workspaceFlushTimeout)
+	defer cancel()
+
+	res, err := c.deps.WorkspaceStore.Flush(flushCtx, sess.SessionID, sess.OwnerSubject, workDir, baseline, c.workspaceFileScreener(genAI, sess.SessionID))
+	if err != nil {
+		if errors.Is(err, hands.ErrWorkspaceContentBlocked) {
+			return TurnOutcome{
+				GuardrailBlocked: true,
+				BlockStage:       guardrails.StageToolOutput,
+				BlockReason:      "workspace_persistence_blocked",
+				BlockFilters:     []string{},
+				BlockMessage:     "Workspace file persistence blocked by Model Armor guardrail.",
+			}, true
+		}
+		c.deps.Logger.WarnContext(flushCtx, "workspace persistence flush failed", "session_id", sess.SessionID, "error", err)
+		return TurnOutcome{}, false
+	}
+	if res.Written > 0 || res.Deleted > 0 || res.SkippedBinary > 0 || res.SkippedSymlinks > 0 {
+		c.deps.Logger.InfoContext(flushCtx, "workspace_flushed",
+			"session_id", sess.SessionID,
+			"written", res.Written,
+			"deleted", res.Deleted,
+			"unchanged", res.Unchanged,
+			"skipped_binary", res.SkippedBinary,
+			"skipped_symlinks", res.SkippedSymlinks,
+		)
+	}
+	return TurnOutcome{}, false
 }
