@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1558,5 +1559,198 @@ func TestHandlerCancelBackgroundAndBoundedWait(t *testing.T) {
 	defer cancelShort()
 	if err := hStuck.Wait(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded on stuck Wait, got %v", err)
+	}
+}
+
+func TestDMThreadSessionIsolation(t *testing.T) {
+	var seq atomic.Int64
+	agent := &stubAgentClient{
+		sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+			ctxID := req.ContextID
+			if ctxID == "" {
+				ctxID = fmt.Sprintf("ctx-%d", seq.Add(1))
+			}
+			return A2ATask{
+				ID:        "task-" + ctxID,
+				ContextID: ctxID,
+				Status:    A2ATaskStatus{State: TaskStateCompleted},
+				Artifacts: []A2AArtifact{{Parts: []A2APart{{Text: "reply:" + req.Text}}}},
+			}, nil
+		},
+	}
+
+	cfg := validTestConfig()
+	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	routes := h.Routes()
+	dm := &Space{Name: "spaces/DM_TH", SingleUserBotDm: true}
+	user := &User{Name: "users/1", DomainID: "dom1"}
+	threadA := &Thread{Name: "spaces/DM_TH/threads/A"}
+	threadB := &Thread{Name: "spaces/DM_TH/threads/B"}
+
+	// 1. First question in DM thread A creates ctx-1 and replies in thread A.
+	rec1 := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: user,
+		MessagePayload: &MessagePayload{
+			Space:   dm,
+			Message: &IncomingMessage{Text: "count apples", Thread: threadA},
+		},
+	}})
+	msg1 := decodeSync(t, rec1).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	if msg1.Thread == nil || msg1.Thread.Name != threadA.Name {
+		t.Fatalf("expected reply in thread A, got %+v", msg1.Thread)
+	}
+
+	// 2. Follow-up inside DM thread A reuses ctx-1.
+	_ = postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: user,
+		MessagePayload: &MessagePayload{
+			Space:   dm,
+			Message: &IncomingMessage{Text: "actually it is 12", Thread: threadA},
+		},
+	}})
+
+	// 3. New question outside thread A (DM thread B) starts a fresh session (ctx-2),
+	// while keeping the same per-user Memory Bank scope gchat:users/1.
+	rec3 := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: user,
+		MessagePayload: &MessagePayload{
+			Space:   dm,
+			Message: &IncomingMessage{Text: "count oranges", Thread: threadB},
+		},
+	}})
+	msg3 := decodeSync(t, rec3).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	if msg3.Thread == nil || msg3.Thread.Name != threadB.Name {
+		t.Fatalf("expected reply in thread B, got %+v", msg3.Thread)
+	}
+
+	// 4. Unthreaded DM message stays isolated from thread A and thread B.
+	_ = postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: user,
+		MessagePayload: &MessagePayload{
+			Space:   dm,
+			Message: &IncomingMessage{Text: "unthreaded"},
+		},
+	}})
+
+	if len(agent.sent) != 4 {
+		t.Fatalf("expected 4 A2A sends, got %d", len(agent.sent))
+	}
+	if agent.sent[0].ContextID != "" {
+		t.Fatalf("expected empty contextId on thread A turn 1, got %q", agent.sent[0].ContextID)
+	}
+	if agent.sent[1].ContextID != "ctx-1" {
+		t.Fatalf("expected thread A follow-up to reuse ctx-1, got %q", agent.sent[1].ContextID)
+	}
+	if agent.sent[2].ContextID != "" {
+		t.Fatalf("expected new DM thread B to start fresh session, got %q", agent.sent[2].ContextID)
+	}
+	if agent.sent[3].ContextID != "" {
+		t.Fatalf("expected unthreaded DM message to start fresh session, got %q", agent.sent[3].ContextID)
+	}
+	for i, req := range agent.sent {
+		if got := req.Metadata["scope"]; got != "gchat:users/1" {
+			t.Fatalf("send %d: expected per-user DM scope gchat:users/1, got %v", i, got)
+		}
+	}
+
+	// 5. /status and /new are scoped per DM thread (resetting A leaves B intact).
+	recStatusA := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: user,
+		AppCommandPayload: &AppCommandPayload{
+			Space:              dm,
+			Message:            &IncomingMessage{Thread: threadA},
+			AppCommandMetadata: &AppCommandMetadata{AppCommandID: CommandIDStatus},
+		},
+	}})
+	if text := decodeSync(t, recStatusA).HostAppDataAction.ChatDataAction.CreateMessageAction.Message.Text; !strings.Contains(text, "ctx-1") {
+		t.Fatalf("expected thread A /status to report ctx-1, got %q", text)
+	}
+
+	_ = postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: user,
+		AppCommandPayload: &AppCommandPayload{
+			Space:              dm,
+			Message:            &IncomingMessage{Thread: threadA},
+			AppCommandMetadata: &AppCommandMetadata{AppCommandID: CommandIDNew},
+		},
+	}})
+	if got := h.sessions.Get(dm, user, threadA.Name); got != "" {
+		t.Fatalf("expected thread A session reset after /new, got %q", got)
+	}
+	if got := h.sessions.Get(dm, user, threadB.Name); got != "ctx-2" {
+		t.Fatalf("expected thread B session ctx-2 untouched by thread A /new, got %q", got)
+	}
+}
+
+func TestDMThreadSessionIsolationChatAPI(t *testing.T) {
+	var seq atomic.Int64
+	agent := &stubAgentClient{
+		sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+			ctxID := req.ContextID
+			if ctxID == "" {
+				ctxID = fmt.Sprintf("chat-ctx-%d", seq.Add(1))
+			}
+			return A2ATask{
+				ID:        "task-" + ctxID,
+				ContextID: ctxID,
+				Status:    A2ATaskStatus{State: TaskStateCompleted},
+				Artifacts: []A2AArtifact{{Parts: []A2APart{{Text: "answer:" + req.Text}}}},
+			}, nil
+		},
+	}
+	poster := &stubPoster{}
+	cfg := validTestConfig()
+	cfg.AsyncMode = AsyncModeChatAPI
+	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent, Poster: poster})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	routes := h.Routes()
+	dm := &Space{Name: "spaces/DM_CHATAPI", SingleUserBotDm: true}
+	user := &User{Name: "users/1", DomainID: "dom1"}
+
+	for _, tc := range []struct {
+		text   string
+		thread string
+	}{
+		{text: "thread A q1", thread: "spaces/DM_CHATAPI/threads/A"},
+		{text: "thread B q1", thread: "spaces/DM_CHATAPI/threads/B"},
+	} {
+		rec := postEvent(t, routes, Event{Chat: &ChatEvent{
+			User: user,
+			MessagePayload: &MessagePayload{
+				Space:   dm,
+				Message: &IncomingMessage{Text: tc.text, Thread: &Thread{Name: tc.thread}},
+			},
+		}})
+		if strings.TrimSpace(rec.Body.String()) != "{}" {
+			t.Fatalf("expected empty sync response in chat_api mode, got %s", rec.Body.String())
+		}
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := h.Wait(waitCtx); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+
+	gotA := h.sessions.Get(dm, user, "spaces/DM_CHATAPI/threads/A")
+	gotB := h.sessions.Get(dm, user, "spaces/DM_CHATAPI/threads/B")
+	if gotA == "" || gotB == "" || gotA == gotB {
+		t.Fatalf("expected distinct DM thread sessions in chat_api mode, got A=%q B=%q", gotA, gotB)
+	}
+	poster.mu.Lock()
+	defer poster.mu.Unlock()
+	if len(poster.posted) != 2 {
+		t.Fatalf("expected 2 in-thread ack posts, got %d", len(poster.posted))
+	}
+	if poster.posted[0].Thread == nil || poster.posted[0].Thread.Name != "spaces/DM_CHATAPI/threads/A" {
+		t.Fatalf("expected ack 0 in thread A, got %+v", poster.posted[0].Thread)
+	}
+	if poster.posted[1].Thread == nil || poster.posted[1].Thread.Name != "spaces/DM_CHATAPI/threads/B" {
+		t.Fatalf("expected ack 1 in thread B, got %+v", poster.posted[1].Thread)
 	}
 }

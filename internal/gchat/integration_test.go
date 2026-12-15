@@ -251,12 +251,31 @@ func TestGChatAdapterScopeIsolationEndToEnd(t *testing.T) {
 	alice := &gchat.User{Name: "users/alice", DisplayName: "Alice"}
 	bob := &gchat.User{Name: "users/bob", DisplayName: "Bob"}
 
-	// 1. Alice and Bob send 1:1 DMs -> separate per-user scopes.
+	// 1. Alice sends two messages in DM thread A (same session) and starts a new
+	// DM thread B (second distinct session, still scoped to gchat:users/alice);
+	// Bob sends a 1:1 DM under his own per-user scope.
+	aliceDM := &gchat.Space{Name: "spaces/dm_alice", SingleUserBotDm: true}
+	aliceThreadA := &gchat.Thread{Name: "spaces/dm_alice/threads/t1"}
+	aliceThreadB := &gchat.Thread{Name: "spaces/dm_alice/threads/t2"}
 	post(gchat.Event{Chat: &gchat.ChatEvent{
 		User: alice,
 		MessagePayload: &gchat.MessagePayload{
-			Space:   &gchat.Space{Name: "spaces/dm_alice", SingleUserBotDm: true},
-			Message: &gchat.IncomingMessage{Text: "Remember I prefer concise bullet lists"},
+			Space:   aliceDM,
+			Message: &gchat.IncomingMessage{Text: "Remember I prefer concise bullet lists", Thread: aliceThreadA},
+		},
+	}})
+	post(gchat.Event{Chat: &gchat.ChatEvent{
+		User: alice,
+		MessagePayload: &gchat.MessagePayload{
+			Space:   aliceDM,
+			Message: &gchat.IncomingMessage{Text: "Follow up in thread A", Thread: aliceThreadA},
+		},
+	}})
+	post(gchat.Event{Chat: &gchat.ChatEvent{
+		User: alice,
+		MessagePayload: &gchat.MessagePayload{
+			Space:   aliceDM,
+			Message: &gchat.IncomingMessage{Text: "New topic in thread B", Thread: aliceThreadB},
 		},
 	}})
 	post(gchat.Event{Chat: &gchat.ChatEvent{
@@ -298,8 +317,8 @@ func TestGChatAdapterScopeIsolationEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSessions: %v", err)
 	}
-	if len(listed.Sessions) != 4 {
-		t.Fatalf("expected 4 sessions (alice DM, bob DM, team thread, history-off DM), got %d", len(listed.Sessions))
+	if len(listed.Sessions) != 5 {
+		t.Fatalf("expected 5 sessions (alice DM thread A, alice DM thread B, bob DM, team thread, history-off DM), got %d", len(listed.Sessions))
 	}
 
 	scopes := make(map[string]int, len(listed.Sessions))
@@ -311,8 +330,8 @@ func TestGChatAdapterScopeIsolationEndToEnd(t *testing.T) {
 		}
 		scopes[sess.Scope]++
 	}
-	if scopes["gchat:users/alice"] != 1 {
-		t.Fatalf("expected 1 session with scope gchat:users/alice, got %v", scopes)
+	if scopes["gchat:users/alice"] != 2 {
+		t.Fatalf("expected 2 isolated DM thread sessions with scope gchat:users/alice, got %v", scopes)
 	}
 	if scopes["gchat:users/bob"] != 1 {
 		t.Fatalf("expected 1 session with scope gchat:users/bob, got %v", scopes)
