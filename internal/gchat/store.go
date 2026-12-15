@@ -48,8 +48,9 @@ type sessionEntry struct {
 }
 
 // SessionStore partitions A2A contextId mappings (and any pending plan/consent
-// owner) by (tenant, space, thread) for shared spaces and by (tenant, space)
-// with explicit /new resets for 1:1 DMs. Entries are bounded by LRU capacity
+// owner) by (tenant, space, thread) across both 1:1 DMs and shared spaces
+// (falling back to (tenant, space, "") when a message carries no thread name),
+// with explicit /new resets per thread. Entries are bounded by LRU capacity
 // and idle TTL, and guarded against stale writes racing with PurgeSpace.
 type SessionStore struct {
 	mu                sync.Mutex
@@ -108,15 +109,10 @@ func makeSessionKey(space *Space, user *User, threadName string) sessionKey {
 	if space != nil {
 		sName = strings.TrimSpace(space.Name)
 	}
-	tName := ""
-	// Only partition by thread in non-single-user-DM spaces.
-	if space != nil && !space.SingleUserBotDm {
-		tName = strings.TrimSpace(threadName)
-	}
 	return sessionKey{
 		tenant:     TenantKey(space, user),
 		spaceName:  sName,
-		threadName: tName,
+		threadName: strings.TrimSpace(threadName),
 	}
 }
 
