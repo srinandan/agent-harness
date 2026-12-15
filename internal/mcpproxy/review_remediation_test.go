@@ -846,8 +846,16 @@ func TestTier1ZeroConsentStartupProbes(t *testing.T) {
 		return resp
 	}
 
+	// 0. server/discover pre-initialize probe -> JSON-RPC -32601 locally (no OBO/3LO!)
+	resp := doReq(http.MethodPost, `{"jsonrpc":"2.0","id":0,"method":"server/discover","params":{}}`)
+	discRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(discRaw), `-32601`) {
+		t.Fatalf("server/discover = (%d, %s), want (200, -32601)", resp.StatusCode, string(discRaw))
+	}
+
 	// 1. initialize -> 200 local
-	resp := doReq(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	resp = doReq(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

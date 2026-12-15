@@ -412,6 +412,23 @@ func (p *Proxy) handleTier1OfflineRequest(
 		)
 		return true
 
+	case "server/discover":
+		// Some MCP clients (e.g., agy) probe the non-standard extension method
+		// server/discover before initialize. Standard MCP servers reply with
+		// JSON-RPC -32601 Method not found; answering locally on Tier 1 avoids
+		// triggering OBO/3LO consent before any tool is called.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rpcReq.ID,
+			"error": map[string]any{
+				"code":    -32601,
+				"message": "Method not found",
+			},
+		})
+		return true
+
 	case "ping", "resources/list", "resources/templates/list", "prompts/list":
 		// Tier 1 initialize only advertises capabilities.tools; answer client
 		// startup discovery/liveness probes locally while upstream is still lazy
