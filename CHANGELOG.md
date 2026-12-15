@@ -2,6 +2,14 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.9.4] - 2026-12-15
+
+### Changed
+- Bumped `internal/version.Version` to `0.9.4`.
+
+### Fixed
+- **Google Chat Workspace Add-on whole-number `appCommandId` decoding (#158, #159, #160):** Updated `AppCommandMetadata.UnmarshalJSON` in `internal/gchat/types.go` to accept whole-number JSON floats and float strings (such as `3.0` and `"1.0"`) emitted by Google Workspace Add-on Chat events while preserving exact 64-bit integer parsing for ProtoJSON strings/integers and rejecting fractional values, non-finite values (`NaN`/`±Inf`), Go-specific underscore/hex float literals, and floats with magnitude `>= 2^53`; expanded unit and handler test coverage across `/new`, `/help`, `/status`, and boundary cases. Thanks to @rajeshjadhavx for reporting and fixing #158!
+
 ## [v0.9.3] - 2026-12-15
 
 ### Added
