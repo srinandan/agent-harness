@@ -789,6 +789,18 @@ func TestAppCommandIDStringAndNumericJSON(t *testing.T) {
 			wantText: "Slash Bot",
 		},
 		{
+			name:     "whole float /new (Workspace Add-on event)",
+			rawID:    `1.0`,
+			wantCode: http.StatusOK,
+			wantText: "fresh conversation session",
+		},
+		{
+			name:     "whole float /help (Workspace Add-on event)",
+			rawID:    `2.0`,
+			wantCode: http.StatusOK,
+			wantText: "Slash Bot",
+		},
+		{
 			name:     "whole float /status (Workspace Add-on event)",
 			rawID:    `3.0`,
 			wantCode: http.StatusOK,
@@ -850,6 +862,54 @@ func TestAppCommandIDStringAndNumericJSON(t *testing.T) {
 				if !strings.Contains(msg.Text, tc.wantText) {
 					t.Fatalf("expected response containing %q, got %q", tc.wantText, msg.Text)
 				}
+			}
+		})
+	}
+}
+
+func TestAppCommandMetadataUnmarshalJSONEdgeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		rawJSON string
+		wantID  int64
+		wantErr bool
+	}{
+		{name: "omitted", rawJSON: `{"appCommandType":"SLASH_COMMAND"}`, wantID: 0},
+		{name: "whitespace string", rawJSON: `{"appCommandId":"  3.0  "}`, wantID: 3},
+		{name: "trailing zeros", rawJSON: `{"appCommandId":2.000}`, wantID: 2},
+		{name: "scientific whole number", rawJSON: `{"appCommandId":3e0}`, wantID: 3},
+		{name: "scientific string whole number", rawJSON: `{"appCommandId":"1e2"}`, wantID: 100},
+		{name: "exact int64 string above 2^53", rawJSON: `{"appCommandId":"9007199254740993"}`, wantID: 9007199254740993},
+		{name: "exact int64 number above 2^53", rawJSON: `{"appCommandId":9007199254740993}`, wantID: 9007199254740993},
+		{name: "max exact float int (2^53 - 1)", rawJSON: `{"appCommandId":9007199254740991.0}`, wantID: 9007199254740991},
+		{name: "float at 2^53 rejected", rawJSON: `{"appCommandId":9007199254740992.0}`, wantErr: true},
+		{name: "negative float at -2^53 rejected", rawJSON: `{"appCommandId":-9007199254740992.0}`, wantErr: true},
+		{name: "fractional string rejected", rawJSON: `{"appCommandId":"1.5"}`, wantErr: true},
+		{name: "negative fractional rejected", rawJSON: `{"appCommandId":-1.5}`, wantErr: true},
+		{name: "NaN string rejected", rawJSON: `{"appCommandId":"NaN"}`, wantErr: true},
+		{name: "Inf string rejected", rawJSON: `{"appCommandId":"Inf"}`, wantErr: true},
+		{name: "-Inf string rejected", rawJSON: `{"appCommandId":"-Inf"}`, wantErr: true},
+		{name: "Go underscore literal rejected", rawJSON: `{"appCommandId":"1_000.0"}`, wantErr: true},
+		{name: "Go hex float literal rejected", rawJSON: `{"appCommandId":"0x1p0"}`, wantErr: true},
+		{name: "object rejected", rawJSON: `{"appCommandId":{}}`, wantErr: true},
+		{name: "array rejected", rawJSON: `{"appCommandId":[1]}`, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var meta AppCommandMetadata
+			err := json.Unmarshal([]byte(tc.rawJSON), &meta)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %s, got id=%d", tc.rawJSON, meta.AppCommandID)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.rawJSON, err)
+			}
+			if meta.AppCommandID != tc.wantID {
+				t.Fatalf("got id=%d, want %d", meta.AppCommandID, tc.wantID)
 			}
 		})
 	}
