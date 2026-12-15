@@ -70,6 +70,8 @@ type Dependencies struct {
 	UserAssertionHeader     string
 	AgentName               string
 	AgentDescription        string
+	AgentCard               *AgentCardTemplate
+	ExtendedAgentCard       *AgentCardTemplate
 	PublicBaseURL           string
 	AllowedOrigins          []string
 }

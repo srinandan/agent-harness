@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/srinandan/agent-harness/internal/auth"
@@ -30,24 +31,57 @@ import (
 type a2aAgentCard struct {
 	Name                 string                       `json:"name"`
 	Description          string                       `json:"description"`
-	Version              string                       `json:"version"`
 	SupportedInterfaces  []a2aInterface               `json:"supportedInterfaces"`
+	Provider             *a2aAgentProvider            `json:"provider,omitempty"`
+	Version              string                       `json:"version"`
+	DocumentationURL     string                       `json:"documentationUrl,omitempty"`
 	Capabilities         a2aCapabilities              `json:"capabilities"`
 	SecuritySchemes      map[string]a2aSecurityScheme `json:"securitySchemes,omitempty"`
 	SecurityRequirements []a2aSecurityRequirement     `json:"securityRequirements,omitempty"`
 	DefaultInputModes    []string                     `json:"defaultInputModes"`
 	DefaultOutputModes   []string                     `json:"defaultOutputModes"`
 	Skills               []a2aCardSkill               `json:"skills"`
+	IconURL              string                       `json:"iconUrl,omitempty"`
+}
+
+type a2aAgentProvider struct {
+	URL          string `json:"url"`
+	Organization string `json:"organization"`
 }
 
 type a2aSecurityScheme struct {
-	HTTPAuthSecurityScheme *a2aHTTPAuthSecurityScheme `json:"httpAuthSecurityScheme,omitempty"`
+	APIKeySecurityScheme        *a2aAPIKeySecurityScheme        `json:"apiKeySecurityScheme,omitempty"`
+	HTTPAuthSecurityScheme      *a2aHTTPAuthSecurityScheme      `json:"httpAuthSecurityScheme,omitempty"`
+	OAuth2SecurityScheme        *a2aOAuth2SecurityScheme        `json:"oauth2SecurityScheme,omitempty"`
+	OpenIDConnectSecurityScheme *a2aOpenIDConnectSecurityScheme `json:"openIdConnectSecurityScheme,omitempty"`
+	MTLSSecurityScheme          *a2aMTLSSecurityScheme          `json:"mtlsSecurityScheme,omitempty"`
+}
+
+type a2aAPIKeySecurityScheme struct {
+	Description string `json:"description,omitempty"`
+	Location    string `json:"location"`
+	Name        string `json:"name"`
 }
 
 type a2aHTTPAuthSecurityScheme struct {
 	Scheme       string `json:"scheme"`
 	BearerFormat string `json:"bearerFormat,omitempty"`
 	Description  string `json:"description,omitempty"`
+}
+
+type a2aOAuth2SecurityScheme struct {
+	Description       string         `json:"description,omitempty"`
+	Flows             map[string]any `json:"flows"`
+	OAuth2MetadataURL string         `json:"oauth2MetadataUrl,omitempty"`
+}
+
+type a2aOpenIDConnectSecurityScheme struct {
+	Description      string `json:"description,omitempty"`
+	OpenIDConnectURL string `json:"openIdConnectUrl"`
+}
+
+type a2aMTLSSecurityScheme struct {
+	Description string `json:"description,omitempty"`
 }
 
 type a2aSecurityRequirement struct {
@@ -65,18 +99,28 @@ type a2aInterface struct {
 }
 
 type a2aCapabilities struct {
-	Streaming         bool `json:"streaming"`
-	PushNotifications bool `json:"pushNotifications"`
-	ExtendedAgentCard bool `json:"extendedAgentCard"`
+	Streaming         bool                `json:"streaming"`
+	PushNotifications bool                `json:"pushNotifications"`
+	Extensions        []a2aAgentExtension `json:"extensions,omitempty"`
+	ExtendedAgentCard bool                `json:"extendedAgentCard"`
+}
+
+type a2aAgentExtension struct {
+	URI         string         `json:"uri"`
+	Description string         `json:"description,omitempty"`
+	Required    bool           `json:"required,omitempty"`
+	Params      map[string]any `json:"params,omitempty"`
 }
 
 type a2aCardSkill struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	Tags        []string `json:"tags"`
-	InputModes  []string `json:"inputModes,omitempty"`
-	OutputModes []string `json:"outputModes,omitempty"`
+	ID                   string                   `json:"id"`
+	Name                 string                   `json:"name"`
+	Description          string                   `json:"description"`
+	Tags                 []string                 `json:"tags"`
+	Examples             []string                 `json:"examples,omitempty"`
+	InputModes           []string                 `json:"inputModes,omitempty"`
+	OutputModes          []string                 `json:"outputModes,omitempty"`
+	SecurityRequirements []a2aSecurityRequirement `json:"securityRequirements,omitempty"`
 }
 
 func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
@@ -102,20 +146,82 @@ func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) buildAgentCardWithAuth(r *http.Request, extended bool, schemeKey string, httpScheme a2aHTTPAuthSecurityScheme, authenticated bool) a2aAgentCard {
-	name := strings.TrimSpace(s.deps.AgentName)
-	if name == "" {
-		name = "agent-harness"
-	}
-	desc := strings.TrimSpace(s.deps.AgentDescription)
-	if desc == "" {
-		desc = "Headless Cloud Run agent harness with isolated sandboxed Hands."
+	primary, fallback := s.selectCardTemplates(extended)
+	includeRuntimeCap := extended && s.deps.ExtendedAgentCard == nil
+
+	name := firstNonEmptyString(templateField(primary, func(t *AgentCardTemplate) string { return t.name }),
+		templateField(fallback, func(t *AgentCardTemplate) string { return t.name }),
+		strings.TrimSpace(s.deps.AgentName),
+		"agent-harness",
+	)
+	desc := firstNonEmptyString(templateField(primary, func(t *AgentCardTemplate) string { return t.description }),
+		templateField(fallback, func(t *AgentCardTemplate) string { return t.description }),
+		strings.TrimSpace(s.deps.AgentDescription),
+		"Headless Cloud Run agent harness with isolated sandboxed Hands.",
+	)
+	cardVersion := firstNonEmptyString(templateField(primary, func(t *AgentCardTemplate) string { return t.version }),
+		templateField(fallback, func(t *AgentCardTemplate) string { return t.version }),
+		version.Version,
+	)
+	docURL := firstNonEmptyString(templateField(primary, func(t *AgentCardTemplate) string { return t.documentationURL }),
+		templateField(fallback, func(t *AgentCardTemplate) string { return t.documentationURL }),
+	)
+	iconURL := firstNonEmptyString(templateField(primary, func(t *AgentCardTemplate) string { return t.iconURL }),
+		templateField(fallback, func(t *AgentCardTemplate) string { return t.iconURL }),
+	)
+
+	var provider *a2aAgentProvider
+	if primary != nil && primary.provider != nil {
+		provider = cloneProvider(primary.provider)
+	} else if fallback != nil && fallback.provider != nil {
+		provider = cloneProvider(fallback.provider)
 	}
 
-	skills := s.buildAgentCardSkills(r.Context(), name, desc, extended)
+	var extensions []a2aAgentExtension
+	if exts := primary.extensionsList(); len(exts) > 0 {
+		extensions = cloneExtensions(exts)
+	} else if exts := fallback.extensionsList(); len(exts) > 0 {
+		extensions = cloneExtensions(exts)
+	}
+
+	inputModes := []string{"text/plain", "application/octet-stream"}
+	if primary != nil && len(primary.defaultInputModes) > 0 {
+		inputModes = slices.Clone(primary.defaultInputModes)
+	} else if fallback != nil && len(fallback.defaultInputModes) > 0 {
+		inputModes = slices.Clone(fallback.defaultInputModes)
+	}
+
+	outputModes := s.defaultOutputModes()
+	if primary != nil && len(primary.defaultOutputModes) > 0 {
+		outputModes = slices.Clone(primary.defaultOutputModes)
+	} else if fallback != nil && len(fallback.defaultOutputModes) > 0 {
+		outputModes = slices.Clone(fallback.defaultOutputModes)
+	}
+
+	var customSkills []a2aCardSkill
+	if primary != nil && len(primary.skills) > 0 {
+		customSkills = primary.skills
+	} else if fallback != nil && len(fallback.skills) > 0 {
+		customSkills = fallback.skills
+	}
+
+	var skills []a2aCardSkill
+	if len(customSkills) > 0 {
+		skills = cloneCardSkills(customSkills)
+		if includeRuntimeCap && !hasCardSkillID(skills, "agent-runtime-capabilities") {
+			skills = append(skills, s.buildExtendedSelfCapabilitySkill(s.extendedCapabilityTags()))
+		}
+	} else {
+		skills = s.buildAgentCardSkills(r.Context(), name, desc, extended, includeRuntimeCap)
+	}
+
 	card := a2aAgentCard{
 		Name:        name,
 		Description: desc,
-		Version:     version.Version,
+		Provider:    provider,
+		Version:     cardVersion,
+		// Always inject the live A2A interface at serve time so baked container
+		// templates stay environment-agnostic and protocol truth stays accurate.
 		SupportedInterfaces: []a2aInterface{
 			{
 				URL:             s.resolveA2AEndpointURL(r),
@@ -123,28 +229,90 @@ func (s *Server) buildAgentCardWithAuth(r *http.Request, extended bool, schemeKe
 				ProtocolVersion: a2aProtocolVersion,
 			},
 		},
+		DocumentationURL: docURL,
 		Capabilities: a2aCapabilities{
 			Streaming:         true,
 			PushNotifications: false,
-			ExtendedAgentCard: authenticated,
+			Extensions:        extensions,
+			ExtendedAgentCard: authenticated || s.deps.ExtendedAgentCard != nil || s.deps.AgentCard.explicitExtendedTrue(),
 		},
-		DefaultInputModes:  []string{"text/plain", "application/octet-stream"},
-		DefaultOutputModes: s.defaultOutputModes(),
+		DefaultInputModes:  inputModes,
+		DefaultOutputModes: outputModes,
 		Skills:             skills,
+		IconURL:            iconURL,
 	}
-	if authenticated {
-		card.SecuritySchemes = map[string]a2aSecurityScheme{
-			schemeKey: {HTTPAuthSecurityScheme: &httpScheme},
-		}
-		card.SecurityRequirements = []a2aSecurityRequirement{
-			{
-				Schemes: map[string]a2aStringList{
-					schemeKey: {List: []string{}},
-				},
-			},
-		}
-	}
+
+	applyCardSecurity(&card, primary, fallback, authenticated, schemeKey, httpScheme)
 	return card
+}
+
+func (s *Server) selectCardTemplates(extended bool) (primary, fallback *AgentCardTemplate) {
+	if extended {
+		return s.deps.ExtendedAgentCard, s.deps.AgentCard
+	}
+	return s.deps.AgentCard, nil
+}
+
+func applyCardSecurity(card *a2aAgentCard, primary, fallback *AgentCardTemplate, authenticated bool, schemeKey string, httpScheme a2aHTTPAuthSecurityScheme) {
+	var customSchemes map[string]a2aSecurityScheme
+	if primary != nil && len(primary.securitySchemes) > 0 {
+		customSchemes = primary.securitySchemes
+	} else if fallback != nil && len(fallback.securitySchemes) > 0 {
+		customSchemes = fallback.securitySchemes
+	}
+
+	var customReqs []a2aSecurityRequirement
+	if primary != nil && len(primary.securityRequirements) > 0 {
+		customReqs = primary.securityRequirements
+	} else if fallback != nil && len(fallback.securityRequirements) > 0 {
+		customReqs = fallback.securityRequirements
+	}
+
+	if len(customSchemes) > 0 {
+		card.SecuritySchemes = cloneSecuritySchemes(customSchemes)
+		if len(customReqs) > 0 {
+			card.SecurityRequirements = cloneSecurityRequirements(customReqs)
+		}
+		return
+	}
+	if !authenticated {
+		return
+	}
+	card.SecuritySchemes = map[string]a2aSecurityScheme{
+		schemeKey: {HTTPAuthSecurityScheme: &httpScheme},
+	}
+	card.SecurityRequirements = []a2aSecurityRequirement{
+		{
+			Schemes: map[string]a2aStringList{
+				schemeKey: {List: []string{}},
+			},
+		},
+	}
+}
+
+func templateField(t *AgentCardTemplate, getter func(*AgentCardTemplate) string) string {
+	if t == nil {
+		return ""
+	}
+	return getter(t)
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func hasCardSkillID(skills []a2aCardSkill, id string) bool {
+	for _, sk := range skills {
+		if sk.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) defaultOutputModes() []string {
@@ -235,7 +403,7 @@ func (s *Server) resolveA2AEndpointURL(r *http.Request) string {
 	return fmt.Sprintf("%s://%s/a2a", scheme, host)
 }
 
-func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string, extended bool) []a2aCardSkill {
+func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string, extended, includeRuntimeCap bool) []a2aCardSkill {
 	var out []a2aCardSkill
 	extraTags := s.extendedCapabilityTags()
 
@@ -272,7 +440,7 @@ func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc 
 
 	// Extended Agent Card reveals richer detail about this agent's own runtime
 	// capabilities (never dumping external catalog items from Agent Registry).
-	if extended {
+	if includeRuntimeCap {
 		out = append(out, s.buildExtendedSelfCapabilitySkill(extraTags))
 	}
 	return out

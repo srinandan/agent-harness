@@ -855,5 +855,55 @@ done
 		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "init geap state store") {
 			t.Fatalf("expected geap init error, got %v", err)
 		}
+
+		// Invalid HARNESS_AGENT_CARD_FILE fails fast at startup.
+		dir := t.TempDir()
+		badCard := filepath.Join(dir, "bad-card.json")
+		if err := os.WriteFile(badCard, []byte(`{"supportedInterfaces":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg = baseStubConfig(t)
+		cfg.HarnessAgentCardFile = badCard
+		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "HARNESS_AGENT_CARD_FILE") {
+			t.Fatalf("expected agent card load error, got %v", err)
+		}
+
+		// Conflicting HARNESS_AGENT_CARD_FILE and HARNESS_EXTENDED_AGENT_CARD_FILE fail fast.
+		pubCard := filepath.Join(dir, "pub.json")
+		extCard := filepath.Join(dir, "ext.json")
+		if err := os.WriteFile(pubCard, []byte(`{"capabilities":{"extendedAgentCard":false}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(extCard, []byte(`{"name":"Ext"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg = baseStubConfig(t)
+		cfg.HarnessAgentCardFile = pubCard
+		cfg.HarnessExtendedAgentCardFile = extCard
+		if _, err := buildServer(ctx, cfg); err == nil || !strings.Contains(err.Error(), "validate agent card templates") {
+			t.Fatalf("expected agent card cross-validation error, got %v", err)
+		}
+
+		// Valid agent card templates load even in stub mode and inject runtime supportedInterfaces.
+		validPub := filepath.Join(dir, "valid-pub.json")
+		if err := os.WriteFile(validPub, []byte(`{"name":"Stub Display","version":"0.1.0","skills":[{"id":"demo","name":"Demo","description":"Demo skill","tags":["demo"]}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg = baseStubConfig(t)
+		cfg.HarnessAgentCardFile = validPub
+		cfg.PublicBaseURL = "https://stub.example.com"
+		built, err := buildServer(ctx, cfg)
+		if err != nil {
+			t.Fatalf("buildServer with valid agent card failed: %v", err)
+		}
+		defer func() {
+			_ = built.apiServer.Close(ctx)
+			built.Close(ctx)
+		}()
+		rec := httptest.NewRecorder()
+		built.apiServer.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"Stub Display"`) || !strings.Contains(rec.Body.String(), `"https://stub.example.com/a2a"`) {
+			t.Fatalf("unexpected served agent card: %d %s", rec.Code, rec.Body.String())
+		}
 	})
 }

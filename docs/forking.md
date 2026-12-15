@@ -132,6 +132,26 @@ When `AGENT_REGISTRY_ENABLED=true`, `internal/mcpproxy` enforces Agent Registry'
 - **Canonical Google OAuth scopes in Agent Registry Bindings:** Pass canonical scope URIs (for example `openid,https://www.googleapis.com/auth/userinfo.email`) rather than shorthand aliases like `email` in `--auth-provider-binding-scopes` so Auth Manager's granted-scope check matches Google OAuth's token response without looping consent.
 - **Skill discovery hygiene in `agents/*.md`:** Instruct downstream agents to call `search_skills` only (never `list_skills`) and grant per-skill `roles/agentregistry.viewer` via `gcloud agent-registry skills add-iam-policy-binding`. This prevents dumping hundreds of unrelated project or 1P skills into prompt context.
 
+### Configurable A2A Agent Cards (ADR-0027)
+
+When `HARNESS_AGENT_CARD_FILE` and `HARNESS_EXTENDED_AGENT_CARD_FILE` are unset, Agent Harness auto-generates A2A v1.0 Agent Cards from `HARNESS_AGENT_FILE` (`name`/`description`), the harness version (`internal/version.Version`), and `STATIC_SKILLS_DIR` (falling back to a single generic skill when all skills are discovered dynamically from Agent Registry).
+
+To publish your own human-readable display name, agent version, provider metadata, security schemes, curated domain skills, and authenticated extended card, bake endpoint-agnostic JSON templates (`<= 128 KiB`) into your thin image (or mount them on Cloud Run):
+
+```dockerfile
+COPY --chmod=0644 agents/agent-card.json /app/agents/agent-card.json
+COPY --chmod=0644 agents/extended-agent-card.json /app/agents/extended-agent-card.json
+
+ENV HARNESS_AGENT_CARD_FILE=/app/agents/agent-card.json \
+    HARNESS_EXTENDED_AGENT_CARD_FILE=/app/agents/extended-agent-card.json
+```
+
+Rules for custom card templates:
+
+- **Omit `supportedInterfaces` and `signatures`:** Because the container image does not know its deployed URL at build time, Agent Harness injects `supportedInterfaces` (`PUBLIC_BASE_URL` or request `X-Forwarded-Proto` + `Host`, plus `/a2a`, `protocolBinding: "JSONRPC"`, `protocolVersion: "1.0"`) right before serving. Startup fails fast if a template includes `supportedInterfaces` or pre-computed `signatures`.
+- **Omit fields you want inherited:** `HARNESS_EXTENDED_AGENT_CARD_FILE` inherits unspecified fields from `HARNESS_AGENT_CARD_FILE`, and both fall back to profile/harness defaults. Setting `skills` replaces generated skills verbatim without adding the `"agent-harness"` tag; setting `HARNESS_EXTENDED_AGENT_CARD_FILE` omits the synthetic `agent-runtime-capabilities` skill so you control authenticated disclosure.
+- **Keep `application/json` when using structured outputs:** If you set `HARNESS_OUTPUT_SCHEMA_FILE` and explicitly define `defaultOutputModes`, include `"application/json"` (or omit `defaultOutputModes` to inherit the harness default automatically).
+
 ### Configurable structured output schemas (optional mixed-mode & required mode)
 
 By default (`HARNESS_OUTPUT_SCHEMA_FILE` unset), Agent Harness returns free-flowing Markdown text. When your downstream agent needs schema-validated JSON delivered as an A2A v1.0 `DataPart` (`application/json`) without prompt-engineering fenced code blocks or writing regex extractors in your BFF, bake a Draft 2020-12 JSON Schema (root `"type": "object"`, local `#/$defs/...` references only) into your thin image and configure it via environment variables (see [ADR-0020](adr/0020-configurable-structured-output-schemas.md)):

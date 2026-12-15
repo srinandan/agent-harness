@@ -45,7 +45,7 @@ internal/
 skills/            Runtime skills for the deployed harness (minimal weather sample)
 deploy/            Dockerfiles (brain, hands, gchat), Cloud Build configs, Cloud Run YAML templates, MCP configs, monitoring dashboard
 scripts/           Bash/gcloud helpers (setup_infra, setup_iap, setup_maps_mcp, build*, deploy*, configure_gchat_app, register_skills, smoke_test, simulate_gchat, clean)
-docs/{spec,adr}/   Spec-driven design and ADRs (0001–0022, 0025–0026; 0023–0024 reserved)
+docs/{spec,adr}/   Spec-driven design and ADRs (0001–0022, 0025–0027; 0023–0024 reserved)
 .agent/skills/     Engineering-practice skills for coding agents
 ```
 

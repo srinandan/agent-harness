@@ -432,6 +432,19 @@ func TestLoadFromEnv(t *testing.T) {
 			wantErr: "GOOGLE_CLOUD_PROJECT is required when EVAL_ENABLED=true and EVAL_SAMPLE_RATE > 0",
 		},
 		{
+			name: "agent card template files parsed and trimmed",
+			env: map[string]string{
+				"HARNESS_AGENT_CARD_FILE":          " /app/agents/agent-card.json ",
+				"HARNESS_EXTENDED_AGENT_CARD_FILE": " /app/agents/extended-agent-card.json ",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessAgentCardFile != "/app/agents/agent-card.json" ||
+					cfg.HarnessExtendedAgentCardFile != "/app/agents/extended-agent-card.json" {
+					t.Fatalf("unexpected agent card config: %q %q", cfg.HarnessAgentCardFile, cfg.HarnessExtendedAgentCardFile)
+				}
+			},
+		},
+		{
 			name: "output schema optional default when file set",
 			env: map[string]string{
 				"HARNESS_OUTPUT_SCHEMA_FILE":   "/app/schemas/proposal.schema.json",

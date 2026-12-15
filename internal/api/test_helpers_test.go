@@ -29,6 +29,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
@@ -47,6 +48,8 @@ type testServerConfig struct {
 	UserAssertionHeader     string
 	AgentName               string
 	AgentDescription        string
+	AgentCard               *AgentCardTemplate
+	ExtendedAgentCard       *AgentCardTemplate
 	PublicBaseURL           string
 	AllowedOrigins          []string
 
@@ -66,6 +69,7 @@ type testServerConfig struct {
 	Reviewer                    eval.Reviewer
 	AsyncMemoryGeneration       bool
 	ContextHints                []string
+	OutputSchema                *outputschema.Spec
 	DefaultModel                string
 	HandsMode                   string
 	StateMode                   string
@@ -98,6 +102,7 @@ func newServerForTest(cfg testServerConfig) *Server {
 		AsyncMemoryGeneration:       cfg.AsyncMemoryGeneration,
 		Telemetry:                   cfg.Telemetry,
 		ContextHints:                cfg.ContextHints,
+		OutputSchema:                cfg.OutputSchema,
 		AgentName:                   cfg.AgentName,
 		DefaultModel:                cfg.DefaultModel,
 		HandsMode:                   cfg.HandsMode,
@@ -120,6 +125,8 @@ func newServerForTest(cfg testServerConfig) *Server {
 		UserAssertionHeader:     cfg.UserAssertionHeader,
 		AgentName:               cfg.AgentName,
 		AgentDescription:        cfg.AgentDescription,
+		AgentCard:               cfg.AgentCard,
+		ExtendedAgentCard:       cfg.ExtendedAgentCard,
 		PublicBaseURL:           cfg.PublicBaseURL,
 		AllowedOrigins:          cfg.AllowedOrigins,
 	})

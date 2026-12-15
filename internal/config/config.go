@@ -38,6 +38,8 @@ type Config struct {
 	HarnessAuthMethod              string
 	HarnessModel                   string
 	HarnessAgentFile               string
+	HarnessAgentCardFile           string
+	HarnessExtendedAgentCardFile   string
 	HarnessOutputSchemaFile        string
 	HarnessOutputSchemaMode        string
 	HarnessOutputArtifactName      string
@@ -287,6 +289,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	agentFile := resolveAgentFile(getenv)
+	agentCardFile := strings.TrimSpace(getenv("HARNESS_AGENT_CARD_FILE"))
+	extendedAgentCardFile := strings.TrimSpace(getenv("HARNESS_EXTENDED_AGENT_CARD_FILE"))
 
 	outputSchemaFile := strings.TrimSpace(getenv("HARNESS_OUTPUT_SCHEMA_FILE"))
 	rawOutputSchemaMode := strings.ToLower(strings.TrimSpace(getenv("HARNESS_OUTPUT_SCHEMA_MODE")))
@@ -425,6 +429,8 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		HarnessAuthMethod:              detectAuthMethod(getenv),
 		HarnessModel:                   envOrDefault(getenv, "HARNESS_MODEL", "auto"),
 		HarnessAgentFile:               agentFile,
+		HarnessAgentCardFile:           agentCardFile,
+		HarnessExtendedAgentCardFile:   extendedAgentCardFile,
 		HarnessOutputSchemaFile:        outputSchemaFile,
 		HarnessOutputSchemaMode:        outputSchemaMode,
 		HarnessOutputArtifactName:      outputArtifactName,

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Extended by [ADR-0027](0027-configurable-a2a-agent-cards.md) (optional configurable Agent Card and Extended Agent Card JSON templates with runtime-injected `supportedInterfaces`).
 
 ## Context
 
