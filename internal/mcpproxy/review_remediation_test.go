@@ -854,12 +854,14 @@ func TestTier1ZeroConsentStartupProbes(t *testing.T) {
 		t.Fatalf("initialize status = %d, want 200", resp.StatusCode)
 	}
 
-	// 2. notifications/initialized -> 202 local
-	resp = doReq(http.MethodPost, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("notifications/initialized status = %d, want 202", resp.StatusCode)
+	// 2. notifications/initialized and notifications/roots/list_changed -> 202 local
+	for _, notif := range []string{"notifications/initialized", "notifications/roots/list_changed", "notifications/cancelled"} {
+		resp = doReq(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0","method":%q}`, notif))
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("%s status = %d, want 202", notif, resp.StatusCode)
+		}
 	}
 
 	// 3. GET SSE stream probe -> 405 Method Not Allowed locally (no OBO/3LO!)

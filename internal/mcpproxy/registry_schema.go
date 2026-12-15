@@ -440,6 +440,12 @@ func (p *Proxy) handleTier1OfflineRequest(
 		return true
 
 	default:
+		if strings.HasPrefix(rpcReq.Method, "notifications/") {
+			if initd, _ := p.peekTier1UpstreamSession(sessionID, target.Name); !initd {
+				w.WriteHeader(http.StatusAccepted)
+				return true
+			}
+		}
 		return false
 	}
 }
