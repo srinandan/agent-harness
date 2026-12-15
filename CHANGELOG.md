@@ -2,6 +2,14 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.9.5] - 2026-12-15
+
+### Changed
+- Bumped `internal/version.Version` to `0.9.5`.
+
+### Fixed
+- **Google Chat 1:1 DM per-thread session isolation (#162, #163):** Updated `SessionStore` (`makeSessionKey` in `internal/gchat/store.go`) to partition sessions by `(tenant, space, thread)` by default in both 1:1 DMs and multi-user Spaces (falling back to `(tenant, space, "")` when `thread.name` is omitted) so replies inside a DM thread continue that thread's A2A `contextId` while each new question outside the thread starts a fresh session without leaking prior thread context, while keeping per-user GEAP Memory Bank scope (`gchat:<user.Name>`) across DM threads; scoped `/new` and `/status` per DM thread and updated `ADR-0021`. Thanks to @rajeshjadhavx for reporting #162!
+
 ## [v0.9.4] - 2026-12-15
 
 ### Changed
