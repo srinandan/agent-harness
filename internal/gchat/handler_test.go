@@ -789,6 +789,18 @@ func TestAppCommandIDStringAndNumericJSON(t *testing.T) {
 			wantText: "Slash Bot",
 		},
 		{
+			name:     "whole float /status (Workspace Add-on event)",
+			rawID:    `3.0`,
+			wantCode: http.StatusOK,
+			wantText: "Slash Bot status",
+		},
+		{
+			name:     "whole float string /new",
+			rawID:    `"1.0"`,
+			wantCode: http.StatusOK,
+			wantText: "fresh conversation session",
+		},
+		{
 			name:     "null appCommandId",
 			rawID:    `null`,
 			wantCode: http.StatusOK,
@@ -813,6 +825,11 @@ func TestAppCommandIDStringAndNumericJSON(t *testing.T) {
 		{
 			name:     "float appCommandId rejected",
 			rawID:    `1.5`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "whole float beyond 2^53 rejected",
+			rawID:    `1e300`,
 			wantCode: http.StatusBadRequest,
 		},
 	}

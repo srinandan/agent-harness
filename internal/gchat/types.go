@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -117,16 +118,17 @@ type ButtonClickedPayload struct {
 }
 
 // AppCommandMetadata identifies which registered slash command was invoked.
-// Google Workspace Add-ons serialize int64 ProtoJSON fields such as
-// appCommandId as JSON strings (for example "1"), while some tests and clients
-// send JSON numbers (1). UnmarshalJSON accepts both forms.
+// Google Workspace Add-on events carry appCommandId as a JSON number with a
+// zero fraction (for example 3.0). Other clients send a JSON string ("3") or a
+// JSON integer (3). UnmarshalJSON accepts all three forms.
 type AppCommandMetadata struct {
 	AppCommandID   int64  `json:"appCommandId,omitempty"`
 	AppCommandType string `json:"appCommandType,omitempty"`
 }
 
-// UnmarshalJSON decodes AppCommandMetadata accepting appCommandId as either a
-// JSON string ("1") or a JSON integer (1).
+// UnmarshalJSON decodes AppCommandMetadata. It accepts appCommandId as a JSON
+// string ("1"), a JSON integer (1) or a whole JSON number (1.0), and rejects a
+// number with a fractional part.
 func (m *AppCommandMetadata) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		AppCommandID   json.RawMessage `json:"appCommandId,omitempty"`
@@ -162,12 +164,33 @@ func (m *AppCommandMetadata) UnmarshalJSON(data []byte) error {
 		idStr = strings.TrimSpace(num.String())
 	}
 
-	id, err := strconv.ParseInt(idStr, 10, 64)
+	id, err := parseWholeNumber(idStr)
 	if err != nil {
-		return fmt.Errorf("invalid appCommandId: must be a base-10 integer")
+		return fmt.Errorf("invalid appCommandId: must be a whole number")
 	}
 	m.AppCommandID = id
 	return nil
+}
+
+// maxExactFloatInt is 2^53, the largest magnitude below which every integer
+// has an exact float64 representation.
+const maxExactFloatInt = 1 << 53
+
+// parseWholeNumber parses s as a base-10 integer ("3") or as a decimal number
+// with a zero fraction ("3.0"). It returns an error for any other value,
+// including "1.5" and a whole number at or above 2^53 in decimal form.
+func parseWholeNumber(s string) (int64, error) {
+	if id, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return id, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, err
+	}
+	if f != math.Trunc(f) || math.Abs(f) >= maxExactFloatInt {
+		return 0, fmt.Errorf("%q is not a whole number", s)
+	}
+	return int64(f), nil
 }
 
 // AppCommandPayload arrives when a user invokes a registered slash command.
