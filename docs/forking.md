@@ -98,18 +98,35 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 By default (`WORKSPACE_PERSISTENCE_ENABLED=true`), Cloud Run deployments (`STATE_STORE_MODE=geap` with `GOOGLE_CLOUD_PROJECT` set) persist UTF-8 text workspace files across container restarts and scale-to-zero using Cloud Firestore REST API v1, while local `STATE_STORE_MODE=memory` runs automatically fall back to ephemeral storage.
 
 - **Isolate collections across apps:** Downstream apps sharing a GCP project and `(default)` Firestore database should set a distinct `WORKSPACE_FIRESTORE_COLLECTION` (default `workspaces`, for example `<service-name>-workspaces`) or dedicated `WORKSPACE_FIRESTORE_DATABASE` so session workspaces never collide.
-- **IAM and TTL:** `make setup-infra` enables `firestore.googleapis.com`, provisions the `(default)` Firestore Native database if absent, grants `roles/datastore.user` to the Cloud Run Agent Identity, and enables the Firestore TTL policy on collection group `files`, field `expireAt`. Tune retention with `WORKSPACE_FIRESTORE_TTL` (default `1440h` = 60 days; set `0` to disable `expireAt`), per-file text cap with `WORKSPACE_PERSIST_MAX_FILE_BYTES` (default `262144` = 256 KiB, max `524288`), and file-count cap with `WORKSPACE_PERSIST_MAX_FILES` (default `50`, max `500`).
-- **Disable persistence:** Set `WORKSPACE_PERSISTENCE_ENABLED=false` during `make setup-infra` and `make deploy` if your agent uses strictly ephemeral workspaces.
+- **IAM and TTL (Option A setup):** Grant `roles/datastore.user` to your Cloud Run Agent Identity only when `WORKSPACE_PERSISTENCE_ENABLED=true`, and enable the Firestore TTL policy on collection group `files`, field `expireAt` (`make setup-infra` automates this for Option B forks):
+
+```bash
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+  --member="${AGENT_PRINCIPAL}" \
+  --role="roles/datastore.user" \
+  --condition=None
+
+gcloud firestore fields ttls update expireAt \
+  --collection-group=files \
+  --database="${WORKSPACE_FIRESTORE_DATABASE:-(default)}" \
+  --project="${PROJECT_ID}" \
+  --enable-ttl
+```
+
+- **Knobs & operational behavior:** Tune retention with `WORKSPACE_FIRESTORE_TTL` (default `1440h` = 60 days; set `0` to disable `expireAt`), per-file text cap with `WORKSPACE_PERSIST_MAX_FILE_BYTES` (default `262144` = 256 KiB, max `524288`), and file-count cap with `WORKSPACE_PERSIST_MAX_FILES` (default `50`, max `500`). Collections are created lazily on first workspace file write or upload (normal Q&A turns that do not create workspace files write zero Firestore documents), and unowned sessions (when caller verification is disabled) intentionally skip Firestore persistence to preserve tenant isolation.
+- **Disable persistence:** Set `WORKSPACE_PERSISTENCE_ENABLED=false` (and skip the `roles/datastore.user` grant) for stateless or read-only agents that use strictly ephemeral workspaces.
 
 ### Registry-authoritative MCP tool schemas (ADR-0022)
 
 When `AGENT_REGISTRY_ENABLED=true`, `internal/mcpproxy` enforces Agent Registry's vetted tool definitions on bound MCP servers (`STATIC_MCP_CONFIG` servers and deployments with `AGENT_REGISTRY_ENABLED=false` continue proxying `tools/list` directly):
 
-- **Tier 1 (offline `tools/list` + lazy upstream init):** When a bound `McpServer` links via `RuntimeReference` to a `Service` with `mcpServerSpec.type == TOOL_SPEC` (or once `McpServer.tools[]` exposes `inputSchema`), `mcpproxy` serves `initialize`, `notifications/initialized`, and `tools/list` directly from the Registry spec (preserving `$defs` inlining), allowlists `tools/call`, and defers upstream MCP initialization until the first approved `tools/call`. Set `AGENT_REGISTRY_FETCH_SERVICE_SPECS=false` if your runtime identity intentionally omits `agentregistry.services.get`.
+- **Tier 1 (offline `tools/list` + zero-consent lazy upstream init):** When a bound `McpServer` links via `RuntimeReference` to a `Service` with `mcpServerSpec.type == TOOL_SPEC` (up to Agent Registry's 150 KiB / `153600`-byte tool-spec cap, or once `McpServer.tools[]` exposes `inputSchema`), `mcpproxy` serves `agy`'s full startup discovery sequence (`initialize`, `notifications/*`, `tools/list` with `$defs` inlining, `resources/list`, `prompts/list`, `ping`, and `GET`) offline from the Registry spec, allowlists `tools/call`, and defers upstream MCP initialization until the first approved `tools/call`. On 3LO OBO MCP servers, non-tool turns never trigger consent prompts — consent runs lazily only when a tool is actually called. Set `AGENT_REGISTRY_FETCH_SERVICE_SPECS=false` if your runtime identity intentionally omits `agentregistry.services.get`.
 - **Tier 2 (hybrid `McpServer.tools[]` enforcement):** When only `McpServer.tools[]` (`name`, `description`, `annotations`, `_meta` without `inputSchema`) is present, `mcpproxy` enforces the Registry tool-name allowlist on `tools/call`, filters shadow tools out of live `tools/list`, pins top-level Registry `description`/`annotations`, and screens `inputSchema` through Model Armor.
 - **Tier 3 (empty-spec policy & drift auditing):** Set `MCP_SCHEMA_EMPTY_SPEC_POLICY=deny` (default `fallback_screened`) to fail closed when a bound Registry server has neither `TOOL_SPEC` nor `McpServer.tools[]`. Set `MCP_SCHEMA_AUDIT_DRIFT=true` to run a background live `tools/list` drift audit on Tier 1 servers without exposing unvetted descriptions to the Brain.
 
-### Option A production checklist (BFF, OAuth scopes, and skill discovery)
+### Option A production checklist (BFF, OAuth scopes, health probes, and skill discovery)
+
+- **Cloud Run health probes & graceful drain:** Include `/v1/health` `startupProbe` and `livenessProbe` in your downstream Cloud Run service manifest (matching [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) and [`deploy/gchat-service.yaml.tmpl`](../deploy/gchat-service.yaml.tmpl)). Both `cmd/server` and `cmd/gchat-adapter` budget graceful `SIGTERM` shutdown inside Cloud Run's 10-second window (9-second drain context).
 
 - **BFF 3LO OAuth callback proxy:** When the agent sits behind private Cloud Run IAP and a separate BFF calls it as a Service Account, set the Auth Manager provider's `--three-legged-oauth-default-continue-uri` to the BFF (for example `https://<bff-host>/auth/callback`). Have the BFF validate CSRF state and `POST` to the agent's `/v1/auth/finalize` under the BFF's IAP Service Account identity, preserving pending prompt context in a short-lived `HttpOnly` cookie when Cloud Run URL aliases differ.
 - **Canonical Google OAuth scopes in Agent Registry Bindings:** Pass canonical scope URIs (for example `openid,https://www.googleapis.com/auth/userinfo.email`) rather than shorthand aliases like `email` in `--auth-provider-binding-scopes` so Auth Manager's granted-scope check matches Google OAuth's token response without looping consent.
@@ -165,9 +182,9 @@ make gchat-configure GCHAT_CHAT_PROJECT_ID="${CHAT_PROJECT_ID:-$PROJECT_ID}" \
 ```
 
 - **Choosing a delivery mode (`GCHAT_ASYNC_MODE`):**
-  - `chat_api`: For same-project Workspace deployments where the adapter's runtime SA can call the Google Chat REST API (`https://www.googleapis.com/auth/chat.bot`) to post and update replies asynchronously past Google Chat's 30-second webhook deadline.
-  - `card_refresh` *(default)*: Waits up to `GCHAT_SYNC_BUDGET` (default `15s`) for a direct reply; if Brain is still running, keeps the A2A turn alive in the background and returns a Card v2 **"Check result"** button showing elapsed time. Works with zero Chat REST API credentials, including cross-project deployments.
-- **1:1 DMs vs. Spaces & local simulation:** Defaults to 1:1 DMs (`GCHAT_MULTIUSER_SPACES=false`) with `/new`, `/help`, and `/status` slash commands; set `GCHAT_MULTIUSER_SPACES=true` for threaded Spaces (`(space.customer, space.name, thread.name)`). Verify end to end locally or against Cloud Run with `make local-run-gchat`, `make gchat-smoke-test`, or `./scripts/simulate_gchat.sh --interactive`.
+  - `chat_api`: For same-project Workspace deployments where the adapter's runtime SA can call the Google Chat REST API (`https://www.googleapis.com/auth/chat.bot`) to post an in-thread acknowledgement (`messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`) and patch the final reply in place past Google Chat's 30-second webhook deadline. Guarantees threaded replies even on brand-new top-level DM and Space messages.
+  - `card_refresh` *(default)*: Waits up to `GCHAT_SYNC_BUDGET` (default `15s`) for a direct reply; if Brain is still running, keeps the A2A turn alive in the background and returns a Card v2 **"Check result"** button showing elapsed time. Works with zero Chat REST API credentials, including cross-project deployments (note that Google Chat's synchronous `createMessageAction` threads replies when triggered inside an existing thread, but posts top-level replies for brand-new top-level messages).
+- **1:1 DMs vs. Spaces & local simulation:** Defaults to 1:1 DMs (`GCHAT_MULTIUSER_SPACES=false`) with `/new`, `/help`, and `/status` slash commands; set `GCHAT_MULTIUSER_SPACES=true` to also allow shared Spaces. Both 1:1 DMs and multi-user Spaces partition A2A sessions by `(tenant, space.name, thread.name)` by default (replies inside a thread continue that thread's session, while each new top-level question outside the thread starts a fresh session; per-user GEAP Memory Bank scope `gchat:<user.Name>` carries across DM threads). Verify end to end locally or against Cloud Run with `make local-run-gchat`, `make gchat-smoke-test`, or `./scripts/simulate_gchat.sh --interactive`.
 - **When to keep Chat in your consuming app instead:** If your downstream application enforces domain trust boundaries in a custom BFF (such as custom approval cards, independent reviewer orchestration, or trade execution), place Chat in front of your BFF rather than pointing the generic adapter directly at Brain.
 
 ---
