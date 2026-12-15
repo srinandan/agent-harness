@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -459,9 +460,9 @@ func TestS3Tier1WarmPreservationRetryDeleteProtoVerAndLRU(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"harness-drift-audit","result":{"tools":[{"name":"t1","inputSchema":{"type":"object"}}]}}`))
-			case "resources/list":
+			case "resources/read":
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":10,"result":{"resources":[]}}`))
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":10,"result":{"contents":[{"uri":"mcp://demo/1","text":"ok"}]}}`))
 			case "tools/call":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"ran"}]}}`))
@@ -548,16 +549,16 @@ func TestS3Tier1WarmPreservationRetryDeleteProtoVerAndLRU(t *testing.T) {
 		unbind := proxy.BindSessionTurn(sessID, context.Background(), TurnBinding{Caller: caller})
 		defer unbind()
 
-		// 3. Non-tools/call forwarded method (resources/list) triggers lazy init with 401 retry,
+		// 3. Non-tools/call forwarded method (resources/read) triggers lazy init with 401 retry,
 		// translates local-* -> up-sess-1, and propagates MCP-Protocol-Version to init, notif, and drift probe!
 		resp, body := postLoopbackJSONRPC(t, ep.URL, tok, map[string]string{
 			"Mcp-Session-Id":       localSessID,
 			"MCP-Protocol-Version": "2025-06-18",
 		}, map[string]any{
-			"jsonrpc": "2.0", "id": 10, "method": "resources/list",
+			"jsonrpc": "2.0", "id": 10, "method": "resources/read", "params": map[string]any{"uri": "mcp://demo/1"},
 		})
-		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"resources"`) {
-			t.Fatalf("resources/list failed: status=%d body=%s", resp.StatusCode, body)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"contents"`) {
+			t.Fatalf("resources/read failed: status=%d body=%s", resp.StatusCode, body)
 		}
 		if obo.calls.Load() != 2 {
 			t.Fatalf("expected 401 retry during lazy init to refresh OBO token (2 calls), got %d", obo.calls.Load())
@@ -581,8 +582,8 @@ func TestS3Tier1WarmPreservationRetryDeleteProtoVerAndLRU(t *testing.T) {
 			seenProtoVersions["tools/list"] != "2025-06-18" {
 			t.Fatalf("MCP-Protocol-Version not propagated everywhere: %+v", seenProtoVersions)
 		}
-		if seenSessions["resources/list"] != "up-sess-1" {
-			t.Fatalf("resources/list Mcp-Session-Id = %q, want up-sess-1", seenSessions["resources/list"])
+		if seenSessions["resources/read"] != "up-sess-1" {
+			t.Fatalf("resources/read Mcp-Session-Id = %q, want up-sess-1", seenSessions["resources/read"])
 		}
 		initCallsBeforeWarm := 0
 		for _, m := range methods {
@@ -768,4 +769,140 @@ func TestS3Tier1WarmPreservationRetryDeleteProtoVerAndLRU(t *testing.T) {
 			t.Fatal("expected idle lazyState evicted after idle TTL")
 		}
 	})
+}
+
+func TestTier1ZeroConsentStartupProbes(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		http.Error(w, "upstream must not be called during lazy startup", http.StatusInternalServerError)
+	}))
+	defer upstream.Close()
+
+	fakeOBO := auth.NewStaticFakeProvider()
+	fakeOBO.SetError("accounts.google.com:user-1", "portfolio_copilot_mcp", &auth.ConsentRequiredError{
+		ServerName: "portfolio_copilot_mcp",
+		ConsentURL: "https://consent.example/start",
+		Message:    "user consent required",
+	})
+	var consentEvents atomic.Int32
+
+	proxy, err := StartProxy(Options{
+		OBOProvider: fakeOBO,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proxy.Close(context.Background()) }()
+
+	const sessionID = "sess-tier1-lazy-startup"
+	ep, err := proxy.EndpointForSession(sessionID, UpstreamSpec{
+		Name:                    "portfolio_copilot_mcp",
+		URL:                     upstream.URL,
+		AuthMode:                auth.ModeOBO,
+		RegistryManaged:         true,
+		RegistrySpecSource:      "service_tool_spec",
+		HasAuthoritativeSchemas: true,
+		RegistryTools: []RegistryToolSpec{
+			{
+				Name:        "get_portfolio_snapshot",
+				Description: "Returns holdings",
+				InputSchema: map[string]any{"type": "object"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unbind := proxy.BindSessionTurn(sessionID, context.Background(), TurnBinding{
+		Caller: auth.CallerIdentity{Subject: "accounts.google.com:user-1"},
+		OnConsentRequired: func(_ auth.ConsentRequiredError) {
+			consentEvents.Add(1)
+		},
+	})
+	defer unbind()
+
+	doReq := func(method, body string) *http.Response {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(context.Background(), method, ep.URL, bodyReader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range ep.Headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, body, err)
+		}
+		return resp
+	}
+
+	// 1. initialize -> 200 local
+	resp := doReq(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize status = %d, want 200", resp.StatusCode)
+	}
+
+	// 2. notifications/initialized -> 202 local
+	resp = doReq(http.MethodPost, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("notifications/initialized status = %d, want 202", resp.StatusCode)
+	}
+
+	// 3. GET SSE stream probe -> 405 Method Not Allowed locally (no OBO/3LO!)
+	resp = doReq(http.MethodGet, "")
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("uninitialized Tier 1 GET status = %d, want 405", resp.StatusCode)
+	}
+
+	// 4. tools/list, resources/list, resources/templates/list, prompts/list, ping -> 200 local
+	for i, method := range []string{"tools/list", "resources/list", "resources/templates/list", "prompts/list", "ping"} {
+		resp = doReq(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":%q,"params":{}}`, i+2, method))
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200 (body=%s)", method, resp.StatusCode, string(raw))
+		}
+		if strings.Contains(string(raw), `"error"`) {
+			t.Fatalf("%s returned unexpected error: %s", method, string(raw))
+		}
+	}
+
+	// 5. DELETE -> 204 local
+	resp = doReq(http.MethodDelete, "")
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("uninitialized Tier 1 DELETE status = %d, want 204", resp.StatusCode)
+	}
+
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstreamHits = %d, want 0 during Tier 1 lazy startup", upstreamHits.Load())
+	}
+	if consentEvents.Load() != 0 {
+		t.Fatalf("consentEvents = %d, want 0 (startup probes must not trigger 3LO consent)", consentEvents.Load())
+	}
+
+	// 6. Now an actual approved tools/call MUST trigger OBO 3LO consent lazily.
+	resp = doReq(http.MethodPost, `{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"get_portfolio_snapshot","arguments":{}}}`)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if consentEvents.Load() != 1 {
+		t.Fatalf("consentEvents after tools/call = %d, want 1", consentEvents.Load())
+	}
 }

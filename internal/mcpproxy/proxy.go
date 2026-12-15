@@ -672,6 +672,18 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Tier 1 GET (Streamable HTTP optional SSE listener) on an uninitialized
+	// target returns 405 Method Not Allowed per the MCP Streamable HTTP spec
+	// without resolving credentials or waking the upstream server.
+	if schemaTier == schemaTierAuthoritative && r.Method == http.MethodGet {
+		initd, _ := p.peekTier1UpstreamSession(sessionID, target.Name)
+		if !initd {
+			w.Header().Set("Allow", "POST, DELETE")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+	}
+
 	// Tier 1 DELETE on an uninitialized target completes locally without
 	// resolving credentials or waking the upstream server.
 	tier1DeleteInitialized := false

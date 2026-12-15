@@ -412,6 +412,33 @@ func (p *Proxy) handleTier1OfflineRequest(
 		)
 		return true
 
+	case "ping", "resources/list", "resources/templates/list", "prompts/list":
+		// Tier 1 initialize only advertises capabilities.tools; answer client
+		// startup discovery/liveness probes locally while upstream is still lazy
+		// so OBO/3LO consent is never triggered before an actual tools/call.
+		if initd, _ := p.peekTier1UpstreamSession(sessionID, target.Name); initd {
+			return false
+		}
+		var result map[string]any
+		switch rpcReq.Method {
+		case "ping":
+			result = map[string]any{}
+		case "resources/list":
+			result = map[string]any{"resources": []any{}}
+		case "resources/templates/list":
+			result = map[string]any{"resourceTemplates": []any{}}
+		case "prompts/list":
+			result = map[string]any{"prompts": []any{}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rpcReq.ID,
+			"result":  result,
+		})
+		return true
+
 	default:
 		return false
 	}
