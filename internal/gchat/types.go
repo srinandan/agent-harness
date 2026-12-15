@@ -183,11 +183,14 @@ func parseWholeNumber(s string) (int64, error) {
 	if id, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return id, nil
 	}
+	if strings.ContainsAny(s, "_xXpP") {
+		return 0, fmt.Errorf("%q is not a base-10 whole number", s)
+	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return 0, err
 	}
-	if f != math.Trunc(f) || math.Abs(f) >= maxExactFloatInt {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || math.Abs(f) >= maxExactFloatInt {
 		return 0, fmt.Errorf("%q is not a whole number", s)
 	}
 	return int64(f), nil
