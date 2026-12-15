@@ -161,6 +161,12 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		return nil, err
 	}
 
+	agentCard, extendedAgentCard, err := buildAgentCardTemplates(cfg, outputSchema)
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+
 	compositeSkills := providers.NewCompositeSkillProvider(logger, provs.staticSkills, provs.dynamicSkills)
 	skillStager := func(stageCtx context.Context, sessionID, skillID string) (hands.StagedSkillResult, error) {
 		sk, getErr := compositeSkills.GetSkill(stageCtx, skillID)
@@ -270,6 +276,8 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		TrustedAssertionCallers: cfg.OBOTrustedAssertionSubjects,
 		AgentName:               agentName,
 		AgentDescription:        agentDescription,
+		AgentCard:               agentCard,
+		ExtendedAgentCard:       extendedAgentCard,
 		PublicBaseURL:           cfg.PublicBaseURL,
 		AllowedOrigins:          cfg.AllowedOrigins,
 	})
@@ -483,6 +491,28 @@ func buildGuardrailAndOutputSchema(
 		outputSchema = spec
 	}
 	return guardrail, toolGuardrail, outputSchema, nil
+}
+
+func buildAgentCardTemplates(cfg config.Config, outputSchema *outputschema.Spec) (*api.AgentCardTemplate, *api.AgentCardTemplate, error) {
+	var publicCard, extendedCard *api.AgentCardTemplate
+	if cfg.HarnessAgentCardFile != "" {
+		loaded, err := api.LoadAgentCardTemplate(cfg.HarnessAgentCardFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load HARNESS_AGENT_CARD_FILE: %w", err)
+		}
+		publicCard = loaded
+	}
+	if cfg.HarnessExtendedAgentCardFile != "" {
+		loaded, err := api.LoadAgentCardTemplate(cfg.HarnessExtendedAgentCardFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load HARNESS_EXTENDED_AGENT_CARD_FILE: %w", err)
+		}
+		extendedCard = loaded
+	}
+	if err := api.ValidateAgentCardTemplates(publicCard, extendedCard, outputSchema != nil); err != nil {
+		return nil, nil, fmt.Errorf("validate agent card templates: %w", err)
+	}
+	return publicCard, extendedCard, nil
 }
 
 func buildAndStartHarness(
