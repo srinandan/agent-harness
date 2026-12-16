@@ -24,6 +24,96 @@ import (
 	"time"
 )
 
+func TestCloudRunSandboxExecutorInvocation(t *testing.T) {
+	root := t.TempDir()
+	exec := NewCloudRunSandboxExecutor(root, "/usr/local/gcp/bin/sandbox", "hands-python")
+
+	var gotBin string
+	var gotArgs []string
+	var gotEnv []string
+	exec.runner = func(_ context.Context, name string, args []string, env []string) (ExecResult, error) {
+		gotBin = name
+		gotArgs = args
+		gotEnv = env
+		return ExecResult{ExitCode: 0, Stdout: "forecast ok", Template: "hands-python"}, nil
+	}
+
+	sessionID := "sess_cloudrun_01"
+	res, err := exec.Exec(context.Background(), sessionID, ExecRequest{
+		Command: []string{"python3", "scripts/fetch.py", "Tokyo"},
+	})
+	if err != nil {
+		t.Fatalf("Exec failed: %v", err)
+	}
+	if res.Stdout != "forecast ok" || res.Template != "hands-python" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if gotBin != "/usr/local/gcp/bin/sandbox" {
+		t.Fatalf("bin = %q, want /usr/local/gcp/bin/sandbox", gotBin)
+	}
+	wantArgs := []string{"do", "--stdin=false", "--template", "hands-python", "--template-var", "SESSION_DIR=sess_cloudrun_01", "--", "python3", "scripts/fetch.py", "Tokyo"}
+	if strings.Join(gotArgs, "|") != strings.Join(wantArgs, "|") {
+		t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
+	}
+
+	// Verify opt-in --allow-egress flag when enabled.
+	egressExec := NewCloudRunSandboxExecutor(root, "/usr/local/gcp/bin/sandbox", "hands-python", true)
+	var egressArgs []string
+	egressExec.runner = func(_ context.Context, _ string, args []string, _ []string) (ExecResult, error) {
+		egressArgs = args
+		return ExecResult{ExitCode: 0}, nil
+	}
+	if _, err := egressExec.Exec(context.Background(), sessionID, ExecRequest{Command: []string{"python3", "a.py"}}); err != nil {
+		t.Fatalf("egress Exec failed: %v", err)
+	}
+	wantEgress := []string{"do", "--stdin=false", "--template", "hands-python", "--template-var", "SESSION_DIR=sess_cloudrun_01", "--allow-egress", "--", "python3", "a.py"}
+	if strings.Join(egressArgs, "|") != strings.Join(wantEgress, "|") {
+		t.Fatalf("egress args = %v, want %v", egressArgs, wantEgress)
+	}
+
+	// Verify session subPath directory was pre-created on the shared volume.
+	if info, err := os.Stat(filepath.Join(root, sessionID)); err != nil || !info.IsDir() {
+		t.Fatalf("expected session subPath dir to be created: %v", err)
+	}
+
+	// Verify zero credentials in sandbox launcher env.
+	for _, kv := range gotEnv {
+		if strings.HasPrefix(kv, "GEMINI_") || strings.HasPrefix(kv, "GOOGLE_") {
+			t.Fatalf("unexpected credential env var passed to sandbox: %q", kv)
+		}
+	}
+
+	// PrepareWorkspace, WriteFile, ReadFile work on shared subPath volume.
+	wsDir, err := exec.PrepareWorkspace(context.Background(), sessionID)
+	if err != nil || !strings.HasSuffix(wsDir, sessionID) {
+		t.Fatalf("PrepareWorkspace = (%q, %v)", wsDir, err)
+	}
+	if err := exec.WriteFile(context.Background(), sessionID, "sub/a.txt", []byte("hi")); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	data, err := exec.ReadFile(context.Background(), sessionID, "sub/a.txt")
+	if err != nil || string(data) != "hi" {
+		t.Fatalf("ReadFile = (%q, %v)", string(data), err)
+	}
+
+	// Empty command and runner failure error paths.
+	if _, err := exec.Exec(context.Background(), sessionID, ExecRequest{}); !errors.Is(err, ErrCommandRequired) {
+		t.Fatalf("empty command err = %v, want ErrCommandRequired", err)
+	}
+	exec.runner = func(_ context.Context, _ string, _ []string, _ []string) (ExecResult, error) {
+		return ExecResult{}, errors.New("sandbox binary missing")
+	}
+	if _, err := exec.Exec(context.Background(), sessionID, ExecRequest{Command: []string{"echo"}}); err == nil {
+		t.Fatal("expected runner error")
+	}
+	if clampTimeout(5*time.Minute) != maxExecTimeout {
+		t.Fatalf("expected timeout clamped to %v", maxExecTimeout)
+	}
+	if len(SanitizedEnv("")) == 0 {
+		t.Fatal("expected default sanitized env")
+	}
+}
+
 func TestCloudRunSandboxExecutorRemoveAndReadFileBounded(t *testing.T) {
 	root := t.TempDir()
 	exec := NewCloudRunSandboxExecutor(root, "/usr/bin/false", "hands-python", true)
@@ -116,4 +206,19 @@ fi
 			t.Fatalf("expected TimedOut=true ExitCode=-1, got %+v", res)
 		}
 	})
+}
+
+func TestCloudRunDefaultSandboxRunnerKillsProcessGroup(t *testing.T) {
+	runner := defaultSandboxRunner("test-tmpl")
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res, err := runner(ctx, "sh", []string{"-c", "sleep 30 & wait"}, SanitizedEnv("/tmp"))
+	elapsed := time.Since(start)
+	if err != nil || !res.TimedOut {
+		t.Fatalf("expected timed out result without error, got res=%+v err=%v", res, err)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("runner hung on grandchild process: elapsed=%s", elapsed)
+	}
 }

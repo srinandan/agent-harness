@@ -18,7 +18,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -116,40 +119,33 @@ func TestInlineToolsListSchemaRefs(t *testing.T) {
 		}
 	})
 
-	t.Run("handles recursive self-reference safely without infinite loop", func(t *testing.T) {
-		raw := []byte(`{
-			"jsonrpc": "2.0",
-			"id": 1,
-			"result": {
-				"tools": [{
-					"name": "tree",
-					"inputSchema": {
-						"type": "object",
-						"definitions": {
-							"Node": {
-								"type": "object",
-								"properties": {
-									"child": {"$ref": "#/definitions/Node"}
-								}
-							}
-						},
-						"properties": {
-							"root": {"$ref": "#/definitions/Node"}
-						}
-					}
-				}]
+	t.Run("handles recursive self-reference safely without dangling $ref", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			defsKey string
+			raw     string
+		}{
+			{
+				name:    "definitions",
+				defsKey: `"definitions"`,
+				raw:     `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"tree","inputSchema":{"type":"object","definitions":{"Node":{"type":"object","properties":{"child":{"$ref":"#/definitions/Node"}}}},"properties":{"root":{"$ref":"#/definitions/Node"}}}}]}}`,
+			},
+			{
+				name:    "$defs with sibling description",
+				defsKey: `"$defs"`,
+				raw:     `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"tree","inputSchema":{"type":"object","$defs":{"Node":{"type":"object","properties":{"child":{"$ref":"#/$defs/Node","description":"nested"}}}},"properties":{"root":{"$ref":"#/$defs/Node"}}}}]}}`,
+			},
+		} {
+			out, modified, err := inlineToolsListSchemaRefs([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.name, err)
 			}
-		}`)
-
-		out, modified, err := inlineToolsListSchemaRefs(raw)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !modified {
-			t.Fatal("expected modified=true")
-		}
-		if strings.Contains(string(out), `"definitions"`) {
-			t.Fatalf("expected definitions stripped, got %s", string(out))
+			if !modified {
+				t.Fatalf("%s: expected modified=true", tc.name)
+			}
+			if strings.Contains(string(out), tc.defsKey) || strings.Contains(string(out), `"$ref"`) {
+				t.Fatalf("%s: dangling %s or $ref remained: %s", tc.name, tc.defsKey, string(out))
+			}
 		}
 	})
 
@@ -187,16 +183,7 @@ func TestProxyInlinesToolsListSchemasEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	req, _ := http.NewRequest(http.MethodPost, spec.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(ProxyTokenHeader, spec.Headers[ProxyTokenHeader])
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	resp, body := postRawLoopback(t, spec.URL, spec.Headers[ProxyTokenHeader], nil, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, string(body))
 	}
@@ -205,5 +192,172 @@ func TestProxyInlinesToolsListSchemasEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"latitude"`) {
 		t.Fatalf("expected inlined latitude field, got %s", string(body))
+	}
+}
+
+func TestSchemaInlinerDAGBudget(t *testing.T) {
+	// Exponential DAG $ref chain (d0 -> 2*d1 -> 4*d2 -> ... -> 2^14) must terminate bounded by node budget.
+	defs := map[string]any{
+		"d14": map[string]any{"type": "string"},
+	}
+	for i := 13; i >= 0; i-- {
+		nextRef := fmt.Sprintf("#/$defs/d%d", i+1)
+		defs[fmt.Sprintf("d%d", i)] = map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"a": map[string]any{"$ref": nextRef},
+				"b": map[string]any{"$ref": nextRef},
+			},
+		}
+	}
+	doc := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"tools": []any{
+				map[string]any{
+					"name": "dag",
+					"inputSchema": map[string]any{
+						"type":  "object",
+						"$defs": defs,
+						"properties": map[string]any{
+							"root": map[string]any{"$ref": "#/$defs/d0"},
+						},
+					},
+				},
+			},
+		},
+	}
+	rawDAG, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dagOut, ok, err := inlineToolsListSchemaRefs(rawDAG)
+	if err != nil {
+		t.Fatalf("unexpected error on DAG schema: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected DAG schema to be rewritten")
+	}
+	if strings.Contains(string(dagOut), `"$ref"`) {
+		t.Fatalf("budget-capped DAG schema left dangling $ref")
+	}
+}
+
+func TestSchemaInlinerExpandedByteBudget(t *testing.T) {
+	bigStr := strings.Repeat("A", 128*1024)
+	props := make(map[string]any, 40)
+	for i := range 40 {
+		props[fmt.Sprintf("p%d", i)] = map[string]any{"$ref": "#/$defs/Big"}
+	}
+	bombDoc := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"tools": []any{
+				map[string]any{
+					"name": "bomb",
+					"inputSchema": map[string]any{
+						"type": "object",
+						"$defs": map[string]any{
+							"Big": map[string]any{"type": "string", "description": bigStr},
+						},
+						"properties": props,
+					},
+				},
+			},
+		},
+	}
+	rawBomb, err := json.Marshal(bombDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := inlineToolsListSchemaRefs(rawBomb); !errors.Is(err, errSchemaExpansionLimit) {
+		t.Fatalf("inlineToolsListSchemaRefs(bomb) err = %v, want errSchemaExpansionLimit", err)
+	}
+
+	// End-to-end Tier 2 and Direct paths reject the bomb cleanly.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(rawBomb)
+	}))
+	defer upstream.Close()
+
+	proxy, err := StartProxy(Options{
+		Transport: upstream.Client().Transport,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proxy.Close(context.Background()) }()
+
+	tier2, err := proxy.EndpointForSession("sess-bomb", UpstreamSpec{
+		Name:            "t2",
+		URL:             upstream.URL,
+		RegistryManaged: true,
+		RegistryTools:   []RegistryToolSpec{{Name: "bomb"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct, err := proxy.EndpointForSession("sess-bomb", UpstreamSpec{
+		Name: "direct",
+		URL:  upstream.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, spec := range []struct {
+		name string
+		url  string
+		tok  string
+	}{
+		{"tier2", tier2.URL, tier2.Headers[ProxyTokenHeader]},
+		{"direct", direct.URL, direct.Headers[ProxyTokenHeader]},
+	} {
+		_, body := postRawLoopback(t, spec.url, spec.tok, nil, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		if !strings.Contains(string(body), `"error"`) {
+			t.Fatalf("%s: expected JSON-RPC error for schema bomb, got %s", spec.name, body)
+		}
+	}
+}
+
+func TestStripLocalRefFallbackRecursively(t *testing.T) {
+	nested := map[string]any{
+		"type": "object",
+		"$defs": map[string]any{
+			"X": map[string]any{"type": "string"},
+		},
+		"properties": map[string]any{
+			"child": map[string]any{
+				"type": "array",
+				"items": []any{
+					map[string]any{
+						"$ref":        "#/$defs/X",
+						"description": "nested ref",
+					},
+					map[string]any{
+						"properties": map[string]any{
+							"deep": map[string]any{
+								"$ref": "#/definitions/Y",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	sanitized := stripLocalRefFallback(nested)
+	out, err := json.Marshal(sanitized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(out, []byte(`"$ref"`)) || bytes.Contains(out, []byte(`"$defs"`)) || bytes.Contains(out, []byte(`"definitions"`)) {
+		t.Fatalf("nested local $ref/$defs survived stripLocalRefFallback: %s", out)
+	}
+	if !bytes.Contains(out, []byte(`"nested ref"`)) {
+		t.Fatalf("expected non-ref sibling properties preserved: %s", out)
 	}
 }

@@ -15,7 +15,6 @@
 package mcpproxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -31,31 +30,6 @@ import (
 	"github.com/srinandan/agent-harness/internal/auth"
 )
 
-type staticIDTokenProvider struct {
-	tok string
-}
-
-func (s staticIDTokenProvider) IDToken(_ context.Context, _ string) (string, time.Time, error) {
-	return s.tok, time.Now().Add(5 * time.Minute), nil
-}
-
-type lockedLogBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedLogBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *lockedLogBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 func TestForwardHeadersIsolationStrippingAndLifecycle(t *testing.T) {
 	var (
 		mu              sync.Mutex
@@ -64,7 +38,7 @@ func TestForwardHeadersIsolationStrippingAndLifecycle(t *testing.T) {
 		driftAuditHdrs  http.Header
 		driftAuditCh    = make(chan struct{}, 1)
 		resolveCalls    atomic.Int32
-		logBuf          lockedLogBuffer
+		logBuf          syncBuffer
 		logger          = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		secretTurn1Tok  = "reviewer-scope-secret-turn-1"
 		secretTurn2Tok  = "reviewer-scope-secret-turn-2"
@@ -122,7 +96,7 @@ func TestForwardHeadersIsolationStrippingAndLifecycle(t *testing.T) {
 	})
 
 	proxy, err := StartProxy(Options{
-		IDTokens:               staticIDTokenProvider{tok: "cloud-run-id-tok"},
+		IDTokens:               &fakeIDTokenProvider{tok: "cloud-run-id-tok"},
 		OBOProvider:            fakeOBO,
 		AuditDrift:             true,
 		ReservedForwardHeaders: []string{"X-Custom-User-Assertion"},
@@ -134,7 +108,7 @@ func TestForwardHeadersIsolationStrippingAndLifecycle(t *testing.T) {
 	}
 	defer func() { _ = proxy.Close(context.Background()) }()
 
-	const sessID = "sess-h11-proxy"
+	const sessID = "sess-fwd-proxy"
 
 	// Reserved and custom-reserved headers rejected on EndpointForSession.
 	for _, bad := range []string{"Authorization", "X-User-Assertion", "X-Forwarded-For", "X-Agent-Harness-Proxy-Token", "X-Harness-Proxy-Token", "x-custom-user-assertion", "X-Bad\r\n"} {

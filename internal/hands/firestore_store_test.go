@@ -16,15 +16,11 @@ package hands
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -32,283 +28,6 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 )
-
-type fakeFirestoreServer struct {
-	t            *testing.T
-	mu           sync.Mutex
-	docs         map[string]fsDocument // full doc name -> doc
-	listPageSize int
-	requests     []string // "METHOD /path"
-	listTxParams []string
-	failNext     int // optional HTTP status code to return once
-	failCommit   int
-	failCommitSt string
-	txSeq        int
-	versionSeq   int
-	activeTxs    map[string]bool
-	rolledBack   []string
-	server       *httptest.Server
-}
-
-func newFakeFirestoreServer(t *testing.T, listPageSize int) *fakeFirestoreServer {
-	t.Helper()
-	f := &fakeFirestoreServer{
-		t:            t,
-		docs:         make(map[string]fsDocument),
-		listPageSize: listPageSize,
-		activeTxs:    make(map[string]bool),
-	}
-	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
-	t.Cleanup(f.server.Close)
-	return f
-}
-
-func (f *fakeFirestoreServer) nextVersionLocked() string {
-	f.versionSeq++
-	return time.Date(2026, 12, 16, 0, 0, 0, f.versionSeq*1000, time.UTC).Format(time.RFC3339Nano)
-}
-
-func (f *fakeFirestoreServer) handle(w http.ResponseWriter, r *http.Request) {
-	if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
-		http.Error(w, "missing bearer token", http.StatusUnauthorized)
-		return
-	}
-	if got := r.Header.Get("x-goog-user-project"); got == "" {
-		http.Error(w, "missing quota project", http.StatusBadRequest)
-		return
-	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.requests = append(f.requests, r.Method+" "+r.URL.Path)
-	if f.failNext != 0 {
-		code := f.failNext
-		f.failNext = 0
-		http.Error(w, "injected failure", code)
-		return
-	}
-
-	// Strip leading "/v1/".
-	resource := strings.TrimPrefix(r.URL.Path, "/v1/")
-	switch r.Method {
-	case http.MethodGet:
-		if strings.HasSuffix(resource, "/files") {
-			f.handleList(w, r, resource)
-			return
-		}
-		doc, ok := f.docs[resource]
-		if !ok {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(doc)
-	case http.MethodPost:
-		if strings.HasSuffix(resource, "/documents:beginTransaction") {
-			f.txSeq++
-			txID := fmt.Sprintf("tx-%d", f.txSeq)
-			f.activeTxs[txID] = true
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(fsBeginTransactionResponse{Transaction: txID})
-			return
-		}
-		if strings.HasSuffix(resource, "/documents:rollback") {
-			var req fsRollbackRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			delete(f.activeTxs, req.Transaction)
-			f.rolledBack = append(f.rolledBack, req.Transaction)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
-			return
-		}
-		if strings.HasSuffix(resource, "/documents:commit") {
-			var req fsCommitRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			if f.failCommit != 0 {
-				code := f.failCommit
-				st := f.failCommitSt
-				f.failCommit = 0
-				f.failCommitSt = ""
-				delete(f.activeTxs, req.Transaction)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(code)
-				_, _ = fmt.Fprintf(w, `{"error":{"code":%d,"status":%q,"message":"injected"}}`, code, st)
-				return
-			}
-			if req.Transaction != "" {
-				if !f.activeTxs[req.Transaction] {
-					http.Error(w, "unknown transaction", http.StatusBadRequest)
-					return
-				}
-				delete(f.activeTxs, req.Transaction)
-			}
-			// Check preconditions atomically before mutating.
-			for _, wr := range req.Writes {
-				if wr.CurrentDocument == nil {
-					continue
-				}
-				target := wr.Delete
-				if wr.Update != nil {
-					target = wr.Update.Name
-				}
-				existing, exists := f.docs[target]
-				if wr.CurrentDocument.Exists != nil {
-					want := *wr.CurrentDocument.Exists
-					if exists != want {
-						w.Header().Set("Content-Type", "application/json")
-						if !want {
-							w.WriteHeader(http.StatusConflict)
-							_, _ = w.Write([]byte(`{"error":{"code":409,"status":"ALREADY_EXISTS","message":"document already exists"}}`))
-						} else {
-							w.WriteHeader(http.StatusNotFound)
-							_, _ = w.Write([]byte(`{"error":{"code":404,"status":"NOT_FOUND","message":"document not found"}}`))
-						}
-						return
-					}
-				}
-				if wr.CurrentDocument.UpdateTime != "" {
-					if !exists || existing.UpdateTime != wr.CurrentDocument.UpdateTime {
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(http.StatusBadRequest)
-						_, _ = w.Write([]byte(`{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"updateTime mismatch"}}`))
-						return
-					}
-				}
-			}
-			commitTime := f.nextVersionLocked()
-			results := make([]fsWriteResult, len(req.Writes))
-			for i, wr := range req.Writes {
-				if wr.Update != nil && wr.Update.Name != "" {
-					doc := *wr.Update
-					doc.UpdateTime = f.nextVersionLocked()
-					f.docs[doc.Name] = doc
-					results[i] = fsWriteResult{UpdateTime: doc.UpdateTime}
-				} else if wr.Delete != "" {
-					delete(f.docs, wr.Delete)
-					results[i] = fsWriteResult{}
-				}
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(fsCommitResponse{WriteResults: results, CommitTime: commitTime})
-			return
-		}
-		http.Error(w, "not found", http.StatusNotFound)
-	case http.MethodPatch:
-		var doc fsDocument
-		if err := json.NewDecoder(r.Body).Decode(&doc); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		doc.Name = resource
-		f.docs[resource] = doc
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(doc)
-	case http.MethodDelete:
-		if _, ok := f.docs[resource]; !ok {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		delete(f.docs, resource)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("{}"))
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
-func (f *fakeFirestoreServer) handleList(w http.ResponseWriter, r *http.Request, collection string) {
-	prefix := collection + "/"
-	var names []string
-	for name := range f.docs {
-		if strings.HasPrefix(name, prefix) {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-
-	start := 0
-	if tok := r.URL.Query().Get("pageToken"); tok != "" {
-		if idx, err := strconv.Atoi(tok); err == nil && idx >= 0 {
-			start = idx
-		}
-	}
-	pageSize := f.listPageSize
-	if pageSize <= 0 {
-		pageSize = 100
-	}
-	end := min(start+pageSize, len(names))
-	mask := r.URL.Query().Get("mask.fieldPaths")
-	if tx := r.URL.Query().Get("transaction"); tx != "" {
-		f.listTxParams = append(f.listTxParams, tx)
-	}
-
-	var pageDocs []fsDocument
-	for _, name := range names[start:end] {
-		doc := f.docs[name]
-		if mask == "ownerSubject" {
-			masked := fsDocument{Name: doc.Name, UpdateTime: doc.UpdateTime, Fields: map[string]fsValue{}}
-			if v, ok := doc.Fields["ownerSubject"]; ok {
-				masked.Fields["ownerSubject"] = v
-			}
-			doc = masked
-		}
-		pageDocs = append(pageDocs, doc)
-	}
-
-	var nextTok string
-	if end < len(names) {
-		nextTok = strconv.Itoa(end)
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(fsListDocumentsResponse{
-		Documents:     pageDocs,
-		NextPageToken: nextTok,
-	})
-}
-
-func (f *fakeFirestoreServer) seedDoc(project, db, coll, sessionID, docID, relPath, owner, content, sha string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	name := fmt.Sprintf("projects/%s/databases/%s/documents/%s/%s/files/%s", project, db, coll, sessionID, docID)
-	sizeStr := strconv.Itoa(len(content))
-	fields := map[string]fsValue{
-		"path":         {StringValue: &relPath},
-		"ownerSubject": {StringValue: &owner},
-		"content":      {StringValue: &content},
-		"sizeBytes":    {IntegerValue: &sizeStr},
-	}
-	if sha != "" {
-		fields["sha256"] = fsValue{StringValue: &sha}
-	}
-	f.docs[name] = fsDocument{Name: name, UpdateTime: f.nextVersionLocked(), Fields: fields}
-}
-
-func (f *fakeFirestoreServer) docCount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.docs)
-}
-
-func (f *fakeFirestoreServer) resetRequests() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.requests = nil
-}
-
-func (f *fakeFirestoreServer) recordedRequests() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]string, len(f.requests))
-	copy(out, f.requests)
-	return out
-}
 
 func TestNoopWorkspaceStore(t *testing.T) {
 	var s WorkspaceStore = NoopWorkspaceStore{}
@@ -364,7 +83,7 @@ func TestNewFirestoreWorkspaceStoreValidation(t *testing.T) {
 func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 	ctx := context.Background()
 	fake := newFakeFirestoreServer(t, 2) // force 2-doc pages across 3 files
-	store, err := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+	store := mustNewFirestoreStore(t, FirestoreStoreConfig{
 		ProjectID:    "demo-proj",
 		BaseURL:      fake.server.URL + "/v1",
 		TTL:          DefaultWorkspaceFirestoreTTL,
@@ -372,9 +91,6 @@ func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 		MaxFiles:     5,
 		Tokens:       gcpauth.StaticTokenProvider("test-token"),
 	})
-	if err != nil {
-		t.Fatalf("NewFirestoreWorkspaceStore: %v", err)
-	}
 
 	sessID := "sess_hydrate_01"
 	owner := "accounts.google.com:alice"
@@ -413,7 +129,10 @@ func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 	if _, err := store.Hydrate(ctx, sessID, "accounts.google.com:bob", otherDir); !errors.Is(err, ErrWorkspaceTenantMismatch) {
 		t.Fatalf("cross-tenant Hydrate err = %v, want ErrWorkspaceTenantMismatch", err)
 	}
-	entries, _ := os.ReadDir(otherDir)
+	entries, err := os.ReadDir(otherDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(entries) != 0 {
 		t.Fatalf("expected zero files written on cross-tenant rejection, got %d", len(entries))
 	}
@@ -421,7 +140,7 @@ func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 	// Path traversal, .agents/, symlink escape, invalid UTF-8, sha mismatch, and oversize fail closed.
 	t.Run("path traversal rejected", func(t *testing.T) {
 		f2 := newFakeFirestoreServer(t, 10)
-		s2, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		s2 := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: f2.server.URL + "/v1", Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		f2.seedDoc("demo-proj", "(default)", "workspaces", sessID, "bad1", "../escape.txt", owner, "evil", "")
@@ -432,7 +151,7 @@ func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 
 	t.Run("agents dir rejected", func(t *testing.T) {
 		f2 := newFakeFirestoreServer(t, 10)
-		s2, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		s2 := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: f2.server.URL + "/v1", Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		f2.seedDoc("demo-proj", "(default)", "workspaces", sessID, "bad2", ".agents/skills/evil/SKILL.md", owner, "evil", "")
@@ -443,7 +162,7 @@ func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 
 	t.Run("symlink escape rejected on hydrate", func(t *testing.T) {
 		f2 := newFakeFirestoreServer(t, 10)
-		s2, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		s2 := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: f2.server.URL + "/v1", Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		outside := t.TempDir()
@@ -459,7 +178,7 @@ func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 
 	t.Run("invalid utf8 and sha mismatch rejected", func(t *testing.T) {
 		f2 := newFakeFirestoreServer(t, 10)
-		s2, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		s2 := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: f2.server.URL + "/v1", Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		f2.seedDoc("demo-proj", "(default)", "workspaces", sessID, "nul", "bad.txt", owner, "hi\x00there", "")
@@ -468,7 +187,7 @@ func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 		}
 
 		f3 := newFakeFirestoreServer(t, 10)
-		s3, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		s3 := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: f3.server.URL + "/v1", Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		f3.seedDoc("demo-proj", "(default)", "workspaces", sessID, "sha", "ok.txt", owner, "hello", "deadbeef")
@@ -479,7 +198,7 @@ func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 
 	t.Run("hydrate caps enforced", func(t *testing.T) {
 		f2 := newFakeFirestoreServer(t, 10)
-		s2, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		s2 := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: f2.server.URL + "/v1", MaxFileBytes: 10, MaxFiles: 2, Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		f2.seedDoc("demo-proj", "(default)", "workspaces", sessID, "big", "big.txt", owner, "01234567890", "")
@@ -488,7 +207,7 @@ func TestFirestoreWorkspaceStoreHydratePaginatedAndSecurity(t *testing.T) {
 		}
 
 		f3 := newFakeFirestoreServer(t, 10)
-		s3, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		s3 := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: f3.server.URL + "/v1", MaxFileBytes: 100, MaxFiles: 1, Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		f3.seedDoc("demo-proj", "(default)", "workspaces", sessID, "f1", "a.txt", owner, "a", "")
@@ -504,7 +223,7 @@ func TestFirestoreWorkspaceStoreDirtyFlushTTLAndDelete(t *testing.T) {
 	fake := newFakeFirestoreServer(t, 10)
 	fixedNow := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC)
 
-	store, err := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+	store := mustNewFirestoreStore(t, FirestoreStoreConfig{
 		ProjectID:    "demo-proj",
 		BaseURL:      fake.server.URL + "/v1",
 		TTL:          1440 * time.Hour,
@@ -513,9 +232,6 @@ func TestFirestoreWorkspaceStoreDirtyFlushTTLAndDelete(t *testing.T) {
 		Tokens:       gcpauth.StaticTokenProvider("test-token"),
 		Now:          func() time.Time { return fixedNow },
 	})
-	if err != nil {
-		t.Fatalf("NewFirestoreWorkspaceStore: %v", err)
-	}
 
 	sessID := "sess_flush_01"
 	owner := "accounts.google.com:alice"
@@ -612,9 +328,9 @@ func TestFirestoreWorkspaceStoreDirtyFlushTTLAndDelete(t *testing.T) {
 	if len(hydratedSnap.Files) != 2 {
 		t.Fatalf("hydrated files = %+v", hydratedSnap.Files)
 	}
-	gotTodo, _ := os.ReadFile(filepath.Join(freshWS, "notes/todo.md"))
-	if string(gotTodo) != "v2" {
-		t.Fatalf("hydrated notes/todo.md = %q, want v2", string(gotTodo))
+	gotTodo, err := os.ReadFile(filepath.Join(freshWS, "notes/todo.md"))
+	if err != nil || string(gotTodo) != "v2" {
+		t.Fatalf("hydrated notes/todo.md = (%q, %v), want v2", string(gotTodo), err)
 	}
 	if _, err := os.Stat(filepath.Join(freshWS, "keep.txt")); !os.IsNotExist(err) {
 		t.Fatalf("deleted keep.txt should not be hydrated, stat err = %v", err)
@@ -644,7 +360,7 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 
 	t.Run("screening block fails closed without writing any file", func(t *testing.T) {
 		fake := newFakeFirestoreServer(t, 10)
-		store, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		store := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: fake.server.URL + "/v1", Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		ws := t.TempDir()
@@ -668,7 +384,7 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 
 	t.Run("oversized text file skipped without aborting flush", func(t *testing.T) {
 		fake := newFakeFirestoreServer(t, 10)
-		store, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		store := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: fake.server.URL + "/v1", MaxFileBytes: 16, MaxFiles: 10, Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		ws := t.TempDir()
@@ -688,7 +404,7 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 
 	t.Run("per-session file count cap violation", func(t *testing.T) {
 		fake := newFakeFirestoreServer(t, 10)
-		store, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		store := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: fake.server.URL + "/v1", MaxFileBytes: 1024, MaxFiles: 2, Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		ws := t.TempDir()
@@ -705,7 +421,7 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 
 	t.Run("cross-tenant flush rejected on baseline and remote docs", func(t *testing.T) {
 		fake := newFakeFirestoreServer(t, 10)
-		store, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		store := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: fake.server.URL + "/v1", Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		ws := t.TempDir()
@@ -720,7 +436,7 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 			t.Fatalf("expected 0 HTTP requests on baseline mismatch, got %v", fake.recordedRequests())
 		}
 
-		// Remote document owner mismatch rejected before any PATCH.
+		// Remote document owner mismatch rejected before any commit.
 		fake.seedDoc("demo-proj", "(default)", "workspaces", sessID, fileDocID("existing.txt"), "existing.txt", owner, "secret", "")
 		_, err = store.Flush(ctx, sessID, "bob", ws, WorkspaceSnapshot{}, nil)
 		if !errors.Is(err, ErrWorkspaceTenantMismatch) {
@@ -733,7 +449,7 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 
 	t.Run("ttl zero omits expireAt field", func(t *testing.T) {
 		fake := newFakeFirestoreServer(t, 10)
-		store, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		store := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: fake.server.URL + "/v1", TTL: 0, Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		ws := t.TempDir()
@@ -753,7 +469,7 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 	t.Run("upstream HTTP error propagates cleanly", func(t *testing.T) {
 		fake := newFakeFirestoreServer(t, 10)
 		fake.failNext = http.StatusServiceUnavailable
-		store, _ := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		store := mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj", BaseURL: fake.server.URL + "/v1", Tokens: gcpauth.StaticTokenProvider("test-token"),
 		})
 		if _, err := store.Hydrate(ctx, sessID, owner, t.TempDir()); err == nil || !strings.Contains(err.Error(), "HTTP 503") {
@@ -765,14 +481,11 @@ func TestFirestoreWorkspaceStoreFlushGuardrailsAndCaps(t *testing.T) {
 func TestFirestoreWorkspaceStoreBatchingHydrateFileAndCleanLeftover(t *testing.T) {
 	ctx := context.Background()
 	fake := newFakeFirestoreServer(t, 100)
-	store, err := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+	store := mustNewFirestoreStore(t, FirestoreStoreConfig{
 		ProjectID: "demo-proj",
 		BaseURL:   fake.server.URL + "/v1",
 		Tokens:    gcpauth.StaticTokenProvider("test-token"),
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	sessID := "sess_batch_001"
 	owner := "accounts.google.com:alice"
 	ws := t.TempDir()
@@ -888,12 +601,83 @@ func TestFirestoreWorkspaceStoreBatchingHydrateFileAndCleanLeftover(t *testing.T
 	}
 }
 
-func mustWriteFile(t *testing.T, p string, data []byte) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
-		t.Fatalf("mkdir %s: %v", p, err)
+func TestFirestoreExpireAtDeleteFirstAndErrorTruncation(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	past := fixedNow.Add(-time.Minute).Format(time.RFC3339Nano)
+	future := fixedNow.Add(time.Hour).Format(time.RFC3339Nano)
+	badTS := "not-a-timestamp"
+	const (
+		sessID = "sess-expire-01"
+		owner  = "alice"
+	)
+
+	fake := newFakeFirestoreServer(t, 10)
+	expDoc := fake.seedDoc("p", "(default)", "workspaces", sessID, fileDocID("expired.txt"), "expired.txt", owner, "old", "")
+	fake.setDocExpireAt(expDoc, past)
+	liveDoc := fake.seedDoc("p", "(default)", "workspaces", sessID, fileDocID("live.txt"), "live.txt", owner, "new", "")
+	fake.setDocExpireAt(liveDoc, future)
+	oneDoc := fake.seedDoc("p", "(default)", "workspaces", sessID, fileDocID("one.txt"), "one.txt", owner, "data", "")
+	fake.setDocExpireAt(oneDoc, past)
+
+	store := mustNewFirestoreStore(t, FirestoreStoreConfig{
+		ProjectID:  "p",
+		BaseURL:    fake.server.URL + "/v1",
+		HTTPClient: fake.server.Client(),
+		Tokens:     gcpauth.StaticTokenProvider("test-token"),
+		Now:        func() time.Time { return fixedNow },
+	})
+
+	ws := t.TempDir()
+	snap, err := store.Hydrate(ctx, sessID, owner, ws)
+	if err != nil {
+		t.Fatalf("Hydrate failed: %v", err)
 	}
-	if err := os.WriteFile(p, data, 0o600); err != nil {
-		t.Fatalf("write %s: %v", p, err)
+	if _, hasExp := snap.Files["expired.txt"]; hasExp {
+		t.Fatal("expired document must be skipped in Hydrate")
+	}
+	if _, hasLive := snap.Files["live.txt"]; !hasLive {
+		t.Fatal("live document must be hydrated")
+	}
+
+	ok, err := store.HydrateFile(ctx, sessID, owner, ws, "one.txt")
+	if err != nil || ok {
+		t.Fatalf("HydrateFile expired = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	fake.setDocExpireAt(expDoc, badTS)
+	if _, err := store.Hydrate(ctx, sessID, owner, ws); err == nil {
+		t.Fatal("expected error for malformed expireAt in Hydrate")
+	}
+	fake.setDocExpireAt(expDoc, past)
+
+	fake.setDocExpireAt(oneDoc, badTS)
+	if _, err := store.HydrateFile(ctx, sessID, owner, ws, "one.txt"); err == nil {
+		t.Fatal("expected error for malformed expireAt in HydrateFile")
+	}
+	fake.setDocExpireAt(oneDoc, past)
+
+	// Flush orders deletes before updates.
+	mustWriteFile(t, filepath.Join(ws, "added.txt"), []byte("hi"))
+	if err := os.Remove(filepath.Join(ws, "live.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Flush(ctx, sessID, owner, ws, snap, nil); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+	commitWrites := fake.recordedCommitWrites()
+	if len(commitWrites) != 2 || commitWrites[0].Delete == "" || commitWrites[1].Update == nil {
+		t.Fatalf("expected delete before update in Flush commit, got %+v", commitWrites)
+	}
+
+	// Error body truncation.
+	fake.mu.Lock()
+	fake.failNext = http.StatusInternalServerError
+	fake.failBody = strings.Repeat("E", 4096)
+	fake.mu.Unlock()
+	_, err = store.HydrateFile(ctx, sessID, owner, ws, "one.txt")
+	var apiErr *firestoreAPIError
+	if !errors.As(err, &apiErr) || len(apiErr.body) != maxFirestoreAPIErrorBodyBytes {
+		t.Fatalf("expected truncated firestoreAPIError body len %d, got err=%v", maxFirestoreAPIErrorBodyBytes, err)
 	}
 }
