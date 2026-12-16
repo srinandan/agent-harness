@@ -144,6 +144,11 @@ func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusForbidden, "untrusted_assertion_caller", "caller is not authorized to supply delegated user assertions")
 			return
 		}
+		if errors.Is(authErr, errMissingUserAssertion) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
+			writeError(w, http.StatusUnauthorized, "missing_user_assertion", errMissingUserAssertion.Error())
+			return
+		}
 		if authErr != nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness", error="invalid_token"`)
 			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid Authorization bearer token")

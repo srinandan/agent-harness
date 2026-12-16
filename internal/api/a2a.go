@@ -180,6 +180,10 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 				writeA2AError(w, nil, a2aErrForbidden, "caller is not authorized to supply delegated user assertions")
 				return
 			}
+			if errors.Is(authErr, errMissingUserAssertion) {
+				writeA2AError(w, nil, a2aErrUnauthenticated, errMissingUserAssertion.Error())
+				return
+			}
 			writeA2AError(w, nil, a2aErrUnauthenticated, s.a2aUnauthenticatedMessage())
 			return
 		}

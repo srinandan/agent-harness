@@ -270,8 +270,12 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	if hUnauthRec.Code != http.StatusOK || strings.Contains(hUnauthRec.Body.String(), "obo_provider") {
 		t.Fatalf("unauthenticated /v1/health leaked settings: %d %s", hUnauthRec.Code, hUnauthRec.Body.String())
 	}
+	// Trusted assertion callers (alice@example.com is in TrustedAssertionCallers)
+	// must always send X-User-Assertion when authenticating (C-01b).
+	const trustedDelegatedAssertion = "delegated-user-assertion-jwt"
 	hReq := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
 	hReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	hReq.Header.Set("X-User-Assertion", trustedDelegatedAssertion)
 	hRec := httptest.NewRecorder()
 	handler.ServeHTTP(hRec, hReq)
 	if !strings.Contains(hRec.Body.String(), `"mcp_proxy_enabled":true`) || !strings.Contains(hRec.Body.String(), `"obo_provider":"fake"`) {
@@ -281,6 +285,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	// Create session as Alice.
 	cReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
 	cReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	cReq.Header.Set("X-User-Assertion", trustedDelegatedAssertion)
 	cRec := httptest.NewRecorder()
 	handler.ServeHTTP(cRec, cReq)
 	var created struct {
@@ -339,6 +344,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	})
 	a2aReq := newJSONPost("/a2a", bytes.NewReader(a2aBody))
 	a2aReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	a2aReq.Header.Set("X-User-Assertion", trustedDelegatedAssertion)
 	a2aRec := httptest.NewRecorder()
 	handler.ServeHTTP(a2aRec, a2aReq)
 	if !strings.Contains(a2aRec.Body.String(), `"state":"TASK_STATE_AUTH_REQUIRED"`) ||
@@ -369,6 +375,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	finReq := newJSONPost("/v1/auth/finalize",
 		strings.NewReader(`{"session_id":"`+created.SessionID+`","user_id_validation_state":"enc-state-1","consent_nonce":"nonce-alice-123"}`))
 	finReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	finReq.Header.Set("X-User-Assertion", trustedDelegatedAssertion)
 	finRec := httptest.NewRecorder()
 	handler.ServeHTTP(finRec, finReq)
 	if finRec.Code != http.StatusOK || !strings.Contains(finRec.Body.String(), `"status":"finalized"`) {
@@ -385,6 +392,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	// be rejected (409 Conflict) rather than rendering arbitrary authProviderId.
 	unsolicitedReq := httptest.NewRequest(http.MethodGet, "/v1/auth/callback?userIdValidationState=enc-state-2&consentNonce=nonce-alice-123&authProviderId=evil-provider", nil)
 	unsolicitedReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	unsolicitedReq.Header.Set("X-User-Assertion", trustedDelegatedAssertion)
 	unsolicitedRec := httptest.NewRecorder()
 	handler.ServeHTTP(unsolicitedRec, unsolicitedReq)
 	if unsolicitedRec.Code != http.StatusConflict {
@@ -405,6 +413,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	}
 	cbReq := httptest.NewRequest(http.MethodGet, "/v1/auth/callback?userIdValidationState=enc-state-2&uid=uid-alice-456&authProviderId=bq-auth", nil)
 	cbReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	cbReq.Header.Set("X-User-Assertion", trustedDelegatedAssertion)
 	cbRec := httptest.NewRecorder()
 	handler.ServeHTTP(cbRec, cbReq)
 	if cbRec.Code != http.StatusOK || !strings.Contains(cbRec.Body.String(), "Confirm authorization") {
@@ -415,6 +424,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		strings.NewReader("csrf_token="+csrfCookie.Value+"&session_id="+created.SessionID+"&user_id_validation_state=enc-state-2&consent_nonce=nonce-alice-123&auth_provider_id=bq-auth"))
 	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	formReq.Header.Set("Authorization", "Bearer cloud-run-transport-id-tok")
+	formReq.Header.Set("X-User-Assertion", trustedDelegatedAssertion)
 	formReq.AddCookie(csrfCookie)
 	formRec := httptest.NewRecorder()
 	handler.ServeHTTP(formRec, formReq)
