@@ -42,11 +42,12 @@ func TestTrack3_M01_AgentCardEndpointURLAndCachingHeaders(t *testing.T) {
 	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
 	srv := newServerForTest(testServerConfig{
-		Sessions: store,
-		Memories: store,
-		Hands:    exec,
-		HandsMCP: handsMCP,
-		Harness:  brain.StubHarness{},
+		Sessions:         store,
+		Memories:         store,
+		Hands:            exec,
+		HandsMCP:         handsMCP,
+		Harness:          brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{"tok-1": {Subject: "accounts.google.com:u1"}},
 	})
 
 	cases := []struct {

@@ -717,7 +717,7 @@ func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
 		UserIDValidationState: req.UserIDValidationState,
 		ConsentNonce:          req.ConsentNonce,
 		RequireConsentNonce:   true,
-		RequirePendingConsent: isForm,
+		RequirePendingConsent: true,
 		Caller:                caller,
 	})
 	if err != nil {

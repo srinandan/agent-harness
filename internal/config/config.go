@@ -17,6 +17,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -335,6 +336,12 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	oboAllowUnverified, err := parseBoolEnv(getenv, "OBO_ALLOW_UNVERIFIED_CALLER", false)
 	if err != nil {
 		return Config{}, err
+	}
+	if oboAllowUnverified && (onCloudRun || !isLoopbackListenAddr(listenAddr)) {
+		return Config{}, fmt.Errorf("OBO_ALLOW_UNVERIFIED_CALLER=true is disallowed on Cloud Run or non-loopback LISTEN_ADDR %q (local loopback dev only)", listenAddr)
+	}
+	if oboProvider == "auth_manager" && gcpProject == "" {
+		return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT is required when OBO_PROVIDER=auth_manager")
 	}
 	oboSTSTokenEndpoint := strings.TrimSpace(getenv("OBO_STS_TOKEN_ENDPOINT"))
 	if oboProvider == "sts" && oboSTSTokenEndpoint == "" {
@@ -757,4 +764,21 @@ func parseLogLevel(raw string) (slog.Level, error) {
 	default:
 		return slog.LevelInfo, fmt.Errorf("invalid LOG_LEVEL %q: must be debug, info, warn, or error", raw)
 	}
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host := strings.TrimSpace(addr)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

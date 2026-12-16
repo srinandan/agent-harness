@@ -316,6 +316,7 @@ func TestAgentCardCustomTemplatesServing(t *testing.T) {
 			AgentDescription:  "Profile fallback description.",
 			AgentCard:         pub,
 			ExtendedAgentCard: ext,
+			A2ATokenVerifier:  mapTokenVerifier{"tok": {Subject: "accounts.google.com:u1"}},
 		})
 		handler := srv.Handler()
 
@@ -426,6 +427,7 @@ func TestAgentCardCustomTemplatesServing(t *testing.T) {
 			AgentName:        "custom-agent",
 			AgentDescription: "From profile.",
 			AgentCard:        pub,
+			A2ATokenVerifier: mapTokenVerifier{"tok": {Subject: "accounts.google.com:u1"}},
 		})
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "https://a.run.app/extendedAgentCard", nil)

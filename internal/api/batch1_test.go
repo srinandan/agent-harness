@@ -67,6 +67,7 @@ func TestExtendedAgentCardReadsLiveCoordinatorHealth(t *testing.T) {
 		Coordinator:      coord,
 		AgentName:        "prod-agent",
 		AgentDescription: "Production wired agent.",
+		A2ATokenVerifier: mapTokenVerifier{"dev-token": {Subject: "accounts.google.com:u1"}},
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/extendedAgentCard", nil)

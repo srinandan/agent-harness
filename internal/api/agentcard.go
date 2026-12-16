@@ -348,12 +348,7 @@ func (s *Server) defaultOutputModes() []string {
 // verified CallerIdentity.
 func (s *Server) authenticateA2A(r *http.Request) (string, a2aHTTPAuthSecurityScheme, auth.CallerIdentity, bool, error) {
 	if !s.hasCallerVerifier() {
-		schemeKey, httpScheme, present := detectAuthScheme(r)
-		if !present {
-			return "", a2aHTTPAuthSecurityScheme{}, auth.CallerIdentity{}, false, nil
-		}
-		caller, _, _ := s.authenticateCaller(r)
-		return schemeKey, httpScheme, caller, true, nil
+		return "", a2aHTTPAuthSecurityScheme{}, auth.CallerIdentity{}, false, nil
 	}
 	caller, ok, err := s.authenticateCaller(r)
 	if err != nil || !ok {
