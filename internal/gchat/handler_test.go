@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -412,8 +413,10 @@ func TestHandlerAuthRequiredPlanApprovalAndChatAPIMode(t *testing.T) {
 	dm := &Space{Name: "spaces/DM3", SingleUserBotDm: true}
 	alice := &User{Name: "users/alice", DomainID: "dom1"}
 
-	// 1. Auth required with valid https:// URL vs unsafe javascript: URL.
+	// 1. Auth required with valid https:// URL vs unsafe javascript: URL (when explicitly opted in).
 	t.Run("auth_required url validation and resume", func(t *testing.T) {
+		authCfg := cfg
+		authCfg.AllowSharedSA3LO = true
 		calls := 0
 		agent := &stubAgentClient{
 			sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
@@ -434,7 +437,7 @@ func TestHandlerAuthRequiredPlanApprovalAndChatAPIMode(t *testing.T) {
 				}, nil
 			},
 		}
-		h, _ := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
+		h, _ := NewHandler(HandlerDeps{Config: authCfg, Verifier: stubVerifier{}, Agent: agent})
 		rec := postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
 			User:           alice,
 			MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "check calendar"}},
@@ -454,12 +457,15 @@ func TestHandlerAuthRequiredPlanApprovalAndChatAPIMode(t *testing.T) {
 			t.Fatalf("unexpected resumed text: %q", resumed.Text)
 		}
 
-		// Unsafe consent URL must never be placed in openLink.
-		unsafe := RenderTaskOutcome(A2ATask{
+		// Unsafe consent URL must never be placed in openLink even when 3LO is enabled.
+		unsafe := renderTaskOutcome(A2ATask{
 			ID:       "t_unsafe",
 			Status:   A2ATaskStatus{State: TaskStateAuthRequired},
 			Metadata: map[string]any{"auth_required": map[string]any{"consent_url": "javascript:alert(1)"}},
-		}, "", "Bot", "gt1", "")
+		}, "", "Bot", "gt1", "", true)
+		if len(unsafe.CardsV2) != 1 || unsafe.CardsV2[0].Card.Header.Subtitle != "Authorization required" {
+			t.Fatalf("expected auth card without link when opted in, got %+v", unsafe)
+		}
 		raw, _ := json.Marshal(unsafe)
 		if strings.Contains(string(raw), "javascript:") {
 			t.Fatalf("unsafe scheme leaked into card: %s", string(raw))
@@ -1753,4 +1759,294 @@ func TestDMThreadSessionIsolationChatAPI(t *testing.T) {
 	if poster.posted[1].Thread == nil || poster.posted[1].Thread.Name != "spaces/DM_CHATAPI/threads/B" {
 		t.Fatalf("expected ack 1 in thread B, got %+v", poster.posted[1].Thread)
 	}
+}
+
+func TestHandlerBlocksSharedSA3LOByDefault(t *testing.T) {
+	const (
+		consentURL   = "https://accounts.google.com/o/oauth2/auth?state=do-not-leak-state"
+		consentNonce = "nonce-do-not-leak"
+	)
+	authTask := A2ATask{
+		ID:        "task_auth_blocked",
+		ContextID: "ctx_auth_blocked",
+		Status: A2ATaskStatus{
+			State:   TaskStateAuthRequired,
+			Message: &A2AMessage{Parts: []A2APart{{Text: "Sign in at " + consentURL}}},
+		},
+		Metadata: map[string]any{
+			"auth_required": map[string]any{
+				"consent_url":   consentURL,
+				"consent_nonce": consentNonce,
+				"uid":           "uid-123",
+			},
+		},
+	}
+
+	assertBlockedMsg := func(t *testing.T, msg OutgoingMessage, wantThread string) {
+		t.Helper()
+		if msg.Text != authDisabledText {
+			t.Fatalf("unexpected blocked text: %q", msg.Text)
+		}
+		if len(msg.CardsV2) != 0 {
+			t.Fatalf("expected no Card v2 on blocked auth message, got %+v", msg.CardsV2)
+		}
+		if wantThread != "" && (msg.Thread == nil || msg.Thread.Name != wantThread) {
+			t.Fatalf("expected thread %q, got %+v", wantThread, msg.Thread)
+		}
+		raw, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatalf("marshal msg: %v", err)
+		}
+		s := string(raw)
+		for _, forbidden := range []string{consentURL, "do-not-leak", consentNonce, actionAuthResume, "Authorize access"} {
+			if strings.Contains(s, forbidden) {
+				t.Fatalf("blocked message leaked %q: %s", forbidden, s)
+			}
+		}
+	}
+
+	t.Run("RenderTaskOutcome fails closed", func(t *testing.T) {
+		out := RenderTaskOutcome(authTask, "https://adapter.example.com", "Bot", "gt_direct", "spaces/DM/threads/t1")
+		assertBlockedMsg(t, out, "spaces/DM/threads/t1")
+	})
+
+	t.Run("sync mode blocks auth_required and omits resumable task record and secrets from logs", func(t *testing.T) {
+		cfg := validTestConfig() // AllowSharedSA3LO defaults to false
+		var logBuf bytes.Buffer
+		var logMu sync.Mutex
+		logger := slog.New(slog.NewJSONHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		var sendCalls atomic.Int32
+		agent := &stubAgentClient{
+			sendFn: func(_ context.Context, _ A2ASendRequest) (A2ATask, error) {
+				sendCalls.Add(1)
+				return authTask, nil
+			},
+		}
+		h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent, Logger: logger})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		dm := &Space{Name: "spaces/DM_BLK1", SingleUserBotDm: true}
+		alice := &User{Name: "users/alice", DomainID: "dom1"}
+
+		rec := postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
+			User:           alice,
+			MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "check calendar"}},
+		}})
+		msg := decodeSync(t, rec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+		assertBlockedMsg(t, msg, "")
+
+		if owner := h.sessions.PendingOwner(dm, alice, ""); owner != "" {
+			t.Fatalf("expected no pending owner after blocked auth_required, got %q", owner)
+		}
+
+		// Inspect TaskTracker to confirm no resumable auth_required record or consent URL was saved.
+		h.tasks.mu.Lock()
+		var localID string
+		for id, r := range h.tasks.records {
+			localID = id
+			if r.A2ATaskID != "" || r.A2AContextID != "" || r.A2AState == TaskStateAuthRequired {
+				h.tasks.mu.Unlock()
+				t.Fatalf("expected non-resumable task record, got %+v", *r)
+			}
+		}
+		h.tasks.mu.Unlock()
+		if localID == "" {
+			t.Fatalf("expected completed task record")
+		}
+
+		// Forged auth_resume click on the blocked task is rejected without calling Brain.
+		rec = postEvent(t, h.Routes(), Event{
+			CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionAuthResume, "task_id": localID}},
+			Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+		})
+		assertBlockedMsg(t, decodeSync(t, rec).HostAppDataAction.ChatDataAction.UpdateMessageAction.Message, "")
+
+		// Forged auth_resume click with an unknown task ID is also rejected without calling Brain.
+		rec = postEvent(t, h.Routes(), Event{
+			CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionAuthResume, "task_id": "gt_unknown"}},
+			Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+		})
+		assertBlockedMsg(t, decodeSync(t, rec).HostAppDataAction.ChatDataAction.UpdateMessageAction.Message, "")
+
+		if got := sendCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 SendMessage call, got %d", got)
+		}
+
+		logMu.Lock()
+		logs := logBuf.String()
+		logMu.Unlock()
+		if !strings.Contains(logs, "GCHAT_ALLOW_SHARED_SA_3LO") {
+			t.Fatalf("expected warning mentioning GCHAT_ALLOW_SHARED_SA_3LO, got: %s", logs)
+		}
+		for _, secret := range []string{consentURL, "do-not-leak", consentNonce} {
+			if strings.Contains(logs, secret) {
+				t.Fatalf("warning log leaked %q: %s", secret, logs)
+			}
+		}
+	})
+
+	t.Run("card_refresh async mode blocks auth_required on refresh and rejects resume", func(t *testing.T) {
+		cfg := validTestConfig()
+		cfg.SyncBudget = 20 * time.Millisecond
+		release := make(chan struct{})
+		var sendCalls atomic.Int32
+		agent := &stubAgentClient{
+			sendFn: func(_ context.Context, _ A2ASendRequest) (A2ATask, error) {
+				sendCalls.Add(1)
+				<-release
+				return authTask, nil
+			},
+		}
+		h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		dm := &Space{Name: "spaces/DM_BLK2", SingleUserBotDm: true}
+		alice := &User{Name: "users/alice", DomainID: "dom1"}
+
+		rec := postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
+			User:           alice,
+			MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "slow auth"}},
+		}})
+		working := decodeSync(t, rec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+		taskID := working.CardsV2[0].Card.Sections[0].Widgets[1].ButtonList.Buttons[0].OnClick.Action.Parameters[1].Value
+
+		close(release)
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := h.Wait(waitCtx); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+
+		snap, ok := h.tasks.Get(taskID)
+		if !ok || snap.A2ATaskID != "" || snap.A2AState == TaskStateAuthRequired {
+			t.Fatalf("expected non-resumable completed snapshot, got ok=%v snap=%+v", ok, snap)
+		}
+
+		rec = postEvent(t, h.Routes(), Event{
+			CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": taskID}},
+			Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+		})
+		assertBlockedMsg(t, decodeSync(t, rec).HostAppDataAction.ChatDataAction.UpdateMessageAction.Message, "")
+
+		rec = postEvent(t, h.Routes(), Event{
+			CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionAuthResume, "task_id": taskID}},
+			Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+		})
+		assertBlockedMsg(t, decodeSync(t, rec).HostAppDataAction.ChatDataAction.UpdateMessageAction.Message, "")
+
+		if got := sendCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 SendMessage call, got %d", got)
+		}
+	})
+
+	t.Run("chat_api async mode blocks auth_required", func(t *testing.T) {
+		cfg := validTestConfig()
+		cfg.AsyncMode = AsyncModeChatAPI
+		poster := &stubPoster{}
+		agent := &stubAgentClient{
+			sendFn: func(_ context.Context, _ A2ASendRequest) (A2ATask, error) {
+				return authTask, nil
+			},
+		}
+		h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent, Poster: poster})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		dm := &Space{Name: "spaces/DM_BLK3", SingleUserBotDm: true}
+		alice := &User{Name: "users/alice", DomainID: "dom1"}
+
+		postEvent(t, h.Routes(), Event{Chat: &ChatEvent{
+			User: alice,
+			MessagePayload: &MessagePayload{
+				Space:   dm,
+				Message: &IncomingMessage{Text: "async auth", Thread: &Thread{Name: "spaces/DM_BLK3/threads/t1"}},
+			},
+		}})
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := h.Wait(waitCtx); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+
+		poster.mu.Lock()
+		patched, ok := poster.patched["spaces/DM_BLK3/messages/m1"]
+		poster.mu.Unlock()
+		if !ok {
+			t.Fatalf("expected patched ack message")
+		}
+		assertBlockedMsg(t, patched, "spaces/DM_BLK3/threads/t1")
+	})
+
+	t.Run("stale pre-existing auth_required task record cannot be resumed or refreshed", func(t *testing.T) {
+		cfg := validTestConfig()
+		var sendCalls atomic.Int32
+		agent := &stubAgentClient{
+			sendFn: func(_ context.Context, _ A2ASendRequest) (A2ATask, error) {
+				sendCalls.Add(1)
+				return A2ATask{Status: A2ATaskStatus{State: TaskStateCompleted}}, nil
+			},
+		}
+		h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		dm := &Space{Name: "spaces/DM_BLK4", SingleUserBotDm: true}
+		alice := &User{Name: "users/alice", DomainID: "dom1"}
+		bob := &User{Name: "users/bob", DomainID: "dom1"}
+
+		staleRec, err := h.tasks.Create(alice.Name, dm.Name, "spaces/DM_BLK4/threads/t1", "check calendar", false)
+		if err != nil {
+			t.Fatalf("tasks.Create: %v", err)
+		}
+		staleCard := renderAuthRequiredCard(authTask, cfg.HTTPEndpoint, "Bot", staleRec.LocalID, staleRec.ThreadName)
+		h.tasks.Complete(staleRec.LocalID, authTask, staleCard, "")
+
+		// Non-owner still receives ownership denial via CreateMessageAction.
+		rec := postEvent(t, h.Routes(), Event{
+			CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionAuthResume, "task_id": staleRec.LocalID}},
+			Chat: &ChatEvent{
+				User: bob,
+				ButtonClickedPayload: &ButtonClickedPayload{
+					Space:   dm,
+					Message: &IncomingMessage{Thread: &Thread{Name: staleRec.ThreadName}},
+				},
+			},
+		})
+		bobResp := decodeSync(t, rec).HostAppDataAction.ChatDataAction.CreateMessageAction
+		if bobResp == nil || !strings.Contains(bobResp.Message.Text, "Only the user who started") {
+			t.Fatalf("expected non-owner denial via CreateMessageAction, got %+v", decodeSync(t, rec))
+		}
+
+		for _, act := range []string{actionAuthResume, actionRefresh, actionPlanApprove} {
+			rec = postEvent(t, h.Routes(), Event{
+				CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": act, "task_id": staleRec.LocalID}},
+				Chat: &ChatEvent{
+					User: alice,
+					ButtonClickedPayload: &ButtonClickedPayload{
+						Space:   dm,
+						Message: &IncomingMessage{Thread: &Thread{Name: staleRec.ThreadName}},
+					},
+				},
+			})
+			assertBlockedMsg(t, decodeSync(t, rec).HostAppDataAction.ChatDataAction.UpdateMessageAction.Message, staleRec.ThreadName)
+		}
+
+		if got := sendCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 SendMessage calls on stale auth_required task, got %d", got)
+		}
+	})
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (lw *lockedWriter) Write(p []byte) (int, error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.w.Write(p)
 }

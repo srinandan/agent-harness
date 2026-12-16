@@ -35,6 +35,8 @@ const (
 	maxStructuredJSONRunes = 4000
 	maxFilePreviewBytes    = 2048
 	maxSanitizePasses      = 16
+
+	authDisabledText = "External sign-in (3LO OAuth) is disabled in Google Chat because this adapter runs under a shared service account. Complete this request in the web UI, or ask an administrator to enable single-user mode if this deployment is dedicated to one user."
 )
 
 var (
@@ -290,14 +292,22 @@ func RenderWorkingCard(actionURL, cardTitle, localTaskID, threadName string, ela
 }
 
 // RenderTaskOutcome renders an A2A v1.0 Task into a Google Chat OutgoingMessage
-// with Markdown text and optional Card v2 widgets for auth, plans, data, or files.
+// with Markdown text and optional Card v2 widgets for plans, data, or files.
+// TASK_STATE_AUTH_REQUIRED fails closed unless allowSharedSA3LO is opted in.
 func RenderTaskOutcome(task A2ATask, actionURL, cardTitle, localTaskID, threadName string) OutgoingMessage {
+	return renderTaskOutcome(task, actionURL, cardTitle, localTaskID, threadName, false)
+}
+
+func renderTaskOutcome(task A2ATask, actionURL, cardTitle, localTaskID, threadName string, allowSharedSA3LO bool) OutgoingMessage {
 	title := cardTitle
 	if strings.TrimSpace(title) == "" {
 		title = "Agent Harness"
 	}
 	switch task.Status.State {
 	case TaskStateAuthRequired:
+		if !allowSharedSA3LO {
+			return renderAuthDisabledMessage(threadName)
+		}
 		return renderAuthRequiredCard(task, actionURL, title, localTaskID, threadName)
 	case TaskStateInputRequired:
 		return renderPlanApprovalCard(task, actionURL, title, localTaskID, threadName)
@@ -324,6 +334,16 @@ func RenderTaskOutcome(task A2ATask, actionURL, cardTitle, localTaskID, threadNa
 	}
 }
 
+func renderAuthDisabledMessage(threadName string) OutgoingMessage {
+	return OutgoingMessage{
+		Text:         authDisabledText,
+		MarkupSyntax: MarkupSyntaxMarkdown,
+		Thread:       threadRef(threadName),
+	}
+}
+
+// renderAuthRequiredCard renders a Card v2 3LO consent prompt. Callers must
+// ensure AllowSharedSA3LO is enabled before invoking it.
 func renderAuthRequiredCard(task A2ATask, actionURL, cardTitle, localTaskID, threadName string) OutgoingMessage {
 	consentURL := extractConsentURL(task.Metadata)
 	statusText := extractTaskText(task)

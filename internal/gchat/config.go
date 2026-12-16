@@ -64,6 +64,7 @@ type Config struct {
 	SyncBudget       time.Duration
 	ChatAPIBaseURL   string
 	MultiuserSpaces  bool
+	AllowSharedSA3LO bool
 	WelcomeMessage   string
 	CardTitle        string
 	MaxInflightTasks int
@@ -86,6 +87,7 @@ func LoadConfig() (Config, error) {
 		AsyncMode:           strings.ToLower(envString("GCHAT_ASYNC_MODE", AsyncModeCardRefresh)),
 		ChatAPIBaseURL:      strings.TrimRight(envString("GCHAT_API_BASE_URL", DefaultChatAPIBaseURL), "/"),
 		MultiuserSpaces:     envBool("GCHAT_MULTIUSER_SPACES", false),
+		AllowSharedSA3LO:    envBool("GCHAT_ALLOW_SHARED_SA_3LO", false),
 		WelcomeMessage:      strings.TrimSpace(os.Getenv("GCHAT_WELCOME_MESSAGE")),
 		CardTitle:           strings.TrimSpace(os.Getenv("GCHAT_CARD_TITLE")),
 		MaxInflightTasks:    envInt("GCHAT_MAX_INFLIGHT_TASKS", DefaultMaxInflight),
@@ -229,7 +231,7 @@ func envBool(key string, fallback bool) bool {
 	if v == "" {
 		return fallback
 	}
-	b, err := strconv.ParseBool(v)
+	b, err := strconv.ParseBool(strings.ToLower(v))
 	if err != nil {
 		return fallback
 	}

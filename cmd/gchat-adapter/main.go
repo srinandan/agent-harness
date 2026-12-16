@@ -149,6 +149,7 @@ func serve(
 			"async_mode", cfg.AsyncMode,
 			"oidc_verify_mode", cfg.OIDCVerifyMode,
 			"multiuser_spaces", cfg.MultiuserSpaces,
+			"allow_shared_sa_3lo", cfg.AllowSharedSA3LO,
 		)
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
