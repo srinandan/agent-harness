@@ -47,6 +47,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
@@ -54,6 +56,37 @@ jobs:
 
       - name: Check license headers
         run: make license-check
+
+      - name: Check added test filenames
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            ADDED="$(git diff --diff-filter=AR --name-only "${BASE_SHA}...HEAD")"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            ADDED="$(git diff --diff-filter=AR --name-only HEAD~1..HEAD)"
+          else
+            ADDED=""
+          fi
+          # Reject newly added/renamed sidecar test files named after sprints,
+          # tracks, vague umbrellas, or finding/issue/PR IDs.
+          # Tighten to a full-tree scan once legacy sidecar files are removed.
+          PATTERN='(^|_)(batch[0-9]+|track[0-9]+|secfix|hardening|guards|review_remediation|reliability|c0[0-9]|h[0-9]{2}|m[0-9]{2}|l[0-9]{2}|i0[0-9]|issue[0-9]+|pr[0-9]+)(_|\.)'
+          bad=()
+          while IFS= read -r f; do
+            [[ "${f}" == *_test.go ]] || continue
+            base="$(basename "${f}")"
+            if printf '%s\n' "${base}" | grep -qiE "${PATTERN}"; then
+              bad+=("${f}")
+            fi
+          done <<< "${ADDED}"
+          if (( ${#bad[@]} > 0 )); then
+            echo "ERROR: test filenames must mirror production files, not sprints or finding IDs (see .agent/skills/unit-testing/SKILL.md):" >&2
+            printf '  %s\n' "${bad[@]}" >&2
+            exit 1
+          fi
 
       - name: Check shell script syntax
         run: bash -n scripts/*.sh
