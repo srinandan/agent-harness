@@ -128,6 +128,8 @@ func buildRegistryToolIndex(tools []RegistryToolSpec) map[string]RegistryToolSpe
 func computeTargetFingerprint(target upstreamTarget, emptySpecPolicy string, auditDrift bool) string {
 	scopes := slices.Clone(target.Scopes)
 	slices.Sort(scopes)
+	forwardHeaders := slices.Clone(target.ForwardHeaders)
+	slices.Sort(forwardHeaders)
 
 	payload := struct {
 		Name                    string             `json:"name"`
@@ -142,6 +144,7 @@ func computeTargetFingerprint(target upstreamTarget, emptySpecPolicy string, aud
 		CloudRunIAM             bool               `json:"cloud_run_iam"`
 		CloudRunAudience        string             `json:"cloud_run_audience"`
 		StaticHeaders           map[string]string  `json:"static_headers"`
+		ForwardHeaders          []string           `json:"forward_headers,omitempty"`
 		RegistryManaged         bool               `json:"registry_managed"`
 		RegistrySpecSource      string             `json:"registry_spec_source"`
 		HasAuthoritativeSchemas bool               `json:"has_authoritative_schemas"`
@@ -162,6 +165,7 @@ func computeTargetFingerprint(target upstreamTarget, emptySpecPolicy string, aud
 		CloudRunIAM:             target.CloudRunIAM,
 		CloudRunAudience:        target.CloudRunAudience,
 		StaticHeaders:           target.StaticHeaders,
+		ForwardHeaders:          forwardHeaders,
 		RegistryManaged:         target.RegistryManaged,
 		RegistrySpecSource:      target.RegistrySpecSource,
 		HasAuthoritativeSchemas: target.HasAuthoritativeSchemas,
@@ -516,6 +520,7 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 	upstreamURL string,
 	target upstreamTarget,
 	caller auth.CallerIdentity,
+	forwardedHeaders map[string]string,
 	authRes auth.TokenResult,
 	fromCache bool,
 ) (string, auth.TokenResult, bool, string, error) {
@@ -575,7 +580,7 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 	}
 
 	resp, updatedAuth, updatedFromCache, err := p.roundTripWithAuthRetry(
-		initCtx, initReq, sessionID, upstreamURL, initBody, true, target, caller, authRes, fromCache,
+		initCtx, initReq, sessionID, upstreamURL, initBody, true, target, caller, forwardedHeaders, authRes, fromCache,
 	)
 	if err != nil {
 		return "", updatedAuth, updatedFromCache, protoVer, fmt.Errorf("lazy upstream initialize: %w", err)
@@ -604,7 +609,7 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 				notifReq.Header.Set("Mcp-Session-Id", upstreamSessID)
 			}
 			if notifResp, notifAuth, notifCached, notifErr := p.roundTripWithAuthRetry(
-				initCtx, notifReq, sessionID, upstreamURL, notifBody, true, target, caller, updatedAuth, updatedFromCache,
+				initCtx, notifReq, sessionID, upstreamURL, notifBody, true, target, caller, forwardedHeaders, updatedAuth, updatedFromCache,
 			); notifErr == nil {
 				updatedAuth = notifAuth
 				updatedFromCache = notifCached
@@ -734,7 +739,7 @@ func (p *Proxy) maybeAuditTier1Drift(
 		if upstreamSessID != "" {
 			req.Header.Set("Mcp-Session-Id", upstreamSessID)
 		}
-		resp, err := p.roundTrip(auditCtx, req, upstreamURL, probeBody, true, target, authRes)
+		resp, err := p.roundTrip(auditCtx, req, upstreamURL, probeBody, true, target, nil, authRes)
 		if err != nil {
 			p.logger.WarnContext(auditCtx, "mcp_schema_drift_audit_failed",
 				"session_id", sessionID, "server_name", target.Name, "error", sanitizeErrorMessage(err))

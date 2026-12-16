@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,18 +60,19 @@ var serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // Options configures the loopback MCP Auth Proxy (ADR-0014, ADR-0022).
 type Options struct {
-	PlatformTokens    gcpauth.TokenProvider
-	IDTokens          gcpauth.IDTokenProvider
-	OBOProvider       auth.OBOTokenProvider
-	Guardrail         guardrails.Guardrail
-	GuardrailFailOpen bool
-	QuotaProject      string
-	EmptySpecPolicy   string // "fallback_screened" (default) or "deny"
-	AuditDrift        bool
-	Transport         http.RoundTripper
-	GenAI             *telemetry.GenAI
-	Logger            *slog.Logger
-	Now               func() time.Time
+	PlatformTokens         gcpauth.TokenProvider
+	IDTokens               gcpauth.IDTokenProvider
+	OBOProvider            auth.OBOTokenProvider
+	Guardrail              guardrails.Guardrail
+	GuardrailFailOpen      bool
+	QuotaProject           string
+	EmptySpecPolicy        string // "fallback_screened" (default) or "deny"
+	AuditDrift             bool
+	ReservedForwardHeaders []string
+	Transport              http.RoundTripper
+	GenAI                  *telemetry.GenAI
+	Logger                 *slog.Logger
+	Now                    func() time.Time
 }
 
 // UpstreamSpec describes an upstream MCP server registered with the loopback
@@ -80,6 +82,7 @@ type UpstreamSpec struct {
 	Name                    string
 	URL                     string
 	Headers                 map[string]string
+	ForwardHeaders          []string
 	AuthMode                string
 	AuthProviderID          string
 	HeaderName              string
@@ -95,10 +98,12 @@ type UpstreamSpec struct {
 	RegistryTools           []RegistryToolSpec
 }
 
-// TurnBinding associates the active turn's verified CallerIdentity and optional
-// 3LO consent callback with a session while a turn executes.
+// TurnBinding associates the active turn's verified CallerIdentity, opt-in
+// forwarded inbound headers, and optional 3LO consent callback with a session
+// while a turn executes.
 type TurnBinding struct {
 	Caller            auth.CallerIdentity
+	ForwardedHeaders  map[string]string
 	BeforeToolCall    func() error
 	OnConsentRequired func(auth.ConsentRequiredError)
 }
@@ -116,6 +121,7 @@ type upstreamTarget struct {
 	CloudRunIAM             bool
 	CloudRunAudience        string
 	StaticHeaders           map[string]string
+	ForwardHeaders          []string
 	RegistryManaged         bool
 	RegistrySpecSource      string
 	HasAuthoritativeSchemas bool
@@ -130,12 +136,13 @@ type sessionUpstreams struct {
 }
 
 type activeTurn struct {
-	token          uint64
-	ctx            context.Context
-	spanCtx        trace.SpanContext
-	caller         auth.CallerIdentity
-	beforeToolCall func() error
-	onConsent      func(auth.ConsentRequiredError)
+	token            uint64
+	ctx              context.Context
+	spanCtx          trace.SpanContext
+	caller           auth.CallerIdentity
+	forwardedHeaders map[string]string // immutable after BindSessionTurn
+	beforeToolCall   func() error
+	onConsent        func(auth.ConsentRequiredError)
 }
 
 // Proxy is a loopback-only HTTP reverse proxy (`127.0.0.1:0`) that decouples
@@ -145,18 +152,20 @@ type activeTurn struct {
 // responses unbuffered, and surfaces 3LO consent challenges to the control
 // plane without leaking tokens or consent URLs into logs or traces.
 type Proxy struct {
-	platformTokens    gcpauth.TokenProvider
-	idTokens          gcpauth.IDTokenProvider
-	oboProvider       auth.OBOTokenProvider
-	guardrail         guardrails.Guardrail
-	guardrailFailOpen bool
-	quotaProject      string
-	emptySpecPolicy   string
-	auditDrift        bool
-	transport         http.RoundTripper
-	genAI             *telemetry.GenAI
-	logger            *slog.Logger
-	nowFn             func() time.Time
+	platformTokens            gcpauth.TokenProvider
+	idTokens                  gcpauth.IDTokenProvider
+	oboProvider               auth.OBOTokenProvider
+	guardrail                 guardrails.Guardrail
+	guardrailFailOpen         bool
+	quotaProject              string
+	emptySpecPolicy           string
+	auditDrift                bool
+	reservedForwardHeaders    map[string]struct{}
+	reservedForwardHeaderKeys []string
+	transport                 http.RoundTripper
+	genAI                     *telemetry.GenAI
+	logger                    *slog.Logger
+	nowFn                     func() time.Time
 
 	tokenKey []byte
 	listener net.Listener
@@ -233,34 +242,57 @@ func StartProxy(opts Options) (*Proxy, error) {
 	}
 	proxyCtx, proxyCancel := context.WithCancel(context.Background())
 
+	var (
+		reservedForwardSet  map[string]struct{}
+		reservedForwardKeys []string
+	)
+	for _, raw := range opts.ReservedForwardHeaders {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if _, dup := reservedForwardSet[lower]; dup {
+			continue
+		}
+		if reservedForwardSet == nil {
+			reservedForwardSet = make(map[string]struct{}, len(opts.ReservedForwardHeaders))
+		}
+		reservedForwardSet[lower] = struct{}{}
+		reservedForwardKeys = append(reservedForwardKeys, http.CanonicalHeaderKey(trimmed))
+	}
+	slices.Sort(reservedForwardKeys)
+
 	p := &Proxy{
-		platformTokens:    platformTokens,
-		idTokens:          idTokens,
-		oboProvider:       oboProvider,
-		guardrail:         guardrail,
-		guardrailFailOpen: opts.GuardrailFailOpen,
-		quotaProject:      strings.TrimSpace(opts.QuotaProject),
-		emptySpecPolicy:   normalizeEmptySpecPolicy(opts.EmptySpecPolicy),
-		auditDrift:        opts.AuditDrift,
-		transport:         transport,
-		genAI:             opts.GenAI,
-		logger:            logger,
-		nowFn:             nowFn,
-		tokenKey:          key,
-		listener:          ln,
-		proxyCtx:          proxyCtx,
-		proxyCancel:       proxyCancel,
-		auditSem:          make(chan struct{}, maxConcurrentDriftAudits),
-		sessionAudits:     make(map[string]map[uint64]context.CancelFunc),
-		maxSessions:       defaultMaxSessions,
-		sessionIdleTTL:    defaultSessionIdleTTL,
-		upstreams:         make(map[string]*sessionUpstreams),
-		maxLazyStates:     defaultMaxLazyStates,
-		lazyStateIdleTTL:  defaultLazyStateIdleTTL,
-		lazyInitTimeout:   defaultLazyInitTimeout,
-		lazyStates:        make(map[lazyInitKey]*lazyUpstreamState),
-		activeTurns:       make(map[string]activeTurn),
-		cache:             make(map[tokenCacheKey]cachedToken),
+		platformTokens:            platformTokens,
+		idTokens:                  idTokens,
+		oboProvider:               oboProvider,
+		guardrail:                 guardrail,
+		guardrailFailOpen:         opts.GuardrailFailOpen,
+		quotaProject:              strings.TrimSpace(opts.QuotaProject),
+		emptySpecPolicy:           normalizeEmptySpecPolicy(opts.EmptySpecPolicy),
+		auditDrift:                opts.AuditDrift,
+		reservedForwardHeaders:    reservedForwardSet,
+		reservedForwardHeaderKeys: reservedForwardKeys,
+		transport:                 transport,
+		genAI:                     opts.GenAI,
+		logger:                    logger,
+		nowFn:                     nowFn,
+		tokenKey:                  key,
+		listener:                  ln,
+		proxyCtx:                  proxyCtx,
+		proxyCancel:               proxyCancel,
+		auditSem:                  make(chan struct{}, maxConcurrentDriftAudits),
+		sessionAudits:             make(map[string]map[uint64]context.CancelFunc),
+		maxSessions:               defaultMaxSessions,
+		sessionIdleTTL:            defaultSessionIdleTTL,
+		upstreams:                 make(map[string]*sessionUpstreams),
+		maxLazyStates:             defaultMaxLazyStates,
+		lazyStateIdleTTL:          defaultLazyStateIdleTTL,
+		lazyInitTimeout:           defaultLazyInitTimeout,
+		lazyStates:                make(map[lazyInitKey]*lazyUpstreamState),
+		activeTurns:               make(map[string]activeTurn),
+		cache:                     make(map[tokenCacheKey]cachedToken),
 	}
 
 	mux := http.NewServeMux()
@@ -391,6 +423,11 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 		staticHeaders[trimmed] = v
 	}
 
+	forwardHeaders, err := auth.NormalizeForwardHeaders(spec.ForwardHeaders, p.reservedForwardHeaderKeys...)
+	if err != nil {
+		return brain.MCPServerSpec{}, fmt.Errorf("mcp proxy: invalid forward_headers for %q: %w", name, err)
+	}
+
 	clonedTools := cloneRegistryTools(spec.RegistryTools)
 	target := upstreamTarget{
 		Name:                    name,
@@ -405,6 +442,7 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 		CloudRunIAM:             spec.CloudRunIAM,
 		CloudRunAudience:        strings.TrimSpace(spec.CloudRunAudience),
 		StaticHeaders:           staticHeaders,
+		ForwardHeaders:          forwardHeaders,
 		RegistryManaged:         spec.RegistryManaged,
 		RegistrySpecSource:      strings.TrimSpace(spec.RegistrySpecSource),
 		HasAuthoritativeSchemas: spec.HasAuthoritativeSchemas,
@@ -571,12 +609,13 @@ func (p *Proxy) BindSessionTurn(sessionID string, ctx context.Context, binding T
 	}
 	tok := p.nextBindTok.Add(1)
 	entry := activeTurn{
-		token:          tok,
-		ctx:            ctx,
-		spanCtx:        trace.SpanContextFromContext(ctx),
-		caller:         binding.Caller,
-		beforeToolCall: binding.BeforeToolCall,
-		onConsent:      binding.OnConsentRequired,
+		token:            tok,
+		ctx:              ctx,
+		spanCtx:          trace.SpanContextFromContext(ctx),
+		caller:           binding.Caller,
+		forwardedHeaders: p.cloneForwardedHeaders(binding.ForwardedHeaders),
+		beforeToolCall:   binding.BeforeToolCall,
+		onConsent:        binding.OnConsentRequired,
 	}
 	p.turnMu.Lock()
 	p.activeTurns[sessionID] = entry
@@ -589,6 +628,58 @@ func (p *Proxy) BindSessionTurn(sessionID string, ctx context.Context, binding T
 		}
 		p.turnMu.Unlock()
 	}
+}
+
+func (p *Proxy) validateForwardHeader(name string) (string, error) {
+	canon, err := auth.ValidateForwardHeader(name)
+	if err != nil {
+		return "", err
+	}
+	if _, blocked := p.reservedForwardHeaders[strings.ToLower(canon)]; blocked {
+		return "", fmt.Errorf("protected HTTP header %q is not allowed", canon)
+	}
+	return canon, nil
+}
+
+func (p *Proxy) cloneForwardedHeaders(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	var (
+		out       map[string]string
+		seen      = make(map[string]struct{}, len(src))
+		conflicts map[string]struct{}
+	)
+	for k, v := range src {
+		canon, err := p.validateForwardHeader(k)
+		if err != nil {
+			continue
+		}
+		if _, dup := conflicts[canon]; dup {
+			continue
+		}
+		if _, already := seen[canon]; already {
+			delete(out, canon)
+			if conflicts == nil {
+				conflicts = make(map[string]struct{})
+			}
+			conflicts[canon] = struct{}{}
+			continue
+		}
+		seen[canon] = struct{}{}
+		if err := auth.ValidateForwardHeaderValue(v); err != nil {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		if val == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(src))
+		}
+		out[canon] = val
+	}
+	return out
 }
 
 func (p *Proxy) sessionServerToken(sessionID, serverName string) string {
@@ -820,7 +911,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, false, rpcReq, http.StatusForbidden, "MCP stream denied: no active turn bound for session")
 		return
 	}
-	if ((target.AuthMode != auth.ModeNone && target.AuthMode != "") || target.CloudRunIAM || len(target.StaticHeaders) > 0) && (!hasTurn || turnCanceled) {
+	if ((target.AuthMode != auth.ModeNone && target.AuthMode != "") || target.CloudRunIAM || len(target.StaticHeaders) > 0 || len(target.ForwardHeaders) > 0) && (!hasTurn || turnCanceled) {
 		writeProxyError(w, isJSONRPC, rpcReq, http.StatusForbidden, "authenticated MCP request denied: no active turn bound for session")
 		return
 	}
@@ -855,7 +946,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		} else {
 			var initErr error
 			usedUpstreamSessID, authRes, fromCache, protoVer, initErr = p.ensureTier1UpstreamInitialized(
-				spanCtx, r, sessionID, upstreamURL, target, turn.caller, authRes, fromCache,
+				spanCtx, r, sessionID, upstreamURL, target, turn.caller, turn.forwardedHeaders, authRes, fromCache,
 			)
 			if initErr != nil {
 				var refreshErr *authRefreshError
@@ -886,7 +977,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, _, _, err := p.roundTripWithAuthRetry(
-		spanCtx, forwardReq, sessionID, upstreamURL, bodyBytes, buffered, target, turn.caller, authRes, fromCache,
+		spanCtx, forwardReq, sessionID, upstreamURL, bodyBytes, buffered, target, turn.caller, turn.forwardedHeaders, authRes, fromCache,
 	)
 	if err != nil {
 		var refreshErr *authRefreshError

@@ -26,6 +26,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,19 +62,20 @@ type Dependencies struct {
 	Coordinator *coordinator.Coordinator
 
 	// HTTP / A2A transport settings
-	Logger                  *slog.Logger
-	Telemetry               *telemetry.Provider
-	A2ATokenVerifier        TokenVerifier
-	IAPTokenVerifier        TokenVerifier
-	UserAssertionVerifier   TokenVerifier
-	TrustedAssertionCallers []string
-	UserAssertionHeader     string
-	AgentName               string
-	AgentDescription        string
-	AgentCard               *AgentCardTemplate
-	ExtendedAgentCard       *AgentCardTemplate
-	PublicBaseURL           string
-	AllowedOrigins          []string
+	Logger                   *slog.Logger
+	Telemetry                *telemetry.Provider
+	A2ATokenVerifier         TokenVerifier
+	IAPTokenVerifier         TokenVerifier
+	UserAssertionVerifier    TokenVerifier
+	TrustedAssertionCallers  []string
+	UserAssertionHeader      string
+	ForwardedHeaderAllowlist []string
+	AgentName                string
+	AgentDescription         string
+	AgentCard                *AgentCardTemplate
+	ExtendedAgentCard        *AgentCardTemplate
+	PublicBaseURL            string
+	AllowedOrigins           []string
 }
 
 type taskCacheKey struct {
@@ -84,9 +86,10 @@ type taskCacheKey struct {
 // Server serves the headless REST + SSE control plane API and A2A endpoint,
 // delegating session and turn orchestration to internal/coordinator.
 type Server struct {
-	deps  Dependencies
-	coord *coordinator.Coordinator
-	mux   *http.ServeMux
+	deps             Dependencies
+	coord            *coordinator.Coordinator
+	mux              *http.ServeMux
+	forwardedHeaders []string
 
 	taskMu     sync.RWMutex
 	tasks      map[taskCacheKey]trackedA2ATask
@@ -113,6 +116,7 @@ func NewServer(deps Dependencies) *Server {
 		taskMisses:  make(map[taskCacheKey]time.Time),
 		activeTasks: make(map[taskCacheKey]*activeA2ATask),
 	}
+	s.forwardedHeaders = filterForwardedHeaderAllowlist(deps.ForwardedHeaderAllowlist, s.userAssertionHeader())
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
 	s.mux.HandleFunc("GET /.well-known/agent-card.json", s.handleAgentCard)
@@ -449,6 +453,11 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	forwardedHeaders, err := s.extractForwardedHeaders(r, caller, s.hasCallerVerifier())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	if !requireJSONContentType(w, r, false) {
 		return
 	}
@@ -530,6 +539,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			RequirePlanApproval: req.RequirePlanApproval,
 			PlanDecision:        planDecision,
 			Caller:              caller,
+			ForwardedHeaders:    forwardedHeaders,
 		},
 		BeforeStream: func(_ state.Session) error {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -818,6 +828,77 @@ func (s *Server) hasCallerVerifier() bool {
 	return s.deps.A2ATokenVerifier != nil || s.deps.IAPTokenVerifier != nil
 }
 
+func (s *Server) userAssertionHeader() string {
+	if h := strings.TrimSpace(s.deps.UserAssertionHeader); h != "" {
+		return h
+	}
+	return "X-User-Assertion"
+}
+
+func filterForwardedHeaderAllowlist(allowlist []string, assertionHeader string) []string {
+	if len(allowlist) == 0 {
+		return nil
+	}
+	reservedAssertion := strings.TrimSpace(assertionHeader)
+	seen := make(map[string]struct{}, len(allowlist))
+	out := make([]string, 0, len(allowlist))
+	for _, raw := range allowlist {
+		canon, err := auth.ValidateForwardHeader(raw)
+		if err != nil {
+			continue
+		}
+		if reservedAssertion != "" && strings.EqualFold(canon, reservedAssertion) {
+			continue
+		}
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (s *Server) extractForwardedHeaders(r *http.Request, caller auth.CallerIdentity, authenticated bool) (map[string]string, error) {
+	if !authenticated || !s.hasCallerVerifier() || len(s.forwardedHeaders) == 0 {
+		return nil, nil
+	}
+	var out map[string]string
+	for _, h := range s.forwardedHeaders {
+		vals := r.Header.Values(h)
+		if len(vals) == 0 {
+			continue
+		}
+		if len(vals) > 1 {
+			s.deps.Logger.WarnContext(r.Context(), "multiple forwarded request headers rejected",
+				"header", h,
+				"caller_subject_hash", auth.SubjectHash(caller.Subject),
+			)
+			return nil, fmt.Errorf("multiple %s headers are not allowed", h)
+		}
+		if err := auth.ValidateForwardHeaderValue(vals[0]); err != nil {
+			s.deps.Logger.WarnContext(r.Context(), "invalid forwarded request header rejected",
+				"header", h,
+				"caller_subject_hash", auth.SubjectHash(caller.Subject),
+			)
+			return nil, fmt.Errorf("invalid %s header value", h)
+		}
+		val := strings.TrimSpace(vals[0])
+		if val == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(s.forwardedHeaders))
+		}
+		out[h] = val
+	}
+	return out, nil
+}
+
 func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth.CallerIdentity, bool) {
 	caller, authenticated, authErr := s.authenticateCaller(r)
 	if !s.hasCallerVerifier() {
@@ -892,10 +973,7 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 		rawToken = token
 	}
 
-	assertionHeader := strings.TrimSpace(s.deps.UserAssertionHeader)
-	if assertionHeader == "" {
-		assertionHeader = "X-User-Assertion"
-	}
+	assertionHeader := s.userAssertionHeader()
 	assertionValues := r.Header.Values(assertionHeader)
 	if len(assertionValues) > 1 {
 		s.deps.Logger.WarnContext(r.Context(), "multiple delegated user assertion headers rejected",

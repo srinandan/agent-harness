@@ -106,10 +106,11 @@ func (p *Proxy) roundTripWithAuthRetry(
 	buffered bool,
 	target upstreamTarget,
 	caller auth.CallerIdentity,
+	forwardedHeaders map[string]string,
 	authRes auth.TokenResult,
 	fromCache bool,
 ) (*http.Response, auth.TokenResult, bool, error) {
-	resp, err := p.roundTrip(ctx, inReq, upstreamURL, bodyBytes, buffered, target, authRes)
+	resp, err := p.roundTrip(ctx, inReq, upstreamURL, bodyBytes, buffered, target, forwardedHeaders, authRes)
 	if err != nil {
 		return nil, authRes, fromCache, err
 	}
@@ -129,7 +130,7 @@ func (p *Proxy) roundTripWithAuthRetry(
 	if refreshErr != nil {
 		return nil, authRes, false, &authRefreshError{err: refreshErr}
 	}
-	retryResp, retryErr := p.roundTrip(ctx, inReq, upstreamURL, bodyBytes, buffered, target, refreshed)
+	retryResp, retryErr := p.roundTrip(ctx, inReq, upstreamURL, bodyBytes, buffered, target, forwardedHeaders, refreshed)
 	if retryErr != nil {
 		return nil, refreshed, false, fmt.Errorf("upstream MCP server unavailable after token refresh: %w", retryErr)
 	}
@@ -360,6 +361,7 @@ func (p *Proxy) roundTrip(
 	bodyBytes []byte,
 	buffered bool,
 	target upstreamTarget,
+	forwardedHeaders map[string]string,
 	authRes auth.TokenResult,
 ) (*http.Response, error) {
 	var body io.Reader
@@ -389,9 +391,26 @@ func (p *Proxy) roundTrip(
 	outReq.Header.Del("X-Goog-Authenticated-User-Id")
 	outReq.Header.Del("X-Goog-Api-Key")
 	outReq.Header.Del("Metadata-Flavor")
+	for _, h := range p.reservedForwardHeaderKeys {
+		outReq.Header.Del(h)
+	}
+	for _, h := range target.ForwardHeaders {
+		outReq.Header.Del(h)
+	}
 
 	for k, v := range target.StaticHeaders {
 		outReq.Header.Set(k, v)
+	}
+	for _, h := range target.ForwardHeaders {
+		canon, err := p.validateForwardHeader(h)
+		if err != nil {
+			continue
+		}
+		if val, ok := forwardedHeaders[canon]; ok && val != "" {
+			if err := auth.ValidateForwardHeaderValue(val); err == nil {
+				outReq.Header.Set(canon, val)
+			}
+		}
 	}
 	authRes.Apply(outReq)
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(outReq.Header))

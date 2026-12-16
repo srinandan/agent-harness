@@ -432,6 +432,7 @@ func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string
 			Name:                    cfg.Name,
 			URL:                     cfg.URL,
 			Headers:                 cfg.Headers,
+			ForwardHeaders:          cfg.ForwardHeaders,
 			AuthMode:                cfg.AuthMode,
 			AuthProviderID:          cfg.AuthProviderID,
 			HeaderName:              cfg.HeaderName,

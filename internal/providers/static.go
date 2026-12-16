@@ -283,19 +283,84 @@ func loadSkillDirFiles(dir string) (map[string][]byte, error) {
 type StaticToolProvider struct {
 	configPath string
 
-	mu            sync.Mutex
-	cachedPath    string
-	cachedModTime time.Time
-	cachedSize    int64
-	cachedAt      time.Time
-	cachedSpecs   []MCPServerConfig
-	hasCache      bool
-	loads         atomic.Int64
+	mu                     sync.Mutex
+	reservedForwardHeaders []string
+	reservedVersion        uint64
+	cachedPath             string
+	cachedModTime          time.Time
+	cachedSize             int64
+	cachedAt               time.Time
+	cachedSpecs            []MCPServerConfig
+	hasCache               bool
+	loads                  atomic.Int64
 }
 
 // NewStaticToolProvider creates a JSON-file backed MCP ToolProvider.
 func NewStaticToolProvider(configPath string) *StaticToolProvider {
 	return &StaticToolProvider{configPath: configPath}
+}
+
+// SetReservedForwardHeaders configures additional header names (for example a
+// custom OBO_USER_ASSERTION_HEADER) that entries in configPath may not list in
+// forward_headers, invalidating any cached parsed config.
+func (p *StaticToolProvider) SetReservedForwardHeaders(headers ...string) {
+	if p == nil {
+		return
+	}
+	cleaned := make([]string, 0, len(headers))
+	for _, h := range headers {
+		if trimmed := strings.TrimSpace(h); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	p.mu.Lock()
+	p.reservedForwardHeaders = cleaned
+	p.reservedVersion++
+	p.hasCache = false
+	p.cachedSpecs = nil
+	p.mu.Unlock()
+}
+
+// ForwardHeaderNames returns the sorted, deduplicated union of canonical
+// forward_headers across all statically configured MCP servers. If the config
+// has not been loaded yet, it triggers ListMCPServers once and returns nil on
+// error or when no forward_headers are configured.
+func (p *StaticToolProvider) ForwardHeaderNames() []string {
+	if p == nil || strings.TrimSpace(p.configPath) == "" {
+		return nil
+	}
+	p.mu.Lock()
+	if p.hasCache {
+		names := collectForwardHeaderNames(p.cachedSpecs)
+		p.mu.Unlock()
+		return names
+	}
+	p.mu.Unlock()
+
+	specs, err := p.ListMCPServers(context.Background())
+	if err != nil {
+		return nil
+	}
+	return collectForwardHeaderNames(specs)
+}
+
+func collectForwardHeaderNames(specs []MCPServerConfig) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, s := range specs {
+		for _, h := range s.ForwardHeaders {
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			out = append(out, h)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
 }
 
 // ListMCPServers reads static MCP server entries from configPath.
@@ -311,6 +376,8 @@ func (p *StaticToolProvider) ListMCPServers(_ context.Context) ([]MCPServerConfi
 	size := info.Size()
 
 	p.mu.Lock()
+	reserved := slices.Clone(p.reservedForwardHeaders)
+	reservedVer := p.reservedVersion
 	if p.hasCache &&
 		p.cachedPath == p.configPath &&
 		p.cachedModTime.Equal(modTime) &&
@@ -343,16 +410,23 @@ func (p *StaticToolProvider) ListMCPServers(_ context.Context) ([]MCPServerConfi
 			}
 			specs[i].AuthMode = norm
 		}
+		normForward, err := auth.NormalizeForwardHeaders(s.ForwardHeaders, reserved...)
+		if err != nil {
+			return nil, fmt.Errorf("static MCP config %q entry %q forward_headers: %w", p.configPath, s.Name, err)
+		}
+		specs[i].ForwardHeaders = normForward
 	}
 	p.loads.Add(1)
 
 	p.mu.Lock()
-	p.cachedPath = p.configPath
-	p.cachedModTime = modTime
-	p.cachedSize = size
-	p.cachedAt = time.Now()
-	p.cachedSpecs = cloneMCPConfigs(specs)
-	p.hasCache = true
+	if p.reservedVersion == reservedVer {
+		p.cachedPath = p.configPath
+		p.cachedModTime = modTime
+		p.cachedSize = size
+		p.cachedAt = time.Now()
+		p.cachedSpecs = cloneMCPConfigs(specs)
+		p.hasCache = true
+	}
 	p.mu.Unlock()
 
 	return specs, nil

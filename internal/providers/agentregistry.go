@@ -703,6 +703,9 @@ func cloneMCPConfigs(src []MCPServerConfig) []MCPServerConfig {
 				cp.Headers[k] = v
 			}
 		}
+		if len(c.ForwardHeaders) > 0 {
+			cp.ForwardHeaders = append([]string(nil), c.ForwardHeaders...)
+		}
 		if len(c.Scopes) > 0 {
 			cp.Scopes = append([]string(nil), c.Scopes...)
 		}
