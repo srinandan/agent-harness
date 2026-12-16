@@ -174,7 +174,7 @@ func TestMCPServerStructuredOutputTool(t *testing.T) {
 }
 
 func TestMCPServerOmitsStructuredOutputToolWhenUnconfigured(t *testing.T) {
-	tools := handsToolSchemas(true, nil)
+	tools := handsToolSchemas(true, false, nil)
 	for _, tool := range tools {
 		if name, _ := tool["name"].(string); strings.Contains(name, "structured_output") {
 			t.Fatalf("unexpected structured output tool when nil spec: %+v", tools)
@@ -210,7 +210,7 @@ func TestHandsToolSchemasInlinesLocalDefs(t *testing.T) {
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	tools := handsToolSchemas(false, spec)
+	tools := handsToolSchemas(false, false, spec)
 	var schema map[string]any
 	for _, tool := range tools {
 		if tool["name"] == "emit_structured_output" {

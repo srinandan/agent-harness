@@ -182,6 +182,18 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	skillStager := makeSkillStager(compositeSkills)
 	staticSkillStager := makeSkillStager(staticSkills)
 
+	permCfg := acp.DefaultPermissionPolicyConfig()
+	if outputSchema != nil {
+		permCfg.HandsAllowedTools = append(permCfg.HandsAllowedTools, outputSchema.ToolName)
+	}
+
+	mcpProxy, err := buildAndStartMCPProxy(cfg, permCfg.ReadOnlyServers, toolGuardrail, sharedTokens, sharedTransport, tel.GenAI, logger)
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+	cleanups = append(cleanups, func(c context.Context) { _ = mcpProxy.Close(c) })
+
 	sandboxTemplateLabel := "local"
 	if cfg.HandsMode == "cloudrun" && cfg.SandboxTemplate != "" {
 		sandboxTemplateLabel = cfg.SandboxTemplate
@@ -190,6 +202,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		handsExec,
 		hands.WithSkillStager(skillStager),
 		hands.WithStaticSkillStager(staticSkillStager),
+		hands.WithToolSchemaLookup(mcpProxy.LookupToolSchema),
 		hands.WithOutputSchema(outputSchema),
 		hands.WithGenAITelemetry(tel.GenAI),
 		hands.WithGuardrail(toolGuardrail, !cfg.ModelArmorFailClosed, logger),
@@ -202,19 +215,12 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	}
 	cleanups = append(cleanups, func(c context.Context) { _ = mcpServer.Close(c) })
 
-	harness, err := buildAndStartHarness(ctx, cfg, agentProfile, outputSchema, logger)
+	harness, err := buildAndStartHarness(ctx, cfg, agentProfile, permCfg, logger)
 	if err != nil {
 		rollback()
 		return nil, err
 	}
 	cleanups = append(cleanups, func(_ context.Context) { _ = harness.Close() })
-
-	mcpProxy, err := buildAndStartMCPProxy(cfg, toolGuardrail, sharedTokens, sharedTransport, tel.GenAI, logger)
-	if err != nil {
-		rollback()
-		return nil, err
-	}
-	cleanups = append(cleanups, func(c context.Context) { _ = mcpProxy.Close(c) })
 
 	verifiers, err := buildCallerVerifiers(cfg, sharedTransport)
 	if err != nil {
@@ -231,7 +237,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	var contextHints []string
 	if provs.registryMCP != nil {
 		contextHints = append(contextHints,
-			fmt.Sprintf("When using the agentregistry MCP server to search skills, pass parent=%q.", fmt.Sprintf("projects/%s/locations/%s", cfg.GoogleCloudProject, cfg.AgentRegistryLocation)),
+			fmt.Sprintf("When using the agentregistry MCP server to search skills, pass parent=%q and prefer search_skills over list_skills (and search_mcp_servers over list_mcp_servers for catalog lookups).", fmt.Sprintf("projects/%s/locations/%s", cfg.GoogleCloudProject, cfg.AgentRegistryLocation)),
 			"Never run host shell commands. Use `stage_skill` and `sandbox_exec` on the `hands` MCP server.",
 		)
 	}
@@ -532,14 +538,9 @@ func buildAndStartHarness(
 	ctx context.Context,
 	cfg config.Config,
 	agentProfile *brain.AgentProfile,
-	outputSchema *outputschema.Spec,
+	permCfg acp.PermissionPolicyConfig,
 	logger *slog.Logger,
 ) (brain.Harness, error) {
-	permCfg := acp.DefaultPermissionPolicyConfig()
-	if outputSchema != nil {
-		permCfg.HandsAllowedTools = append(permCfg.HandsAllowedTools, outputSchema.ToolName)
-	}
-
 	var harness brain.Harness
 	switch {
 	case cfg.HarnessBin == "stub":
@@ -555,6 +556,7 @@ func buildAndStartHarness(
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
 			SessionMaxAge:     cfg.HarnessSessionMaxAge,
 			PermissionConfig:  permCfg,
+			EagerMCPServers:   cfg.MCPEagerServers,
 			CaptureContent:    cfg.OTelCaptureContent,
 			Env:               acp.SanitizedHarnessEnv(os.Environ()),
 			Logger:            logger,
@@ -586,6 +588,7 @@ func buildAndStartHarness(
 
 func buildAndStartMCPProxy(
 	cfg config.Config,
+	allowedToolPrefixes map[string][]string,
 	toolGuardrail guardrails.Guardrail,
 	sharedTokens gcpauth.TokenProvider,
 	sharedTransport *http.Transport,
@@ -645,6 +648,7 @@ func buildAndStartMCPProxy(
 		EmptySpecPolicy:        cfg.MCPSchemaEmptySpecPolicy,
 		AuditDrift:             cfg.MCPSchemaAuditDrift,
 		ReservedForwardHeaders: reservedForwardHeaders,
+		AllowedToolPrefixes:    allowedToolPrefixes,
 		GenAI:                  genAI,
 		Logger:                 logger,
 	})

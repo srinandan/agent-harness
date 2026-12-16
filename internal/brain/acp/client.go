@@ -277,10 +277,16 @@ func (c *Client) Authenticate(ctx context.Context, methodID string) error {
 // NewSessionWithInfo creates an ACP session and returns the full response
 // including the agent's resolved default model ID.
 func (c *Client) NewSessionWithInfo(ctx context.Context, cwd string, mcpServers []MCPServer) (SessionNewResult, error) {
+	return c.NewSessionWithMeta(ctx, cwd, mcpServers, nil)
+}
+
+// NewSessionWithMeta creates an ACP session with optional `_meta` metadata and
+// returns the full response including the agent's resolved default model ID.
+func (c *Client) NewSessionWithMeta(ctx context.Context, cwd string, mcpServers []MCPServer, meta map[string]any) (SessionNewResult, error) {
 	if mcpServers == nil {
 		mcpServers = []MCPServer{}
 	}
-	idKey, ch, err := c.startCall("session/new", SessionNewParams{CWD: cwd, MCPServers: mcpServers})
+	idKey, ch, err := c.startCall("session/new", SessionNewParams{CWD: cwd, MCPServers: mcpServers, Meta: meta})
 	if err != nil {
 		return SessionNewResult{}, fmt.Errorf("acp session/new: %w", err)
 	}

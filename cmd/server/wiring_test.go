@@ -1214,6 +1214,7 @@ func TestBuildServerForwardHeadersValidationAndCustomAssertionHeader(t *testing.
 	// buildAndStartMCPProxy also reserves OBO_USER_ASSERTION_HEADER against EndpointForSession.
 	proxy, err := buildAndStartMCPProxy(
 		config.Config{OBOUserAssertionHeader: "X-Custom-Assertion"},
+		nil,
 		guardrails.Noop{},
 		gcpauth.StaticTokenProvider("tok"),
 		newSharedGCPTransport(),
@@ -1251,6 +1252,7 @@ func TestBuildAndStartMCPProxyUsesSafeTransport(t *testing.T) {
 
 	proxy, err := buildAndStartMCPProxy(
 		config.Config{},
+		nil,
 		guardrails.Noop{},
 		gcpauth.StaticTokenProvider("tok"),
 		sharedTr,

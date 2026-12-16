@@ -291,3 +291,36 @@ func TestStageAgentProfileValidationAndSymlinkRejection(t *testing.T) {
 		t.Fatalf("unexpected staged profile: (%q, %v)", string(data), err)
 	}
 }
+
+func TestSessionMetaBuilderMarksHandsAndConfiguredEagerServers(t *testing.T) {
+	builder := newSessionMetaBuilder("", []string{"portfolio-copilot-mcp", "not_attached"})
+	meta := builder([]acp.MCPServer{
+		{Name: "hands"},
+		{Name: "agentregistry"},
+		{Name: "portfolio_copilot_mcp"},
+		{Name: "google_maps"},
+	})
+	ag, ok := meta["antigravity"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected antigravity meta object, got %#v", meta)
+	}
+	eager, ok := ag["eagerMcpServers"].([]string)
+	if !ok || !slices.Equal(eager, []string{"hands", "portfolio_copilot_mcp"}) {
+		t.Fatalf("eagerMcpServers = %#v, want [hands portfolio_copilot_mcp]", ag["eagerMcpServers"])
+	}
+	sp, ok := ag["systemPrompt"].(map[string]any)
+	appendText, _ := sp["append"].(string)
+	if !ok || !strings.Contains(appendText, "get_mcp_tool_schema") || !strings.Contains(appendText, "hands MCP server") {
+		t.Fatalf("unexpected systemPrompt append: %#v", ag["systemPrompt"])
+	}
+
+	customBuilder := newSessionMetaBuilder("sandbox_hands", nil)
+	customMeta := customBuilder([]acp.MCPServer{{Name: "sandbox_hands"}, {Name: "google_maps"}})
+	customAg := customMeta["antigravity"].(map[string]any)
+	if got := customAg["eagerMcpServers"].([]string); !slices.Equal(got, []string{"sandbox_hands"}) {
+		t.Fatalf("custom eagerMcpServers = %#v, want [sandbox_hands]", got)
+	}
+	if appendStr := customAg["systemPrompt"].(map[string]any)["append"].(string); !strings.Contains(appendStr, "sandbox_hands MCP server") {
+		t.Fatalf("expected custom hands server name in hint, got %q", appendStr)
+	}
+}

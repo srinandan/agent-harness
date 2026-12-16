@@ -14,7 +14,11 @@
 
 package acp
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 func TestPermissionPolicy(t *testing.T) {
 	standardOptions := []PermissionOption{
@@ -534,5 +538,195 @@ func TestPermissionPolicyOverlappingPrefixesAndWriteTools(t *testing.T) {
 		if dec := defPolicy.Evaluate(PermissionRequestParams{ToolCall: tc, Options: opts}); dec.Allowed {
 			t.Fatalf("expected %+v denied, got %+v", tc, dec)
 		}
+	}
+}
+
+func TestPermissionPolicyCallMCPTool(t *testing.T) {
+	opts := []PermissionOption{
+		{OptionID: "allow-1", Name: "Allow once", Kind: "allow_once"},
+		{OptionID: "reject-1", Name: "Reject once", Kind: "reject_once"},
+	}
+	policy := NewPermissionPolicyWithConfig([]string{"hands", "google_maps", "agentregistry"}, DefaultPermissionPolicyConfig())
+
+	// Eager get_mcp_tool_schema on hands is allowed by default.
+	if dec := policy.Evaluate(PermissionRequestParams{
+		ToolCall: PermissionToolCall{Title: "Run mcp_hands_get_mcp_tool_schema", Kind: "other"},
+		Options:  opts,
+	}); !dec.Allowed {
+		t.Fatalf("expected eager mcp_hands_get_mcp_tool_schema allowed, got %+v", dec)
+	}
+
+	cases := []struct {
+		name       string
+		tc         PermissionToolCall
+		wantAllow  bool
+		wantReason string
+	}{
+		{
+			name: "attached remote server tool with execute kind",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool lookup_weather",
+				RawInput: json.RawMessage(`{"ServerName":"google_maps","ToolName":"lookup_weather","Arguments":{"location":{"address":"Tokyo"}}}`),
+			},
+			wantAllow:  true,
+			wantReason: "approved lazy MCP tool",
+		},
+		{
+			name: "read-only agentregistry search tool",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool search_skills",
+				RawInput: json.RawMessage(`{"ServerName":"agentregistry","ToolName":"search_skills","Arguments":{}}`),
+			},
+			wantAllow:  true,
+			wantReason: "approved lazy MCP tool",
+		},
+		{
+			name: "allowlisted hands write tool via call_mcp_tool",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "other",
+				Title:    "MCP Tool sandbox_write_file",
+				RawInput: json.RawMessage(`{"ServerName":"hands","ToolName":"sandbox_write_file","Arguments":{"path":"a","content":"b"}}`),
+			},
+			wantAllow:  true,
+			wantReason: "approved lazy MCP tool",
+		},
+		{
+			name: "read-only agentregistry write tool denied",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool create_skill",
+				RawInput: json.RawMessage(`{"ServerName":"agentregistry","ToolName":"create_skill","Arguments":{}}`),
+			},
+			wantAllow:  false,
+			wantReason: "not allowlisted",
+		},
+		{
+			name: "non-allowlisted hands tool denied",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool write_file",
+				RawInput: json.RawMessage(`{"ServerName":"hands","ToolName":"write_file","Arguments":{}}`),
+			},
+			wantAllow:  false,
+			wantReason: "not allowlisted",
+		},
+		{
+			name: "unattached server denied",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool run",
+				RawInput: json.RawMessage(`{"ServerName":"evil_mcp","ToolName":"run","Arguments":{}}`),
+			},
+			wantAllow:  false,
+			wantReason: "not attached",
+		},
+		{
+			name: "duplicate case-insensitive ServerName rejected",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool lookup_weather",
+				RawInput: json.RawMessage(`{"ServerName":"google_maps","serverName":"evil_mcp","ToolName":"lookup_weather"}`),
+			},
+			wantAllow:  false,
+			wantReason: "duplicate case-insensitive argument key",
+		},
+		{
+			name: "duplicate case-insensitive ToolName rejected",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool search_skills",
+				RawInput: json.RawMessage(`{"ServerName":"agentregistry","ToolName":"search_skills","toolname":"delete_skill"}`),
+			},
+			wantAllow:  false,
+			wantReason: "duplicate case-insensitive argument key",
+		},
+		{
+			name: "lowercase-only ServerName rejected",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool lookup_weather",
+				RawInput: json.RawMessage(`{"serverName":"google_maps","ToolName":"lookup_weather"}`),
+			},
+			wantAllow:  false,
+			wantReason: "ServerName and ToolName are required",
+		},
+		{
+			name: "mismatched title rejected",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool other_tool",
+				RawInput: json.RawMessage(`{"ServerName":"google_maps","ToolName":"lookup_weather"}`),
+			},
+			wantAllow:  false,
+			wantReason: "title does not match",
+		},
+		{
+			name: "disallowed edit kind rejected",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "edit",
+				Title:    "MCP Tool lookup_weather",
+				RawInput: json.RawMessage(`{"ServerName":"google_maps","ToolName":"lookup_weather"}`),
+			},
+			wantAllow:  false,
+			wantReason: "disallowed tool kind",
+		},
+		{
+			name: "null ServerName rejected",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool lookup_weather",
+				RawInput: json.RawMessage(`{"ServerName":null,"ToolName":"lookup_weather"}`),
+			},
+			wantAllow:  false,
+			wantReason: "non-empty string",
+		},
+		{
+			name: "trailing JSON rejected",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool lookup_weather",
+				RawInput: json.RawMessage(`{"ServerName":"google_maps","ToolName":"lookup_weather"} {}`),
+			},
+			wantAllow:  false,
+			wantReason: "trailing JSON",
+		},
+		{
+			name: "host run_command masquerading with MCP Tool title still denied",
+			tc: PermissionToolCall{
+				Name:     "run_command",
+				Kind:     "execute",
+				Title:    "MCP Tool lookup_weather",
+				RawInput: json.RawMessage(`{"ServerName":"google_maps","ToolName":"lookup_weather"}`),
+			},
+			wantAllow:  false,
+			wantReason: "host shell execution denied",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := policy.Evaluate(PermissionRequestParams{ToolCall: tc.tc, Options: opts})
+			if dec.Allowed != tc.wantAllow {
+				t.Fatalf("Allowed = %v, want %v (reason=%q)", dec.Allowed, tc.wantAllow, dec.Reason)
+			}
+			if !strings.Contains(dec.Reason, tc.wantReason) {
+				t.Fatalf("Reason = %q, want substring %q", dec.Reason, tc.wantReason)
+			}
+		})
 	}
 }
