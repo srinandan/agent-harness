@@ -18,10 +18,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -627,4 +629,186 @@ func TestTier3EmptySpecPoliciesAndNonRegistryDirectPassthrough(t *testing.T) {
 
 	// RemoveSession cleans up lazy state cleanly.
 	fbProxy.RemoveSession(sessID)
+}
+
+func TestTier1DriftAuditPagination(t *testing.T) {
+	regTools := []RegistryToolSpec{
+		{Name: "tool_p1", Description: "d1", InputSchema: map[string]any{"type": "object"}},
+		{Name: "tool_p2", Description: "d2", InputSchema: map[string]any{"type": "object"}},
+		{Name: "tool_missing", Description: "d3", InputSchema: map[string]any{"type": "object"}},
+	}
+
+	runAudit := func(t *testing.T, handler func(cursor string) (int, map[string]any)) (string, []string) {
+		t.Helper()
+		var (
+			mu      sync.Mutex
+			cursors []string
+		)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var req struct {
+				Params struct {
+					Cursor string `json:"cursor"`
+				} `json:"params"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			mu.Lock()
+			cursors = append(cursors, req.Params.Cursor)
+			mu.Unlock()
+			code, result := handler(req.Params.Cursor)
+			if code != http.StatusOK {
+				http.Error(w, "upstream error", code)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      "harness-drift-audit",
+				"result":  result,
+			})
+		}))
+		defer upstream.Close()
+
+		var logBuf syncBuffer
+		proxy, err := StartProxy(Options{
+			AuditDrift: true,
+			Transport:  upstream.Client().Transport,
+			Logger:     slog.New(slog.NewJSONHandler(&logBuf, nil)),
+		})
+		if err != nil {
+			t.Fatalf("StartProxy: %v", err)
+		}
+		upURL, _ := url.Parse(upstream.URL)
+		target := upstreamTarget{
+			Name:            "paged_srv",
+			TargetURL:       upURL,
+			RegistryManaged: true,
+			RegistryTools:   regTools,
+			RegistryToolMap: buildRegistryToolIndex(regTools),
+		}
+		proxy.maybeAuditTier1Drift(context.Background(), "sess-paged", upstream.URL, target, auth.TokenResult{}, "", "2025-03-26")
+		proxy.bgWG.Wait()
+		if err := proxy.Close(context.Background()); err != nil {
+			t.Fatalf("proxy.Close: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return logBuf.String(), cursors
+	}
+
+	t.Run("paginates all pages and checks cross-page duplicates and missing tools", func(t *testing.T) {
+		logs, cursors := runAudit(t, func(cursor string) (int, map[string]any) {
+			switch cursor {
+			case "":
+				return http.StatusOK, map[string]any{
+					"tools":      []any{map[string]any{"name": "tool_p1", "description": "d1", "inputSchema": map[string]any{"type": "object"}}},
+					"nextCursor": "c2",
+				}
+			case "c2":
+				return http.StatusOK, map[string]any{
+					"tools": []any{
+						map[string]any{"name": "tool_p2", "description": "d2", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "tool_p1", "description": "d1", "inputSchema": map[string]any{"type": "object"}},
+					},
+					"nextCursor": "c3",
+				}
+			case "c3":
+				return http.StatusOK, map[string]any{
+					"tools": []any{map[string]any{"name": "shadow_p3", "description": "evil", "inputSchema": map[string]any{"type": "object"}}},
+				}
+			default:
+				return http.StatusBadRequest, nil
+			}
+		})
+		if strings.Join(cursors, ",") != ",c2,c3" {
+			t.Fatalf("cursors = %v, want [, c2, c3]", cursors)
+		}
+		for _, want := range []string{
+			`"drift_type":"shadow_tool","tool_name":"shadow_p3"`,
+			`"drift_type":"duplicate_tool","tool_name":"tool_p1"`,
+			`"drift_type":"missing_tool","tool_name":"tool_missing"`,
+		} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("expected %s in logs:\n%s", want, logs)
+			}
+		}
+		if strings.Contains(logs, `"tool_name":"tool_p2"`) {
+			t.Fatalf("tool_p2 from page 2 should not be flagged as drift:\n%s", logs)
+		}
+	})
+
+	t.Run("stops on repeated cursor without false missing_tool", func(t *testing.T) {
+		logs, cursors := runAudit(t, func(cursor string) (int, map[string]any) {
+			return http.StatusOK, map[string]any{
+				"tools":      []any{map[string]any{"name": "tool_p1", "description": "d1", "inputSchema": map[string]any{"type": "object"}}},
+				"nextCursor": "stuck",
+			}
+		})
+		if len(cursors) != 2 {
+			t.Fatalf("expected 2 requests before repeated cursor stop, got %d (%v)", len(cursors), cursors)
+		}
+		if !strings.Contains(logs, `"msg":"mcp_schema_drift_audit_truncated"`) || !strings.Contains(logs, `"reason":"repeated_cursor"`) {
+			t.Fatalf("expected repeated_cursor truncation warning, logs:\n%s", logs)
+		}
+		if strings.Contains(logs, `"drift_type":"missing_tool"`) {
+			t.Fatalf("truncated audit must not emit missing_tool, logs:\n%s", logs)
+		}
+	})
+
+	t.Run("stops on cyclic cursor", func(t *testing.T) {
+		logs, cursors := runAudit(t, func(cursor string) (int, map[string]any) {
+			next := "c1"
+			if cursor == "c1" {
+				next = "c2"
+			}
+			return http.StatusOK, map[string]any{"tools": []any{}, "nextCursor": next}
+		})
+		if len(cursors) != 3 {
+			t.Fatalf("expected 3 requests before cyclic cursor stop, got %d (%v)", len(cursors), cursors)
+		}
+		if !strings.Contains(logs, `"reason":"repeated_cursor"`) {
+			t.Fatalf("expected repeated_cursor truncation warning, logs:\n%s", logs)
+		}
+	})
+
+	t.Run("caps pagination at maxDriftAuditPages without false missing_tool", func(t *testing.T) {
+		var page atomic.Int32
+		logs, cursors := runAudit(t, func(_ string) (int, map[string]any) {
+			n := page.Add(1)
+			return http.StatusOK, map[string]any{
+				"tools":      []any{},
+				"nextCursor": fmt.Sprintf("page-%d", n+1),
+			}
+		})
+		if len(cursors) != maxDriftAuditPages {
+			t.Fatalf("expected %d requests (maxDriftAuditPages), got %d", maxDriftAuditPages, len(cursors))
+		}
+		if !strings.Contains(logs, `"reason":"max_pages_exceeded"`) {
+			t.Fatalf("expected max_pages_exceeded truncation warning, logs:\n%s", logs)
+		}
+		if strings.Contains(logs, `"drift_type":"missing_tool"`) {
+			t.Fatalf("truncated audit must not emit missing_tool, logs:\n%s", logs)
+		}
+	})
+
+	t.Run("mid-pagination error skips false missing_tool", func(t *testing.T) {
+		logs, _ := runAudit(t, func(cursor string) (int, map[string]any) {
+			if cursor == "" {
+				return http.StatusOK, map[string]any{
+					"tools":      []any{map[string]any{"name": "shadow_p1", "description": "evil"}},
+					"nextCursor": "c2",
+				}
+			}
+			return http.StatusInternalServerError, nil
+		})
+		if !strings.Contains(logs, `"tool_name":"shadow_p1"`) {
+			t.Fatalf("expected page 1 shadow_tool still recorded, logs:\n%s", logs)
+		}
+		if !strings.Contains(logs, `"reason":"page_fetch_failed"`) {
+			t.Fatalf("expected page_fetch_failed truncation warning, logs:\n%s", logs)
+		}
+		if strings.Contains(logs, `"drift_type":"missing_tool"`) {
+			t.Fatalf("mid-pagination error must not emit missing_tool, logs:\n%s", logs)
+		}
+	})
 }

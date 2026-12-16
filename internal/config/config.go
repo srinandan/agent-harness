@@ -443,6 +443,45 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("HARNESS_ARGS disables --sandbox; set HARNESS_ALLOW_UNSANDBOXED=true to opt out explicitly")
 	}
 
+	geapBaseURL := strings.TrimSpace(getenv("GEAP_BASE_URL"))
+	arBaseURL := strings.TrimSpace(getenv("AGENT_REGISTRY_BASE_URL"))
+	arBindingsBaseURL := strings.TrimSpace(getenv("AGENT_REGISTRY_BINDINGS_BASE_URL"))
+	arMCPURL := envOrDefault(getenv, "AGENT_REGISTRY_MCP_URL", "https://agentregistry.googleapis.com/mcp")
+	otelEndpoint := envOrDefault(getenv, "OTEL_EXPORTER_OTLP_ENDPOINT", "https://telemetry.googleapis.com")
+	maBaseURL := strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL"))
+	a2aJWKSURL := strings.TrimSpace(getenv("A2A_JWKS_URL"))
+	iapJWKSURL := strings.TrimSpace(getenv("IAP_JWKS_URL"))
+	oboAuthManagerBaseURL := strings.TrimSpace(getenv("OBO_AUTH_MANAGER_BASE_URL"))
+	oboUserAssertionJWKSURL := strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWKS_URL"))
+	wsFirestoreBaseURL := strings.TrimSpace(getenv("WORKSPACE_FIRESTORE_BASE_URL"))
+
+	for _, ep := range []struct {
+		key string
+		val string
+	}{
+		{"GEAP_BASE_URL", geapBaseURL},
+		{"AGENT_REGISTRY_BASE_URL", arBaseURL},
+		{"AGENT_REGISTRY_BINDINGS_BASE_URL", arBindingsBaseURL},
+		{"AGENT_REGISTRY_MCP_URL", arMCPURL},
+		{"MODEL_ARMOR_BASE_URL", maBaseURL},
+		{"EVAL_JUDGE_BASE_URL", evalJudgeBaseURL},
+		{"A2A_JWKS_URL", a2aJWKSURL},
+		{"IAP_JWKS_URL", iapJWKSURL},
+		{"OBO_AUTH_MANAGER_BASE_URL", oboAuthManagerBaseURL},
+		{"OBO_STS_TOKEN_ENDPOINT", oboSTSTokenEndpoint},
+		{"OBO_USER_ASSERTION_JWKS_URL", oboUserAssertionJWKSURL},
+		{"WORKSPACE_FIRESTORE_BASE_URL", wsFirestoreBaseURL},
+	} {
+		if err := validateEndpointURL(ep.val, ep.key); err != nil {
+			return Config{}, err
+		}
+	}
+	if strings.Contains(otelEndpoint, "://") {
+		if err := validateEndpointURL(otelEndpoint, "OTEL_EXPORTER_OTLP_ENDPOINT"); err != nil {
+			return Config{}, err
+		}
+	}
+
 	return Config{
 		ListenAddr:                     listenAddr,
 		Port:                           port,
@@ -471,7 +510,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		StateStoreMode:                 stateMode,
 		GEAPAgentEngineID:              geapEngineID,
 		GEAPLocation:                   envOrDefault(getenv, "GEAP_LOCATION", envOrDefault(getenv, "GOOGLE_CLOUD_LOCATION", "us-central1")),
-		GEAPBaseURL:                    strings.TrimSpace(getenv("GEAP_BASE_URL")),
+		GEAPBaseURL:                    geapBaseURL,
 		SessionTTL:                     sessionTTL,
 		MemoryBankTTL:                  memoryBankTTL,
 		GEAPSyncMemoryBankTTL:          geapSyncMemoryBankTTL,
@@ -480,17 +519,17 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		StaticMCPConfig:                strings.TrimSpace(getenv("STATIC_MCP_CONFIG")),
 		AgentRegistryEnabled:           arEnabled,
 		AgentRegistryFetchServiceSpecs: arFetchServiceSpecs,
-		AgentRegistryBaseURL:           strings.TrimSpace(getenv("AGENT_REGISTRY_BASE_URL")),
-		AgentRegistryBindingsBaseURL:   strings.TrimSpace(getenv("AGENT_REGISTRY_BINDINGS_BASE_URL")),
+		AgentRegistryBaseURL:           arBaseURL,
+		AgentRegistryBindingsBaseURL:   arBindingsBaseURL,
 		AgentRegistryBindingsLocation:  envOrDefault(getenv, "AGENT_REGISTRY_BINDINGS_LOCATION", envOrDefault(getenv, "GEAP_LOCATION", "us-central1")),
 		AgentRegistrySourceAgentURN:    strings.TrimSpace(getenv("AGENT_REGISTRY_SOURCE_AGENT_URN")),
-		AgentRegistryMCPURL:            envOrDefault(getenv, "AGENT_REGISTRY_MCP_URL", "https://agentregistry.googleapis.com/mcp"),
+		AgentRegistryMCPURL:            arMCPURL,
 		AgentRegistryLocation:          envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
 		MCPSchemaEmptySpecPolicy:       mcpSchemaEmptySpecPolicy,
 		MCPSchemaAuditDrift:            mcpSchemaAuditDrift,
 		GoogleCloudProject:             gcpProject,
 		OTelMode:                       otelMode,
-		OTelEndpoint:                   envOrDefault(getenv, "OTEL_EXPORTER_OTLP_ENDPOINT", "https://telemetry.googleapis.com"),
+		OTelEndpoint:                   otelEndpoint,
 		OTelServiceName:                serviceName,
 		OTelCaptureContent:             strings.EqualFold(strings.TrimSpace(getenv("OTEL_GENAI_CAPTURE_CONTENT")), "true"),
 		ModelArmorEnabled:              maEnabled,
@@ -498,7 +537,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		ModelArmorResponseTemplate:     strings.TrimSpace(getenv("MODEL_ARMOR_RESPONSE_TEMPLATE")),
 		ModelArmorToolTemplate:         strings.TrimSpace(getenv("MODEL_ARMOR_TOOL_TEMPLATE")),
 		ModelArmorScreenToolOutput:     maScreenToolOutput,
-		ModelArmorBaseURL:              strings.TrimSpace(getenv("MODEL_ARMOR_BASE_URL")),
+		ModelArmorBaseURL:              maBaseURL,
 		ModelArmorFailClosed:           maFailClosed,
 		AsyncMemoryGeneration:          asyncMemory,
 		EvalEnabled:                    evalEnabled,
@@ -511,12 +550,12 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		PublicBaseURL:                  strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/"),
 		AllowedOrigins:                 allowedOrigins,
 		CallerVerifyJWTAudience:        callerAud,
-		A2AJWKSURL:                     strings.TrimSpace(getenv("A2A_JWKS_URL")),
+		A2AJWKSURL:                     a2aJWKSURL,
 		IAPVerifyJWTAudience:           iapAud,
-		IAPJWKSURL:                     strings.TrimSpace(getenv("IAP_JWKS_URL")),
+		IAPJWKSURL:                     iapJWKSURL,
 		OBOProvider:                    oboProvider,
 		OBOAllowUnverifiedCaller:       oboAllowUnverified,
-		OBOAuthManagerBaseURL:          strings.TrimSpace(getenv("OBO_AUTH_MANAGER_BASE_URL")),
+		OBOAuthManagerBaseURL:          oboAuthManagerBaseURL,
 		OBOAuthManagerLocation:         resolveRegionalLocation(getenv, "OBO_AUTH_MANAGER_LOCATION"),
 		OBOAuthManagerDefaultProvider:  strings.TrimSpace(getenv("OBO_AUTH_MANAGER_DEFAULT_PROVIDER")),
 		OBOAuthManagerContinueURI:      strings.TrimSpace(getenv("OBO_AUTH_MANAGER_CONTINUE_URI")),
@@ -529,7 +568,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OBOUserAssertionHeader:         envOrDefault(getenv, "OBO_USER_ASSERTION_HEADER", "X-User-Assertion"),
 		OBOUserAssertionMode:           userAssertionMode,
 		OBOUserAssertionJWTAudience:    userAssertionAud,
-		OBOUserAssertionJWKSURL:        strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWKS_URL")),
+		OBOUserAssertionJWKSURL:        oboUserAssertionJWKSURL,
 		OBOTrustedAssertionSubjects:    trustedAssertionSubjects,
 		TurnTimeout:                    turnTimeout,
 		MaxToolCallsPerTurn:            maxToolCallsPerTurn,
@@ -539,7 +578,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		WorkspacePersistenceEnabled:    wsPersistEnabled,
 		WorkspaceFirestoreDatabase:     wsFirestoreDB,
 		WorkspaceFirestoreCollection:   wsFirestoreCollection,
-		WorkspaceFirestoreBaseURL:      strings.TrimSpace(getenv("WORKSPACE_FIRESTORE_BASE_URL")),
+		WorkspaceFirestoreBaseURL:      wsFirestoreBaseURL,
 		WorkspaceFirestoreTTL:          wsFirestoreTTL,
 		WorkspacePersistMaxFileBytes:   wsPersistMaxFileBytes,
 		WorkspacePersistMaxFiles:       wsPersistMaxFiles,
@@ -775,6 +814,28 @@ func parseLogLevel(raw string) (slog.Level, error) {
 		return slog.LevelError, nil
 	default:
 		return slog.LevelInfo, fmt.Errorf("invalid LOG_LEVEL %q: must be debug, info, warn, or error", raw)
+	}
+}
+
+func validateEndpointURL(raw, key string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("invalid %s %q: must be a valid https:// URL", key, raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackListenAddr(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("invalid %s %q: http:// is only allowed for loopback hosts (localhost, 127.0.0.1, ::1)", key, raw)
+	default:
+		return fmt.Errorf("invalid %s %q: unsupported scheme %q (must use https://)", key, raw, u.Scheme)
 	}
 }
 

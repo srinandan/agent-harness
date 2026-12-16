@@ -270,3 +270,100 @@ func TestReliabilityB2ExecutingPlanMarkedAndCutoffReviewIncompleteAndB7Margin(t 
 		t.Fatalf("budget-cut review = %+v, want verdict=incomplete score=0", revOut.ReviewSummary)
 	}
 }
+
+func TestPendingPlanExecutingBlocksRetryApprovalAndAllowsCancel(t *testing.T) {
+	ctx := context.Background()
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	var execCalls atomic.Int32
+	h := &closerTestHarness{
+		runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			if strings.Contains(req.Message, "EXECUTION PHASE") {
+				execCalls.Add(1)
+				return brain.TurnResult{}, errors.New("iter1 timeout")
+			}
+			return brain.TurnResult{FinalText: "1. Step one\nAcceptance Criteria:\n- Done"}, nil
+		},
+	}
+	c := New(Dependencies{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  h,
+	})
+	sess, err := c.CreateSession(ctx, CreateSessionRequest{ExecutionMode: ExecutionModePlanExecuteReview})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, paused, err := c.RunTurn(ctx, RunTurnRequest{
+		SessionID: sess.SessionID,
+		Message:   "do task",
+		Options:   TurnOptions{ExecutionMode: ExecutionModePlanExecuteReview, RequirePlanApproval: true},
+	}, TurnCallbacks{})
+	if err != nil || !paused.PlanPendingApproval {
+		t.Fatalf("expected PlanPendingApproval, err=%v out=%+v", err, paused)
+	}
+
+	// First approval marks Executing=true and fails mid-execution.
+	_, failedOut, err := c.RunTurn(ctx, RunTurnRequest{
+		SessionID: sess.SessionID,
+		Options:   TurnOptions{PlanDecision: &PlanDecision{Decision: PlanDecisionApprove}},
+	}, TurnCallbacks{})
+	if err != nil || failedOut.Err == nil {
+		t.Fatalf("expected execution error, err=%v out=%+v", err, failedOut)
+	}
+
+	// Structured approve, natural-language approve, and revise are rejected with conflict.
+	for _, tc := range []struct {
+		name string
+		req  RunTurnRequest
+	}{
+		{
+			name: "structured approve",
+			req: RunTurnRequest{
+				SessionID: sess.SessionID,
+				Options:   TurnOptions{PlanDecision: &PlanDecision{Decision: PlanDecisionApprove}},
+			},
+		},
+		{
+			name: "text approve",
+			req: RunTurnRequest{
+				SessionID: sess.SessionID,
+				Message:   "approve",
+			},
+		},
+		{
+			name: "structured revise",
+			req: RunTurnRequest{
+				SessionID: sess.SessionID,
+				Options:   TurnOptions{PlanDecision: &PlanDecision{Decision: PlanDecisionRevise, Feedback: "change step"}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ce *Error
+			if _, _, err := c.RunTurn(ctx, tc.req, TurnCallbacks{}); !errors.As(err, &ce) || ce.Kind != KindConflict || ce.Code != "plan_already_executing" {
+				t.Fatalf("err = %v, want KindConflict plan_already_executing", err)
+			}
+		})
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("expected harness executed once, got %d", execCalls.Load())
+	}
+
+	// Rejecting clears the stuck executing plan so the session can recover.
+	_, rejOut, err := c.RunTurn(ctx, RunTurnRequest{
+		SessionID: sess.SessionID,
+		Options:   TurnOptions{PlanDecision: &PlanDecision{Decision: PlanDecisionReject}},
+	}, TurnCallbacks{})
+	if err != nil || !strings.Contains(rejOut.FinalText, "Plan canceled") {
+		t.Fatalf("reject outcome = (%+v, %v), want Plan canceled", rejOut, err)
+	}
+	reloaded, err := store.GetSession(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasPending := PendingPlanFromSession(reloaded); hasPending {
+		t.Fatal("expected pending plan cleared after reject")
+	}
+}

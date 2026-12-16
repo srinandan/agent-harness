@@ -24,6 +24,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/srinandan/agent-harness/internal/gcpauth"
 )
 
 const (
@@ -66,9 +68,8 @@ func NewSTSProvider(cfg STSConfig) (*STSProvider, error) {
 	if endpoint == "" {
 		return nil, errors.New("sts provider: token_endpoint is required")
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return nil, fmt.Errorf("sts provider: invalid token_endpoint %q", endpoint)
+	if err := gcpauth.ValidateEndpointURL(endpoint); err != nil {
+		return nil, fmt.Errorf("sts provider: invalid token_endpoint %q: %w", endpoint, err)
 	}
 	subjType := strings.TrimSpace(cfg.SubjectTokenType)
 	if subjType == "" {

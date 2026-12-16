@@ -205,9 +205,12 @@ func setupOTLP(ctx context.Context, cfg Config, res *resource.Resource) (*Provid
 	if err != nil || parsed.Host == "" {
 		return nil, fmt.Errorf("invalid OTEL_EXPORTER_OTLP_ENDPOINT %q", cfg.OTLPEndpoint)
 	}
+	if err := gcpauth.ValidateEndpointURL(cfg.OTLPEndpoint); err != nil {
+		return nil, fmt.Errorf("invalid OTEL_EXPORTER_OTLP_ENDPOINT %q: %w", cfg.OTLPEndpoint, err)
+	}
 
 	var httpClient *http.Client
-	if strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".googleapis.com") {
+	if strings.EqualFold(parsed.Scheme, "https") && strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".googleapis.com") {
 		tokens := cfg.Tokens
 		if tokens == nil {
 			tokens = gcpauth.NewADCTokenProvider()
@@ -399,6 +402,9 @@ type adcRoundTripper struct {
 }
 
 func (rt *adcRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL != nil && !strings.EqualFold(req.URL.Scheme, "https") && !gcpauth.IsLoopbackHost(req.URL.Hostname()) {
+		return nil, fmt.Errorf("otel adc token: refusing to attach credentials to non-loopback %q endpoint %q", req.URL.Scheme, req.URL.Host)
+	}
 	clone := req.Clone(req.Context())
 	tok, err := rt.tokens.AccessToken(req.Context())
 	if err != nil {

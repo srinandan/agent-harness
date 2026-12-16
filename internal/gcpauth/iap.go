@@ -65,6 +65,9 @@ func NewIAPVerifier(cfg IAPVerifierConfig) (*IAPVerifier, error) {
 	if jwksURL == "" {
 		jwksURL = DefaultGoogleIAPJWKSURL
 	}
+	if err := ValidateEndpointURL(jwksURL); err != nil {
+		return nil, fmt.Errorf("iap verifier: invalid jwks_url %q: %w", jwksURL, err)
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}

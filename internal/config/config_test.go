@@ -909,3 +909,103 @@ func TestLoadFromEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestEndpointURLSchemeValidation(t *testing.T) {
+	endpointKeys := []string{
+		"GEAP_BASE_URL",
+		"AGENT_REGISTRY_BASE_URL",
+		"AGENT_REGISTRY_BINDINGS_BASE_URL",
+		"AGENT_REGISTRY_MCP_URL",
+		"MODEL_ARMOR_BASE_URL",
+		"EVAL_JUDGE_BASE_URL",
+		"A2A_JWKS_URL",
+		"IAP_JWKS_URL",
+		"OBO_AUTH_MANAGER_BASE_URL",
+		"OBO_STS_TOKEN_ENDPOINT",
+		"OBO_USER_ASSERTION_JWKS_URL",
+		"WORKSPACE_FIRESTORE_BASE_URL",
+	}
+	rejected := []string{
+		"http://example.com",
+		"http://example.com:8080/v1",
+		"HTTP://example.com",
+		"http://169.254.169.254/computeMetadata/v1",
+		"http://127.0.0.1@evil.example/v1",
+		"http:///nohost",
+		"ftp://example.com/v1",
+	}
+	accepted := []string{
+		"https://example.com",
+		"https://example.com/v1",
+		"http://localhost:8080",
+		"http://LOCALHOST:8080/v1",
+		"http://127.0.0.1:8080",
+		"http://[::1]:8080/v1",
+	}
+	for _, key := range endpointKeys {
+		for _, val := range rejected {
+			t.Run(key+"_reject_"+val, func(t *testing.T) {
+				_, err := LoadFromEnv(func(k string) string {
+					if k == key {
+						return val
+					}
+					return ""
+				})
+				if err == nil || !strings.Contains(err.Error(), key) {
+					t.Fatalf("LoadFromEnv(%s=%q) err = %v, want error mentioning %s", key, val, err, key)
+				}
+			})
+		}
+		for _, val := range accepted {
+			t.Run(key+"_accept_"+val, func(t *testing.T) {
+				if _, err := LoadFromEnv(func(k string) string {
+					if k == key {
+						return val
+					}
+					return ""
+				}); err != nil {
+					t.Fatalf("LoadFromEnv(%s=%q) unexpected err: %v", key, val, err)
+				}
+			})
+		}
+	}
+
+	// OTEL_EXPORTER_OTLP_ENDPOINT leaves bare host:port (no scheme) untouched
+	// and allows https:// and loopback http://, while rejecting non-loopback http://.
+	for _, val := range append(accepted, "collector.internal:4318", "localhost:4318", "[::1]:4318") {
+		t.Run("otel_accept_"+val, func(t *testing.T) {
+			cfg, err := LoadFromEnv(func(k string) string {
+				if k == "OTEL_EXPORTER_OTLP_ENDPOINT" {
+					return val
+				}
+				return ""
+			})
+			if err != nil {
+				t.Fatalf("LoadFromEnv(OTEL_EXPORTER_OTLP_ENDPOINT=%q) unexpected err: %v", val, err)
+			}
+			if cfg.OTelEndpoint != val {
+				t.Fatalf("OTelEndpoint = %q, want %q", cfg.OTelEndpoint, val)
+			}
+		})
+	}
+	for _, val := range []string{
+		"http://telemetry.googleapis.com",
+		"http://collector.internal:4318",
+		"HTTP://collector.internal:4318",
+		"http://127.0.0.1@evil.example:4318",
+		"http:///nohost",
+		"ftp://collector.internal:4318",
+	} {
+		t.Run("otel_reject_"+val, func(t *testing.T) {
+			_, err := LoadFromEnv(func(k string) string {
+				if k == "OTEL_EXPORTER_OTLP_ENDPOINT" {
+					return val
+				}
+				return ""
+			})
+			if err == nil || !strings.Contains(err.Error(), "OTEL_EXPORTER_OTLP_ENDPOINT") {
+				t.Fatalf("LoadFromEnv(OTEL_EXPORTER_OTLP_ENDPOINT=%q) err = %v, want rejection", val, err)
+			}
+		})
+	}
+}

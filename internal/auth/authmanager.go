@@ -81,6 +81,9 @@ func NewAuthManagerProvider(cfg AuthManagerConfig) (*AuthManagerProvider, error)
 	if baseURL == "" {
 		baseURL = DefaultAuthManagerBaseURL
 	}
+	if err := gcpauth.ValidateEndpointURL(baseURL); err != nil {
+		return nil, fmt.Errorf("auth manager provider: invalid base_url %q: %w", baseURL, err)
+	}
 	projectID := strings.TrimSpace(cfg.ProjectID)
 	location := strings.TrimSpace(cfg.Location)
 	if location == "" {
