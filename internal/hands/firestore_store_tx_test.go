@@ -27,26 +27,22 @@ import (
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 )
 
-func TestM20FirestoreFlushTransactionalPreconditionsAndConflicts(t *testing.T) {
+func TestFirestoreFlushTransactionalPreconditionsAndConflicts(t *testing.T) {
 	ctx := context.Background()
 	const (
-		sessID = "sess_m20_tx_01"
+		sessID = "sess_tx_01"
 		owner  = "accounts.google.com:alice"
 	)
 
 	newStore := func(fake *fakeFirestoreServer, maxFiles int) *FirestoreWorkspaceStore {
 		t.Helper()
-		s, err := NewFirestoreWorkspaceStore(FirestoreStoreConfig{
+		return mustNewFirestoreStore(t, FirestoreStoreConfig{
 			ProjectID: "demo-proj",
 			BaseURL:   fake.server.URL + "/v1",
 			MaxFiles:  maxFiles,
 			Tokens:    gcpauth.StaticTokenProvider("test-token"),
 			Now:       func() time.Time { return time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC) },
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
 	}
 
 	t.Run("concurrent modification fails with ErrWorkspaceConflict", func(t *testing.T) {
@@ -91,8 +87,14 @@ func TestM20FirestoreFlushTransactionalPreconditionsAndConflicts(t *testing.T) {
 		store := newStore(fake, 10)
 		wsA := t.TempDir()
 		wsB := t.TempDir()
-		snapA, _ := store.Hydrate(ctx, sessID, owner, wsA)
-		snapB, _ := store.Hydrate(ctx, sessID, owner, wsB)
+		snapA, err := store.Hydrate(ctx, sessID, owner, wsA)
+		if err != nil {
+			t.Fatalf("Hydrate A: %v", err)
+		}
+		snapB, err := store.Hydrate(ctx, sessID, owner, wsB)
+		if err != nil {
+			t.Fatalf("Hydrate B: %v", err)
+		}
 
 		mustWriteFile(t, filepath.Join(wsA, "new.txt"), []byte("from-A"))
 		mustWriteFile(t, filepath.Join(wsB, "new.txt"), []byte("from-B"))
@@ -112,8 +114,14 @@ func TestM20FirestoreFlushTransactionalPreconditionsAndConflicts(t *testing.T) {
 
 		wsA := t.TempDir()
 		wsB := t.TempDir()
-		snapA, _ := store.Hydrate(ctx, sessID, owner, wsA)
-		snapB, _ := store.Hydrate(ctx, sessID, owner, wsB)
+		snapA, err := store.Hydrate(ctx, sessID, owner, wsA)
+		if err != nil {
+			t.Fatalf("Hydrate A: %v", err)
+		}
+		snapB, err := store.Hydrate(ctx, sessID, owner, wsB)
+		if err != nil {
+			t.Fatalf("Hydrate B: %v", err)
+		}
 
 		_ = os.Remove(filepath.Join(wsA, "a.txt"))
 		mustWriteFile(t, filepath.Join(wsB, "a.txt"), []byte("edited"))
@@ -129,7 +137,7 @@ func TestM20FirestoreFlushTransactionalPreconditionsAndConflicts(t *testing.T) {
 		fake.seedDoc("demo-proj", "(default)", "workspaces", sessID, fileDocID("r2.txt"), "r2.txt", owner, "2", sha256Hex([]byte("2")))
 		wsC := t.TempDir()
 		mustWriteFile(t, filepath.Join(wsC, "r3.txt"), []byte("3"))
-		_, err := store.Flush(ctx, sessID, owner, wsC, WorkspaceSnapshot{OwnerSubject: owner, Hydrated: true}, nil)
+		_, err = store.Flush(ctx, sessID, owner, wsC, WorkspaceSnapshot{OwnerSubject: owner, Hydrated: true}, nil)
 		if !errors.Is(err, ErrWorkspaceFileCountExceeded) {
 			t.Fatalf("maxFiles overflow err = %v, want ErrWorkspaceFileCountExceeded", err)
 		}

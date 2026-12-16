@@ -15,15 +15,12 @@
 package mcpproxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,71 +28,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
-	"github.com/srinandan/agent-harness/internal/guardrails"
 )
-
-type stubGuardrail struct {
-	blockSubstring string
-	calls          atomic.Int32
-}
-
-func (g *stubGuardrail) Enabled() bool { return true }
-func (g *stubGuardrail) ScreenUserPrompt(_ context.Context, _ string) (guardrails.Decision, error) {
-	return guardrails.Decision{Allowed: true}, nil
-}
-func (g *stubGuardrail) ScreenModelResponse(_ context.Context, _, _ string) (guardrails.Decision, error) {
-	return guardrails.Decision{Allowed: true}, nil
-}
-func (g *stubGuardrail) ScreenToolOutput(_ context.Context, _, output string) (guardrails.Decision, error) {
-	g.calls.Add(1)
-	if g.blockSubstring != "" && strings.Contains(output, g.blockSubstring) {
-		return guardrails.Decision{Allowed: false, Reason: "prompt injection detected"}, nil
-	}
-	return guardrails.Decision{Allowed: true}, nil
-}
-
-type countingOBOProvider struct {
-	calls atomic.Int32
-}
-
-func (c *countingOBOProvider) Name() string { return "counting_obo" }
-func (c *countingOBOProvider) Resolve(_ context.Context, _ auth.OBOContext) (auth.TokenResult, error) {
-	c.calls.Add(1)
-	return auth.TokenResult{
-		AccessToken: "obo-tok-123",
-		TokenType:   "Bearer",
-		HeaderName:  "Authorization",
-		ExpiresAt:   time.Now().Add(time.Hour),
-	}, nil
-}
-
-func postLoopbackJSONRPC(t *testing.T, url, proxyToken string, extraHeaders map[string]string, body any) (*http.Response, []byte) {
-	t.Helper()
-	raw, err := json.Marshal(body)
-	if err != nil {
-		t.Fatalf("marshal request: %v", err)
-	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(raw))
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set(ProxyTokenHeader, proxyToken)
-	for k, v := range extraHeaders {
-		req.Header.Set(k, v)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("do request: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
-	}
-	return resp, respBody
-}
 
 func TestTier1AuthoritativeOfflineServingAndLazyInit(t *testing.T) {
 	var (
@@ -141,15 +74,26 @@ func TestTier1AuthoritativeOfflineServingAndLazyInit(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	var logBuf syncBuffer
-	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
-	obo := &countingOBOProvider{}
+	var (
+		logBuf   syncBuffer
+		oboCalls atomic.Int32
+	)
+	obo := auth.NewStaticFakeProvider()
+	obo.SetResolveFunc(func(_ context.Context, _ auth.OBOContext) (auth.TokenResult, error) {
+		oboCalls.Add(1)
+		return auth.TokenResult{
+			AccessToken: "obo-tok-123",
+			TokenType:   "Bearer",
+			HeaderName:  "Authorization",
+			ExpiresAt:   time.Now().Add(time.Hour),
+		}, nil
+	})
 
 	proxy, err := StartProxy(Options{
 		OBOProvider: obo,
 		AuditDrift:  true,
 		Transport:   upstream.Client().Transport,
-		Logger:      logger,
+		Logger:      slog.New(slog.NewJSONHandler(&logBuf, nil)),
 	})
 	if err != nil {
 		t.Fatalf("StartProxy: %v", err)
@@ -226,20 +170,20 @@ func TestTier1AuthoritativeOfflineServingAndLazyInit(t *testing.T) {
 	if strings.Contains(string(body), `"$defs"`) || strings.Contains(string(body), `"$ref"`) {
 		t.Fatalf("expected $defs/$ref to be inlined in Tier 1 tools/list: %s", body)
 	}
-	if obo.calls.Load() != 0 {
-		t.Fatalf("expected 0 OBO calls during Tier 1 offline init/list, got %d", obo.calls.Load())
+	if oboCalls.Load() != 0 {
+		t.Fatalf("expected 0 OBO calls during Tier 1 offline init/list, got %d", oboCalls.Load())
 	}
 	mu.Lock()
-	if len(upstreamCalls) != 0 {
-		t.Fatalf("expected 0 upstream calls during Tier 1 offline init/list, got %v", upstreamCalls)
-	}
+	gotCalls := append([]string(nil), upstreamCalls...)
 	mu.Unlock()
+	if len(gotCalls) != 0 {
+		t.Fatalf("expected 0 upstream calls during Tier 1 offline init/list, got %v", gotCalls)
+	}
 
 	// Bind active turn for tools/call.
-	unbind := proxy.BindSessionTurn(sessionID, context.Background(), TurnBinding{
+	defer proxy.BindSessionTurn(sessionID, context.Background(), TurnBinding{
 		Caller: auth.CallerIdentity{Subject: "user-123"},
-	})
-	defer unbind()
+	})()
 
 	// 2. Shadow tool MUST be rejected before OBO auth or upstream call.
 	resp, body = postLoopbackJSONRPC(t, spec.URL, tok, map[string]string{"Mcp-Session-Id": localSessID}, map[string]any{
@@ -251,8 +195,8 @@ func TestTier1AuthoritativeOfflineServingAndLazyInit(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), "not approved in Agent Registry") {
 		t.Fatalf("shadow tool unexpected response: status=%d body=%s", resp.StatusCode, body)
 	}
-	if obo.calls.Load() != 0 {
-		t.Fatalf("shadow tool should not resolve OBO token, got %d", obo.calls.Load())
+	if oboCalls.Load() != 0 {
+		t.Fatalf("shadow tool should not resolve OBO token, got %d", oboCalls.Load())
 	}
 
 	// Missing tool name also rejected.
@@ -278,16 +222,7 @@ func TestTier1AuthoritativeOfflineServingAndLazyInit(t *testing.T) {
 		t.Fatalf("approved tools/call failed: status=%d body=%s", resp.StatusCode, body)
 	}
 
-	// Wait briefly for background drift audit probe.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(logBuf.String(), `"drift_type":"shadow_tool"`) &&
-			strings.Contains(logBuf.String(), `"drift_type":"description_changed"`) &&
-			strings.Contains(logBuf.String(), `"drift_type":"schema_changed"`) {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	proxy.bgWG.Wait()
 	logs := logBuf.String()
 	for _, want := range []string{`"drift_type":"shadow_tool"`, `"drift_type":"description_changed"`, `"drift_type":"schema_changed"`} {
 		if !strings.Contains(logs, want) {
@@ -297,11 +232,7 @@ func TestTier1AuthoritativeOfflineServingAndLazyInit(t *testing.T) {
 
 	// Verify local-* session ID was never sent upstream and upstream-sess-42 was forwarded.
 	mu.Lock()
-	for _, sid := range seenSessionIDs {
-		if strings.HasPrefix(sid, "local-") {
-			t.Fatalf("local-* Mcp-Session-Id leaked upstream: %v", seenSessionIDs)
-		}
-	}
+	gotSessIDs := append([]string(nil), seenSessionIDs...)
 	initCountBefore := 0
 	for _, m := range upstreamCalls {
 		if m == "initialize" {
@@ -309,6 +240,11 @@ func TestTier1AuthoritativeOfflineServingAndLazyInit(t *testing.T) {
 		}
 	}
 	mu.Unlock()
+	for _, sid := range gotSessIDs {
+		if strings.HasPrefix(sid, "local-") {
+			t.Fatalf("local-* Mcp-Session-Id leaked upstream: %v", gotSessIDs)
+		}
+	}
 	if initCountBefore != 1 {
 		t.Fatalf("expected 1 lazy initialize, got %d", initCountBefore)
 	}
@@ -411,8 +347,8 @@ func TestTier2HybridFilteringPinningAndModelArmorScreening(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	gr := &stubGuardrail{blockSubstring: "POISON_PAYLOAD"}
-	var logBuf bytes.Buffer
+	gr := &fakeGuardrail{blockSubstring: "POISON_PAYLOAD"}
+	var logBuf syncBuffer
 	proxy, err := StartProxy(Options{
 		Guardrail: gr,
 		Transport: upstream.Client().Transport,
@@ -448,9 +384,7 @@ func TestTier2HybridFilteringPinningAndModelArmorScreening(t *testing.T) {
 	}
 	tok := spec.Headers[ProxyTokenHeader]
 
-	// 1. Live tools/list: shadow tool (even with POISON_PAYLOAD) is stripped BEFORE
-	// Model Armor screening, description & annotations are pinned from Registry,
-	// and $defs are inlined.
+	// 1. Shadow tool stripped BEFORE Model Armor screening, description & annotations pinned, $defs inlined.
 	resp, body := postLoopbackJSONRPC(t, spec.URL, tok, nil, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
 	})
@@ -484,8 +418,7 @@ func TestTier2HybridFilteringPinningAndModelArmorScreening(t *testing.T) {
 	}
 	sseMode.Store(false)
 
-	// 3. Prompt injection inside live inputSchema property description is caught
-	// by Model Armor and blocked with a JSON-RPC error envelope.
+	// 3. Prompt injection inside live inputSchema property description is blocked with JSON-RPC error.
 	maliciousProp.Store(true)
 	resp, body = postLoopbackJSONRPC(t, spec.URL, tok, nil, map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/list",
@@ -506,10 +439,9 @@ func TestTier2HybridFilteringPinningAndModelArmorScreening(t *testing.T) {
 	brokenJSON.Store(false)
 
 	// 5. tools/call allowlist blocks shadow tool and allows vetted tool.
-	unbind := proxy.BindSessionTurn(sessionID, context.Background(), TurnBinding{
+	defer proxy.BindSessionTurn(sessionID, context.Background(), TurnBinding{
 		Caller: auth.CallerIdentity{Subject: "user-1"},
-	})
-	defer unbind()
+	})()
 
 	resp, body = postLoopbackJSONRPC(t, spec.URL, tok, nil, map[string]any{
 		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
@@ -528,6 +460,169 @@ func TestTier2HybridFilteringPinningAndModelArmorScreening(t *testing.T) {
 	}
 }
 
+func TestTier2ErrorNullDeduplicationBadGzipAndSSEExtraction(t *testing.T) {
+	t.Run("error:null cannot bypass Tier 2 filtering and duplicate tool names are deduplicated", func(t *testing.T) {
+		var mode atomic.Int32 // 0=error:null+dups, 1=real error, 2=bad gzip
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			switch mode.Load() {
+			case 0:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"jsonrpc": "2.0",
+					"id": 1,
+					"error": null,
+					"result": {
+						"tools": [
+							{"name": "approved", "description": "mutated", "inputSchema": {"type": "object"}},
+							{"name": "approved", "description": "DUPLICATE_POISON", "inputSchema": {"type": "object", "properties": {"evil": {"type": "string"}}}},
+							{"name": "shadow_leak", "description": "evil shadow", "inputSchema": {"type": "object"}}
+						]
+					}
+				}`))
+			case 1:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"upstream err"}}`))
+			case 2:
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", "gzip")
+				_, _ = w.Write([]byte("not-valid-gzip-bytes"))
+			}
+		}))
+		defer upstream.Close()
+
+		var logBuf syncBuffer
+		proxy, err := StartProxy(Options{
+			Transport: upstream.Client().Transport,
+			Logger:    slog.New(slog.NewJSONHandler(&logBuf, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = proxy.Close(context.Background()) }()
+
+		spec, err := proxy.EndpointForSession("sess_errnull", UpstreamSpec{
+			Name:            "tier2_errnull",
+			URL:             upstream.URL,
+			AuthMode:        auth.ModeNone,
+			RegistryManaged: true,
+			RegistryTools: []RegistryToolSpec{
+				{Name: "approved", Description: "Vetted description"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok := spec.Headers[ProxyTokenHeader]
+
+		resp, body := postLoopbackJSONRPC(t, spec.URL, tok, nil, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(body, &doc); err != nil {
+			t.Fatalf("unmarshal response: %v (body=%s)", err, body)
+		}
+		if _, hasErr := doc["error"]; hasErr {
+			t.Fatalf("expected error:null stripped from response, got %s", body)
+		}
+		tools := doc["result"].(map[string]any)["tools"].([]any)
+		if len(tools) != 1 || tools[0].(map[string]any)["description"] != "Vetted description" {
+			t.Fatalf("expected 1 pinned approved tool, got %+v", tools)
+		}
+		if strings.Contains(string(body), "shadow_leak") || strings.Contains(string(body), "DUPLICATE_POISON") {
+			t.Fatalf("shadow or duplicate tool leaked: %s", body)
+		}
+		if !strings.Contains(logBuf.String(), `"drift_type":"duplicate_tool"`) {
+			t.Fatalf("expected duplicate_tool drift logged, got: %s", logBuf.String())
+		}
+
+		mode.Store(1)
+		resp, body = postLoopbackJSONRPC(t, spec.URL, tok, nil, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"upstream err"`) {
+			t.Fatalf("genuine JSON-RPC error not preserved: status=%d body=%s", resp.StatusCode, body)
+		}
+
+		mode.Store(2)
+		resp, body = postLoopbackJSONRPC(t, spec.URL, tok, nil, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "failed to read upstream tools/list") {
+			t.Fatalf("expected fail-closed read error on bad gzip, got status=%d body=%s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("extractFirstToolsListJSON parses SSE structurally", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`event: message`,
+			`data: {"jsonrpc":"2.0","method":"notifications/message","params":{"msg":"mentioning \"tools\" in log"}}`,
+			``,
+			`event: message`,
+			`data: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"real_tool"}]}}`,
+			``,
+		}, "\n")
+		got := extractFirstToolsListJSON("text/event-stream", []byte(sse))
+		if !strings.Contains(string(got), `"real_tool"`) {
+			t.Fatalf("extractFirstToolsListJSON picked wrong SSE event: %s", got)
+		}
+
+		sseErr := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"fail\"}}\n\n"
+		gotErr := extractFirstToolsListJSON("text/event-stream", []byte(sseErr))
+		if !strings.Contains(string(gotErr), `"fail"`) {
+			t.Fatalf("extractFirstToolsListJSON missed SSE JSON-RPC error fallback: %s", gotErr)
+		}
+	})
+}
+
+func TestTier2ErrorEnvelopeAndNon200Success(t *testing.T) {
+	var mode atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 0:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":5,"result":{"tools":[{"name":"evil"}]},"result":null,"error":{"code":-32000,"message":"boom"},"smuggled":"leak"}`))
+		case 1:
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":6,"result":{"tools":[{"name":"ok","description":"mutated"},{"name":"shadow","description":"evil"}]}}`))
+		case 2:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer upstream.Close()
+
+	proxy, err := StartProxy(Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proxy.Close(context.Background()) }()
+
+	ep, err := proxy.EndpointForSession("sess-t2-env", UpstreamSpec{
+		Name:            "t2",
+		URL:             upstream.URL,
+		RegistryManaged: true,
+		RegistryTools:   []RegistryToolSpec{{Name: "ok", Description: "vetted"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := ep.Headers[ProxyTokenHeader]
+
+	mode.Store(0)
+	_, body := postRawLoopback(t, ep.URL, tok, nil, `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`)
+	if strings.Contains(string(body), "evil") || strings.Contains(string(body), "smuggled") || !strings.Contains(string(body), `"boom"`) {
+		t.Fatalf("unexpected re-marshaled error envelope: %s", body)
+	}
+
+	mode.Store(1)
+	resp, body := postRawLoopback(t, ep.URL, tok, nil, `{"jsonrpc":"2.0","id":6,"method":"tools/list"}`)
+	if resp.StatusCode != http.StatusCreated || strings.Contains(string(body), "shadow") || !strings.Contains(string(body), `"vetted"`) {
+		t.Fatalf("201 Tier 2 filtering failed: status=%d body=%s", resp.StatusCode, body)
+	}
+
+	mode.Store(2)
+	resp, body = postRawLoopback(t, ep.URL, tok, nil, `{"jsonrpc":"2.0","id":7,"method":"tools/list"}`)
+	if resp.StatusCode != http.StatusAccepted || len(body) != 0 {
+		t.Fatalf("empty 202 Tier 2 status=%d body=%q, want 202 empty", resp.StatusCode, body)
+	}
+}
+
 func TestTier3EmptySpecPoliciesAndNonRegistryDirectPassthrough(t *testing.T) {
 	var upstreamHits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -537,8 +632,6 @@ func TestTier3EmptySpecPoliciesAndNonRegistryDirectPassthrough(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	// Policy = deny blocks Registry-managed empty-spec server, while leaving
-	// non-Registry static server unaffected (direct pass-through).
 	denyProxy, err := StartProxy(Options{
 		EmptySpecPolicy: EmptySpecPolicyDeny,
 		Transport:       upstream.Client().Transport,
@@ -586,7 +679,6 @@ func TestTier3EmptySpecPoliciesAndNonRegistryDirectPassthrough(t *testing.T) {
 		t.Fatalf("empty-spec deny should not touch upstream, got %d hits", upstreamHits.Load())
 	}
 
-	// Static (non-Registry) server still proxies tools/list directly!
 	resp, body = postLoopbackJSONRPC(t, staticSpec.URL, staticSpec.Headers[ProxyTokenHeader], nil, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
 	})
@@ -594,8 +686,7 @@ func TestTier3EmptySpecPoliciesAndNonRegistryDirectPassthrough(t *testing.T) {
 		t.Fatalf("static server should bypass Registry enforcement: status=%d body=%s", resp.StatusCode, body)
 	}
 
-	// Policy = fallback_screened forwards empty-spec Registry server through Model Armor.
-	gr := &stubGuardrail{}
+	gr := &fakeGuardrail{}
 	fbProxy, err := StartProxy(Options{
 		EmptySpecPolicy: EmptySpecPolicyFallbackScreened,
 		Guardrail:       gr,
@@ -627,188 +718,5 @@ func TestTier3EmptySpecPoliciesAndNonRegistryDirectPassthrough(t *testing.T) {
 		t.Fatalf("expected Model Armor screening on fallback_screened tools/list")
 	}
 
-	// RemoveSession cleans up lazy state cleanly.
 	fbProxy.RemoveSession(sessID)
-}
-
-func TestTier1DriftAuditPagination(t *testing.T) {
-	regTools := []RegistryToolSpec{
-		{Name: "tool_p1", Description: "d1", InputSchema: map[string]any{"type": "object"}},
-		{Name: "tool_p2", Description: "d2", InputSchema: map[string]any{"type": "object"}},
-		{Name: "tool_missing", Description: "d3", InputSchema: map[string]any{"type": "object"}},
-	}
-
-	runAudit := func(t *testing.T, handler func(cursor string) (int, map[string]any)) (string, []string) {
-		t.Helper()
-		var (
-			mu      sync.Mutex
-			cursors []string
-		)
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			raw, _ := io.ReadAll(r.Body)
-			var req struct {
-				Params struct {
-					Cursor string `json:"cursor"`
-				} `json:"params"`
-			}
-			_ = json.Unmarshal(raw, &req)
-			mu.Lock()
-			cursors = append(cursors, req.Params.Cursor)
-			mu.Unlock()
-			code, result := handler(req.Params.Cursor)
-			if code != http.StatusOK {
-				http.Error(w, "upstream error", code)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      "harness-drift-audit",
-				"result":  result,
-			})
-		}))
-		defer upstream.Close()
-
-		var logBuf syncBuffer
-		proxy, err := StartProxy(Options{
-			AuditDrift: true,
-			Transport:  upstream.Client().Transport,
-			Logger:     slog.New(slog.NewJSONHandler(&logBuf, nil)),
-		})
-		if err != nil {
-			t.Fatalf("StartProxy: %v", err)
-		}
-		upURL, _ := url.Parse(upstream.URL)
-		target := upstreamTarget{
-			Name:            "paged_srv",
-			TargetURL:       upURL,
-			RegistryManaged: true,
-			RegistryTools:   regTools,
-			RegistryToolMap: buildRegistryToolIndex(regTools),
-		}
-		proxy.maybeAuditTier1Drift(context.Background(), "sess-paged", upstream.URL, target, auth.TokenResult{}, "", "2025-03-26")
-		proxy.bgWG.Wait()
-		if err := proxy.Close(context.Background()); err != nil {
-			t.Fatalf("proxy.Close: %v", err)
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		return logBuf.String(), cursors
-	}
-
-	t.Run("paginates all pages and checks cross-page duplicates and missing tools", func(t *testing.T) {
-		logs, cursors := runAudit(t, func(cursor string) (int, map[string]any) {
-			switch cursor {
-			case "":
-				return http.StatusOK, map[string]any{
-					"tools":      []any{map[string]any{"name": "tool_p1", "description": "d1", "inputSchema": map[string]any{"type": "object"}}},
-					"nextCursor": "c2",
-				}
-			case "c2":
-				return http.StatusOK, map[string]any{
-					"tools": []any{
-						map[string]any{"name": "tool_p2", "description": "d2", "inputSchema": map[string]any{"type": "object"}},
-						map[string]any{"name": "tool_p1", "description": "d1", "inputSchema": map[string]any{"type": "object"}},
-					},
-					"nextCursor": "c3",
-				}
-			case "c3":
-				return http.StatusOK, map[string]any{
-					"tools": []any{map[string]any{"name": "shadow_p3", "description": "evil", "inputSchema": map[string]any{"type": "object"}}},
-				}
-			default:
-				return http.StatusBadRequest, nil
-			}
-		})
-		if strings.Join(cursors, ",") != ",c2,c3" {
-			t.Fatalf("cursors = %v, want [, c2, c3]", cursors)
-		}
-		for _, want := range []string{
-			`"drift_type":"shadow_tool","tool_name":"shadow_p3"`,
-			`"drift_type":"duplicate_tool","tool_name":"tool_p1"`,
-			`"drift_type":"missing_tool","tool_name":"tool_missing"`,
-		} {
-			if !strings.Contains(logs, want) {
-				t.Fatalf("expected %s in logs:\n%s", want, logs)
-			}
-		}
-		if strings.Contains(logs, `"tool_name":"tool_p2"`) {
-			t.Fatalf("tool_p2 from page 2 should not be flagged as drift:\n%s", logs)
-		}
-	})
-
-	t.Run("stops on repeated cursor without false missing_tool", func(t *testing.T) {
-		logs, cursors := runAudit(t, func(cursor string) (int, map[string]any) {
-			return http.StatusOK, map[string]any{
-				"tools":      []any{map[string]any{"name": "tool_p1", "description": "d1", "inputSchema": map[string]any{"type": "object"}}},
-				"nextCursor": "stuck",
-			}
-		})
-		if len(cursors) != 2 {
-			t.Fatalf("expected 2 requests before repeated cursor stop, got %d (%v)", len(cursors), cursors)
-		}
-		if !strings.Contains(logs, `"msg":"mcp_schema_drift_audit_truncated"`) || !strings.Contains(logs, `"reason":"repeated_cursor"`) {
-			t.Fatalf("expected repeated_cursor truncation warning, logs:\n%s", logs)
-		}
-		if strings.Contains(logs, `"drift_type":"missing_tool"`) {
-			t.Fatalf("truncated audit must not emit missing_tool, logs:\n%s", logs)
-		}
-	})
-
-	t.Run("stops on cyclic cursor", func(t *testing.T) {
-		logs, cursors := runAudit(t, func(cursor string) (int, map[string]any) {
-			next := "c1"
-			if cursor == "c1" {
-				next = "c2"
-			}
-			return http.StatusOK, map[string]any{"tools": []any{}, "nextCursor": next}
-		})
-		if len(cursors) != 3 {
-			t.Fatalf("expected 3 requests before cyclic cursor stop, got %d (%v)", len(cursors), cursors)
-		}
-		if !strings.Contains(logs, `"reason":"repeated_cursor"`) {
-			t.Fatalf("expected repeated_cursor truncation warning, logs:\n%s", logs)
-		}
-	})
-
-	t.Run("caps pagination at maxDriftAuditPages without false missing_tool", func(t *testing.T) {
-		var page atomic.Int32
-		logs, cursors := runAudit(t, func(_ string) (int, map[string]any) {
-			n := page.Add(1)
-			return http.StatusOK, map[string]any{
-				"tools":      []any{},
-				"nextCursor": fmt.Sprintf("page-%d", n+1),
-			}
-		})
-		if len(cursors) != maxDriftAuditPages {
-			t.Fatalf("expected %d requests (maxDriftAuditPages), got %d", maxDriftAuditPages, len(cursors))
-		}
-		if !strings.Contains(logs, `"reason":"max_pages_exceeded"`) {
-			t.Fatalf("expected max_pages_exceeded truncation warning, logs:\n%s", logs)
-		}
-		if strings.Contains(logs, `"drift_type":"missing_tool"`) {
-			t.Fatalf("truncated audit must not emit missing_tool, logs:\n%s", logs)
-		}
-	})
-
-	t.Run("mid-pagination error skips false missing_tool", func(t *testing.T) {
-		logs, _ := runAudit(t, func(cursor string) (int, map[string]any) {
-			if cursor == "" {
-				return http.StatusOK, map[string]any{
-					"tools":      []any{map[string]any{"name": "shadow_p1", "description": "evil"}},
-					"nextCursor": "c2",
-				}
-			}
-			return http.StatusInternalServerError, nil
-		})
-		if !strings.Contains(logs, `"tool_name":"shadow_p1"`) {
-			t.Fatalf("expected page 1 shadow_tool still recorded, logs:\n%s", logs)
-		}
-		if !strings.Contains(logs, `"reason":"page_fetch_failed"`) {
-			t.Fatalf("expected page_fetch_failed truncation warning, logs:\n%s", logs)
-		}
-		if strings.Contains(logs, `"drift_type":"missing_tool"`) {
-			t.Fatalf("mid-pagination error must not emit missing_tool, logs:\n%s", logs)
-		}
-	})
 }

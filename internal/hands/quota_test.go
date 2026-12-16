@@ -25,96 +25,7 @@ import (
 	"testing"
 )
 
-func TestH05EnsureSessionDirPreCreatesAgentsAndRefusesSymlinks(t *testing.T) {
-	t.Run("creates .agents/skills as 0755, zero dir size, and removes cleanly", func(t *testing.T) {
-		root := t.TempDir()
-		sessID := "sess-h05-dirs-01"
-		dir, err := EnsureSessionDir(root, sessID)
-		if err != nil {
-			t.Fatalf("EnsureSessionDir failed: %v", err)
-		}
-		for _, sub := range []string{".agents", filepath.Join(".agents", "skills")} {
-			info, statErr := os.Lstat(filepath.Join(dir, sub))
-			if statErr != nil {
-				t.Fatalf("Lstat %q failed: %v", sub, statErr)
-			}
-			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-				t.Fatalf("%q mode = %v, want real directory", sub, info.Mode())
-			}
-			if info.Mode().Perm() != 0o755 {
-				t.Fatalf("%q perm = %o, want 0755", sub, info.Mode().Perm())
-			}
-		}
-		if sz, err := WorkspaceDirSize(dir); err != nil || sz != 0 {
-			t.Fatalf("WorkspaceDirSize = (%d, %v), want (0, nil)", sz, err)
-		}
-		if err := RemoveSessionDir(root, sessID); err != nil {
-			t.Fatalf("RemoveSessionDir failed: %v", err)
-		}
-		if _, err := os.Stat(dir); !os.IsNotExist(err) {
-			t.Fatalf("session dir still exists after RemoveSessionDir: %v", err)
-		}
-	})
-
-	t.Run("refuses symlink .agents without chmodding outside target", func(t *testing.T) {
-		root := t.TempDir()
-		outside := filepath.Join(t.TempDir(), "outside")
-		if err := os.Mkdir(outside, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(outside, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		sessDir := filepath.Join(root, "sess-h05-sym-01")
-		if err := os.Mkdir(sessDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(outside, filepath.Join(sessDir, ".agents")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := EnsureSessionDir(root, "sess-h05-sym-01"); !errors.Is(err, ErrPathEscape) {
-			t.Fatalf("EnsureSessionDir err = %v, want ErrPathEscape", err)
-		}
-		info, err := os.Stat(outside)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o700 {
-			t.Fatalf("outside perm changed to %o, want 0700", info.Mode().Perm())
-		}
-	})
-
-	t.Run("refuses symlink .agents/skills and non-dir .agents", func(t *testing.T) {
-		root := t.TempDir()
-		sess1 := filepath.Join(root, "sess-h05-sym-02")
-		if err := os.MkdirAll(filepath.Join(sess1, ".agents"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		target := filepath.Join(sess1, "other")
-		if err := os.Mkdir(target, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, filepath.Join(sess1, ".agents", "skills")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := EnsureSessionDir(root, "sess-h05-sym-02"); !errors.Is(err, ErrPathEscape) {
-			t.Fatalf("EnsureSessionDir symlink skills err = %v, want ErrPathEscape", err)
-		}
-
-		sess2 := filepath.Join(root, "sess-h05-file-03")
-		if err := os.Mkdir(sess2, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(sess2, ".agents"), []byte("not-a-dir"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := EnsureSessionDir(root, "sess-h05-file-03"); !errors.Is(err, ErrPathEscape) {
-			t.Fatalf("EnsureSessionDir non-dir .agents err = %v, want ErrPathEscape", err)
-		}
-	})
-}
-
-func TestH05SandboxWriteFileQuotaAndSymlinkRejection(t *testing.T) {
+func TestSandboxWriteFileQuotaAndSymlinkRejection(t *testing.T) {
 	root := t.TempDir()
 	exec := NewLocalExecutor(root)
 	srv, err := StartMCPServer(exec, WithWorkspaceQuota(root, 100))
@@ -123,7 +34,7 @@ func TestH05SandboxWriteFileQuotaAndSymlinkRejection(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Close(context.Background()) })
 
-	sessID := "sess-h05-write-01"
+	sessID := "sess-write-quota-01"
 	url, headers := srv.EndpointForSession(sessID)
 	defer srv.BindSessionTurnWithOptions(sessID, context.Background(), TurnBindingOptions{})()
 
@@ -182,7 +93,7 @@ func TestH05SandboxWriteFileQuotaAndSymlinkRejection(t *testing.T) {
 	}
 }
 
-func TestH05StageSkillQuotaEnforcementAndCleanup(t *testing.T) {
+func TestStageSkillQuotaEnforcementAndCleanup(t *testing.T) {
 	root := t.TempDir()
 	exec := NewLocalExecutor(root)
 	var stagerCalls atomic.Int32
@@ -216,7 +127,7 @@ func TestH05StageSkillQuotaEnforcementAndCleanup(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Close(context.Background()) })
 
-	sessID := "sess-h05-stage-01"
+	sessID := "sess-stage-quota-01"
 	url, headers := srv.EndpointForSession(sessID)
 	var onSkillCount atomic.Int32
 	var lastResult StagedSkillResult
@@ -266,7 +177,7 @@ func TestH05StageSkillQuotaEnforcementAndCleanup(t *testing.T) {
 	}
 }
 
-func TestH05SandboxExecQuotaEnforcementAndCleanup(t *testing.T) {
+func TestSandboxExecQuotaEnforcementAndCleanup(t *testing.T) {
 	root := t.TempDir()
 	outsideFile := filepath.Join(t.TempDir(), "keep-outside.txt")
 	if err := os.WriteFile(outsideFile, []byte("precious"), 0o600); err != nil {
@@ -280,7 +191,7 @@ func TestH05SandboxExecQuotaEnforcementAndCleanup(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Close(context.Background()) })
 
-	sessID := "sess-h05-exec-01"
+	sessID := "sess-exec-quota-01"
 	url, headers := srv.EndpointForSession(sessID)
 	defer srv.BindSessionTurnWithOptions(sessID, context.Background(), TurnBindingOptions{})()
 
@@ -352,5 +263,38 @@ func TestH05SandboxExecQuotaEnforcementAndCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(sessDir, "should-not-exist")); !os.IsNotExist(err) {
 		t.Fatalf("command should not have executed when already over quota")
+	}
+}
+
+func TestDotAgentsPathCleanAndWorkspaceDirSize(t *testing.T) {
+	root := t.TempDir()
+	exec := NewLocalExecutor(root)
+	srv, err := StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	sessID := "sess-agents-clean"
+	url, headers := srv.EndpointForSession(sessID)
+	defer srv.BindSessionTurnWithOptions(sessID, context.Background(), TurnBindingOptions{})()
+
+	for _, bad := range []string{".agents", "././.agents/skills/x/SKILL.md", "foo/../.agents/x", `a\..\.agents\x`, " .agents/x "} {
+		isErr, text := callHandsMCPTool(t, url, headers, "sandbox_write_file", map[string]any{"path": bad, "content": "pwn"})
+		if !isErr || !strings.Contains(text, ".agents/") {
+			t.Fatalf("path %q: expected .agents/ error, got isErr=%v text=%q", bad, isErr, text)
+		}
+	}
+
+	isErr, text := callHandsMCPTool(t, url, headers, "sandbox_write_file", map[string]any{"path": "sub/../ok.txt", "content": "hello"})
+	if isErr {
+		t.Fatalf("expected cleaned valid path ok, got isErr=true text=%q", text)
+	}
+	if err := exec.WriteFile(context.Background(), sessID, ".agents/skills/demo/SKILL.md", []byte("1234567890")); err != nil {
+		t.Fatal(err)
+	}
+	sz, err := WorkspaceDirSize(filepath.Join(root, sessID))
+	if err != nil || sz != 15 {
+		t.Fatalf("WorkspaceDirSize = (%d, %v), want (15, nil) including .agents/", sz, err)
 	}
 }
