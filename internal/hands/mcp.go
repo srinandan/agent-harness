@@ -27,7 +27,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -44,14 +43,15 @@ import (
 // StagedSkillResult describes a skill materialized into a session workspace
 // by the control plane so credential-less Hands can execute its scripts.
 type StagedSkillResult struct {
-	Name       string   `json:"name"`
-	UID        string   `json:"uid,omitempty"`
-	SkillID    string   `json:"skill_id,omitempty"`
-	Revision   string   `json:"revision,omitempty"`
-	RevisionID string   `json:"revision_id,omitempty"`
-	Source     string   `json:"source,omitempty"`
-	Files      []string `json:"files"`
-	SkillMD    string   `json:"skill_md"`
+	Name        string            `json:"name"`
+	UID         string            `json:"uid,omitempty"`
+	SkillID     string            `json:"skill_id,omitempty"`
+	Revision    string            `json:"revision,omitempty"`
+	RevisionID  string            `json:"revision_id,omitempty"`
+	Source      string            `json:"source,omitempty"`
+	Files       []string          `json:"files"`
+	FileDigests map[string]string `json:"-"`
+	SkillMD     string            `json:"skill_md"`
 }
 
 // SkillStager resolves and writes a skill bundle into a session workspace.
@@ -116,6 +116,16 @@ func WithOutputSchema(spec *outputschema.Spec) MCPServerOption {
 	}
 }
 
+// WithWorkspaceQuota enforces a per-session workspace byte quota across
+// sandbox_write_file, stage_skill, and sandbox_exec. Quota checks are disabled
+// when workspaceRoot is empty or maxBytes <= 0.
+func WithWorkspaceQuota(workspaceRoot string, maxBytes int64) MCPServerOption {
+	return func(s *MCPServer) {
+		s.workspaceRoot = strings.TrimSpace(workspaceRoot)
+		s.maxWorkspaceBytes = maxBytes
+	}
+}
+
 // TurnBindingOptions configures per-turn execution constraints on Hands MCP.
 type TurnBindingOptions struct {
 	OnSkill             func(StagedSkillResult)
@@ -150,6 +160,8 @@ type MCPServer struct {
 	guardrail         guardrails.Guardrail
 	guardrailFailOpen bool
 	sandboxTemplate   string
+	workspaceRoot     string
+	maxWorkspaceBytes int64
 	logger            *slog.Logger
 	tokenKey          []byte
 	listener          net.Listener
@@ -256,6 +268,10 @@ func (s *MCPServer) lookupTurnBinding(sessionID string) (activeTurnBinding, bool
 	b, ok := s.activeTurns[sessionID]
 	s.turnMu.RUnlock()
 	return b, ok
+}
+
+func (s *MCPServer) hasWorkspaceQuota() bool {
+	return s.maxWorkspaceBytes > 0 && s.workspaceRoot != ""
 }
 
 // Close gracefully shuts down the loopback MCP HTTP server.
@@ -413,6 +429,29 @@ func (s *MCPServer) callSandboxExec(ctx context.Context, sessionID string, id an
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErrorResponse(id, "invalid sandbox_exec arguments")
 	}
+	var (
+		quotaSessionDir string
+		preExecSnap     workspaceQuotaSnapshot
+	)
+	if s.hasWorkspaceQuota() {
+		dir, err := EnsureSessionDir(s.workspaceRoot, sessionID)
+		if err != nil {
+			return toolErrorResponse(id, fmt.Sprintf("workspace quota check failed: %v", err))
+		}
+		used, err := WorkspaceDirSize(dir)
+		if err != nil {
+			return toolErrorResponse(id, fmt.Sprintf("workspace quota check failed: %v", err))
+		}
+		if used > s.maxWorkspaceBytes {
+			return toolErrorResponse(id, fmt.Sprintf("session workspace exceeds maximum quota of %d bytes", s.maxWorkspaceBytes))
+		}
+		snap, err := snapshotWorkspaceForQuota(dir)
+		if err != nil {
+			return toolErrorResponse(id, fmt.Sprintf("workspace quota snapshot failed: %v", err))
+		}
+		quotaSessionDir = dir
+		preExecSnap = snap
+	}
 	var endSpan func(int, bool, error)
 	if s.genAI != nil {
 		ctx, endSpan = s.genAI.StartSandboxExec(ctx, sessionID, s.sandboxTemplate, args.Command)
@@ -423,6 +462,19 @@ func (s *MCPServer) callSandboxExec(ctx context.Context, sessionID string, id an
 	})
 	if endSpan != nil {
 		endSpan(res.ExitCode, res.TimedOut, err)
+	}
+	if quotaSessionDir != "" {
+		afterUsed, sizeErr := WorkspaceDirSize(quotaSessionDir)
+		if sizeErr != nil {
+			return toolErrorResponse(id, fmt.Sprintf("workspace quota check failed after sandbox_exec: %v", sizeErr))
+		}
+		if afterUsed > s.maxWorkspaceBytes {
+			if cleanErr := enforceExecWorkspaceQuota(quotaSessionDir, s.maxWorkspaceBytes, preExecSnap); cleanErr != nil {
+				s.logger.WarnContext(ctx, "failed to clean over-quota files after sandbox_exec",
+					"session_id", sessionID, "error", cleanErr)
+			}
+			return toolErrorResponse(id, fmt.Sprintf("session workspace quota of %d bytes was exceeded; over-quota files written by sandbox_exec were removed", s.maxWorkspaceBytes))
+		}
 	}
 	if err != nil {
 		return toolErrorResponse(id, err.Error())
@@ -520,6 +572,11 @@ func (s *MCPServer) callSandboxWriteFile(ctx context.Context, sessionID string, 
 	if isAgentsPath(cleanTarget) {
 		return toolErrorResponse(id, "writing under .agents/ is forbidden")
 	}
+	if s.hasWorkspaceQuota() {
+		if msg, ok := s.checkWriteFileQuota(sessionID, cleanTarget, int64(len(args.Content))); !ok {
+			return toolErrorResponse(id, msg)
+		}
+	}
 	if err := s.executor.WriteFile(ctx, sessionID, cleanTarget, []byte(args.Content)); err != nil {
 		return toolErrorResponse(id, err.Error())
 	}
@@ -548,6 +605,30 @@ func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any
 	requestedID := strings.TrimSpace(args.SkillID)
 	stageCtx, endStage := s.genAI.StartSkillStage(ctx, sessionID, requestedID, "lazy_stage_skill")
 
+	var (
+		quotaSessionDir string
+		preExistingDirs map[string]struct{}
+	)
+	if s.hasWorkspaceQuota() {
+		dir, err := EnsureSessionDir(s.workspaceRoot, sessionID)
+		if err != nil {
+			endStage(telemetry.SkillProvenance{}, err)
+			return toolErrorResponse(id, fmt.Sprintf("workspace quota check failed: %v", err))
+		}
+		used, err := WorkspaceDirSize(dir)
+		if err != nil {
+			endStage(telemetry.SkillProvenance{}, err)
+			return toolErrorResponse(id, fmt.Sprintf("workspace quota check failed: %v", err))
+		}
+		if used > s.maxWorkspaceBytes {
+			msg := fmt.Sprintf("session workspace exceeds maximum quota of %d bytes", s.maxWorkspaceBytes)
+			endStage(telemetry.SkillProvenance{}, errors.New(msg))
+			return toolErrorResponse(id, msg)
+		}
+		quotaSessionDir = dir
+		preExistingDirs = listStagedSkillDirs(dir)
+	}
+
 	res, err := stager(stageCtx, sessionID, requestedID)
 	prov := telemetry.SkillProvenance{
 		Name:         res.Name,
@@ -561,6 +642,26 @@ func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any
 	if err != nil {
 		endStage(prov, err)
 		return toolErrorResponse(id, err.Error())
+	}
+
+	if quotaSessionDir != "" {
+		afterUsed, sizeErr := WorkspaceDirSize(quotaSessionDir)
+		if sizeErr != nil {
+			if _, existed := preExistingDirs[res.Name]; !existed {
+				s.removeStagedSkill(stageCtx, sessionID, res.Name)
+			}
+			msg := fmt.Sprintf("workspace quota check failed: %v", sizeErr)
+			endStage(prov, errors.New(msg))
+			return toolErrorResponse(id, msg)
+		}
+		if afterUsed > s.maxWorkspaceBytes {
+			// Pre-stage usage was <= maxWorkspaceBytes, so staging pushed the
+			// workspace over quota (either newly staged or expanded on update).
+			s.removeStagedSkill(stageCtx, sessionID, res.Name)
+			msg := fmt.Sprintf("session workspace exceeds maximum quota of %d bytes", s.maxWorkspaceBytes)
+			endStage(prov, errors.New(msg))
+			return toolErrorResponse(id, msg)
+		}
 	}
 
 	payload, _ := json.Marshal(res)
@@ -592,21 +693,18 @@ func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any
 }
 
 func (s *MCPServer) removeStagedSkill(ctx context.Context, sessionID, skillName string) {
-	name := strings.TrimSpace(skillName)
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") || s.executor == nil {
+	if s.executor == nil {
+		return
+	}
+	name, err := validateSkillDirName(skillName)
+	if err != nil {
 		return
 	}
 	dir, err := s.executor.PrepareWorkspace(ctx, sessionID)
 	if err != nil || dir == "" {
 		return
 	}
-	rfs, err := os.OpenRoot(dir)
-	if err != nil {
-		s.logger.WarnContext(ctx, "open workspace root to remove blocked skill failed", "session_id", sessionID, "skill", name, "error", err)
-		return
-	}
-	defer func() { _ = rfs.Close() }()
-	if err := rfs.RemoveAll(filepath.Join(".agents", "skills", name)); err != nil && !os.IsNotExist(err) {
+	if err := RemoveStagedSkill(dir, name); err != nil {
 		s.logger.WarnContext(ctx, "remove blocked staged skill failed", "session_id", sessionID, "skill", name, "error", err)
 	}
 }

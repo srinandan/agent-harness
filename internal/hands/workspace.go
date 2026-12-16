@@ -15,10 +15,12 @@
 package hands
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/srinandan/agent-harness/internal/state"
 )
@@ -71,7 +73,56 @@ func EnsureSessionDir(root, sessionID string) (string, error) {
 	if err := os.Chmod(realDir, 0o755); err != nil { //nolint:gosec // Ensure o+rx even under restrictive process umask so Hands sandbox container can traverse /workspace.
 		return "", fmt.Errorf("chmod session workspace: %w", err)
 	}
+	if err := ensureAgentsDirs(realDir); err != nil {
+		return "", err
+	}
 	return realDir, nil
+}
+
+func ensureAgentsDirs(realDir string) error {
+	rfs, err := os.OpenRoot(realDir)
+	if err != nil {
+		return fmt.Errorf("open session workspace root: %w", err)
+	}
+	defer func() { _ = rfs.Close() }()
+	if err := ensureSessionSubdir(rfs, ".agents"); err != nil {
+		return err
+	}
+	return ensureSessionSubdir(rfs, filepath.Join(".agents", "skills"))
+}
+
+func ensureSessionSubdir(rfs *os.Root, rel string) error {
+	if info, err := rfs.Lstat(rel); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink workspace subdir %q", ErrPathEscape, rel)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%w: workspace subdir %q is not a directory", ErrPathEscape, rel)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat workspace subdir %q: %w", rel, err)
+	} else if err := rfs.Mkdir(rel, 0o755); err != nil && !os.IsExist(err) { //nolint:gosec // 0755 is required for Cloud Run Sandbox read-only subPath traversal.
+		return fmt.Errorf("create workspace subdir %q: %w", rel, err)
+	}
+	f, err := rfs.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return fmt.Errorf("%w: symlink workspace subdir %q", ErrPathEscape, rel)
+		}
+		return fmt.Errorf("open workspace subdir %q: %w", rel, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat workspace subdir %q: %w", rel, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: workspace subdir %q is not a directory", ErrPathEscape, rel)
+	}
+	if err := f.Chmod(0o755); err != nil { //nolint:gosec // Ensure o+rx even under restrictive process umask so Hands sandbox container can traverse /workspace/.agents.
+		return fmt.Errorf("chmod workspace subdir %q: %w", rel, err)
+	}
+	return nil
 }
 
 // RemoveSessionDir safely removes the per-session workspace directory strictly

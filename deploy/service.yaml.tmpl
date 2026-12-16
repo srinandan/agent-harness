@@ -222,3 +222,8 @@ spec:
               - name: workspaces
                 mountPath: /workspace
                 subPath: $(SESSION_DIR)
+              # EnsureSessionDir pre-creates .agents/skills as 0755 so the subPath mount target exists.
+              - name: workspaces
+                mountPath: /workspace/.agents
+                subPath: $(SESSION_DIR)/.agents
+                readOnly: true

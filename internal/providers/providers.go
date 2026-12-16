@@ -16,6 +16,8 @@ package providers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -195,9 +197,39 @@ func (c *CompositeSkillProvider) GetSkill(ctx context.Context, skillID string) (
 	return Skill{}, fmt.Errorf("skill %q: %w", skillID, ErrSkillNotFound)
 }
 
+// SkillFileDigests computes the canonical relative POSIX path to lowercase hex
+// SHA-256 digest map for every file in sk.Files, validating that all paths stay
+// within the skill directory.
+func SkillFileDigests(sk Skill) (map[string]string, error) {
+	paths := make([]string, 0, len(sk.Files))
+	for rel := range sk.Files {
+		paths = append(paths, rel)
+	}
+	sort.Strings(paths)
+
+	digests := make(map[string]string, len(paths))
+	for _, rel := range paths {
+		cleanRel, err := cleanSkillFileRel(sk.Name, rel)
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(sk.Files[rel])
+		digests[cleanRel] = hex.EncodeToString(sum[:])
+	}
+	return digests, nil
+}
+
+func cleanSkillFileRel(skillName, rel string) (string, error) {
+	cleanRel := filepath.ToSlash(filepath.Clean(rel))
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
+		return "", fmt.Errorf("skill %q contains invalid file path %q", skillName, rel)
+	}
+	return cleanRel, nil
+}
+
 // StageSkill writes a single skill bundle into `.agents/skills/<skill_name>/`
-// inside the session's confined workspace and returns its staged metadata and
-// SKILL.md content for the Brain.
+// inside the session's confined workspace and returns its staged metadata,
+// per-file SHA-256 digests, and SKILL.md content for the Brain.
 func StageSkill(ctx context.Context, exec hands.Executor, sessionID string, sk Skill) (hands.StagedSkillResult, error) {
 	if !skillNamePattern.MatchString(sk.Name) {
 		return hands.StagedSkillResult{}, fmt.Errorf("invalid skill name %q", sk.Name)
@@ -209,19 +241,23 @@ func StageSkill(ctx context.Context, exec hands.Executor, sessionID string, sk S
 	sort.Strings(paths)
 
 	stagedFiles := make([]string, 0, len(paths))
+	fileDigests := make(map[string]string, len(paths))
 	var skillMD string
 	for _, rel := range paths {
-		cleanRel := filepath.ToSlash(filepath.Clean(rel))
-		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
-			return hands.StagedSkillResult{}, fmt.Errorf("skill %q contains invalid file path %q", sk.Name, rel)
+		cleanRel, err := cleanSkillFileRel(sk.Name, rel)
+		if err != nil {
+			return hands.StagedSkillResult{}, err
 		}
 		dest := filepath.ToSlash(filepath.Join(".agents", "skills", sk.Name, cleanRel))
-		if err := exec.WriteFile(ctx, sessionID, dest, sk.Files[rel]); err != nil {
+		data := sk.Files[rel]
+		if err := exec.WriteFile(ctx, sessionID, dest, data); err != nil {
 			return hands.StagedSkillResult{}, fmt.Errorf("stage skill %q file %q: %w", sk.Name, rel, err)
 		}
+		sum := sha256.Sum256(data)
+		fileDigests[cleanRel] = hex.EncodeToString(sum[:])
 		stagedFiles = append(stagedFiles, dest)
 		if cleanRel == "SKILL.md" {
-			skillMD = string(sk.Files[rel])
+			skillMD = string(data)
 		}
 	}
 	revID := sk.RevisionID
@@ -229,14 +265,15 @@ func StageSkill(ctx context.Context, exec hands.Executor, sessionID string, sk S
 		revID = ShortRevisionID(sk.Revision)
 	}
 	return hands.StagedSkillResult{
-		Name:       sk.Name,
-		UID:        sk.UID,
-		SkillID:    sk.SkillID,
-		Revision:   sk.Revision,
-		RevisionID: revID,
-		Source:     sk.Source,
-		Files:      stagedFiles,
-		SkillMD:    skillMD,
+		Name:        sk.Name,
+		UID:         sk.UID,
+		SkillID:     sk.SkillID,
+		Revision:    sk.Revision,
+		RevisionID:  revID,
+		Source:      sk.Source,
+		Files:       stagedFiles,
+		FileDigests: fileDigests,
+		SkillMD:     skillMD,
 	}, nil
 }
 

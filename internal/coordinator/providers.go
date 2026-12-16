@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
@@ -198,6 +200,7 @@ func (c *Coordinator) resolveAndStageProvidersWithSpecs(
 	stagedNames := make([]string, 0, len(stagedDetailed))
 	provenances := make([]brain.SkillProvenance, 0, len(stagedDetailed))
 	for _, res := range stagedDetailed {
+		c.recordStagedSkillDigests(sessionID, res.Name, res.FileDigests)
 		stagedNames = append(stagedNames, res.Name)
 		prov := brainSkillFromStaged(res, "session_init")
 		provenances = append(provenances, prov)
@@ -221,27 +224,75 @@ func (c *Coordinator) resolveAndStageProvidersWithSpecs(
 	return stagedNames, mcpSpecs, nil
 }
 
-// ensureSessionSkillsStaged verifies that every skill listed in
-// sess.LoadedSkills exists under .agents/skills/<name>/SKILL.md inside the
-// session workspace and automatically re-stages any missing skill after a
-// Cloud Run cold start or scale-to-zero workspace reset (P-2).
+type skillRestageRequest struct {
+	name             string
+	integrityFailure bool
+}
+
+// ensureSessionSkillsStaged verifies every skill in sess.LoadedSkills (plus
+// any lazily staged skill with recorded digests) under .agents/skills/<name>/
+// without following symlinks. On integrity failure it removes the tampered
+// directory and re-stages cleanly; on cold start (no recorded digests) it
+// fetches from providers, records digests, and re-stages if missing or altered.
 func (c *Coordinator) ensureSessionSkillsStaged(ctx context.Context, sess state.Session) {
-	if len(sess.LoadedSkills) == 0 || c.deps.Hands == nil {
+	if c.deps.Hands == nil {
 		return
 	}
-	var missing []string
+	names := make([]string, 0, len(sess.LoadedSkills))
+	seenNames := make(map[string]struct{}, len(sess.LoadedSkills))
 	for _, rawName := range sess.LoadedSkills {
 		name := strings.TrimSpace(rawName)
 		if name == "" {
 			continue
 		}
-		if _, err := c.deps.Hands.ReadFile(ctx, sess.SessionID, ".agents/skills/"+name+"/SKILL.md"); err != nil {
-			missing = append(missing, name)
+		if _, dup := seenNames[name]; dup {
+			continue
 		}
+		seenNames[name] = struct{}{}
+		names = append(names, name)
 	}
-	if len(missing) == 0 {
+	for _, name := range c.listStagedSkillDigestNames(sess.SessionID) {
+		if _, dup := seenNames[name]; dup {
+			continue
+		}
+		seenNames[name] = struct{}{}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
 		return
 	}
+	sessionDir, err := c.deps.Hands.PrepareWorkspace(ctx, sess.SessionID)
+	if err != nil {
+		c.deps.Logger.WarnContext(ctx, "prepare workspace for skill integrity check failed", "session_id", sess.SessionID, "error", err)
+		return
+	}
+	if sessionDir == "" {
+		return
+	}
+
+	var toRestage []skillRestageRequest
+	for _, name := range names {
+		expected, hasDigests := c.getStagedSkillDigests(sess.SessionID, name)
+		if !hasDigests {
+			toRestage = append(toRestage, skillRestageRequest{name: name})
+			continue
+		}
+		if verifyErr := hands.VerifyStagedSkill(sessionDir, name, expected); verifyErr != nil {
+			c.deps.Logger.WarnContext(ctx, "staged skill integrity check failed; re-staging",
+				"session_id", sess.SessionID, "skill", name, "error", verifyErr)
+			c.deleteStagedSkillDigest(sess.SessionID, name)
+			if rmErr := hands.RemoveStagedSkill(sessionDir, name); rmErr != nil {
+				c.deps.Logger.ErrorContext(ctx, "failed to remove tampered staged skill",
+					"session_id", sess.SessionID, "skill", name, "error", rmErr)
+				continue
+			}
+			toRestage = append(toRestage, skillRestageRequest{name: name, integrityFailure: true})
+		}
+	}
+	if len(toRestage) == 0 {
+		return
+	}
+
 	skillProviders := []providers.SkillProvider{c.deps.StaticSkills}
 	if sess.UseRegistry && c.deps.DynamicSkills != nil {
 		skillProviders = append(skillProviders, c.deps.DynamicSkills)
@@ -251,20 +302,59 @@ func (c *Coordinator) ensureSessionSkillsStaged(ctx context.Context, sess state.
 	if c.deps.Telemetry != nil {
 		genAI = c.deps.Telemetry.GenAI
 	}
-	for _, name := range missing {
-		sk, err := comp.GetSkill(ctx, name)
-		if err != nil {
-			c.deps.Logger.WarnContext(ctx, "cold-start skill re-stage lookup failed", "session_id", sess.SessionID, "skill", name, "error", err)
+	for _, req := range toRestage {
+		sk, getErr := comp.GetSkill(ctx, req.name)
+		if getErr != nil {
+			if req.integrityFailure {
+				c.deps.Logger.ErrorContext(ctx, "staged skill re-stage lookup failed after integrity violation; skill left removed",
+					"session_id", sess.SessionID, "skill", req.name, "error", getErr)
+			} else {
+				c.deps.Logger.WarnContext(ctx, "cold-start skill re-stage lookup failed",
+					"session_id", sess.SessionID, "skill", req.name, "error", getErr)
+			}
 			continue
 		}
-		res, err := providers.StageSkill(ctx, c.deps.Hands, sess.SessionID, sk)
-		if err != nil {
-			c.deps.Logger.WarnContext(ctx, "cold-start skill re-stage failed", "session_id", sess.SessionID, "skill", name, "error", err)
+		if !req.integrityFailure {
+			if expected, digErr := providers.SkillFileDigests(sk); digErr == nil && len(expected) > 0 && hands.VerifyStagedSkill(sessionDir, req.name, expected) == nil {
+				c.recordStagedSkillDigests(sess.SessionID, req.name, expected)
+				continue
+			}
+			if rmErr := hands.RemoveStagedSkill(sessionDir, req.name); rmErr != nil {
+				c.deps.Logger.WarnContext(ctx, "failed to clean mismatched staged skill before cold-start re-stage",
+					"session_id", sess.SessionID, "skill", req.name, "error", rmErr)
+				continue
+			}
+			if sk.Name != "" && sk.Name != req.name {
+				if rmErr := hands.RemoveStagedSkill(sessionDir, sk.Name); rmErr != nil {
+					c.deps.Logger.WarnContext(ctx, "failed to clean mismatched staged skill before cold-start re-stage",
+						"session_id", sess.SessionID, "skill", sk.Name, "error", rmErr)
+					continue
+				}
+			}
+		}
+		res, stageErr := providers.StageSkill(ctx, c.deps.Hands, sess.SessionID, sk)
+		if stageErr != nil {
+			_ = hands.RemoveStagedSkill(sessionDir, req.name)
+			if sk.Name != "" && sk.Name != req.name {
+				_ = hands.RemoveStagedSkill(sessionDir, sk.Name)
+			}
+			if req.integrityFailure {
+				c.deps.Logger.ErrorContext(ctx, "staged skill re-stage failed after integrity violation; skill left removed",
+					"session_id", sess.SessionID, "skill", req.name, "error", stageErr)
+			} else {
+				c.deps.Logger.WarnContext(ctx, "cold-start skill re-stage failed",
+					"session_id", sess.SessionID, "skill", req.name, "error", stageErr)
+			}
 			continue
 		}
-		prov := brainSkillFromStaged(res, "cold_start_recovery")
+		c.recordStagedSkillDigests(sess.SessionID, res.Name, res.FileDigests)
+		trigger := "cold_start_recovery"
+		if req.integrityFailure {
+			trigger = "integrity_recovery"
+		}
+		prov := brainSkillFromStaged(res, trigger)
 		c.appendSessionSkill(sess.SessionID, prov)
-		stageCtx, endStage := genAI.StartSkillStage(ctx, sess.SessionID, res.Name, "cold_start_recovery")
+		stageCtx, endStage := genAI.StartSkillStage(ctx, sess.SessionID, res.Name, trigger)
 		endStage(telemetrySkillFromBrain(prov), nil)
 		c.deps.Logger.InfoContext(stageCtx, "skill_staged",
 			"session_id", sess.SessionID,
@@ -274,7 +364,7 @@ func (c *Coordinator) ensureSessionSkillsStaged(ctx context.Context, sess state.
 			"skill_revision", res.Revision,
 			"skill_revision_id", res.RevisionID,
 			"skill_source", res.Source,
-			"stage_trigger", "cold_start_recovery",
+			"stage_trigger", trigger,
 		)
 	}
 }
@@ -432,6 +522,7 @@ func (c *Coordinator) getSessionSkills(sessionID string) []brain.SkillProvenance
 	if now.Sub(entry.lastAccess) > sessionSkillsIdleTTL {
 		delete(c.sessionSkills, sessionID)
 		c.removeSessionSkillsOrderLocked(sessionID)
+		c.deleteStagedSkillDigestsLocked(sessionID)
 		return nil
 	}
 	entry.lastAccess = now
@@ -443,6 +534,7 @@ func (c *Coordinator) deleteSessionSkills(sessionID string) {
 	c.sessionSkillsMu.Lock()
 	delete(c.sessionSkills, sessionID)
 	c.removeSessionSkillsOrderLocked(sessionID)
+	c.deleteStagedSkillDigestsLocked(sessionID)
 	c.sessionSkillsMu.Unlock()
 }
 
@@ -458,6 +550,7 @@ func (c *Coordinator) evictSessionSkillsLocked(now time.Time) {
 		}
 		if now.Sub(entry.lastAccess) > sessionSkillsIdleTTL {
 			delete(c.sessionSkills, id)
+			c.deleteStagedSkillDigestsLocked(id)
 			continue
 		}
 		kept = append(kept, id)
@@ -470,6 +563,101 @@ func (c *Coordinator) enforceSessionSkillsCapLocked() {
 		evictID := c.sessionSkillsOrder[0]
 		c.sessionSkillsOrder = c.sessionSkillsOrder[1:]
 		delete(c.sessionSkills, evictID)
+		c.deleteStagedSkillDigestsLocked(evictID)
+	}
+}
+
+func (c *Coordinator) recordStagedSkillDigests(sessionID, skillName string, digests map[string]string) {
+	if c == nil || sessionID == "" || skillName == "" || len(digests) == 0 {
+		return
+	}
+	cp := maps.Clone(digests)
+	c.sessionSkillsMu.Lock()
+	defer c.sessionSkillsMu.Unlock()
+	if c.stagedSkillDigests == nil {
+		c.stagedSkillDigests = make(map[string]map[string]map[string]string)
+	}
+	bySkill, ok := c.stagedSkillDigests[sessionID]
+	if !ok {
+		bySkill = make(map[string]map[string]string)
+		c.stagedSkillDigests[sessionID] = bySkill
+	}
+	bySkill[skillName] = cp
+	c.touchStagedSkillDigestsOrderLocked(sessionID)
+	c.enforceStagedSkillDigestsCapLocked()
+}
+
+func (c *Coordinator) getStagedSkillDigests(sessionID, skillName string) (map[string]string, bool) {
+	if c == nil || sessionID == "" || skillName == "" {
+		return nil, false
+	}
+	c.sessionSkillsMu.Lock()
+	defer c.sessionSkillsMu.Unlock()
+	digests, ok := c.stagedSkillDigests[sessionID][skillName]
+	if !ok {
+		return nil, false
+	}
+	return maps.Clone(digests), true
+}
+
+func (c *Coordinator) listStagedSkillDigestNames(sessionID string) []string {
+	if c == nil || sessionID == "" {
+		return nil
+	}
+	c.sessionSkillsMu.Lock()
+	defer c.sessionSkillsMu.Unlock()
+	bySkill := c.stagedSkillDigests[sessionID]
+	if len(bySkill) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(bySkill))
+	for name := range bySkill {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (c *Coordinator) deleteStagedSkillDigest(sessionID, skillName string) {
+	if c == nil || sessionID == "" || skillName == "" {
+		return
+	}
+	c.sessionSkillsMu.Lock()
+	defer c.sessionSkillsMu.Unlock()
+	bySkill, ok := c.stagedSkillDigests[sessionID]
+	if !ok {
+		return
+	}
+	delete(bySkill, skillName)
+	if len(bySkill) == 0 {
+		c.deleteStagedSkillDigestsLocked(sessionID)
+	}
+}
+
+func (c *Coordinator) deleteStagedSkillDigestsLocked(sessionID string) {
+	delete(c.stagedSkillDigests, sessionID)
+	c.removeStagedSkillDigestsOrderLocked(sessionID)
+}
+
+func (c *Coordinator) enforceStagedSkillDigestsCapLocked() {
+	for len(c.stagedSkillDigests) > maxSessionSkillsEntries && len(c.stagedSkillDigestsOrder) > 0 {
+		evictID := c.stagedSkillDigestsOrder[0]
+		c.stagedSkillDigestsOrder = c.stagedSkillDigestsOrder[1:]
+		delete(c.stagedSkillDigests, evictID)
+	}
+}
+
+func (c *Coordinator) touchStagedSkillDigestsOrderLocked(sessionID string) {
+	c.removeStagedSkillDigestsOrderLocked(sessionID)
+	c.stagedSkillDigestsOrder = append(c.stagedSkillDigestsOrder, sessionID)
+}
+
+func (c *Coordinator) removeStagedSkillDigestsOrderLocked(sessionID string) {
+	for i, id := range c.stagedSkillDigestsOrder {
+		if id == sessionID {
+			c.stagedSkillDigestsOrder = append(c.stagedSkillDigestsOrder[:i], c.stagedSkillDigestsOrder[i+1:]...)
+			return
+		}
 	}
 }
 

@@ -193,6 +193,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		hands.WithGenAITelemetry(tel.GenAI),
 		hands.WithGuardrail(toolGuardrail, !cfg.ModelArmorFailClosed, logger),
 		hands.WithSandboxTemplate(sandboxTemplateLabel),
+		hands.WithWorkspaceQuota(cfg.WorkspaceRoot, cfg.MaxWorkspaceBytesPerSession),
 	)
 	if err != nil {
 		rollback()

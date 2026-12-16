@@ -18,6 +18,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -866,5 +868,41 @@ func TestAgentRegistrySingleflightAndBoundedParallelism(t *testing.T) {
 	}
 	if got := toolSpecCalls.Load(); got != 1 {
 		t.Fatalf("service toolSpec GETs = %d, want 1 (singleflight)", got)
+	}
+}
+
+func TestStageSkillPopulatesFileDigests(t *testing.T) {
+	exec := hands.NewLocalExecutor(t.TempDir())
+	skillMD := []byte("# Weather\nUse scripts/run.py\n")
+	script := []byte("print('sunny')\n")
+	sk := Skill{
+		Name: "weather",
+		Files: map[string][]byte{
+			"SKILL.md":       skillMD,
+			"scripts/run.py": script,
+		},
+	}
+	res, err := StageSkill(context.Background(), exec, "sess_digests_01", sk)
+	if err != nil {
+		t.Fatalf("StageSkill failed: %v", err)
+	}
+	sumHex := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	wantMD := sumHex(skillMD)
+	wantScript := sumHex(script)
+	if len(res.FileDigests) != 2 || res.FileDigests["SKILL.md"] != wantMD || res.FileDigests["scripts/run.py"] != wantScript {
+		t.Fatalf("FileDigests = %+v, want SKILL.md=%s scripts/run.py=%s", res.FileDigests, wantMD, wantScript)
+	}
+	computed, err := SkillFileDigests(sk)
+	if err != nil {
+		t.Fatalf("SkillFileDigests failed: %v", err)
+	}
+	if computed["SKILL.md"] != wantMD || computed["scripts/run.py"] != wantScript {
+		t.Fatalf("SkillFileDigests = %+v, mismatch with StageSkill", computed)
+	}
+	if _, err := SkillFileDigests(Skill{Name: "bad", Files: map[string][]byte{"../escape": []byte("x")}}); err == nil {
+		t.Fatal("expected SkillFileDigests to reject traversal path")
 	}
 }
