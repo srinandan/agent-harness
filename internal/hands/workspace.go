@@ -50,13 +50,13 @@ func EnsureSessionDir(root, sessionID string) (string, error) {
 	if !isWithin(realRoot, dir) {
 		return "", fmt.Errorf("%w: session dir %q", ErrPathEscape, sessionID)
 	}
-	if info, lstatErr := os.Lstat(dir); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+	if info, lstatErr := os.Lstat(dir); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 { //nolint:gosec // sessionID is validated by ValidateSessionID and dir is checked with isWithin(realRoot, dir).
 		return "", fmt.Errorf("%w: symlink session dir %q", ErrPathEscape, sessionID)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // sessionID is validated by ValidateSessionID; 0755 is required for Cloud Run Sandbox subPath container traversal.
 		return "", fmt.Errorf("create session workspace: %w", err)
 	}
-	if info, lstatErr := os.Lstat(dir); lstatErr != nil {
+	if info, lstatErr := os.Lstat(dir); lstatErr != nil { //nolint:gosec // sessionID is validated by ValidateSessionID and dir is checked with isWithin(realRoot, dir).
 		return "", fmt.Errorf("stat session workspace: %w", lstatErr)
 	} else if info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("%w: symlink session dir %q", ErrPathEscape, sessionID)
@@ -177,7 +177,7 @@ func ResolvePath(sessionDir, relPath string) (string, error) {
 func verifyExistingAncestors(realBase, target string) error {
 	cur := target
 	for {
-		info, err := os.Lstat(cur)
+		info, err := os.Lstat(cur) //nolint:gosec // target is cleaned and checked with isWithin(realBase, target) before walking ancestors.
 		if err == nil {
 			resolved, evalErr := filepath.EvalSymlinks(cur)
 			if evalErr != nil {

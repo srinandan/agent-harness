@@ -179,7 +179,7 @@ func (p *PermissionPolicy) isAllowed(tc PermissionToolCall) (bool, string) {
 	if kind == "" || kind == "other" {
 		mcpMatched, mcpAllowed, mcpHands = p.evaluateMCP(title)
 	}
-	if isHostWriteTool(title) && !(mcpAllowed && mcpHands) {
+	if isHostWriteTool(title) && (!mcpAllowed || !mcpHands) {
 		return false, "host filesystem mutation denied on Brain container"
 	}
 
