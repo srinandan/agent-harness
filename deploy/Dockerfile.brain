@@ -90,7 +90,7 @@ ENTRYPOINT ["/app/server"]
 FROM base AS demo
 # Bake predetermined demo assets owned by root:root (0755/0644) so the nonroot
 # runtime user (65532) can read them without being able to tamper with them.
-# Dynamic skills (such as open-meteo-forecast) are discovered lazily via Agent
+# Dynamic skills (such as weather-forecast-summary) are discovered lazily via Agent
 # Registry MCP and materialized on demand with `stage_skill`.
 COPY --from=demo-assets /out/demo-assets/ /app/
 

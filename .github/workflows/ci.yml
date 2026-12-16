@@ -78,6 +78,9 @@ jobs:
       - name: Check shell script syntax
         run: bash -n scripts/*.sh
 
+      - name: Run skill script unit tests
+        run: python3 -m unittest discover -s skills/weather-forecast-summary/scripts -p 'test_*.py' -v
+
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:

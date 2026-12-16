@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Two-session end-to-end API smoke test for the 10-day weather proving sample.
+# Two-session end-to-end API smoke test for the weather-briefing proving sample.
 # Works against local dev (BASE_URL=http://localhost:8080) or deployed Cloud Run.
 set -euo pipefail
 
@@ -123,8 +123,16 @@ error_markers = (
     "handshake operation timed out",
     "Connection timed out",
     "Name or service not known",
+    "unable to retrieve the weather forecast",
+    "unable to retrieve the 5-day weather forecast",
     "unable to retrieve the 10-day weather forecast",
+    "cannot retrieve the live 5-day forecast",
     "cannot retrieve the live 10-day forecast",
+    "cannot retrieve the live weather forecast",
+    "unable to retrieve the current weather",
+    "cannot retrieve the current weather",
+    "unable to retrieve weather",
+    "no weather data tool is available",
 )
 lower = final_text.lower()
 for marker in error_markers:
@@ -183,7 +191,7 @@ print('    Agent Card:', c['name'], '->', c['supportedInterfaces'][0]['url'])
 "
 echo ""
 
-echo "==> [2/6] Session 1: 10-day Tokyo forecast + unit preference (Celsius)"
+echo "==> [2/6] Session 1: Current Tokyo weather + unit preference (Celsius)"
 SESS1_BODY="$(create_session_payload "${SCOPE}" true)"
 SESS1_JSON="$(curl -fsS "${CURL_OPTS[@]}" -X POST "${AUTH_HEADER[@]}" \
   -H "Content-Type: application/json" \
@@ -195,13 +203,13 @@ echo "    Created session 1: ${SESS1_ID}"
 
 SESS1_OUT="$(curl -fsS "${CURL_STREAM_OPTS[@]}" -N -X POST "${AUTH_HEADER[@]}" \
   -H "Content-Type: application/json" \
-  -d '{"message":"Give me the 10-day weather forecast for Tokyo. I prefer Celsius and concise bullets."}' \
+  -d '{"message":"What is the current weather in Tokyo? I prefer Celsius and concise bullets."}' \
   "${BASE_URL}/v1/sessions/${SESS1_ID}/messages")"
 printf '%s\n' "${SESS1_OUT}"
 printf '%s' "${SESS1_OUT}" | assert_forecast_sse "session 1" true
 echo ""
 
-echo "==> [3/6] Session 2: 10-day London forecast (verifying cross-session memory recall)"
+echo "==> [3/6] Session 2: Current London weather (verifying cross-session memory recall)"
 SESS2_BODY="$(create_session_payload "${SCOPE}" true)"
 SESS2_JSON="$(curl -fsS "${CURL_OPTS[@]}" -X POST "${AUTH_HEADER[@]}" \
   -H "Content-Type: application/json" \
@@ -213,7 +221,7 @@ echo "    Created session 2: ${SESS2_ID}"
 
 SESS2_OUT="$(curl -fsS "${CURL_STREAM_OPTS[@]}" -N -X POST "${AUTH_HEADER[@]}" \
   -H "Content-Type: application/json" \
-  -d '{"message":"Now give me the 10-day weather forecast for London."}' \
+  -d '{"message":"Now what is the current weather in London?"}' \
   "${BASE_URL}/v1/sessions/${SESS2_ID}/messages")"
 printf '%s\n' "${SESS2_OUT}"
 printf '%s' "${SESS2_OUT}" | assert_forecast_sse "session 2" false

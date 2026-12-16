@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted (amended 2026-12-16: switched weather retrieval from Open-Meteo to Google Maps MCP `lookup_weather` via Agent Identity Auth Manager and `internal/mcpproxy`, replacing `open-meteo-forecast` with the offline `weather-forecast-summary` skill so `SANDBOX_ALLOW_EGRESS` defaults to `false`).
 
 ## Context
 

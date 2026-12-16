@@ -103,7 +103,7 @@ make local-build      # Build ./bin/server and ./bin/gchat-adapter
 make local-run-stub   # Start server offline with StubHarness (zero GCP / zero agy)
 make local-run        # Start server locally with agy (in-memory state + local hands)
 make local-run-gchat  # (Optional) Start Google Chat adapter on :8081 targeting localhost:8080
-make smoke-test       # Run two-session 10-day weather SSE smoke test
+make smoke-test       # Run two-session weather SSE smoke test
 make gchat-smoke-test # (Optional) Simulate Google Workspace Add-on Chat interactions
 ```
 
@@ -118,15 +118,15 @@ make setup-infra
 # 2. Build and push Brain & Hands container images via Cloud Build
 make build
 
-# 3. Register the dynamic open-meteo-forecast skill in Agent Registry
+# 3. Register the dynamic offline weather-forecast-summary skill in Agent Registry
 make register-skills
 
-# 4. Deploy Cloud Run service with Cloud Run Sandbox
-make deploy
-
-# 5. (Optional) Provision native Cloud Run IAP + Google Maps MCP via Agent Identity Auth Manager
+# 4. Provision Google Maps MCP (provides lookup_weather) via Agent Identity Auth Manager
+#    and native Cloud Run IAP (optional: omit setup-iap / IAP_ENABLED if not using IAP)
 make setup-iap
 make setup-maps-mcp
+
+# 5. Deploy Cloud Run service with Cloud Run Sandbox (egress disabled by default)
 make deploy IAP_ENABLED=true OBO_PROVIDER=auth_manager
 
 # 6. Run end-to-end smoke test against the deployed Cloud Run service (impersonating the IAP smoke-test SA)
