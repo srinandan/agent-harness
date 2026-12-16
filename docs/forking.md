@@ -131,6 +131,7 @@ When `AGENT_REGISTRY_ENABLED=true`, `internal/mcpproxy` enforces Agent Registry'
 - **BFF 3LO OAuth callback proxy:** When the agent sits behind private Cloud Run IAP and a separate BFF calls it as a Service Account, set the Auth Manager provider's `--three-legged-oauth-default-continue-uri` to the BFF (for example `https://<bff-host>/auth/callback`). Have the BFF validate CSRF state and `POST` to the agent's `/v1/auth/finalize` under the BFF's IAP Service Account identity, preserving pending prompt context in a short-lived `HttpOnly` cookie when Cloud Run URL aliases differ.
 - **Canonical Google OAuth scopes in Agent Registry Bindings:** Pass canonical scope URIs (for example `openid,https://www.googleapis.com/auth/userinfo.email`) rather than shorthand aliases like `email` in `--auth-provider-binding-scopes` so Auth Manager's granted-scope check matches Google OAuth's token response without looping consent.
 - **Skill discovery hygiene in `agents/*.md`:** Instruct downstream agents to call `search_skills` only (never `list_skills`) and grant per-skill `roles/agentregistry.viewer` via `gcloud agent-registry skills add-iam-policy-binding`. This prevents dumping hundreds of unrelated project or 1P skills into prompt context.
+- **Bring your own (BYO) Model Armor template:** Do not reference the sample `agent-harness` template from [`scripts/setup_infra.sh`](../scripts/setup_infra.sh). Provision your own self-contained Layer 2 regional template, grant the service's Agent Identity `roles/modelarmor.user`, and pass `MODEL_ARMOR_TEMPLATE_ID` (with `GOOGLE_CLOUD_PROJECT` and `MODEL_ARMOR_LOCATION`) or `MODEL_ARMOR_TEMPLATE`, keeping `MODEL_ARMOR_FAIL_CLOSED=true`. See [section 5](#5-configure-or-disable-model-armor-guardrails).
 
 ### Configurable A2A Agent Cards (ADR-0027)
 
@@ -217,7 +218,7 @@ To turn a full fork into a dedicated domain agent (such as a financial analyst, 
 
 Pick a distinct service name, Artifact Registry repository, and GEAP Agent Runtime display name so your fork deploys alongside other agents in the same GCP project:
 
-- Set `SERVICE_NAME`, `AR_REPO`, and `GEAP_ENGINE_DISPLAY_NAME` via environment variables (or update defaults in [`Makefile`](../Makefile) for `SERVICE_NAME`, and in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), [`scripts/build.sh`](../scripts/build.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh) for `AR_REPO` and `GEAP_ENGINE_DISPLAY_NAME`).
+- Set `SERVICE_NAME`, `AR_REPO`, and `GEAP_ENGINE_DISPLAY_NAME` via environment variables (or update defaults in [`Makefile`](../Makefile) for `SERVICE_NAME`, and in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), [`scripts/build.sh`](../scripts/build.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh) for `AR_REPO` and `GEAP_ENGINE_DISPLAY_NAME`). Also set dedicated `MODEL_ARMOR_TEMPLATE_ID` and `DLP_INSPECT_TEMPLATE_ID` values (see [section 5](#5-configure-or-disable-model-armor-guardrails)).
 - Update the Go module path in [`go.mod`](../go.mod) and import paths if you plan to import packages from this repo externally (optional for standalone deployments).
 
 ## 2. Replace the agent profile and system prompt
@@ -315,14 +316,42 @@ BASE_URL="${SERVICE_URL}" SMOKE_IMPERSONATE_SA="${SMOKE_SA}" make smoke-test
 
 Model Armor runs in two layers (see [ADR-0008](adr/0008-model-armor-dual-layer-guardrails.md)).
 
-To customize Model Armor for your domain (recommended):
+### Bring your own Layer 2 template
 
-- Set a fork-specific `MODEL_ARMOR_TEMPLATE_ID` (via [`Makefile`](../Makefile), [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), and [`scripts/deploy.sh`](../scripts/deploy.sh)) and `DLP_INSPECT_TEMPLATE_ID` (via [`scripts/setup_infra.sh`](../scripts/setup_infra.sh)).
-- Edit the Cloud DLP `infoTypes` and `customInfoTypes` in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh) to match the secrets, customer identifiers, or compliance patterns relevant to your domain.
-- Set `MODEL_ARMOR_FLOOR_MODE=inspect_only` if you want project-wide Layer 1 Floor Settings to audit without blocking, or keep the default `inspect_and_block`.
-- Optionally add `MODEL_ARMOR_RESPONSE_TEMPLATE` in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) if response screening should use a stricter template than prompt screening.
+Agent Harness supports BYO Layer 2 Model Armor templates. The default `agent-harness` Model Armor template and `agent-harness-secrets` Cloud DLP inspect template created by [`scripts/setup_infra.sh`](../scripts/setup_infra.sh) are test and sample templates for standalone Agent Harness testing only. They are not a shared contract, and nothing outside Agent Harness should depend on them.
 
-To disable Model Armor:
+Every forked project or downstream application that enables Model Armor must create its own self-contained Layer 2 regional Model Armor template outside the project-wide global floor settings:
+
+- **Floor-conforming filters:** Include RAI (`HATE_SPEECH`, `DANGEROUS`, `SEXUALLY_EXPLICIT`, `HARASSMENT`), prompt-injection and jailbreak, and malicious-URI filters directly in your template at thresholds equal to or stricter than your project floor. Agent Harness uses this single template to screen MCP tool outputs (when `MODEL_ARMOR_SCREEN_TOOL_OUTPUT=true`, the default), and those calls bypass the GEAP (`AI_PLATFORM`) Layer 1 floor.
+- **Dedicated Cloud DLP inspect template:** Attach a regional DLP inspect template via `sdpSettings.advancedConfig.inspectTemplate` covering both secrets and credentials (such as API keys, auth tokens, and cloud credentials) and your fork's domain-specific PII.
+- **Template metadata (recommended):** Set `templateMetadata` with `logTemplateOperations: true`, `logSanitizeOperations: true`, and `multiLanguageDetection.enableMultiLanguageDetection: true` (matching the reference payload in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh)).
+- **IAM and floor mode:** Grant your Cloud Run Agent Identity `roles/modelarmor.user`. Set `MODEL_ARMOR_FLOOR_MODE=inspect_only` if project-wide Layer 1 floor settings should audit without blocking, or keep the default `inspect_and_block`.
+
+Configure runtime screening with either a template ID or a full resource name, and keep `MODEL_ARMOR_FAIL_CLOSED=true` so screening errors block instead of passing uninspected text:
+
+```shell
+# Option 1: same-project template ID (used with GOOGLE_CLOUD_PROJECT and MODEL_ARMOR_LOCATION)
+MODEL_ARMOR_ENABLED=true
+MODEL_ARMOR_LOCATION="${REGION}"
+MODEL_ARMOR_TEMPLATE_ID="my-app-guardrail"
+MODEL_ARMOR_FAIL_CLOSED=true
+
+# Option 2: full resource name (overrides MODEL_ARMOR_TEMPLATE_ID; supports cross-project templates)
+MODEL_ARMOR_ENABLED=true
+MODEL_ARMOR_TEMPLATE="projects/${PROJECT_ID}/locations/${REGION}/templates/my-app-guardrail"
+MODEL_ARMOR_FAIL_CLOSED=true
+```
+
+For full forks using the shipped scripts, update the Cloud DLP `infoTypes` and `customInfoTypes` in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh) and pass fork-specific template IDs rather than using the defaults:
+
+```shell
+DLP_INSPECT_TEMPLATE_ID="my-app-secrets" MODEL_ARMOR_TEMPLATE_ID="my-app-guardrail" make setup-infra
+make deploy MODEL_ARMOR_TEMPLATE_ID="my-app-guardrail" MODEL_ARMOR_FAIL_CLOSED=true
+```
+
+If you manage your Layer 2 template outside [`scripts/setup_infra.sh`](../scripts/setup_infra.sh), run `make setup-infra SETUP_MODEL_ARMOR=false` so the script skips creating the sample templates and patching project-wide floor settings (it still enables `modelarmor.googleapis.com` and binds `roles/modelarmor.user`). To use `MODEL_ARMOR_TEMPLATE` (Option 2), or to configure a separate `MODEL_ARMOR_RESPONSE_TEMPLATE` or `MODEL_ARMOR_TOOL_TEMPLATE`, add those variables to [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl) or your Option A Cloud Run service manifest.
+
+### Disable Model Armor
 
 - Skip provisioning in `make setup-infra` with `SETUP_MODEL_ARMOR=false`.
 - Disable runtime screening on Cloud Run with `MODEL_ARMOR_ENABLED=false` (selects `guardrails.Noop` and restores direct `text_delta` streaming).
@@ -424,6 +453,8 @@ export REGION="us-central1"
 export SERVICE_NAME="retail-analyst"
 export AR_REPO="retail-analyst"
 export GEAP_ENGINE_DISPLAY_NAME="retail-analyst-state"
+export MODEL_ARMOR_TEMPLATE_ID="retail-analyst"
+export DLP_INSPECT_TEMPLATE_ID="retail-analyst-secrets"
 ```
 
 #### 3a. Enable required APIs
@@ -543,8 +574,9 @@ Notice how both MCP servers share the same loopback proxy with zero secrets in t
 
 ### Step 4: Configure Model Armor DLP and runtime env vars
 
-1. Customize the Cloud DLP `infoTypes` in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh) (for example, adding `EMAIL_ADDRESS`, `PHONE_NUMBER`, and `CREDIT_CARD_NUMBER`) so sensitive customer PII returned by accidental queries is blocked before streaming to the analyst.
-2. Set your Cloud Run deployment parameters as `make deploy` overrides (or in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl)):
+1. Use dedicated `MODEL_ARMOR_TEMPLATE_ID` (`retail-analyst`) and `DLP_INSPECT_TEMPLATE_ID` (`retail-analyst-secrets`) values instead of the sample `agent-harness` defaults (see [section 5](#5-configure-or-disable-model-armor-guardrails)), and keep `MODEL_ARMOR_FAIL_CLOSED=true`.
+2. Customize the Cloud DLP `infoTypes` in [`scripts/setup_infra.sh`](../scripts/setup_infra.sh) (for example, adding `EMAIL_ADDRESS`, `PHONE_NUMBER`, and `CREDIT_CARD_NUMBER`) so sensitive customer PII returned by accidental queries is blocked before streaming to the analyst.
+3. Set your Cloud Run deployment parameters as `make deploy` overrides (or in [`deploy/service.yaml.tmpl`](../deploy/service.yaml.tmpl)):
    - `HARNESS_AGENT_FILE=/app/agents/analyst.md`
    - `OBO_PROVIDER=auth_manager` (region defaults to `GOOGLE_CLOUD_LOCATION` via `OBO_AUTH_MANAGER_LOCATION` in `service.yaml.tmpl`)
    - `IAP_ENABLED=true` (recommended on Cloud Run so IAP handles Google Sign-In and injects a signed `X-Goog-IAP-JWT-Assertion`; if running behind a BFF that forwards end-user OIDC tokens in `X-User-Assertion`, also set `OBO_USER_ASSERTION_JWT_AUDIENCE` and `OBO_TRUSTED_ASSERTION_SUBJECTS`)
@@ -555,7 +587,9 @@ Notice how both MCP servers share the same loopback proxy with zero secrets in t
 
 ```bash
 # 1. Provision GCP infrastructure (Artifact Registry, GEAP, Model Armor, Agent Identity IAM)
-make setup-infra GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
+DLP_INSPECT_TEMPLATE_ID="${DLP_INSPECT_TEMPLATE_ID}" \
+  MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID}" \
+  make setup-infra GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
   AR_REPO="${AR_REPO}" GEAP_ENGINE_DISPLAY_NAME="${GEAP_ENGINE_DISPLAY_NAME}"
 
 # 2. Build Brain and Hands images
@@ -564,6 +598,7 @@ make build GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}
 # 3. Deploy the Cloud Run service (initial deploy registers the service in Agent Registry)
 make deploy GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
   AR_REPO="${AR_REPO}" HARNESS_AGENT_FILE=/app/agents/analyst.md \
+  MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID}" MODEL_ARMOR_FAIL_CLOSED=true \
   SANDBOX_ALLOW_EGRESS=false
 
 # 4. Run Step 3c above to bind BigQuery (OneMCP) + google-maps, provision IAP + smoke SA,
@@ -571,6 +606,7 @@ make deploy GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION
 make setup-iap GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}"
 make deploy GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" SERVICE_NAME="${SERVICE_NAME}" \
   AR_REPO="${AR_REPO}" HARNESS_AGENT_FILE=/app/agents/analyst.md \
+  MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID}" MODEL_ARMOR_FAIL_CLOSED=true \
   IAP_ENABLED=true OBO_PROVIDER=auth_manager SANDBOX_ALLOW_EGRESS=false
 ```
 

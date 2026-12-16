@@ -20,7 +20,7 @@
 #      identityType=AGENT_IDENTITY to back Sessions and Memory Bank
 #   4. Grants least-privilege IAM roles to the Cloud Run SPIFFE Agent Identity
 #   5. Configures Model Armor dual-layer guardrails (Layer 1 Floor Settings +
-#      Layer 2 regional DLP inspect template and Model Armor template)
+#      Layer 2 sample/test regional DLP inspect template and Model Armor template)
 #   6. Ensures Cloud Firestore Native database + expireAt TTL policy for
 #      text-only workspace persistence (ADR-0026) when enabled
 set -euo pipefail
@@ -38,6 +38,11 @@ WORKSPACE_PERSISTENCE_ENABLED="${WORKSPACE_PERSISTENCE_ENABLED:-true}"
 WORKSPACE_FIRESTORE_DATABASE="${WORKSPACE_FIRESTORE_DATABASE:-(default)}"
 WORKSPACE_FIRESTORE_LOCATION="${WORKSPACE_FIRESTORE_LOCATION:-${REGION}}"
 MODEL_ARMOR_FLOOR_MODE="${MODEL_ARMOR_FLOOR_MODE:-inspect_and_block}"
+# The default 'agent-harness' Layer 2 Model Armor template and
+# 'agent-harness-secrets' DLP inspect template are sample/test templates for
+# standalone agent-harness testing only (not a shared contract). Downstream and
+# forked applications must provision their own self-contained Layer 2 template
+# (BYO) and pass MODEL_ARMOR_TEMPLATE_ID or MODEL_ARMOR_TEMPLATE.
 MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-agent-harness}"
 DLP_INSPECT_TEMPLATE_ID="${DLP_INSPECT_TEMPLATE_ID:-agent-harness-secrets}"
 
@@ -367,6 +372,14 @@ if [[ "${SETUP_MODEL_ARMOR}" == "true" ]]; then
         }
       }
     }" >/dev/null
+
+  # Sample/test Layer 2 templates for standalone agent-harness testing only.
+  # Downstream and forked applications must provision their own self-contained
+  # Layer 2 template (BYO) via MODEL_ARMOR_TEMPLATE_ID or MODEL_ARMOR_TEMPLATE
+  # instead of depending on 'agent-harness' or 'agent-harness-secrets'.
+  if [[ "${MODEL_ARMOR_TEMPLATE_ID}" == "agent-harness" || "${DLP_INSPECT_TEMPLATE_ID}" == "agent-harness-secrets" ]]; then
+    echo "    Note: default 'agent-harness' / 'agent-harness-secrets' templates are sample/test templates for standalone testing only; downstream apps must provision their own Layer 2 template (BYO)."
+  fi
 
   DLP_BASE="https://dlp.googleapis.com/v2/projects/${PROJECT_ID}/locations/${REGION}/inspectTemplates"
   DLP_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${REGION}/inspectTemplates/${DLP_INSPECT_TEMPLATE_ID}"
