@@ -142,20 +142,21 @@ func TestAgentCardSchemaCompliance(t *testing.T) {
 				},
 			},
 		}
+		const secretToken = "eyJ-super-secret-jwt-token-do-not-leak"
 		srv := newServerForTest(testServerConfig{
-			Sessions:      store,
-			Memories:      store,
-			Hands:         exec,
-			HandsMCP:      mcpSrv,
-			Harness:       brain.StubHarness{},
-			StaticSkills:  providers.NewStaticSkillProvider("../../skills"),
-			DynamicSkills: dynSkills,
-			AgentName:     "agent-harness-default",
+			Sessions:         store,
+			Memories:         store,
+			Hands:            exec,
+			HandsMCP:         mcpSrv,
+			Harness:          brain.StubHarness{},
+			StaticSkills:     providers.NewStaticSkillProvider("../../skills"),
+			DynamicSkills:    dynSkills,
+			AgentName:        "agent-harness-default",
+			A2ATokenVerifier: mapTokenVerifier{secretToken: {Subject: "accounts.google.com:u1"}},
 		})
 		handler := srv.Handler()
 
 		// 1. Authenticated /.well-known/agent-card.json advertises A2A v1.0 securitySchemes & securityRequirements without leaking token.
-		const secretToken = "eyJ-super-secret-jwt-token-do-not-leak"
 		req := httptest.NewRequest(http.MethodGet, "https://agent.run.app/.well-known/agent-card.json", nil)
 		req.Header.Set("Authorization", "Bearer "+secretToken)
 		rec := httptest.NewRecorder()

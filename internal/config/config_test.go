@@ -317,6 +317,7 @@ func TestLoadFromEnv(t *testing.T) {
 		{
 			name: "obo auth_manager and caller jwt audience",
 			env: map[string]string{
+				"GOOGLE_CLOUD_PROJECT":              "demo-project",
 				"CALLER_VERIFY_JWT_AUDIENCE":        "https://caller.run.app",
 				"OBO_PROVIDER":                      "auth_manager",
 				"OBO_AUTH_MANAGER_LOCATION":         "us-central1",
@@ -358,6 +359,7 @@ func TestLoadFromEnv(t *testing.T) {
 		{
 			name: "obo auth_manager defaults location to regional GEAP_LOCATION instead of global",
 			env: map[string]string{
+				"GOOGLE_CLOUD_PROJECT":        "demo-project",
 				"OBO_PROVIDER":                "auth_manager",
 				"OBO_ALLOW_UNVERIFIED_CALLER": "true",
 				"GOOGLE_CLOUD_LOCATION":       "global",
@@ -372,6 +374,7 @@ func TestLoadFromEnv(t *testing.T) {
 		{
 			name: "obo auth_manager valid with IAP_VERIFY_JWT_AUDIENCE",
 			env: map[string]string{
+				"GOOGLE_CLOUD_PROJECT":    "demo-project",
 				"OBO_PROVIDER":            "auth_manager",
 				"IAP_VERIFY_JWT_AUDIENCE": "/projects/123456789012/locations/us-central1/services/agent-harness",
 				"IAP_JWKS_URL":            "https://iap-jwks.example/keys",
@@ -384,9 +387,78 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 		},
 		{
-			name:    "obo requires caller jwt audience unless dev override set",
-			env:     map[string]string{"OBO_PROVIDER": "auth_manager"},
+			name:    "obo auth_manager requires GOOGLE_CLOUD_PROJECT",
+			env:     map[string]string{"OBO_PROVIDER": "auth_manager", "CALLER_VERIFY_JWT_AUDIENCE": "https://caller.run.app"},
+			wantErr: "GOOGLE_CLOUD_PROJECT is required when OBO_PROVIDER=auth_manager",
+		},
+		{
+			name: "obo requires caller jwt audience unless dev override set",
+			env: map[string]string{
+				"GOOGLE_CLOUD_PROJECT": "demo-project",
+				"OBO_PROVIDER":         "auth_manager",
+			},
 			wantErr: "CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required",
+		},
+		{
+			name: "obo allow unverified caller rejected on Cloud Run",
+			env: map[string]string{
+				"K_SERVICE":                   "agent-harness",
+				"HANDS_MODE":                  "cloudrun",
+				"SANDBOX_TEMPLATE":            "hands-python",
+				"OBO_ALLOW_UNVERIFIED_CALLER": "true",
+			},
+			wantErr: "OBO_ALLOW_UNVERIFIED_CALLER=true is disallowed",
+		},
+		{
+			name: "obo allow unverified caller rejected on Cloud Run even with loopback LISTEN_ADDR",
+			env: map[string]string{
+				"K_SERVICE":                   "agent-harness",
+				"HANDS_MODE":                  "cloudrun",
+				"SANDBOX_TEMPLATE":            "hands-python",
+				"LISTEN_ADDR":                 "127.0.0.1",
+				"OBO_ALLOW_UNVERIFIED_CALLER": "true",
+			},
+			wantErr: "OBO_ALLOW_UNVERIFIED_CALLER=true is disallowed",
+		},
+		{
+			name: "obo allow unverified caller rejected on non-loopback LISTEN_ADDR",
+			env: map[string]string{
+				"LISTEN_ADDR":                 "0.0.0.0",
+				"OBO_ALLOW_UNVERIFIED_CALLER": "true",
+			},
+			wantErr: "OBO_ALLOW_UNVERIFIED_CALLER=true is disallowed",
+		},
+		{
+			name: "obo allow unverified caller rejected on IPv6 wildcard LISTEN_ADDR",
+			env: map[string]string{
+				"LISTEN_ADDR":                 "::",
+				"OBO_ALLOW_UNVERIFIED_CALLER": "true",
+			},
+			wantErr: "OBO_ALLOW_UNVERIFIED_CALLER=true is disallowed",
+		},
+		{
+			name: "obo allow unverified caller allowed on local IPv6 loopback",
+			env: map[string]string{
+				"LISTEN_ADDR":                 "::1",
+				"OBO_ALLOW_UNVERIFIED_CALLER": "true",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if !cfg.OBOAllowUnverifiedCaller || cfg.ListenAddr != "::1" {
+					t.Fatalf("unexpected config: allow=%v listen=%q", cfg.OBOAllowUnverifiedCaller, cfg.ListenAddr)
+				}
+			},
+		},
+		{
+			name: "obo allow unverified caller allowed on localhost",
+			env: map[string]string{
+				"LISTEN_ADDR":                 "localhost",
+				"OBO_ALLOW_UNVERIFIED_CALLER": "true",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if !cfg.OBOAllowUnverifiedCaller {
+					t.Fatalf("expected OBOAllowUnverifiedCaller=true")
+				}
+			},
 		},
 		{
 			name:    "obo sts missing endpoint",
