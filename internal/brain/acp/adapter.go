@@ -64,11 +64,15 @@ type AdapterOptions struct {
 	SlotAcquireTimeout  time.Duration // defaults to 15s; bounded wait when all slots are busy
 	SessionSetupTimeout time.Duration // defaults to 30s; bounds initialize/session_new/set_model (B-6)
 	SessionCWD          string        // optional read-only empty directory for ACP session cwd (never the session workspace)
-	PermissionConfig    PermissionPolicyConfig
-	CaptureContent      bool
-	Now                 func() time.Time
-	Env                 []string
-	Logger              *slog.Logger
+	// SessionMetaBuilder optionally builds harness-specific `_meta` metadata
+	// attached to `session/new` (for example, eager MCP server lists or a
+	// system prompt append hint) from the converted MCP server descriptors.
+	SessionMetaBuilder func(mcpServers []MCPServer) map[string]any
+	PermissionConfig   PermissionPolicyConfig
+	CaptureContent     bool
+	Now                func() time.Time
+	Env                []string
+	Logger             *slog.Logger
 }
 
 type activeSession struct {
@@ -708,7 +712,12 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 		// sandbox-writable session workspace) with a bounded setup timeout so a
 		// wedged initialize/session_new cannot hang forever (B-6).
 		newSessCtx, cancelNewSess := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
-		res, err := client.NewSessionWithInfo(newSessCtx, sessionCWD, ConvertMCPServers(req.MCPServers))
+		acpServers := ConvertMCPServers(req.MCPServers)
+		var sessionMeta map[string]any
+		if a.opts.SessionMetaBuilder != nil {
+			sessionMeta = a.opts.SessionMetaBuilder(acpServers)
+		}
+		res, err := client.NewSessionWithMeta(newSessCtx, sessionCWD, acpServers, sessionMeta)
 		cancelNewSess()
 		if err != nil {
 			a.dropReservation(req.SessionID, entry)

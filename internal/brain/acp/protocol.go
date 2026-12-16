@@ -85,8 +85,9 @@ type MCPServer struct {
 
 // SessionNewParams creates a new ACP session rooted at CWD with attached MCPs.
 type SessionNewParams struct {
-	CWD        string      `json:"cwd"`
-	MCPServers []MCPServer `json:"mcpServers"`
+	CWD        string         `json:"cwd"`
+	MCPServers []MCPServer    `json:"mcpServers"`
+	Meta       map[string]any `json:"_meta,omitempty"`
 }
 
 // SessionModels reports model selection metadata returned by session/new.
@@ -183,6 +184,7 @@ type PermissionOption struct {
 // PermissionToolCall identifies the action the agent is asking to perform.
 type PermissionToolCall struct {
 	ToolCallID string          `json:"toolCallId"`
+	Name       string          `json:"name,omitempty"`
 	Title      string          `json:"title"`
 	Kind       string          `json:"kind"`
 	RawInput   json.RawMessage `json:"rawInput,omitempty"`

@@ -644,3 +644,120 @@ func TestBindingsCacheNotPoisonedByTransientOrCanceledToolSpec(t *testing.T) {
 		t.Fatalf("expected 403 fallback to be cached, hits went %d -> %d", hitsAfter403, bindingHits.Load())
 	}
 }
+
+func TestAgentRegistryBoundMCPServersUsesSearchByURN(t *testing.T) {
+	var listCalls, globalSearchCalls, regionalSearchCalls atomic.Int32
+	var lastSearchString atomic.Value
+	var searchStatus atomic.Int32
+	searchStatus.Store(http.StatusOK)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/projects/demo-proj/locations/us-central1/bindings:fetchAvailable":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"bindings": []map[string]any{
+					{
+						"target": map[string]string{
+							"identifier": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:google-maps",
+						},
+					},
+					{
+						"target": map[string]string{
+							"identifier": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:weather-api",
+						},
+					},
+				},
+			})
+		case "/v1/projects/demo-proj/locations/us-central1/mcpServers:search":
+			regionalSearchCalls.Add(1)
+			if st := int(searchStatus.Load()); st != http.StatusOK {
+				http.Error(w, "unsupported", st)
+				return
+			}
+			var req arSearchMCPServersRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			lastSearchString.Store(req.SearchString)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"mcpServers": []map[string]any{
+					{
+						"name":        "projects/demo-proj/locations/us-central1/mcpServers/s1",
+						"mcpServerId": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:google-maps",
+						"interfaces":  []map[string]string{{"url": "https://mapstools.googleapis.com/mcp", "protocolBinding": "JSONRPC"}},
+					},
+					{
+						"name":        "projects/demo-proj/locations/us-central1/mcpServers/s2",
+						"mcpServerId": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:weather-api",
+						"interfaces":  []map[string]string{{"url": "https://weather.example.com/mcp", "protocolBinding": "JSONRPC"}},
+					},
+				},
+			})
+		case "/v1/projects/demo-proj/locations/global/mcpServers:search":
+			globalSearchCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"mcpServers": []any{}})
+		case "/v1/projects/demo-proj/locations/us-central1/mcpServers":
+			listCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"mcpServers": []map[string]any{
+					{
+						"name":        "projects/demo-proj/locations/us-central1/mcpServers/s1",
+						"mcpServerId": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:google-maps",
+						"interfaces":  []map[string]string{{"url": "https://mapstools.googleapis.com/mcp", "protocolBinding": "JSONRPC"}},
+					},
+					{
+						"name":        "projects/demo-proj/locations/us-central1/mcpServers/s2",
+						"mcpServerId": "urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:weather-api",
+						"interfaces":  []map[string]string{{"url": "https://weather.example.com/mcp", "protocolBinding": "JSONRPC"}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:        "demo-proj",
+		Location:         "global",
+		BindingsLocation: "us-central1",
+		BindingsBaseURL:  srv.URL + "/v1",
+		SourceAgentURN:   "urn:agent:run:demo-proj:agent-harness",
+		Tokens:           gcpauth.StaticTokenProvider("tok"),
+		HTTPClient:       srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := p.ListBoundMCPServers(context.Background())
+	if err != nil || len(got) != 2 {
+		t.Fatalf("ListBoundMCPServers = (%+v, %v), want 2 servers", got, err)
+	}
+	if listCalls.Load() != 0 {
+		t.Fatalf("expected 0 list calls when :search succeeds, got %d", listCalls.Load())
+	}
+	if globalSearchCalls.Load() != 0 {
+		t.Fatalf("expected early stop before global search once all URNs resolved, got %d", globalSearchCalls.Load())
+	}
+	if regionalSearchCalls.Load() != 1 {
+		t.Fatalf("expected 1 batched regional search call, got %d", regionalSearchCalls.Load())
+	}
+	q, _ := lastSearchString.Load().(string)
+	if !strings.Contains(q, `mcpServerId="urn:mcp:projects-123:projects:123:locations:us-central1:agentregistry:services:google-maps"`) || !strings.Contains(q, " OR ") {
+		t.Fatalf("unexpected searchString: %q", q)
+	}
+
+	// Falls back cleanly to list when :search returns 501.
+	p.InvalidateBindingsCache()
+	searchStatus.Store(http.StatusNotImplemented)
+	got, err = p.ListBoundMCPServers(context.Background())
+	if err != nil || len(got) != 2 {
+		t.Fatalf("fallback ListBoundMCPServers = (%+v, %v), want 2 servers", got, err)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected 1 fallback list call on 501, got %d", listCalls.Load())
+	}
+}

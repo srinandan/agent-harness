@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -69,10 +70,14 @@ type Options struct {
 	EmptySpecPolicy        string // "fallback_screened" (default) or "deny"
 	AuditDrift             bool
 	ReservedForwardHeaders []string
-	Transport              http.RoundTripper
-	GenAI                  *telemetry.GenAI
-	Logger                 *slog.Logger
-	Now                    func() time.Time
+	// AllowedToolPrefixes optionally restricts which tools are disclosed in
+	// tools/list and LookupToolSchema for explicitly listed servers (keyed by
+	// server name, e.g. matching acp.PermissionPolicyConfig.ReadOnlyServers).
+	AllowedToolPrefixes map[string][]string
+	Transport           http.RoundTripper
+	GenAI               *telemetry.GenAI
+	Logger              *slog.Logger
+	Now                 func() time.Time
 }
 
 // UpstreamSpec describes an upstream MCP server registered with the loopback
@@ -131,8 +136,9 @@ type upstreamTarget struct {
 }
 
 type sessionUpstreams struct {
-	targets    map[string]upstreamTarget
-	lastAccess time.Time
+	targets     map[string]upstreamTarget
+	toolSchemas map[string]map[string]json.RawMessage // server_name -> tool_name -> raw tool JSON
+	lastAccess  time.Time
 }
 
 type activeTurn struct {
@@ -162,6 +168,7 @@ type Proxy struct {
 	auditDrift                bool
 	reservedForwardHeaders    map[string]struct{}
 	reservedForwardHeaderKeys []string
+	allowedToolPrefixes       map[string][]string
 	transport                 http.RoundTripper
 	genAI                     *telemetry.GenAI
 	logger                    *slog.Logger
@@ -274,6 +281,7 @@ func StartProxy(opts Options) (*Proxy, error) {
 		auditDrift:                opts.AuditDrift,
 		reservedForwardHeaders:    reservedForwardSet,
 		reservedForwardHeaderKeys: reservedForwardKeys,
+		allowedToolPrefixes:       normalizeAllowedToolPrefixes(opts.AllowedToolPrefixes),
 		transport:                 transport,
 		genAI:                     opts.GenAI,
 		logger:                    logger,
@@ -484,6 +492,9 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 	prev, existed := sess.targets[name]
 	targetChanged = existed && prev.Fingerprint != target.Fingerprint
 	sess.targets[name] = target
+	if targetChanged && sess.toolSchemas != nil {
+		delete(sess.toolSchemas, name)
+	}
 	p.upstreamMu.Unlock()
 
 	for _, evicted := range evictedSessions {
@@ -534,6 +545,9 @@ func (p *Proxy) PruneSessionTargets(sessionID string, keep map[string]struct{}) 
 		for name := range sess.targets {
 			if _, ok := keep[name]; !ok {
 				delete(sess.targets, name)
+				if sess.toolSchemas != nil {
+					delete(sess.toolSchemas, name)
+				}
 				removed = append(removed, name)
 			}
 		}
@@ -1030,8 +1044,10 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		strings.HasPrefix(ct, "application/json") &&
 		respEncOK && respEnc == ""
 
+	isToolsList := isJSONRPC && rpcReq.Method == "tools/list"
+	hasCursor := isToolsList && toolsListHasCursor(rpcReq)
 	guardrailActive := p.guardrail != nil && p.guardrail.Enabled()
-	if schemaTier == schemaTierEmptySpec && isJSONRPC && rpcReq.Method == "tools/list" {
+	if schemaTier == schemaTierEmptySpec && isToolsList {
 		p.genAI.RecordMCPSchemaDecision(spanCtx, target.Name, schemaTierEmptySpec, "empty_spec_fallback")
 		p.logger.WarnContext(spanCtx, "mcp_schema_empty_spec_fallback",
 			"session_id", sessionID,
@@ -1064,6 +1080,16 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 				endSpan(http.StatusBadGateway, false, filterErr)
 				return
 			}
+			prefixFiltered, _, prefixErr := p.filterToolsListJSONByPrefix(target.Name, filtered)
+			if prefixErr != nil {
+				w.Header().Del("Content-Length")
+				w.Header().Del("Content-Encoding")
+				writeProxyError(w, true, rpcReq, http.StatusBadGateway,
+					fmt.Sprintf("failed to filter tools/list for %q", target.Name))
+				endSpan(http.StatusBadGateway, false, prefixErr)
+				return
+			}
+			filtered = prefixFiltered
 			if guardrailActive {
 				if ok, blockMsg := p.screenToolResponse(spanCtx, sessionID, target.Name, extractScreenableText(string(filtered))); !ok {
 					w.Header().Del("Content-Length")
@@ -1073,6 +1099,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			p.cacheToolsList(sessionID, target.Name, outCT, filtered, hasCursor)
 			w.Header().Del("Content-Encoding")
 			w.Header().Del("Content-Length")
 			w.Header().Set("Content-Type", outCT)
@@ -1093,8 +1120,8 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			w.Header().Del("Content-Encoding")
 			w.Header().Del("Content-Length")
 		}
-		if isJSONRPC && rpcReq.Method == "tools/list" && resp.StatusCode == http.StatusOK && strings.HasPrefix(ct, "application/json") {
-			rewritten, modified, inlineErr := inlineToolsListSchemaRefs(rawResp)
+		if isToolsList && resp.StatusCode == http.StatusOK {
+			rewritten, outCT, modified, inlineErr := p.finalizeToolsListResponse(sessionID, target.Name, ct, rawResp, hasCursor)
 			if inlineErr != nil {
 				w.Header().Del("Content-Length")
 				w.Header().Del("Content-Encoding")
@@ -1105,15 +1132,22 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			if modified {
 				w.Header().Del("Content-Length")
+				if outCT != "" {
+					w.Header().Set("Content-Type", outCT)
+				}
 				rawResp = rewritten
 			}
 		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(rawResp) //nolint:gosec // Loopback MCP proxy forwarding Model Armor-screened JSON-RPC response to ACP client.
-	} else if isJSONRPC && rpcReq.Method == "tools/list" && isJSONResp {
-		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
-		if readErr == nil && len(rawResp) <= maxProxyBodyBytes {
-			rewritten, modified, inlineErr := inlineToolsListSchemaRefs(rawResp)
+	} else if isToolsList && resp.StatusCode == http.StatusOK && (isJSONResp || (respEncOK && (respEnc == "" || respEnc == "gzip") && (strings.HasPrefix(ct, "application/json") || strings.HasPrefix(ct, "text/event-stream")))) {
+		rawResp, readErr := readDecompressedResponseBody(resp)
+		if readErr == nil {
+			if respEnc == "gzip" {
+				w.Header().Del("Content-Encoding")
+				w.Header().Del("Content-Length")
+			}
+			rewritten, outCT, modified, inlineErr := p.finalizeToolsListResponse(sessionID, target.Name, ct, rawResp, hasCursor)
 			if inlineErr != nil {
 				w.Header().Del("Content-Length")
 				w.Header().Del("Content-Encoding")
@@ -1124,18 +1158,20 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			if modified {
 				w.Header().Del("Content-Length")
-				w.WriteHeader(resp.StatusCode)
-				_, _ = w.Write(rewritten)
-			} else {
-				w.WriteHeader(resp.StatusCode)
-				_, _ = w.Write(rawResp)
+				if outCT != "" {
+					w.Header().Set("Content-Type", outCT)
+				}
+				rawResp = rewritten
 			}
-		} else {
 			w.WriteHeader(resp.StatusCode)
-			if len(rawResp) > 0 {
-				_, _ = w.Write(rawResp)
-			}
-			streamResponseBody(w, resp.Body)
+			_, _ = w.Write(rawResp) //nolint:gosec // Loopback MCP proxy forwarding filtered/inlined JSON-RPC tools/list response.
+		} else {
+			w.Header().Del("Content-Encoding")
+			w.Header().Del("Content-Length")
+			writeProxyError(w, true, rpcReq, http.StatusBadGateway,
+				fmt.Sprintf("failed to read upstream tools/list for %q", target.Name))
+			endSpan(http.StatusBadGateway, false, readErr)
+			return
 		}
 	} else {
 		w.WriteHeader(resp.StatusCode)

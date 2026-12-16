@@ -30,6 +30,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -592,7 +593,17 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 		return []MCPServerConfig{}, nil
 	}
 
-	serversByURN, err := p.indexMCPServersByURN(ctx)
+	targetURNs := make([]string, 0, len(mcpBindings))
+	seenURNs := make(map[string]struct{}, len(mcpBindings))
+	for _, b := range mcpBindings {
+		if id := strings.TrimSpace(b.Target.Identifier); id != "" {
+			if _, dup := seenURNs[id]; !dup {
+				seenURNs[id] = struct{}{}
+				targetURNs = append(targetURNs, id)
+			}
+		}
+	}
+	serversByURN, err := p.indexMCPServersByURN(ctx, targetURNs)
 	if err != nil {
 		return nil, err
 	}
@@ -1053,23 +1064,112 @@ func (p *AgentRegistryProvider) fetchAvailableBindings(ctx context.Context, sour
 	return out, nil
 }
 
-func (p *AgentRegistryProvider) indexMCPServersByURN(ctx context.Context) (map[string]arMCPServer, error) {
-	index := make(map[string]arMCPServer)
+const maxSearchURNsPerBatch = 10
+
+type arSearchMCPServersRequest struct {
+	SearchString string `json:"searchString,omitempty"`
+	PageSize     int    `json:"pageSize,omitempty"`
+	PageToken    string `json:"pageToken,omitempty"`
+}
+
+func isSafeSearchURN(urn string) bool {
+	if urn == "" {
+		return false
+	}
+	for _, r := range urn {
+		if r <= 0x20 || r == 0x7f || r == '"' || r == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSearchUnsupported(err error) bool {
+	var statusErr *httpStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.status == http.StatusNotFound ||
+		statusErr.status == http.StatusMethodNotAllowed ||
+		statusErr.status == http.StatusNotImplemented
+}
+
+func (p *AgentRegistryProvider) indexMCPServersByURN(ctx context.Context, targetURNs []string) (map[string]arMCPServer, error) {
+	index := make(map[string]arMCPServer, len(targetURNs))
+	remaining := make(map[string]struct{}, len(targetURNs))
+	allSafe := true
+	for _, raw := range targetURNs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if !isSafeSearchURN(id) {
+			allSafe = false
+		}
+		remaining[id] = struct{}{}
+	}
+	if len(remaining) == 0 {
+		return index, nil
+	}
+
 	locations := []string{p.bindingsLocation}
 	if p.location != "" && p.location != p.bindingsLocation {
 		locations = append(locations, p.location)
 	}
 	for _, loc := range locations {
-		endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/mcpServers", p.bindingsBaseURL, p.projectID, loc)
+		if len(remaining) == 0 {
+			break
+		}
+		if !allSafe {
+			if err := p.listMCPServersInLocation(ctx, loc, index, remaining); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := p.searchMCPServersByURNInLocation(ctx, loc, index, remaining); err != nil {
+			if isSearchUnsupported(err) {
+				if listErr := p.listMCPServersInLocation(ctx, loc, index, remaining); listErr != nil {
+					return nil, listErr
+				}
+				continue
+			}
+			return nil, err
+		}
+	}
+	return index, nil
+}
+
+func (p *AgentRegistryProvider) searchMCPServersByURNInLocation(ctx context.Context, loc string, index map[string]arMCPServer, remaining map[string]struct{}) error {
+	urns := make([]string, 0, len(remaining))
+	for id := range remaining {
+		urns = append(urns, id)
+	}
+	sort.Strings(urns)
+
+	endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/mcpServers:search", p.bindingsBaseURL, p.projectID, loc)
+	for start := 0; start < len(urns); start += maxSearchURNsPerBatch {
+		end := min(start+maxSearchURNsPerBatch, len(urns))
+		batch := urns[start:end]
+		clauses := make([]string, 0, len(batch))
+		for _, id := range batch {
+			clauses = append(clauses, fmt.Sprintf(`mcpServerId="%s"`, id))
+		}
+		searchString := strings.Join(clauses, " OR ")
 		pageToken := ""
 		for {
 			var page arListMCPServersResponse
-			if err := p.getJSON(ctx, endpoint, pageToken, &page); err != nil {
-				return nil, fmt.Errorf("agent registry list mcpServers (%s): %w", loc, err)
+			reqBody := arSearchMCPServersRequest{
+				SearchString: searchString,
+				PageSize:     100,
+				PageToken:    pageToken,
+			}
+			if err := p.postJSON(ctx, endpoint, reqBody, &page); err != nil {
+				return fmt.Errorf("agent registry search mcpServers (%s): %w", loc, err)
 			}
 			for _, srv := range page.MCPServers {
 				if id := strings.TrimSpace(srv.MCPServerID); id != "" {
 					index[id] = srv
+					delete(remaining, id)
 				}
 			}
 			if page.NextPageToken == "" {
@@ -1078,7 +1178,29 @@ func (p *AgentRegistryProvider) indexMCPServersByURN(ctx context.Context) (map[s
 			pageToken = page.NextPageToken
 		}
 	}
-	return index, nil
+	return nil
+}
+
+func (p *AgentRegistryProvider) listMCPServersInLocation(ctx context.Context, loc string, index map[string]arMCPServer, remaining map[string]struct{}) error {
+	endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/mcpServers", p.bindingsBaseURL, p.projectID, loc)
+	pageToken := ""
+	for {
+		var page arListMCPServersResponse
+		if err := p.getJSON(ctx, endpoint, pageToken, &page); err != nil {
+			return fmt.Errorf("agent registry list mcpServers (%s): %w", loc, err)
+		}
+		for _, srv := range page.MCPServers {
+			if id := strings.TrimSpace(srv.MCPServerID); id != "" {
+				index[id] = srv
+				delete(remaining, id)
+			}
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		pageToken = page.NextPageToken
+	}
+	return nil
 }
 
 func normalizeMCPName(id string) string {
@@ -1205,10 +1327,36 @@ func (p *AgentRegistryProvider) getJSON(ctx context.Context, endpoint, pageToken
 	return nil
 }
 
+func (p *AgentRegistryProvider) postJSON(ctx context.Context, endpoint string, payload, out any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode request for %s: %w", endpoint, err)
+	}
+	body, err := p.doRequest(ctx, http.MethodPost, endpoint, raw, "application/json")
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("decode response from %s: %w", endpoint, err)
+	}
+	return nil
+}
+
 func (p *AgentRegistryProvider) doGet(ctx context.Context, reqURL string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	return p.doRequest(ctx, http.MethodGet, reqURL, nil, "")
+}
+
+func (p *AgentRegistryProvider) doRequest(ctx context.Context, method, reqURL string, reqBody []byte, contentType string) ([]byte, error) {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		bodyReader = bytes.NewReader(reqBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("build request %s: %w", reqURL, err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	tok, err := p.tokens.AccessToken(ctx)
 	if err != nil {
@@ -1218,7 +1366,7 @@ func (p *AgentRegistryProvider) doGet(ctx context.Context, reqURL string) ([]byt
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", reqURL, err)
+		return nil, fmt.Errorf("%s %s: %w", method, reqURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 

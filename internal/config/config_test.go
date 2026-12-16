@@ -849,6 +849,7 @@ func TestLoadFromEnvRegistrySchemaAndUserAssertion(t *testing.T) {
 				"AGENT_REGISTRY_FETCH_SERVICE_SPECS": "false",
 				"MCP_SCHEMA_EMPTY_SPEC_POLICY":       "deny",
 				"MCP_SCHEMA_AUDIT_DRIFT":             "true",
+				"MCP_EAGER_SERVERS":                  "google_maps, portfolio-copilot-mcp, PORTFOLIO_COPILOT_MCP, ",
 			},
 			check: func(t *testing.T, cfg Config) {
 				if cfg.AgentRegistryFetchServiceSpecs {
@@ -859,6 +860,9 @@ func TestLoadFromEnvRegistrySchemaAndUserAssertion(t *testing.T) {
 				}
 				if !cfg.MCPSchemaAuditDrift {
 					t.Fatal("expected MCPSchemaAuditDrift=true")
+				}
+				if len(cfg.MCPEagerServers) != 2 || cfg.MCPEagerServers[0] != "google_maps" || cfg.MCPEagerServers[1] != "portfolio-copilot-mcp" {
+					t.Fatalf("MCPEagerServers = %#v, want [google_maps portfolio-copilot-mcp]", cfg.MCPEagerServers)
 				}
 			},
 		},

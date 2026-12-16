@@ -605,6 +605,59 @@ func TestSingleBindingSnapshot(t *testing.T) {
 	}
 }
 
+func TestGetMCPToolSchemaTool(t *testing.T) {
+	exec := NewLocalExecutor(t.TempDir())
+	plainSrv, err := StartMCPServer(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = plainSrv.Close(context.Background()) })
+
+	plainTools := plainSrv.dispatch(context.Background(), "sess-a", rpcRequest{JSONRPC: "2.0", ID: 1, Method: "tools/list"})
+	plainRaw, _ := json.Marshal(plainTools.Result)
+	if strings.Contains(string(plainRaw), "get_mcp_tool_schema") {
+		t.Fatalf("did not expect get_mcp_tool_schema advertised without lookup option: %s", plainRaw)
+	}
+
+	srv, err := StartMCPServer(exec, WithToolSchemaLookup(func(sessionID, serverName, toolName string) (json.RawMessage, bool) {
+		if sessionID == "sess-a" && serverName == "google_maps" && toolName == "lookup_weather" {
+			return json.RawMessage(`{"name":"lookup_weather","inputSchema":{"type":"object"}}`), true
+		}
+		return nil, false
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	listResp := srv.dispatch(context.Background(), "sess-a", rpcRequest{JSONRPC: "2.0", ID: 1, Method: "tools/list"})
+	listRaw, _ := json.Marshal(listResp.Result)
+	if !strings.Contains(string(listRaw), "get_mcp_tool_schema") {
+		t.Fatalf("expected get_mcp_tool_schema in tools/list, got %s", listRaw)
+	}
+
+	// Works even during a read-only planning turn.
+	defer srv.BindSessionTurnWithOptions("sess-a", context.Background(), TurnBindingOptions{ReadOnly: true})()
+	defer srv.BindSessionTurnWithOptions("sess-b", context.Background(), TurnBindingOptions{ReadOnly: false})()
+
+	call := func(sid, args string) string {
+		params := json.RawMessage(`{"name":"get_mcp_tool_schema","arguments":` + args + `}`)
+		resp := srv.handleToolCall(context.Background(), sid, 2, params)
+		b, _ := json.Marshal(resp.Result)
+		return string(b)
+	}
+
+	if got := call("sess-a", `{"server_name":"google_maps","tool_name":"lookup_weather"}`); strings.Contains(got, `"isError":true`) || !strings.Contains(got, "lookup_weather") {
+		t.Fatalf("expected schema payload for sess-a, got %s", got)
+	}
+	if got := call("sess-b", `{"server_name":"google_maps","tool_name":"lookup_weather"}`); !strings.Contains(got, `"isError":true`) || !strings.Contains(got, "not found") {
+		t.Fatalf("expected cross-session lookup to fail, got %s", got)
+	}
+	if got := call("sess-a", `{"server_name":"google maps","tool_name":"lookup_weather"}`); !strings.Contains(got, `"isError":true`) || !strings.Contains(got, "single tokens") {
+		t.Fatalf("expected whitespace server_name rejected, got %s", got)
+	}
+}
+
 type nopLogExporter struct{}
 
 func (nopLogExporter) Export(context.Context, []sdklog.Record) error { return nil }

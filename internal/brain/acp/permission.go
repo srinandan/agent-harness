@@ -15,14 +15,22 @@
 package acp
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
 
+const callMCPToolName = "call_mcp_tool"
+
 var (
 	singleTokenMCPToolPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
-	defaultHandsTools         = []string{"sandbox_exec", "sandbox_read_file", "sandbox_write_file", "stage_skill"}
+	defaultHandsTools         = []string{"sandbox_exec", "sandbox_read_file", "sandbox_write_file", "stage_skill", "get_mcp_tool_schema"}
 	defaultReadOnlyVerbs      = []string{"list_", "get_", "search_", "fetch_"}
 )
 
@@ -156,6 +164,14 @@ func (p *PermissionPolicy) isAllowed(tc PermissionToolCall) (bool, string) {
 	kind := strings.ToLower(strings.TrimSpace(tc.Kind))
 	title := strings.ToLower(strings.TrimSpace(tc.Title))
 
+	// Lazy-loaded MCP calls (agy 1.5.26+) arrive with exact ACP tool name
+	// "call_mcp_tool", kind "execute", and structured ServerName/ToolName
+	// arguments in RawInput. Validate them strictly against the attached-server
+	// and read-only/hands allowlists and fail closed without falling through.
+	if strings.TrimSpace(tc.Name) == callMCPToolName {
+		return p.evaluateCallMCPTool(kind, title, tc.RawInput)
+	}
+
 	// Unconditionally deny host execution, filesystem mutation, and host
 	// read/search/fetch kinds before matching MCP tool names so a crafted
 	// host tool title (e.g. kind=execute title="Run hands/sandbox_exec") can
@@ -242,18 +258,12 @@ func (p *PermissionPolicy) evaluateMCP(title string) (matched, allowed, matchedH
 				}
 				matched = true
 				toolName := stripSessionHashPrefix(rest)
-				if normServer == p.handsServerName {
-					if _, ok := p.handsAllowedTools[toolName]; !ok {
-						return true, false, false
-					}
-					matchedHands = true
-					continue
+				allowedTool, isHands := p.checkServerToolAllowed(normServer, toolName)
+				if !allowedTool {
+					return true, false, false
 				}
-				if verbs, isRO := p.readOnlyServers[normServer]; isRO {
-					if !hasAllowedPrefix(toolName, verbs) {
-						return true, false, false
-					}
-					continue
+				if isHands {
+					matchedHands = true
 				}
 			}
 		}
@@ -262,6 +272,121 @@ func (p *PermissionPolicy) evaluateMCP(title string) (matched, allowed, matchedH
 		return false, false, false
 	}
 	return true, true, matchedHands
+}
+
+func (p *PermissionPolicy) checkServerToolAllowed(normServer, toolName string) (allowed, isHands bool) {
+	if normServer == p.handsServerName {
+		if _, ok := p.handsAllowedTools[toolName]; !ok {
+			return false, false
+		}
+		return true, true
+	}
+	if verbs, isRO := p.readOnlyServers[normServer]; isRO {
+		if !hasAllowedPrefix(toolName, verbs) {
+			return false, false
+		}
+	}
+	return true, false
+}
+
+func (p *PermissionPolicy) evaluateCallMCPTool(kind, title string, rawInput json.RawMessage) (bool, string) {
+	if kind != "execute" && kind != "other" && kind != "" {
+		return false, "call_mcp_tool denied for disallowed tool kind"
+	}
+	serverName, toolName, err := parseCallMCPToolInput(rawInput)
+	if err != nil {
+		return false, fmt.Sprintf("call_mcp_tool denied: %v", err)
+	}
+	lowerServer := strings.ToLower(serverName)
+	lowerTool := strings.ToLower(toolName)
+	if !singleTokenMCPToolPattern.MatchString(lowerServer) || !singleTokenMCPToolPattern.MatchString(lowerTool) {
+		return false, "call_mcp_tool denied: invalid ServerName or ToolName"
+	}
+	if title != "mcp tool "+lowerTool {
+		return false, "call_mcp_tool denied: title does not match ToolName"
+	}
+	if !slices.Contains(p.allowedMCPServerList, lowerServer) {
+		return false, "call_mcp_tool denied: MCP server is not attached"
+	}
+	normServer := normalizeMCPServerName(lowerServer)
+	strippedTool := stripSessionHashPrefix(lowerTool)
+	if allowed, _ := p.checkServerToolAllowed(normServer, strippedTool); !allowed {
+		return false, "call_mcp_tool denied: target MCP tool is not allowlisted"
+	}
+	return true, "approved lazy MCP tool"
+}
+
+func parseCallMCPToolInput(raw []byte) (string, string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", "", errors.New("missing rawInput")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", "", errors.New("invalid JSON object")
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return "", "", errors.New("rawInput must be a JSON object")
+	}
+	seen := make(map[string]struct{}, 3)
+	var serverName, toolName string
+	var hasServer, hasTool bool
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return "", "", errors.New("invalid JSON object key")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return "", "", errors.New("JSON object key must be a string")
+		}
+		lowerKey := strings.ToLower(key)
+		if _, dup := seen[lowerKey]; dup {
+			return "", "", errors.New("duplicate case-insensitive argument key")
+		}
+		seen[lowerKey] = struct{}{}
+
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return "", "", errors.New("invalid JSON argument value")
+		}
+		switch key {
+		case "ServerName":
+			if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+				return "", "", errors.New("ServerName must be a non-empty string")
+			}
+			if err := json.Unmarshal(val, &serverName); err != nil {
+				return "", "", errors.New("ServerName must be a string")
+			}
+			hasServer = true
+		case "ToolName":
+			if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+				return "", "", errors.New("ToolName must be a non-empty string")
+			}
+			if err := json.Unmarshal(val, &toolName); err != nil {
+				return "", "", errors.New("ToolName must be a string")
+			}
+			hasTool = true
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return "", "", errors.New("unterminated JSON object")
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return "", "", errors.New("expected end of JSON object")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", "", errors.New("unexpected trailing JSON data")
+	}
+	if !hasServer || !hasTool || serverName == "" || toolName == "" {
+		return "", "", errors.New("ServerName and ToolName are required")
+	}
+	if serverName != strings.TrimSpace(serverName) || toolName != strings.TrimSpace(toolName) {
+		return "", "", errors.New("ServerName and ToolName must not contain surrounding whitespace")
+	}
+	return serverName, toolName, nil
 }
 
 // stripSessionHashPrefix removes an optional 8-hex-char disambiguation prefix

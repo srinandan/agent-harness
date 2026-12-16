@@ -403,11 +403,13 @@ func (p *Proxy) handleTier1OfflineRequest(
 		return true
 
 	case "tools/list":
-		payload, err := buildAuthoritativeToolsListResponse(rpcReq.ID, target.RegistryTools)
+		allowedTools := p.filterRegistryToolsByPrefix(target.Name, target.RegistryTools)
+		payload, err := buildAuthoritativeToolsListResponse(rpcReq.ID, allowedTools)
 		if err != nil {
 			writeProxyError(w, true, rpcReq, http.StatusInternalServerError, "failed to serialize registry tool spec")
 			return true
 		}
+		p.cacheToolsList(sessionID, target.Name, "application/json", payload, false)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(payload) //nolint:gosec // Loopback MCP proxy returning vetted Agent Registry tool definitions.
@@ -417,7 +419,7 @@ func (p *Proxy) handleTier1OfflineRequest(
 			"server_name", target.Name,
 			"schema_tier", schemaTierAuthoritative,
 			"spec_source", target.RegistrySpecSource,
-			"tool_count", len(target.RegistryTools),
+			"tool_count", len(allowedTools),
 		)
 		return true
 

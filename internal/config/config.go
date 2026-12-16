@@ -76,6 +76,7 @@ type Config struct {
 	AgentRegistryLocation          string
 	MCPSchemaEmptySpecPolicy       string
 	MCPSchemaAuditDrift            bool
+	MCPEagerServers                []string
 	GoogleCloudProject             string
 	OTelMode                       string
 	OTelEndpoint                   string
@@ -203,6 +204,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	mcpEagerServers := parseUniqueCSVEnv(getenv("MCP_EAGER_SERVERS"))
 	gcpProject := strings.TrimSpace(getenv("GOOGLE_CLOUD_PROJECT"))
 	geapEngineID := strings.TrimSpace(getenv("GEAP_AGENT_ENGINE_ID"))
 	if arEnabled && gcpProject == "" {
@@ -527,6 +529,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		AgentRegistryLocation:          envOrDefault(getenv, "AGENT_REGISTRY_LOCATION", "global"),
 		MCPSchemaEmptySpecPolicy:       mcpSchemaEmptySpecPolicy,
 		MCPSchemaAuditDrift:            mcpSchemaAuditDrift,
+		MCPEagerServers:                mcpEagerServers,
 		GoogleCloudProject:             gcpProject,
 		OTelMode:                       otelMode,
 		OTelEndpoint:                   otelEndpoint,
@@ -641,6 +644,24 @@ func parseCSVEnv(raw string) []string {
 		if s := strings.TrimSpace(part); s != "" {
 			out = append(out, s)
 		}
+	}
+	return out
+}
+
+func parseUniqueCSVEnv(raw string) []string {
+	parts := parseCSVEnv(raw)
+	if len(parts) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, s := range parts {
+		key := strings.ReplaceAll(strings.ToLower(s), "-", "_")
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, s)
 	}
 	return out
 }

@@ -42,6 +42,7 @@ type Options struct {
 	MaxActiveSessions int           // defaults to 2 when --process-per-session is enabled
 	SessionMaxAge     time.Duration // defaults to 45m; negative disables automatic TTL refresh
 	PermissionConfig  acp.PermissionPolicyConfig
+	EagerMCPServers   []string // optional additional MCP server names opted into eager loading (hands is always eager)
 	CaptureContent    bool
 	Now               func() time.Time
 	Env               []string
@@ -93,6 +94,8 @@ func NewAdapter(opts Options) *Adapter {
 		logger.Warn("agy adapter starting without agent profile; built-in host tools may be advertised unless HARNESS_AGENT_FILE is configured")
 	}
 
+	sessionMetaBuilder := newSessionMetaBuilder(opts.PermissionConfig.HandsServerName, opts.EagerMCPServers)
+
 	base := acp.NewAdapter(acp.AdapterOptions{
 		Binary:             opts.Binary,
 		Args:               resolvedArgs,
@@ -104,6 +107,7 @@ func NewAdapter(opts Options) *Adapter {
 		ProcessPerSession:  slices.Contains(resolvedArgs, "--process-per-session"),
 		MaxActiveSessions:  opts.MaxActiveSessions,
 		SessionMaxAge:      opts.SessionMaxAge,
+		SessionMetaBuilder: sessionMetaBuilder,
 		PermissionConfig:   opts.PermissionConfig,
 		CaptureContent:     opts.CaptureContent,
 		Now:                opts.Now,
@@ -111,6 +115,46 @@ func NewAdapter(opts Options) *Adapter {
 		Logger:             logger,
 	})
 	return &Adapter{Adapter: base, opts: opts}
+}
+
+func newSessionMetaBuilder(handsServerName string, eagerServers []string) func([]acp.MCPServer) map[string]any {
+	handsName := strings.TrimSpace(handsServerName)
+	if handsName == "" {
+		handsName = "hands"
+	}
+	eagerSet := map[string]struct{}{
+		normalizeServerName(handsName): {},
+	}
+	for _, srv := range eagerServers {
+		if norm := normalizeServerName(srv); norm != "" {
+			eagerSet[norm] = struct{}{}
+		}
+	}
+	systemPromptHint := fmt.Sprintf(
+		"To inspect a lazy MCP tool's schema before calling call_mcp_tool, call get_mcp_tool_schema on the %s MCP server with server_name and tool_name (host file reads are disabled).",
+		handsName,
+	)
+	return func(mcpServers []acp.MCPServer) map[string]any {
+		eagerNames := make([]string, 0, len(eagerSet))
+		for _, srv := range mcpServers {
+			if _, ok := eagerSet[normalizeServerName(srv.Name)]; ok {
+				eagerNames = append(eagerNames, srv.Name)
+			}
+		}
+		agMeta := map[string]any{
+			"systemPrompt": map[string]any{
+				"append": systemPromptHint,
+			},
+		}
+		if len(eagerNames) > 0 {
+			agMeta["eagerMcpServers"] = eagerNames
+		}
+		return map[string]any{"antigravity": agMeta}
+	}
+}
+
+func normalizeServerName(name string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "-", "_")
 }
 
 func resolveAgyArgs(baseArgs []string, profile *brain.AgentProfile, allowUnsandboxed bool) []string {

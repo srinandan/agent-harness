@@ -57,6 +57,12 @@ type StagedSkillResult struct {
 // SkillStager resolves and writes a skill bundle into a session workspace.
 type SkillStager func(ctx context.Context, sessionID, skillID string) (StagedSkillResult, error)
 
+// ToolSchemaLookup returns the cached JSON tool definition (including
+// inputSchema) served to sessionID for (serverName, toolName) during MCP
+// tools/list, backing `get_mcp_tool_schema` for lazy-loaded MCP tools without
+// exposing host filesystem reads to the Brain.
+type ToolSchemaLookup func(sessionID, serverName, toolName string) (json.RawMessage, bool)
+
 // MCPServerOption configures optional behavior on MCPServer.
 type MCPServerOption func(*MCPServer)
 
@@ -74,6 +80,15 @@ func WithSkillStager(stager SkillStager) MCPServerOption {
 func WithStaticSkillStager(stager SkillStager) MCPServerOption {
 	return func(s *MCPServer) {
 		s.staticStager = stager
+	}
+}
+
+// WithToolSchemaLookup exposes the read-only `get_mcp_tool_schema` tool on the
+// loopback Hands MCP server so the Brain can inspect lazy-loaded MCP tool
+// schemas cached for the active session by internal/mcpproxy.
+func WithToolSchemaLookup(lookup ToolSchemaLookup) MCPServerOption {
+	return func(s *MCPServer) {
+		s.toolSchemaLookup = lookup
 	}
 }
 
@@ -155,6 +170,7 @@ type MCPServer struct {
 	executor          Executor
 	stager            SkillStager
 	staticStager      SkillStager
+	toolSchemaLookup  ToolSchemaLookup
 	outputSchema      *outputschema.Spec
 	genAI             *telemetry.GenAI
 	guardrail         guardrails.Guardrail
@@ -357,7 +373,7 @@ func (s *MCPServer) dispatch(ctx context.Context, sessionID string, req rpcReque
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": handsToolSchemas(s.stager != nil || s.staticStager != nil, s.outputSchema)},
+			Result:  map[string]any{"tools": handsToolSchemas(s.stager != nil || s.staticStager != nil, s.toolSchemaLookup != nil, s.outputSchema)},
 		}
 	case "tools/call":
 		return s.handleToolCall(ctx, sessionID, req.ID, req.Params)
@@ -410,6 +426,8 @@ func (s *MCPServer) handleToolCall(ctx context.Context, sessionID string, id any
 		return s.callSandboxWriteFile(ctx, sessionID, id, params.Arguments, binding)
 	case "stage_skill":
 		return s.callStageSkill(ctx, sessionID, id, params.Arguments, binding)
+	case "get_mcp_tool_schema":
+		return s.callGetMCPToolSchema(sessionID, id, params.Arguments)
 	default:
 		if s.outputSchema != nil && params.Name == s.outputSchema.ToolName {
 			return s.callEmitStructuredOutput(ctx, sessionID, id, params.Arguments, binding)
@@ -709,6 +727,29 @@ func (s *MCPServer) removeStagedSkill(ctx context.Context, sessionID, skillName 
 	}
 }
 
+func (s *MCPServer) callGetMCPToolSchema(sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
+	if s.toolSchemaLookup == nil {
+		return toolErrorResponse(id, "MCP tool schema lookup is not configured")
+	}
+	var args struct {
+		ServerName string `json:"server_name"`
+		ToolName   string `json:"tool_name"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResponse(id, "invalid get_mcp_tool_schema arguments")
+	}
+	serverName := strings.TrimSpace(args.ServerName)
+	toolName := strings.TrimSpace(args.ToolName)
+	if serverName == "" || toolName == "" || strings.ContainsAny(serverName, " \t\r\n\x00") || strings.ContainsAny(toolName, " \t\r\n\x00") {
+		return toolErrorResponse(id, "server_name and tool_name must be non-empty single tokens")
+	}
+	raw, ok := s.toolSchemaLookup(sessionID, serverName, toolName)
+	if !ok {
+		return toolErrorResponse(id, fmt.Sprintf("MCP tool schema not found for server %q tool %q", serverName, toolName))
+	}
+	return toolTextResponse(id, string(raw), false)
+}
+
 func (s *MCPServer) callEmitStructuredOutput(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage, binding activeTurnBinding) rpcResponse {
 	if s.outputSchema == nil {
 		return toolErrorResponse(id, "structured output schema is not configured")
@@ -769,7 +810,7 @@ func randomKeyBytes(numBytes int) ([]byte, error) {
 	return buf, nil
 }
 
-func handsToolSchemas(includeStageSkill bool, outSchema *outputschema.Spec) []map[string]any {
+func handsToolSchemas(includeStageSkill, includeToolSchema bool, outSchema *outputschema.Spec) []map[string]any {
 	tools := []map[string]any{
 		{
 			"name":        "sandbox_exec",
@@ -813,6 +854,20 @@ func handsToolSchemas(includeStageSkill bool, outSchema *outputschema.Spec) []ma
 				"type":       "object",
 				"required":   []string{"skill_id"},
 				"properties": map[string]any{"skill_id": map[string]any{"type": "string"}},
+			},
+		})
+	}
+	if includeToolSchema {
+		tools = append(tools, map[string]any{
+			"name":        "get_mcp_tool_schema",
+			"description": "Return the cached JSON tool definition and inputSchema for a lazy-loaded MCP tool in this session. Call this before invoking a lazy tool via call_mcp_tool.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"server_name", "tool_name"},
+				"properties": map[string]any{
+					"server_name": map[string]any{"type": "string", "description": "Name of the attached MCP server."},
+					"tool_name":   map[string]any{"type": "string", "description": "Exact name of the tool on that MCP server."},
+				},
 			},
 		})
 	}
