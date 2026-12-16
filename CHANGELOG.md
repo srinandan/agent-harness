@@ -2,6 +2,14 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.9.7] - 2026-12-16
+
+### Changed
+- Bumped `internal/version.Version` and `docs/spec/03-contracts.md` example version to `0.9.7`.
+
+### Fixed
+- **Google Chat simulator error detection:** Updated `scripts/simulate_gchat.sh` to exit non-zero when step 4 receives an adapter error/blocked/canceled/auth-disabled reply (with opt-in `SIM_ALLOW_AUTH_DISABLED=true` for shared-SA 3LO-blocked deployments) or when `card_refresh` polling exhausts with a pending `task_id`, and added explicit `curl` connect/max timeouts without following redirects on `POST` requests.
+
 ## [v0.9.6] - 2026-12-16
 
 ### Added
