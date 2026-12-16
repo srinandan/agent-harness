@@ -535,10 +535,11 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 	t.Run("plan approval pause fails closed when guardrail blocks staged file", func(t *testing.T) {
 		memState := state.NewInMemoryStore()
 		wsStore := newMemWorkspaceStore()
+		handsExec := hands.NewLocalExecutor(t.TempDir())
 		coord := New(Dependencies{
 			Sessions:       memState,
 			Memories:       memState,
-			Hands:          hands.NewLocalExecutor(t.TempDir()),
+			Hands:          handsExec,
 			WorkspaceStore: wsStore,
 			Guardrail:      wsToolGuardrail{blockSubstr: "HARNESS-SECRET"},
 			Harness: wsFuncHarness{run: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
@@ -555,7 +556,9 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 				RequirePlanApproval: true,
 			},
 			BeforeExecute: func(c context.Context, s state.Session, msg string) (context.Context, string, func(), error) {
-				_, wErr := coord.WriteSessionFileLocked(c, s.SessionID, "uploads/secret.txt", []byte("HARNESS-SECRET-11112222"), alice)
+				// Write directly via Hands to simulate a pre-existing/sandbox dirty
+				// file (WriteSessionFileLocked now blocks UTF-8 uploads upfront).
+				wErr := handsExec.WriteFile(c, s.SessionID, "uploads/secret.txt", []byte("HARNESS-SECRET-11112222"))
 				return c, msg, nil, wErr
 			},
 		}, TurnCallbacks{})

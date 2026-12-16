@@ -481,6 +481,28 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		hasCompletedCandidate = true
 
 		reviewCtx, endReviewSpan := genAI.StartPlanPhaseSpan(ctx, sess.SessionID, "review", iter, maxIter)
+		if c.deps.Guardrail.Enabled() && strings.TrimSpace(finalText) != "" {
+			if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, finalText); blocked {
+				endReviewSpan("guardrail_blocked", nil)
+				if iter >= maxIter {
+					c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
+					c.evictWarmHarnessSession(sess.SessionID)
+					recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
+					turnSpan.End(resolvedModel, "", nil)
+					block.SessionID = sess.SessionID
+					block.Model = resolvedModel
+					block.Usage = totalUsage
+					block.Trajectory = recorder.finish("guardrail_blocked", resolvedModel, "", totalUsage, nil)
+					return block
+				}
+				lastVerdict = eval.ReviewVerdict{
+					Verdict:  "revise",
+					Score:    0,
+					Critique: "Previous draft was blocked by guardrail.",
+				}
+				continue
+			}
+		}
 		snapshot := recorder.snapshotFrom(iterStartStep, "ok", resolvedModel, finalText, totalUsage)
 		verdict, reviewErr := reviewer.Review(reviewCtx, eval.ReviewRequest{
 			Goal:       goal,
@@ -508,6 +530,29 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 				Critique: "reviewer unavailable; accepted best-effort output",
 			}
 			break
+		}
+		if c.deps.Guardrail.Enabled() {
+			reviewText := strings.TrimSpace(verdict.Critique)
+			if len(verdict.MissingItems) > 0 {
+				if reviewText != "" {
+					reviewText += "\n"
+				}
+				reviewText += strings.Join(verdict.MissingItems, "\n")
+			}
+			if reviewText != "" {
+				if block, blocked := c.screenTurnContent(ctx, genAI, sess.SessionID, guardrails.StageModelResponse, goal, reviewText); blocked {
+					c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
+					c.evictWarmHarnessSession(sess.SessionID)
+					recorder.recordGuardrailBlock(block.BlockStage, block.BlockReason, block.BlockFilters)
+					endReviewSpan("guardrail_blocked", nil)
+					turnSpan.End(resolvedModel, "", nil)
+					block.SessionID = sess.SessionID
+					block.Model = resolvedModel
+					block.Usage = totalUsage
+					block.Trajectory = recorder.finish("guardrail_blocked", resolvedModel, "", totalUsage, nil)
+					return block
+				}
+			}
 		}
 		lastVerdict = verdict
 		endReviewSpan(verdict.Verdict, nil)

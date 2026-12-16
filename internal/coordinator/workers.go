@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/eval"
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
@@ -88,8 +89,14 @@ func (c *Coordinator) scheduleEvaluation(ctx context.Context, traj brain.Traject
 		if c.deps.Telemetry != nil {
 			genAI = c.deps.Telemetry.GenAI
 		}
+		captureContent := genAI.CaptureContent()
 		skillsUsed, skillUIDs, skillRevs := summarizeTrajectorySkills(traj.StagedSkills)
 		for _, res := range report.Results {
+			includeExplanation := res.Category != eval.CategoryLLMJudge || captureContent
+			explanation := ""
+			if includeExplanation {
+				explanation = res.Explanation
+			}
 			genAI.RecordEvaluation(runCtx, telemetry.EvalResultParams{
 				SessionID:     traj.SessionID,
 				ResponseModel: traj.ResponseModel,
@@ -98,12 +105,12 @@ func (c *Coordinator) scheduleEvaluation(ctx context.Context, traj brain.Traject
 				Metric:        res.Metric,
 				Score:         res.Score,
 				Label:         res.Label,
-				Explanation:   res.Explanation,
+				Explanation:   explanation,
 				SkillsUsed:    skillsUsed,
 				SkillUIDs:     skillUIDs,
 				SkillRevs:     skillRevs,
 			})
-			c.deps.Logger.InfoContext(runCtx, "eval_result",
+			logArgs := []any{
 				"session_id", traj.SessionID,
 				"model", traj.ResponseModel,
 				"evaluator", report.Evaluator,
@@ -111,11 +118,16 @@ func (c *Coordinator) scheduleEvaluation(ctx context.Context, traj brain.Traject
 				"metric", res.Metric,
 				"score", res.Score,
 				"label", res.Label,
-				"explanation", res.Explanation,
+			}
+			if includeExplanation {
+				logArgs = append(logArgs, "explanation", explanation)
+			}
+			logArgs = append(logArgs,
 				"skills_used", skillsUsed,
 				"skill_uids", skillUIDs,
 				"skill_revisions", skillRevs,
 			)
+			c.deps.Logger.InfoContext(runCtx, "eval_result", logArgs...)
 		}
 		if c.deps.Telemetry != nil {
 			flushCtx, flushCancel := context.WithTimeout(context.WithoutCancel(runCtx), 2*time.Second)

@@ -181,7 +181,7 @@ func (b *turnBudget) checkTokens(usage brain.TokenUsage) (string, bool) {
 	}
 	total := usage.TotalTokens
 	if total <= 0 {
-		total = usage.InputTokens + usage.OutputTokens
+		total = usage.InputTokens + usage.OutputTokens + usage.ThoughtTokens + usage.CachedReadTokens + usage.CachedWriteTokens
 	}
 	if total > int64(b.maxTokens) {
 		msg := fmt.Sprintf("turn exceeded max_tokens_per_turn budget (%d > %d)", total, b.maxTokens)

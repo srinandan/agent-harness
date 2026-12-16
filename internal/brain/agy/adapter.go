@@ -16,10 +16,13 @@ package agy
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -121,18 +124,56 @@ func hasAgentFlag(args []string) bool {
 	return false
 }
 
+var agentNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
 func stageAgentProfile(profile *brain.AgentProfile) (string, error) {
+	if profile == nil || !agentNamePattern.MatchString(profile.Name) {
+		return "", fmt.Errorf("invalid agent profile name")
+	}
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve user home dir: %w", err)
 	}
 	agentsDir := filepath.Join(homeDir, ".gemini", "config", "agents")
+	if info, lstatErr := os.Lstat(agentsDir); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("agents dir %q must not be a symlink", agentsDir)
+	}
 	if err := os.MkdirAll(agentsDir, 0o750); err != nil {
 		return "", fmt.Errorf("create agents dir %q: %w", agentsDir, err)
 	}
-	dst := filepath.Join(agentsDir, profile.Name+".md")
-	if err := os.WriteFile(dst, profile.StagedRaw(), 0o600); err != nil {
-		return "", fmt.Errorf("write agent profile %q: %w", dst, err)
+	rfs, err := os.OpenRoot(agentsDir)
+	if err != nil {
+		return "", fmt.Errorf("open agents dir %q: %w", agentsDir, err)
 	}
-	return dst, nil
+	defer func() { _ = rfs.Close() }()
+
+	fileName := profile.Name + ".md"
+	if info, lstatErr := rfs.Lstat(fileName); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("agent profile target %q must not be a symlink", fileName)
+	}
+
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", fmt.Errorf("generate temp profile name: %w", err)
+	}
+	tmpName := ".ah-tmp-" + hex.EncodeToString(suffix[:])
+	f, err := rfs.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("create temp agent profile %q: %w", tmpName, err)
+	}
+	_, writeErr := f.Write(profile.StagedRaw())
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = rfs.Remove(tmpName)
+		return "", fmt.Errorf("write agent profile %q: %w", profile.Name, writeErr)
+	}
+	if closeErr != nil {
+		_ = rfs.Remove(tmpName)
+		return "", fmt.Errorf("close agent profile %q: %w", profile.Name, closeErr)
+	}
+	if err := rfs.Rename(tmpName, fileName); err != nil {
+		_ = rfs.Remove(tmpName)
+		return "", fmt.Errorf("rename agent profile %q: %w", profile.Name, err)
+	}
+	return filepath.Join(agentsDir, fileName), nil
 }

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -64,6 +65,8 @@ const (
 	AttrGenAIEvaluationExplanation = "gen_ai.evaluation.explanation"
 
 	DefaultGenAIProvider = "gcp.vertex_ai"
+
+	maxMetricLabelBytes = 128
 )
 
 // Standard OpenTelemetry GenAI client operation duration buckets (seconds).
@@ -334,6 +337,11 @@ func (s *AgentTurnSpan) RecordStructuredOutput(mode string, emitted bool, valida
 	)
 }
 
+// CaptureContent reports whether prompt/response content capture is enabled.
+func (g *GenAI) CaptureContent() bool {
+	return g != nil && g.captureContent
+}
+
 // StartAgentTurn opens a GenAI `invoke_agent` span and optionally emits a
 // `gen_ai.user.message` OTel log event when content capture is enabled.
 func (g *GenAI) StartAgentTurn(ctx context.Context, p AgentTurnParams) (context.Context, *AgentTurnSpan) {
@@ -390,18 +398,20 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 	if respModel == "" {
 		respModel = s.requestModel
 	}
+	metricReqModel := sanitizeMetricLabel(s.requestModel, "auto", maxMetricLabelBytes)
+	metricRespModel := sanitizeMetricLabel(respModel, metricReqModel, maxMetricLabelBytes)
 
 	status := "ok"
 	attrs := []attribute.KeyValue{
 		attribute.String(AttrGenAIOperationName, "invoke_agent"),
 		attribute.String(AttrGenAIProviderName, DefaultGenAIProvider),
 		attribute.String(AttrGenAIAgentName, s.g.agentName),
-		attribute.String(AttrGenAIRequestModel, s.requestModel),
-		attribute.String(AttrGenAIResponseModel, respModel),
+		attribute.String(AttrGenAIRequestModel, metricReqModel),
+		attribute.String(AttrGenAIResponseModel, metricRespModel),
 	}
 
 	s.span.SetAttributes(attribute.String(AttrGenAIResponseModel, respModel))
-	s.recordTokenUsage(respModel)
+	s.recordTokenUsage(metricReqModel, metricRespModel)
 	skillSummaryAttrs := s.skillSummaryAttributes()
 	if len(skillSummaryAttrs) > 0 {
 		s.span.SetAttributes(skillSummaryAttrs...)
@@ -420,8 +430,8 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 	s.g.operationDuration.Record(s.ctx, dur, metric.WithAttributes(attrs...))
 	s.g.agentInvocations.Add(s.ctx, 1, metric.WithAttributes(
 		attribute.String(AttrGenAIAgentName, s.g.agentName),
-		attribute.String(AttrGenAIRequestModel, s.requestModel),
-		attribute.String(AttrGenAIResponseModel, respModel),
+		attribute.String(AttrGenAIRequestModel, metricReqModel),
+		attribute.String(AttrGenAIResponseModel, metricRespModel),
 		attribute.String("status", status),
 	))
 
@@ -470,7 +480,7 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 	s.span.End()
 }
 
-func (s *AgentTurnSpan) recordTokenUsage(respModel string) {
+func (s *AgentTurnSpan) recordTokenUsage(metricReqModel, metricRespModel string) {
 	u := s.usage
 	var spanAttrs []attribute.KeyValue
 	recordBucket := func(tokenType string, count int64) {
@@ -481,8 +491,8 @@ func (s *AgentTurnSpan) recordTokenUsage(respModel string) {
 			attribute.String(AttrGenAIOperationName, "invoke_agent"),
 			attribute.String(AttrGenAIProviderName, DefaultGenAIProvider),
 			attribute.String(AttrGenAIAgentName, s.g.agentName),
-			attribute.String(AttrGenAIRequestModel, s.requestModel),
-			attribute.String(AttrGenAIResponseModel, respModel),
+			attribute.String(AttrGenAIRequestModel, metricReqModel),
+			attribute.String(AttrGenAIResponseModel, metricRespModel),
 			attribute.String(AttrGenAITokenType, tokenType),
 		))
 	}
@@ -583,10 +593,11 @@ func (g *GenAI) StartToolCall(ctx context.Context, p ToolCallParams) (context.Co
 			}
 		}
 
+		metricToolName := sanitizeMetricLabel(toolName, "unknown_tool", maxMetricLabelBytes)
 		metricAttrs := []attribute.KeyValue{
 			attribute.String(AttrGenAIOperationName, "execute_tool"),
 			attribute.String(AttrGenAIProviderName, DefaultGenAIProvider),
-			attribute.String(AttrGenAIToolName, toolName),
+			attribute.String(AttrGenAIToolName, metricToolName),
 			attribute.String(AttrGenAIToolType, toolType),
 			attribute.String("status", st),
 		}
@@ -607,7 +618,7 @@ func (g *GenAI) StartToolCall(ctx context.Context, p ToolCallParams) (context.Co
 		g.operationDuration.Record(ctx, dur, metric.WithAttributes(
 			attribute.String(AttrGenAIOperationName, "execute_tool"),
 			attribute.String(AttrGenAIProviderName, DefaultGenAIProvider),
-			attribute.String(AttrGenAIToolName, toolName),
+			attribute.String(AttrGenAIToolName, metricToolName),
 		))
 
 		if g.captureContent && output != nil {
@@ -816,7 +827,7 @@ func (g *GenAI) RecordEvaluation(ctx context.Context, p EvalResultParams) {
 		attribute.String("harness.eval.category", p.Category),
 	}
 	if p.ResponseModel != "" {
-		metricAttrs = append(metricAttrs, attribute.String(AttrGenAIResponseModel, p.ResponseModel))
+		metricAttrs = append(metricAttrs, attribute.String(AttrGenAIResponseModel, sanitizeMetricLabel(p.ResponseModel, "unknown", maxMetricLabelBytes)))
 	}
 	g.evaluationScore.Record(ctx, p.Score, metric.WithAttributes(metricAttrs...))
 
@@ -835,7 +846,7 @@ func (g *GenAI) RecordEvaluation(ctx context.Context, p EvalResultParams) {
 	if p.ResponseModel != "" {
 		eventAttrs = append(eventAttrs, attribute.String(AttrGenAIResponseModel, p.ResponseModel))
 	}
-	if p.Explanation != "" {
+	if p.Explanation != "" && (p.Category != "llm_judge" || g.captureContent) {
 		eventAttrs = append(eventAttrs, attribute.String(AttrGenAIEvaluationExplanation, truncate(p.Explanation, 512)))
 	}
 	if len(p.SkillsUsed) > 0 {
@@ -1062,6 +1073,31 @@ func stringifyCompact(v any) string {
 		}
 		return truncate(string(b), 4096)
 	}
+}
+
+func sanitizeMetricLabel(raw, fallback string, maxBytes int) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := strings.TrimSpace(b.String())
+	if s == "" {
+		return fallback
+	}
+	if maxBytes > 0 && len(s) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+		if s == "" {
+			return fallback
+		}
+	}
+	return s
 }
 
 func truncate(s string, maxLen int) string {

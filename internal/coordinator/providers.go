@@ -500,10 +500,17 @@ func mergeMCPServerConfigs(logger *slog.Logger, groups ...[]providers.MCPServerC
 	byName := make(map[string]providers.MCPServerConfig)
 	for _, group := range groups {
 		for _, srv := range group {
-			if _, exists := byName[srv.Name]; exists && logger != nil {
-				logger.Info("mcp_server_override", "server", srv.Name, "url", srv.URL)
+			key := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(srv.Name)), "-", "_")
+			if key == "hands" || key == "agentregistry" {
+				if logger != nil {
+					logger.Warn("skipping MCP server with reserved name", "server", srv.Name, "normalized", key)
+				}
+				continue
 			}
-			byName[srv.Name] = srv
+			if prev, exists := byName[key]; exists && logger != nil {
+				logger.Info("mcp_server_override", "server", srv.Name, "previous_server", prev.Name, "url", srv.URL)
+			}
+			byName[key] = srv
 		}
 	}
 	if len(byName) == 0 {

@@ -29,6 +29,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/version"
@@ -36,6 +37,8 @@ import (
 
 const (
 	maxScannerBytes      = 4 << 20 // 4 MiB max single JSON-RPC line
+	maxTurnSinkTextBytes = 4 << 20 // 4 MiB max accumulated turn text
+	maxLateHandlers      = 256     // max pending late-response handlers
 	maxStderrLogLineSize = 4096
 	closeWaitTimeout     = 5 * time.Second
 	cancelAckTimeout     = 1 * time.Second
@@ -107,7 +110,17 @@ func (ts *turnSink) emitEvent(ev brain.Event) {
 	switch ev.Type {
 	case brain.EventTextDelta:
 		if delta, ok := ev.Data["delta"].(string); ok {
-			ts.textBuf.WriteString(delta)
+			if rem := maxTurnSinkTextBytes - ts.textBuf.Len(); rem > 0 {
+				if len(delta) > rem {
+					cut := rem
+					for cut > 0 && !utf8.RuneStart(delta[cut]) {
+						cut--
+					}
+					ts.textBuf.WriteString(delta[:cut])
+				} else {
+					ts.textBuf.WriteString(delta)
+				}
+			}
 		}
 	case brain.EventToolCall:
 		ts.toolCalls++
@@ -165,10 +178,11 @@ type Client struct {
 	stdin   io.WriteCloser
 	writeMu sync.Mutex
 
-	nextID       atomic.Int64
-	pendMu       sync.Mutex
-	pending      map[string]chan RPCMessage
-	lateHandlers map[string]func(RPCMessage)
+	nextID           atomic.Int64
+	pendMu           sync.Mutex
+	pending          map[string]chan RPCMessage
+	lateHandlers     map[string]func(RPCMessage)
+	lateHandlerOrder []string
 
 	turnMu   sync.RWMutex
 	turns    map[string]*turnSink
@@ -191,8 +205,10 @@ func Start(ctx context.Context, cfg ClientConfig) (*Client, error) {
 
 	cmd := exec.Command(cfg.Binary, cfg.Args...) //nolint:gosec,noctx // Long-lived ACP subprocess lifecycle is owned by Client.Close, not startup ctx; explicit argv without shell.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if len(cfg.Env) > 0 {
+	if cfg.Env != nil {
 		cmd.Env = cfg.Env
+	} else {
+		cmd.Env = []string{}
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -476,9 +492,33 @@ func (c *Client) clearPending(idKey string, lateHandler func(RPCMessage)) {
 	c.pendMu.Lock()
 	delete(c.pending, idKey)
 	if lateHandler != nil {
-		c.lateHandlers[idKey] = lateHandler
+		c.setLateHandlerLocked(idKey, lateHandler)
 	}
 	c.pendMu.Unlock()
+}
+
+func (c *Client) setLateHandlerLocked(idKey string, fn func(RPCMessage)) {
+	if c.lateHandlers == nil {
+		c.lateHandlers = make(map[string]func(RPCMessage))
+	}
+	if _, exists := c.lateHandlers[idKey]; !exists {
+		c.lateHandlerOrder = append(c.lateHandlerOrder, idKey)
+	}
+	c.lateHandlers[idKey] = fn
+	for len(c.lateHandlers) > maxLateHandlers && len(c.lateHandlerOrder) > 0 {
+		oldest := c.lateHandlerOrder[0]
+		c.lateHandlerOrder = c.lateHandlerOrder[1:]
+		delete(c.lateHandlers, oldest)
+	}
+	if len(c.lateHandlerOrder) > maxLateHandlers*2 {
+		compacted := make([]string, 0, len(c.lateHandlers))
+		for _, k := range c.lateHandlerOrder {
+			if _, ok := c.lateHandlers[k]; ok {
+				compacted = append(compacted, k)
+			}
+		}
+		c.lateHandlerOrder = compacted
+	}
 }
 
 func (c *Client) awaitCall(ctx context.Context, idKey string, ch chan RPCMessage, method string, out any, onLate func(RPCMessage)) error {
@@ -514,7 +554,7 @@ func (c *Client) awaitCall(ctx context.Context, idKey string, ch chan RPCMessage
 			}
 		default:
 			if onLate != nil {
-				c.lateHandlers[idKey] = onLate
+				c.setLateHandlerLocked(idKey, onLate)
 			}
 		}
 		c.pendMu.Unlock()
@@ -596,6 +636,7 @@ func (c *Client) readLoop(stdout io.Reader) {
 		delete(c.pending, k)
 	}
 	clear(c.lateHandlers)
+	c.lateHandlerOrder = nil
 	c.pendMu.Unlock()
 }
 
@@ -616,14 +657,18 @@ func (c *Client) handleIncoming(msg RPCMessage) {
 		c.pendMu.Lock()
 		ch, ok := c.pending[key]
 		var lateFn func(RPCMessage)
-		if !ok {
+		if ok {
+			delete(c.pending, key)
+			select {
+			case ch <- msg:
+			default:
+			}
+		} else {
 			lateFn = c.lateHandlers[key]
 			delete(c.lateHandlers, key)
 		}
 		c.pendMu.Unlock()
-		if ok {
-			ch <- msg
-		} else if lateFn != nil {
+		if !ok && lateFn != nil {
 			go lateFn(msg)
 		}
 	}
@@ -652,11 +697,12 @@ func (c *Client) handleAgentRequest(msg RPCMessage) {
 	c.turnMu.RLock()
 	policy := c.policies[params.SessionID]
 	c.turnMu.RUnlock()
+	var decision PermissionDecision
 	if policy == nil {
-		policy = NewPermissionPolicyWithConfig(nil, c.cfg.PermissionConfig)
+		decision = denyDecision(params.Options, "unknown ACP session")
+	} else {
+		decision = policy.Evaluate(params)
 	}
-
-	decision := policy.Evaluate(params)
 	c.logger.Info("acp_permission_decision",
 		"acp_session_id", params.SessionID,
 		"tool", params.ToolCall.Title,

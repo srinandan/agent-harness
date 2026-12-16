@@ -32,20 +32,22 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 )
 
 const (
-	defaultFirestoreBaseURL    = "https://firestore.googleapis.com/v1"
-	firestoreFullListPageSize  = 8        // 8 * 512 KiB max file = 4 MiB raw, safely under 16 MiB list cap even with JSON escaping
-	firestoreOwnerListPageSize = 300      // owner-only mask returns tiny metadata docs
-	firestoreMaxListPages      = 80       // covers up to 640 docs at full pageSize=8 (> MaxAllowedWorkspacePersistFiles=500)
-	firestoreMaxCommitWrites   = 500      // Firestore REST v1 documents:commit max writes per RPC
-	maxFlushScreenWorkers      = 6        // bounded concurrency for Model Armor workspace file screening
-	firestoreMaxDocResp        = 2 << 20  // 2 MiB cap for single document and commit responses
-	firestoreMaxListResp       = 16 << 20 // 16 MiB cap for paginated list responses
-	binarySniffPrefixBytes     = 8192
+	defaultFirestoreBaseURL       = "https://firestore.googleapis.com/v1"
+	firestoreFullListPageSize     = 8        // 8 * 512 KiB max file = 4 MiB raw, safely under 16 MiB list cap even with JSON escaping
+	firestoreOwnerListPageSize    = 300      // owner-only mask returns tiny metadata docs
+	firestoreMaxListPages         = 80       // covers up to 640 docs at full pageSize=8 (> MaxAllowedWorkspacePersistFiles=500)
+	firestoreMaxCommitWrites      = 500      // Firestore REST v1 documents:commit max writes per RPC
+	maxFlushScreenWorkers         = 6        // bounded concurrency for Model Armor workspace file screening
+	firestoreMaxDocResp           = 2 << 20  // 2 MiB cap for single document and commit responses
+	firestoreMaxListResp          = 16 << 20 // 16 MiB cap for paginated list responses
+	maxFirestoreAPIErrorBodyBytes = 1024
+	binarySniffPrefixBytes        = 8192
 )
 
 // FirestoreStoreConfig configures FirestoreWorkspaceStore (ADR-0026).
@@ -182,12 +184,20 @@ func (s *FirestoreWorkspaceStore) Hydrate(ctx context.Context, sessionID, ownerS
 		content []byte
 		sha256  string
 	}
+	now := s.now()
 	files := make([]validatedFile, 0, len(docs))
 	seenPaths := make(map[string]struct{}, len(docs))
 	for _, doc := range docs {
 		docOwner, hasOwner := docOwnerFromFields(doc.Fields)
 		if !hasOwner || docOwner != owner {
 			return WorkspaceSnapshot{}, fmt.Errorf("hydrate session %q: %w", sessionID, ErrWorkspaceTenantMismatch)
+		}
+		expired, expErr := isDocumentExpired(doc.Fields, now)
+		if expErr != nil {
+			return WorkspaceSnapshot{}, fmt.Errorf("hydrate session %q document %q: %w", sessionID, doc.Name, expErr)
+		}
+		if expired {
+			continue
 		}
 		rawPath := strings.TrimSpace(stringField(doc.Fields, "path"))
 		if rawPath == "" {
@@ -287,6 +297,13 @@ func (s *FirestoreWorkspaceStore) HydrateFile(ctx context.Context, sessionID, ow
 	docOwner, hasOwner := docOwnerFromFields(doc.Fields)
 	if !hasOwner || docOwner != owner {
 		return false, fmt.Errorf("hydrate session %q file %q: %w", sessionID, cleanRel, ErrWorkspaceTenantMismatch)
+	}
+	expired, expErr := isDocumentExpired(doc.Fields, s.now())
+	if expErr != nil {
+		return false, fmt.Errorf("hydrate session %q file %q: %w", sessionID, cleanRel, expErr)
+	}
+	if expired {
+		return false, nil
 	}
 	rawPath := strings.TrimSpace(stringField(doc.Fields, "path"))
 	if rawPath == "" || filepath.ToSlash(filepath.Clean(rawPath)) != cleanRel {
@@ -389,13 +406,13 @@ func (s *FirestoreWorkspaceStore) Flush(
 	}
 
 	now := s.now().UTC()
-	writes := make([]fsWrite, 0, len(scan.toWrite)+len(scan.toDelete))
+	writes := make([]fsWrite, 0, len(scan.toDelete)+len(scan.toWrite))
+	for _, relPath := range scan.toDelete {
+		writes = append(writes, fsWrite{Delete: s.fileDocResource(sessionID, fileDocID(relPath))})
+	}
 	for _, item := range scan.toWrite {
 		doc := s.buildFileDocument(sessionID, owner, item, now)
 		writes = append(writes, fsWrite{Update: &doc})
-	}
-	for _, relPath := range scan.toDelete {
-		writes = append(writes, fsWrite{Delete: s.fileDocResource(sessionID, fileDocID(relPath))})
 	}
 	if err := s.commitWrites(ctx, writes); err != nil {
 		return FlushResult{}, fmt.Errorf("flush session %q commit: %w", sessionID, err)
@@ -860,13 +877,18 @@ func (s *FirestoreWorkspaceStore) doJSON(ctx context.Context, method, reqURL str
 		return nil, fmt.Errorf("read firestore response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if int64(len(raw)) > maxBytes {
-			raw = raw[:maxBytes]
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > maxFirestoreAPIErrorBodyBytes {
+			cut := maxFirestoreAPIErrorBodyBytes
+			for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
+				cut--
+			}
+			trimmed = trimmed[:cut]
 		}
 		return nil, &firestoreAPIError{
 			status: resp.StatusCode,
 			url:    reqURL,
-			body:   strings.TrimSpace(string(raw)),
+			body:   string(trimmed),
 		}
 	}
 	if int64(len(raw)) > maxBytes {
@@ -913,6 +935,25 @@ func docOwnerFromFields(fields map[string]fsValue) (string, bool) {
 func stringField(fields map[string]fsValue, key string) string {
 	s, _ := stringFieldOK(fields, key)
 	return s
+}
+
+func isDocumentExpired(fields map[string]fsValue, now time.Time) (bool, error) {
+	if fields == nil {
+		return false, nil
+	}
+	v, ok := fields["expireAt"]
+	if !ok {
+		return false, nil
+	}
+	if v.TimestampValue == nil {
+		return false, errors.New("malformed expireAt field: missing timestampValue")
+	}
+	raw := strings.TrimSpace(*v.TimestampValue)
+	expireAt, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return false, fmt.Errorf("malformed expireAt timestamp %q: %w", raw, err)
+	}
+	return !expireAt.After(now), nil
 }
 
 func stringFieldOK(fields map[string]fsValue, key string) (string, bool) {

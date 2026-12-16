@@ -16,6 +16,7 @@ package acp
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -58,16 +59,20 @@ type PermissionDecision struct {
 // unconditionally denied, while approved Hands/MCP tools and read-only lookups
 // are permitted.
 type PermissionPolicy struct {
-	allowedMCPServers map[string]struct{}
-	handsServerName   string
-	handsAllowedTools map[string]struct{}
-	readOnlyServers   map[string][]string
+	allowedMCPServerList []string
+	handsServerName      string
+	handsAllowedTools    map[string]struct{}
+	readOnlyServers      map[string][]string
+}
+
+func normalizeMCPServerName(name string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "-", "_")
 }
 
 // NewPermissionPolicyWithConfig constructs a fail-closed policy with custom
 // Hands and read-only MCP server rules.
 func NewPermissionPolicyWithConfig(mcpServerNames []string, cfg PermissionPolicyConfig) *PermissionPolicy {
-	handsServer := strings.ToLower(strings.TrimSpace(cfg.HandsServerName))
+	handsServer := normalizeMCPServerName(cfg.HandsServerName)
 	if handsServer == "" {
 		handsServer = "hands"
 	}
@@ -87,7 +92,7 @@ func NewPermissionPolicyWithConfig(mcpServerNames []string, cfg PermissionPolicy
 		roServers["agentregistry"] = append([]string(nil), defaultReadOnlyVerbs...)
 	} else {
 		for srv, verbs := range cfg.ReadOnlyServers {
-			s := strings.ToLower(strings.TrimSpace(srv))
+			s := normalizeMCPServerName(srv)
 			if s == "" {
 				continue
 			}
@@ -102,16 +107,29 @@ func NewPermissionPolicyWithConfig(mcpServerNames []string, cfg PermissionPolicy
 	}
 
 	allowed := map[string]struct{}{handsServer: {}}
+	if rawHands := strings.ToLower(strings.TrimSpace(cfg.HandsServerName)); rawHands != "" {
+		allowed[rawHands] = struct{}{}
+	}
 	for _, name := range mcpServerNames {
 		if n := strings.ToLower(strings.TrimSpace(name)); n != "" {
 			allowed[n] = struct{}{}
 		}
 	}
+	serverList := make([]string, 0, len(allowed))
+	for name := range allowed {
+		serverList = append(serverList, name)
+	}
+	sort.Slice(serverList, func(i, j int) bool {
+		if len(serverList[i]) != len(serverList[j]) {
+			return len(serverList[i]) > len(serverList[j])
+		}
+		return serverList[i] < serverList[j]
+	})
 	return &PermissionPolicy{
-		allowedMCPServers: allowed,
-		handsServerName:   handsServer,
-		handsAllowedTools: handsTools,
-		readOnlyServers:   roServers,
+		allowedMCPServerList: serverList,
+		handsServerName:      handsServer,
+		handsAllowedTools:    handsTools,
+		readOnlyServers:      roServers,
 	}
 }
 
@@ -151,17 +169,23 @@ func (p *PermissionPolicy) isAllowed(tc PermissionToolCall) (bool, string) {
 		return false, "host read/search/fetch denied on Brain container"
 	}
 
-	// Strictly deny host shell or write tools by title as defense-in-depth.
+	// Strictly deny host shell or write tools by title as defense-in-depth,
+	// while still permitting explicitly allowlisted Hands MCP tools (e.g.
+	// sandbox_write_file) when kind is absent or "other" (I-02).
 	if isHostShellTool(title) {
 		return false, "host shell execution denied on Brain container"
 	}
-	if isHostWriteTool(title) {
+	mcpMatched, mcpAllowed, mcpHands := false, false, false
+	if kind == "" || kind == "other" {
+		mcpMatched, mcpAllowed, mcpHands = p.evaluateMCP(title)
+	}
+	if isHostWriteTool(title) && !(mcpAllowed && mcpHands) {
 		return false, "host filesystem mutation denied on Brain container"
 	}
 
 	// Approved Hands or configured MCP tools (strictly kind="other" or absent
 	// in ACP; never fall through from move/switch_mode/think kinds, H-1).
-	if (kind == "" || kind == "other") && p.matchesAllowedMCP(title) {
+	if mcpMatched && mcpAllowed {
 		return true, "approved MCP tool"
 	}
 
@@ -175,21 +199,22 @@ func (p *PermissionPolicy) isAllowed(tc PermissionToolCall) (bool, string) {
 	return false, "unrecognized tool denied by fail-closed policy"
 }
 
-func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
+func (p *PermissionPolicy) evaluateMCP(title string) (matched, allowed, matchedHands bool) {
 	if title == "" {
-		return false
+		return false, false, false
 	}
 	// Strip at most one leading display verb added by ACP harnesses
 	// (e.g., "Run mcp_agentregistry_search_skills").
 	normalized := strings.TrimSpace(strings.TrimPrefix(title, "run "))
 	if normalized == "" || strings.ContainsAny(normalized, " \t\r\n") {
-		return false
+		return false, false, false
 	}
 
-	for server := range p.allowedMCPServers {
+	for _, server := range p.allowedMCPServerList {
 		candidates := []string{server}
-		if alt := strings.ReplaceAll(server, "-", "_"); alt != server {
-			candidates = append(candidates, alt)
+		normServer := normalizeMCPServerName(server)
+		if normServer != server {
+			candidates = append(candidates, normServer)
 		}
 		for _, srv := range candidates {
 			prefixes := []struct {
@@ -215,19 +240,28 @@ func (p *PermissionPolicy) matchesAllowedMCP(title string) bool {
 				if !singleTokenMCPToolPattern.MatchString(rest) {
 					continue
 				}
+				matched = true
 				toolName := stripSessionHashPrefix(rest)
-				if server == p.handsServerName {
-					_, ok := p.handsAllowedTools[toolName]
-					return ok
+				if normServer == p.handsServerName {
+					if _, ok := p.handsAllowedTools[toolName]; !ok {
+						return true, false, false
+					}
+					matchedHands = true
+					continue
 				}
-				if verbs, isRO := p.readOnlyServers[server]; isRO {
-					return hasAllowedPrefix(toolName, verbs)
+				if verbs, isRO := p.readOnlyServers[normServer]; isRO {
+					if !hasAllowedPrefix(toolName, verbs) {
+						return true, false, false
+					}
+					continue
 				}
-				return true
 			}
 		}
 	}
-	return false
+	if !matched {
+		return false, false, false
+	}
+	return true, true, matchedHands
 }
 
 // stripSessionHashPrefix removes an optional 8-hex-char disambiguation prefix

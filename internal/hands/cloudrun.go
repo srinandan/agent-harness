@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"syscall"
 	"time"
 )
 
@@ -118,6 +119,14 @@ func defaultSandboxRunner(template string) CommandRunner {
 		start := time.Now()
 		cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // Invokes fixed Cloud Run Sandbox CLI with validated template and explicit argv.
 		cmd.Env = env
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		cmd.WaitDelay = 500 * time.Millisecond
 
 		stdout := &limitedBuffer{limit: maxOutputBytes}
 		stderr := &limitedBuffer{limit: maxOutputBytes}
