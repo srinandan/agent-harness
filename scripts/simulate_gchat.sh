@@ -29,6 +29,10 @@ SIM_USER_NAME="${SIM_USER_NAME:-users/sim-user-1}"
 SIM_USER_DISPLAY="${SIM_USER_DISPLAY:-Simulator User}"
 SIM_DOMAIN="${SIM_DOMAIN:-example.com}"
 SIM_PROMPT="${SIM_PROMPT:-Give me a brief 3-day weather summary for Seattle.}"
+SIM_HTTP_TIMEOUT="${SIM_HTTP_TIMEOUT:-60}"
+SIM_POLL_ATTEMPTS="${SIM_POLL_ATTEMPTS:-12}"
+SIM_POLL_INTERVAL="${SIM_POLL_INTERVAL:-5}"
+SIM_ALLOW_AUTH_DISABLED="${SIM_ALLOW_AUTH_DISABLED:-false}"
 INTERACTIVE=false
 
 if [[ "${1:-}" == "--interactive" ]]; then
@@ -50,7 +54,7 @@ fi
 
 post_event() {
   local payload="$1"
-  curl -fsSL -X POST "${AUTH_HEADER[@]}" \
+  curl -fsS --connect-timeout 15 --max-time "${SIM_HTTP_TIMEOUT}" -X POST "${AUTH_HEADER[@]}" \
     -H "Content-Type: application/json" \
     -d "${payload}" \
     "${GCHAT_URL}/"
@@ -80,7 +84,8 @@ PY
   resp="$(post_event "${payload}")"
 
   # If card_refresh returned a Check result button, poll via buttonClickedPayload.
-  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  task_id=""
+  for (( attempt = 1; attempt <= SIM_POLL_ATTEMPTS; attempt++ )); do
     task_id="$(RESP="${resp}" python3 - <<'PY'
 import json, os, sys
 doc = json.loads(os.environ["RESP"])
@@ -99,8 +104,8 @@ PY
     if [[ -z "${task_id}" ]]; then
       break
     fi
-    echo "    [poll ${attempt}] Turn still running (task_id=${task_id}); waiting 5s before clicking Check result..." >&2
-    sleep 5
+    echo "    [poll ${attempt}/${SIM_POLL_ATTEMPTS}] Turn still running (task_id=${task_id}); waiting ${SIM_POLL_INTERVAL}s before clicking Check result..." >&2
+    sleep "${SIM_POLL_INTERVAL}"
     local click_payload
     click_payload="$(TASK_ID="${task_id}" SPACE="${SIM_SPACE}" USER_NAME="${SIM_USER_NAME}" DOMAIN="${SIM_DOMAIN}" python3 - <<'PY'
 import json, os
@@ -117,6 +122,7 @@ print(json.dumps({
 PY
 )"
     resp="$(post_event "${click_payload}")"
+    task_id=""
   done
 
   printf '%s' "${resp}"
@@ -157,7 +163,7 @@ PY
 fi
 
 echo "==> [1/5] Checking ${GCHAT_URL}/v1/health"
-curl -fsSL "${AUTH_HEADER[@]}" "${GCHAT_URL}/v1/health"
+curl -fsS --connect-timeout 15 --max-time "${SIM_HTTP_TIMEOUT}" "${AUTH_HEADER[@]}" "${GCHAT_URL}/v1/health"
 echo ""
 
 echo "==> [2/5] Simulating addedToSpacePayload (interactionAdd=true -> {} and false -> welcome)"
@@ -175,15 +181,51 @@ printf '%s' "${HELP_RESP}" | python3 -c "import json,sys; d=json.load(sys.stdin)
 
 echo "==> [4/5] Simulating messagePayload -> live Brain A2A v1.0 turn"
 MSG_RESP="$(send_message_and_resolve "${SIM_PROMPT}")"
-MSG_RESP="${MSG_RESP}" python3 - <<'PY'
-import json, os
+MSG_RESP="${MSG_RESP}" SIM_ALLOW_AUTH_DISABLED="${SIM_ALLOW_AUTH_DISABLED}" python3 - <<'PY'
+import json, os, sys
+
 d = json.loads(os.environ["MSG_RESP"])
 act = d["hostAppDataAction"]["chatDataAction"]
 msg = (act.get("createMessageAction") or act.get("updateMessageAction"))["message"]
-assert msg.get("markupSyntax") == "MARKUP_SYNTAX_MARKDOWN", msg
-text = msg.get("text", "")
-assert text or msg.get("cardsV2"), msg
-print("    Reply preview:", (text or msg.get("fallbackText", ""))[:200].replace("\n", " "))
+if msg.get("markupSyntax") != "MARKUP_SYNTAX_MARKDOWN":
+    print(f"FAIL: unexpected markupSyntax: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+for card in msg.get("cardsV2", []):
+    for sec in card.get("card", {}).get("sections", []):
+        for w in sec.get("widgets", []):
+            for b in w.get("buttonList", {}).get("buttons", []):
+                params = {p["key"]: p["value"] for p in b.get("onClick", {}).get("action", {}).get("parameters", [])}
+                if params.get("action") == "refresh" and params.get("task_id"):
+                    print(f"FAIL: async task {params['task_id']} did not finish within polling window", file=sys.stderr)
+                    sys.exit(1)
+
+text = (msg.get("text") or "").strip()
+if not text and not msg.get("cardsV2"):
+    print(f"FAIL: empty message reply: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+preview = (text or msg.get("fallbackText", ""))[:200].replace("\n", " ")
+print("    Reply preview:", preview)
+
+error_prefixes = (
+    "The agent encountered an error while processing your request.",
+    "The agent could not complete your request.",
+    "Request blocked by safety guardrails.",
+    "Request blocked by Model Armor guardrail.",
+    "Task canceled.",
+    "This assistant is currently enabled for 1:1 direct messages only.",
+    "Please include a message for the agent",
+)
+if os.environ.get("SIM_ALLOW_AUTH_DISABLED", "").lower() != "true":
+    error_prefixes += (
+        "External sign-in (3LO OAuth) is disabled in Google Chat",
+    )
+
+for prefix in error_prefixes:
+    if text.startswith(prefix):
+        print(f"FAIL: adapter returned error reply: {preview}", file=sys.stderr)
+        sys.exit(1)
 PY
 
 echo "==> [5/5] Simulating /new + removedFromSpacePayload cleanup"
