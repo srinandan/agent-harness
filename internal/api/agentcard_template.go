@@ -24,6 +24,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/srinandan/agent-harness/internal/auth"
 )
 
 // MaxAgentCardFileBytes bounds the size of an A2A Agent Card template file.
@@ -36,6 +38,21 @@ var deprecatedAgentCardV03Fields = map[string]struct{}{
 	"additionalInterfaces":              {},
 	"supportsAuthenticatedExtendedCard": {},
 	"security":                          {},
+}
+
+var allowedAgentCardTopLevelFields = map[string]struct{}{
+	"name":                 {},
+	"description":          {},
+	"version":              {},
+	"provider":             {},
+	"documentationUrl":     {},
+	"iconUrl":              {},
+	"capabilities":         {},
+	"securitySchemes":      {},
+	"securityRequirements": {},
+	"defaultInputModes":    {},
+	"defaultOutputModes":   {},
+	"skills":               {},
 }
 
 // AgentCardTemplate holds an immutable, validated, endpoint-agnostic A2A v1.0
@@ -90,7 +107,13 @@ func LoadAgentCardTemplate(path string) (*AgentCardTemplate, error) {
 	if trimmed == "" {
 		return nil, errors.New("agent card file path is empty")
 	}
-	info, err := os.Stat(trimmed)
+	f, err := os.Open(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("open agent card %q: %w", trimmed, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat agent card %q: %w", trimmed, err)
 	}
@@ -100,11 +123,6 @@ func LoadAgentCardTemplate(path string) (*AgentCardTemplate, error) {
 	if info.Size() > MaxAgentCardFileBytes {
 		return nil, fmt.Errorf("agent card %q exceeds max size of %d bytes", trimmed, MaxAgentCardFileBytes)
 	}
-	f, err := os.Open(trimmed)
-	if err != nil {
-		return nil, fmt.Errorf("open agent card %q: %w", trimmed, err)
-	}
-	defer func() { _ = f.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(f, MaxAgentCardFileBytes+1))
 	if err != nil {
@@ -155,6 +173,9 @@ func validateTopLevelKeys(topLevel map[string]json.RawMessage, source string) er
 		}
 		if _, legacy := deprecatedAgentCardV03Fields[key]; legacy {
 			return fmt.Errorf("agent card %q: deprecated A2A v0.3 top-level field %q is not allowed", source, key)
+		}
+		if _, allowed := allowedAgentCardTopLevelFields[key]; !allowed {
+			return fmt.Errorf("agent card %q: unknown field %q", source, key)
 		}
 		if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
 			return fmt.Errorf("agent card %q: field %q must not be null (omit it to use the default)", source, key)
@@ -256,6 +277,9 @@ func validateCapabilities(raw *rawCapabilitiesTemplate, source string) (*a2aCapa
 			if err != nil || parsed.Scheme == "" {
 				return nil, fmt.Errorf("agent card %q: capabilities.extensions[%d].uri must be a valid URI", source, i)
 			}
+			if strings.EqualFold(parsed.Scheme, "javascript") || strings.EqualFold(parsed.Scheme, "data") {
+				return nil, fmt.Errorf("agent card %q: capabilities.extensions[%d].uri scheme %q is not allowed", source, i, strings.ToLower(parsed.Scheme))
+			}
 			exts = append(exts, a2aAgentExtension{
 				URI:         uri,
 				Description: strings.TrimSpace(ext.Description),
@@ -332,6 +356,9 @@ func validateSecurityScheme(key string, scheme a2aSecurityScheme, source string)
 		if err != nil {
 			return a2aSecurityScheme{}, err
 		}
+		if !auth.IsValidHTTPToken(httpScheme) {
+			return a2aSecurityScheme{}, fmt.Errorf("agent card %q: securitySchemes.%s.httpAuthSecurityScheme.scheme must be a valid HTTP token", source, key)
+		}
 		return a2aSecurityScheme{HTTPAuthSecurityScheme: &a2aHTTPAuthSecurityScheme{
 			Description:  strings.TrimSpace(s.Description),
 			Scheme:       httpScheme,
@@ -357,7 +384,7 @@ func validateSecurityScheme(key string, scheme a2aSecurityScheme, source string)
 		}}, nil
 	case scheme.OpenIDConnectSecurityScheme != nil:
 		s := scheme.OpenIDConnectSecurityScheme
-		oidcURL, err := validateHTTPURL(s.OpenIDConnectURL, "securitySchemes."+key+".openIdConnectSecurityScheme.openIdConnectUrl", source, false)
+		oidcURL, err := validateHTTPURL(s.OpenIDConnectURL, "securitySchemes."+key+".openIdConnectSecurityScheme.openIdConnectUrl", source, true)
 		if err != nil {
 			return a2aSecurityScheme{}, err
 		}

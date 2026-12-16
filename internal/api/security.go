@@ -85,7 +85,7 @@ func (s *Server) isAllowedOrigin(r *http.Request, rawOrigin string) bool {
 		return false
 	}
 	reqScheme := "http"
-	if isHTTPSRequest(r) {
+	if s.isHTTPSRequest(r) {
 		reqScheme = "https"
 	}
 	if !strings.EqualFold(originURL.Scheme, reqScheme) || !strings.EqualFold(originURL.Host, reqHost) {
@@ -109,15 +109,34 @@ func normalizeOrigin(raw string) (string, *url.URL, bool) {
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), u, true
 }
 
-func isHTTPSRequest(r *http.Request) bool {
-	if r.TLS != nil {
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil || strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.deps.PublicBaseURL)), "https://") {
 		return true
 	}
-	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if i := strings.IndexByte(proto, ','); i >= 0 {
-		proto = strings.TrimSpace(proto[:i])
+	proto, ok := forwardedProto(r)
+	return ok && proto == "https"
+}
+
+// forwardedProto returns the rightmost comma-separated X-Forwarded-Proto entry
+// when it is "http" or "https" (case-insensitive), normalized to lowercase.
+func forwardedProto(r *http.Request) (string, bool) {
+	vals := r.Header.Values("X-Forwarded-Proto")
+	if len(vals) == 0 {
+		return "", false
 	}
-	return strings.EqualFold(proto, "https")
+	last := vals[len(vals)-1]
+	if i := strings.LastIndexByte(last, ','); i >= 0 {
+		last = last[i+1:]
+	}
+	proto := strings.TrimSpace(last)
+	switch {
+	case strings.EqualFold(proto, "https"):
+		return "https", true
+	case strings.EqualFold(proto, "http"):
+		return "http", true
+	default:
+		return "", false
+	}
 }
 
 func isLoopbackHost(host string) bool {

@@ -26,13 +26,17 @@ import (
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
+const defaultPendingConsentTTL = 15 * time.Minute
+
 // PendingConsent stores durable 3LO consent handshake metadata persisted on a
 // session while awaiting caller finalization.
 type PendingConsent struct {
-	ServerName     string `json:"server_name,omitempty"`
-	AuthProviderID string `json:"auth_provider_id,omitempty"`
-	ConsentNonce   string `json:"consent_nonce,omitempty"`
-	UID            string `json:"uid,omitempty"`
+	ServerName     string    `json:"server_name,omitempty"`
+	AuthProviderID string    `json:"auth_provider_id,omitempty"`
+	ConsentNonce   string    `json:"consent_nonce,omitempty"`
+	UID            string    `json:"uid,omitempty"`
+	CreatedAt      time.Time `json:"created_at,omitzero"`
+	ExpiresAt      time.Time `json:"expires_at,omitzero"`
 }
 
 // FinalizeConsentInput carries parameters for completing a 3LO consent flow.
@@ -75,12 +79,15 @@ func (c *Coordinator) savePendingConsent(ctx context.Context, sessionID string, 
 	if strings.TrimSpace(ce.ConsentNonce) == "" && strings.TrimSpace(ce.AuthProviderID) == "" {
 		return
 	}
+	now := time.Now().UTC()
 	if err := c.deps.Sessions.UpdateSessionState(ctx, sessionID, map[string]any{
 		stateKeyPendingConsent: PendingConsent{
 			ServerName:     strings.TrimSpace(ce.ServerName),
 			AuthProviderID: strings.TrimSpace(ce.AuthProviderID),
 			ConsentNonce:   strings.TrimSpace(ce.ConsentNonce),
 			UID:            strings.TrimSpace(ce.UID),
+			CreatedAt:      now,
+			ExpiresAt:      now.Add(defaultPendingConsentTTL),
 		},
 	}); err != nil {
 		c.deps.Logger.WarnContext(ctx, "persist pending consent failed", "session_id", sessionID, "error", err)
@@ -137,6 +144,14 @@ func (c *Coordinator) ResolvePendingConsent(ctx context.Context, in FinalizeCons
 	}
 
 	if hasPending {
+		if !pending.ExpiresAt.IsZero() && time.Now().After(pending.ExpiresAt) {
+			return ResolvedPendingConsent{}, &Error{Code: "consent_expired", Kind: KindConflict, Message: "pending consent has expired; retry your request"}
+		}
+		if strings.TrimSpace(in.SessionID) != "" && uid != "" && pending.UID != "" {
+			if subtle.ConstantTimeCompare([]byte(uid), []byte(pending.UID)) != 1 {
+				return ResolvedPendingConsent{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "uid does not match session pending consent"}
+			}
+		}
 		if pending.AuthProviderID != "" {
 			if requestedProvider != "" && !authProviderMatches(requestedProvider, pending.AuthProviderID) {
 				return ResolvedPendingConsent{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "auth_provider_id does not match session pending consent"}
@@ -181,9 +196,49 @@ func (c *Coordinator) ResolvePendingConsent(ctx context.Context, in FinalizeCons
 // consent metadata (auth_provider_id, consent_nonce) is resolved and checked
 // against persisted session state.
 func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInput) (string, error) {
-	resolved, err := c.ResolvePendingConsent(ctx, in)
-	if err != nil {
-		return "", err
+	if !c.hasMCPProxy() {
+		return "", &Error{Code: "not_implemented", Kind: KindNotImplemented, Message: "OBO consent finalization is not enabled"}
+	}
+	if strings.TrimSpace(in.Caller.Subject) == "" {
+		return "", &Error{Code: "unauthenticated", Kind: KindUnauthorized, Message: "verified caller identity is required to finalize 3LO consent"}
+	}
+
+	var (
+		resolved ResolvedPendingConsent
+		err      error
+	)
+	requestedSessionID := strings.TrimSpace(in.SessionID)
+	if requestedSessionID != "" {
+		if valErr := state.ValidateSessionID(requestedSessionID); valErr != nil {
+			return "", &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: valErr}
+		}
+		releaseTurn, lockErr := c.AcquireSessionTurn(ctx, requestedSessionID)
+		if lockErr != nil {
+			return "", &Error{Code: "request_canceled", Kind: KindCanceled, Message: "canceled while waiting for active turn on session", Err: lockErr}
+		}
+		defer releaseTurn()
+		resolved, err = c.ResolvePendingConsent(ctx, in)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		resolved, err = c.ResolvePendingConsent(ctx, in)
+		if err != nil {
+			return "", err
+		}
+		if resolved.SessionID != "" {
+			releaseTurn, lockErr := c.AcquireSessionTurn(ctx, resolved.SessionID)
+			if lockErr != nil {
+				return "", &Error{Code: "request_canceled", Kind: KindCanceled, Message: "canceled while waiting for active turn on session", Err: lockErr}
+			}
+			defer releaseTurn()
+			lockedIn := in
+			lockedIn.SessionID = resolved.SessionID
+			resolved, err = c.ResolvePendingConsent(ctx, lockedIn)
+			if err != nil {
+				return "", err
+			}
+		}
 	}
 	sessionID := resolved.SessionID
 	authProviderID := resolved.AuthProviderID
@@ -213,18 +268,20 @@ func (c *Coordinator) FinalizeConsent(ctx context.Context, in FinalizeConsentInp
 	}
 
 	if sessionID != "" {
-		releaseTurn, lockErr := c.AcquireSessionTurn(ctx, sessionID)
-		if lockErr != nil {
-			return "", &Error{Code: "request_canceled", Kind: KindCanceled, Message: "canceled while waiting for active turn on session", Err: lockErr}
-		}
 		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		if clearErr := c.deps.Sessions.UpdateSessionState(persistCtx, sessionID, map[string]any{
-			stateKeyPendingConsent: nil,
-		}); clearErr != nil {
-			c.deps.Logger.WarnContext(persistCtx, "clear pending consent failed", "session_id", sessionID, "error", clearErr)
+		curSess, loadErr := c.loadSessionMetadata(persistCtx, sessionID)
+		if loadErr != nil {
+			c.deps.Logger.WarnContext(persistCtx, "reload pending consent before clear failed", "session_id", sessionID, "error", loadErr)
+		} else if curPending, hasCur := PendingConsentFromSession(curSess); hasCur &&
+			curPending.ConsentNonce != "" &&
+			subtle.ConstantTimeCompare([]byte(curPending.ConsentNonce), []byte(resolved.ConsentNonce)) == 1 {
+			if clearErr := c.deps.Sessions.UpdateSessionState(persistCtx, sessionID, map[string]any{
+				stateKeyPendingConsent: nil,
+			}); clearErr != nil {
+				c.deps.Logger.WarnContext(persistCtx, "clear pending consent failed", "session_id", sessionID, "error", clearErr)
+			}
 		}
 		cancelPersist()
-		releaseTurn()
 	}
 	c.deps.Logger.InfoContext(ctx, "3lo consent finalized",
 		"session_id", sessionID,

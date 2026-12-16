@@ -117,8 +117,31 @@ func (v *IAPVerifier) VerifyClaims(ctx context.Context, rawToken string) (Verifi
 	return VerifiedClaims{
 		Subject:       tok.sub,
 		Email:         tok.email,
-		EmailVerified: tok.email != "" && (tok.claims.EmailVerified == nil || *tok.claims.EmailVerified),
+		EmailVerified: iapEmailVerified(tok),
 	}, nil
+}
+
+func iapEmailVerified(tok parsedJWT) bool {
+	if tok.email == "" {
+		return false
+	}
+	if strings.HasPrefix(tok.sub, "accounts.google.com:") {
+		return tok.claims.EmailVerified == nil || *tok.claims.EmailVerified
+	}
+	// Non-Google IAP subjects (e.g. GCIP / Identity Platform) must prove email
+	// verification via nested gcip.email_verified or an explicit email_verified.
+	var extra struct {
+		GCIP *struct {
+			EmailVerified *bool `json:"email_verified"`
+		} `json:"gcip"`
+	}
+	if err := json.Unmarshal(tok.payloadBytes, &extra); err == nil && extra.GCIP != nil && extra.GCIP.EmailVerified != nil {
+		return *extra.GCIP.EmailVerified
+	}
+	if tok.claims.EmailVerified != nil {
+		return *tok.claims.EmailVerified
+	}
+	return false
 }
 
 type ecJWKSDocument struct {

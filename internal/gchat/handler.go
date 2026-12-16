@@ -347,7 +347,7 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 	if p.Space != nil {
 		spaceName = strings.TrimSpace(p.Space.Name)
 	}
-	if rec.OwnerUserName == "" || callerName != rec.OwnerUserName || (rec.SpaceName != "" && spaceName != rec.SpaceName) {
+	if rec.OwnerUserName == "" || callerName != rec.OwnerUserName || rec.SpaceName == "" || spaceName != rec.SpaceName || (rec.ThreadName != "" && threadName != rec.ThreadName) {
 		h.logger.Warn("denied unauthorized button click", "action", actionName)
 		return BuildSyncCreate(OutgoingMessage{
 			Text:         "Only the user who started this request can act on its card.",
@@ -632,6 +632,10 @@ func (h *Handler) runBackgroundAndPost(space *Space, user *User, ownerName, thre
 	if space == nil || strings.TrimSpace(space.Name) == "" || h.baseCtx.Err() != nil {
 		return
 	}
+	if h.sessions.SpaceEpoch(space.Name) != spaceEpoch {
+		h.logger.Info("skipping async chat post after space removal", "task_id", localID)
+		return
+	}
 	postCtx, cancel := context.WithTimeout(h.baseCtx, 20*time.Second)
 	defer cancel()
 	if ackName != "" {
@@ -640,6 +644,10 @@ func (h *Handler) runBackgroundAndPost(space *Space, user *User, ownerName, thre
 			return
 		}
 		h.logger.Warn("async chat ack update failed", "task_id", localID, "error", err)
+	}
+	if h.sessions.SpaceEpoch(space.Name) != spaceEpoch {
+		h.logger.Info("skipping async chat post after space removal", "task_id", localID)
+		return
 	}
 	if _, err := h.poster.CreateMessage(postCtx, space.Name, msg); err != nil {
 		h.logger.Warn("async chat message create failed", "task_id", localID, "error", err)
@@ -657,7 +665,10 @@ func (h *Handler) fetchAgentCardBestEffort(ctx context.Context) AgentCard {
 }
 
 func (h *Handler) spaceAllowed(space *Space) bool {
-	if h.cfg.MultiuserSpaces || space == nil {
+	if space == nil {
+		return false
+	}
+	if h.cfg.MultiuserSpaces {
 		return true
 	}
 	if space.SingleUserBotDm {

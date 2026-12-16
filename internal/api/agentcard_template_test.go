@@ -111,7 +111,7 @@ func TestLoadAndParseAgentCardTemplate(t *testing.T) {
 			t.Fatalf("expected empty path error, got %v", err)
 		}
 		dir := t.TempDir()
-		if _, err := LoadAgentCardTemplate(filepath.Join(dir, "missing.json")); err == nil || !strings.Contains(err.Error(), "stat agent card") {
+		if _, err := LoadAgentCardTemplate(filepath.Join(dir, "missing.json")); err == nil || !strings.Contains(err.Error(), "open agent card") {
 			t.Fatalf("expected missing file error, got %v", err)
 		}
 		if _, err := LoadAgentCardTemplate(dir); err == nil || !strings.Contains(err.Error(), "regular file") {

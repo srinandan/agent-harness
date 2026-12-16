@@ -322,7 +322,7 @@ func (p *AuthManagerProvider) resolveAuthProviderResource(requested string) (str
 		if p.projectID != "" && proj != p.projectID {
 			return "", fmt.Errorf("%w: invalid auth_provider_id %q: project %q does not match configured project", ErrInvalidRequest, id, proj)
 		}
-		if p.projectID != "" && p.location != "" && loc != p.location && loc != "global" {
+		if p.location != "" && loc != p.location && loc != "global" {
 			return "", fmt.Errorf("%w: invalid auth_provider_id %q: location %q is disallowed", ErrInvalidRequest, id, loc)
 		}
 		return id, nil

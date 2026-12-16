@@ -677,13 +677,13 @@ func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "csrf_failed", "invalid or missing confirmation CSRF token")
 			return
 		}
-		http.SetCookie(w, &http.Cookie{ //nolint:gosec // Secure tracks request TLS/X-Forwarded-Proto so local HTTP dev continues to work.
+		http.SetCookie(w, &http.Cookie{ //nolint:gosec // Secure tracks request TLS/PublicBaseURL/X-Forwarded-Proto so local HTTP dev continues to work.
 			Name:     authConsentCSRFCookie,
 			Value:    "",
 			Path:     "/v1/auth/finalize",
 			MaxAge:   -1,
 			HttpOnly: true,
-			Secure:   isHTTPSRequest(r),
+			Secure:   s.isHTTPSRequest(r),
 			SameSite: http.SameSiteLaxMode,
 		})
 		req = authFinalizeRequest{
@@ -707,6 +707,7 @@ func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
 		UserIDValidationState: req.UserIDValidationState,
 		ConsentNonce:          req.ConsentNonce,
 		RequireConsentNonce:   true,
+		RequirePendingConsent: isForm,
 		Caller:                caller,
 	})
 	if err != nil {
@@ -785,13 +786,13 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.SetCookie(w, &http.Cookie{ //nolint:gosec // Secure tracks request TLS/X-Forwarded-Proto so local HTTP dev continues to work.
+	http.SetCookie(w, &http.Cookie{ //nolint:gosec // Secure tracks request TLS/PublicBaseURL/X-Forwarded-Proto so local HTTP dev continues to work.
 		Name:     authConsentCSRFCookie,
 		Value:    csrfToken,
 		Path:     "/v1/auth/finalize",
 		MaxAge:   600,
 		HttpOnly: true,
-		Secure:   isHTTPSRequest(r),
+		Secure:   s.isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -890,7 +891,17 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 	if assertionHeader == "" {
 		assertionHeader = "X-User-Assertion"
 	}
-	delegatedAssertion := stripBearerScheme(r.Header.Get(assertionHeader))
+	assertionValues := r.Header.Values(assertionHeader)
+	if len(assertionValues) > 1 {
+		s.deps.Logger.WarnContext(r.Context(), "multiple delegated user assertion headers rejected",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return auth.CallerIdentity{}, false, errors.New("multiple delegated user assertion headers are not allowed")
+	}
+	var delegatedAssertion string
+	if len(assertionValues) == 1 {
+		delegatedAssertion = stripBearerScheme(assertionValues[0])
+	}
 	if delegatedAssertion != "" {
 		if s.deps.UserAssertionVerifier == nil || len(s.deps.TrustedAssertionCallers) == 0 || !isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
 			s.deps.Logger.WarnContext(r.Context(), "untrusted caller attempted delegated user assertion",

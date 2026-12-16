@@ -34,6 +34,7 @@ const (
 	minJWKSTTL         = 1 * time.Minute
 	maxJWKSTTL         = 24 * time.Hour
 	minRefreshInterval = 10 * time.Second
+	jwksRefreshTimeout = 10 * time.Second
 	jwtClockSkew       = 60 * time.Second
 	maxJWKSBytes       = 1 << 20 // 1 MiB
 )
@@ -82,6 +83,7 @@ func (a *jwtAudience) UnmarshalJSON(data []byte) error {
 type parsedJWT struct {
 	header       jwtHeader
 	claims       jwtClaims
+	payloadBytes []byte
 	signingInput string
 	sigBytes     []byte
 	sub          string
@@ -154,6 +156,7 @@ func parseAndValidateJWT(
 	return parsedJWT{
 		header:       hdr,
 		claims:       claims,
+		payloadBytes: payloadBytes,
 		signingInput: parts[0] + "." + parts[1],
 		sigBytes:     sigBytes,
 		sub:          sub,
@@ -169,11 +172,11 @@ type jwksCache[K any] struct {
 	nowFn      func() time.Time
 	parseKeys  func([]byte) (map[string]K, error)
 
-	mu          sync.RWMutex
-	refreshMu   sync.Mutex
-	keys        map[string]K
-	expiresAt   time.Time
-	lastRefresh time.Time
+	mu                 sync.RWMutex
+	refreshMu          sync.Mutex
+	keys               map[string]K
+	expiresAt          time.Time
+	lastRefreshAttempt time.Time
 }
 
 func newJWKSCache[K any](
@@ -199,35 +202,75 @@ func (c *jwksCache[K]) keyForID(ctx context.Context, kid string) (K, error) {
 	c.mu.RLock()
 	valid := now.Before(c.expiresAt)
 	key, ok := c.keys[kid]
-	canForceRefresh := now.Sub(c.lastRefresh) >= minRefreshInterval
+	canRefresh := c.lastRefreshAttempt.IsZero() || now.Sub(c.lastRefreshAttempt) >= minRefreshInterval
 	c.mu.RUnlock()
 
 	if valid && ok {
 		return key, nil
 	}
-	if valid && !ok && !canForceRefresh {
-		return zero, fmt.Errorf("unknown %s key id %q", c.tokenLabel, kid)
+	if !canRefresh {
+		if valid {
+			return zero, fmt.Errorf("unknown %s key id %q", c.tokenLabel, kid)
+		}
+		return zero, fmt.Errorf("refresh %s: retry backoff active", c.jwksLabel)
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, fmt.Errorf("refresh %s: %w", c.jwksLabel, err)
 	}
 
 	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
+	unlockRefresh := true
+	defer func() {
+		if unlockRefresh {
+			c.refreshMu.Unlock()
+		}
+	}()
 
 	// Re-check after acquiring refreshMu so concurrent misses coalesce onto one refresh.
 	now = c.nowFn()
 	c.mu.RLock()
 	valid = now.Before(c.expiresAt)
 	key, ok = c.keys[kid]
-	canForceRefresh = now.Sub(c.lastRefresh) >= minRefreshInterval
+	canRefresh = c.lastRefreshAttempt.IsZero() || now.Sub(c.lastRefreshAttempt) >= minRefreshInterval
 	c.mu.RUnlock()
 	if valid && ok {
 		return key, nil
 	}
-	if valid && !ok && !canForceRefresh {
-		return zero, fmt.Errorf("unknown %s key id %q", c.tokenLabel, kid)
+	if !canRefresh {
+		if valid {
+			return zero, fmt.Errorf("unknown %s key id %q", c.tokenLabel, kid)
+		}
+		return zero, fmt.Errorf("refresh %s: retry backoff active", c.jwksLabel)
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, fmt.Errorf("refresh %s: %w", c.jwksLabel, err)
 	}
 
-	if err := c.refresh(ctx); err != nil {
-		return zero, fmt.Errorf("refresh %s: %w", c.jwksLabel, err)
+	// Launch a detached bounded refresh while keeping refreshMu held until it
+	// finishes so concurrent callers coalesce onto it and caller-aborted or
+	// failed refreshes still record lastRefreshAttempt for minRefreshInterval.
+	done := make(chan error, 1)
+	unlockRefresh = false
+	go func() {
+		defer c.refreshMu.Unlock()
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jwksRefreshTimeout)
+		defer cancel()
+		err := c.refresh(refreshCtx)
+		if err != nil {
+			c.mu.Lock()
+			c.lastRefreshAttempt = c.nowFn()
+			c.mu.Unlock()
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			return zero, fmt.Errorf("refresh %s: %w", c.jwksLabel, err)
+		}
+	case <-ctx.Done():
+		return zero, fmt.Errorf("refresh %s: %w", c.jwksLabel, ctx.Err())
 	}
 
 	c.mu.RLock()
@@ -267,7 +310,7 @@ func (c *jwksCache[K]) refresh(ctx context.Context) error {
 	ttl := parseCacheMaxAge(resp.Header.Get("Cache-Control"))
 	c.mu.Lock()
 	c.keys = parsed
-	c.lastRefresh = now
+	c.lastRefreshAttempt = now
 	c.expiresAt = now.Add(ttl)
 	c.mu.Unlock()
 	return nil

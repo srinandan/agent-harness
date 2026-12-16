@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,19 @@ const (
 	chatBotScope         = "https://www.googleapis.com/auth/chat.bot"
 	maxChatRESTBodyBytes = 1 << 20 // 1 MiB
 )
+
+var (
+	chatSpaceNameRe   = regexp.MustCompile(`^spaces/[A-Za-z0-9_-]+$`)
+	chatMessageNameRe = regexp.MustCompile(`^spaces/[A-Za-z0-9_-]+/messages/[A-Za-z0-9_.-]+$`)
+)
+
+func isValidChatMessageName(name string) bool {
+	if !chatMessageNameRe.MatchString(name) {
+		return false
+	}
+	msgID := name[strings.LastIndexByte(name, '/')+1:]
+	return msgID != "." && msgID != ".."
+}
 
 // ChatPoster delivers asynchronous messages via the Google Chat REST API.
 type ChatPoster interface {
@@ -121,7 +135,7 @@ func NewRESTChatClient(baseURL string, httpClient *http.Client, tokenProvider gc
 // Returns the created message resource name (spaces/.../messages/...).
 func (c *RESTChatClient) CreateMessage(ctx context.Context, spaceName string, msg OutgoingMessage) (string, error) {
 	space := strings.TrimPrefix(strings.TrimSpace(spaceName), "/")
-	if !strings.HasPrefix(space, "spaces/") {
+	if !chatSpaceNameRe.MatchString(space) {
 		return "", fmt.Errorf("chat rest create: invalid space name")
 	}
 	endpoint := c.baseURL + "/" + space + "/messages"
@@ -145,7 +159,7 @@ func (c *RESTChatClient) CreateMessage(ctx context.Context, spaceName string, ms
 // PatchMessage updates an existing message via spaces.messages.patch.
 func (c *RESTChatClient) PatchMessage(ctx context.Context, messageName string, msg OutgoingMessage) error {
 	name := strings.TrimPrefix(strings.TrimSpace(messageName), "/")
-	if !strings.HasPrefix(name, "spaces/") || !strings.Contains(name, "/messages/") {
+	if !isValidChatMessageName(name) {
 		return fmt.Errorf("chat rest patch: invalid message name")
 	}
 	updateMask := "text"
