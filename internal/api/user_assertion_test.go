@@ -1,0 +1,355 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/srinandan/agent-harness/internal/auth"
+	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/state"
+)
+
+func TestTrustedAssertionCallerFailClosedWhenMissing(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	handsMCP, err := hands.StartMCPServer(exec)
+	if err != nil {
+		t.Fatalf("StartMCPServer: %v", err)
+	}
+	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
+
+	const (
+		bffBearerSub  = "accounts.google.com:bff-bearer-sub"
+		bffSubjectSub = "accounts.google.com:bff-by-sub"
+		bffIAPSub     = "accounts.google.com:bff-iap-sub"
+		gchatSub      = "accounts.google.com:gchat-adapter-sub"
+		directBobSub  = "accounts.google.com:bob"
+		unverifSub    = "accounts.google.com:unverif-bff"
+		endUserSub    = "accounts.google.com:alice"
+	)
+
+	srv := newServerForTest(testServerConfig{
+		Logger:   logger,
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		HandsMCP: handsMCP,
+		Harness:  brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{
+			"bff-bearer-tok": {Subject: bffBearerSub, Email: "bff@example.com", EmailVerified: true},
+			"bff-sub-tok":    {Subject: bffSubjectSub, Email: "other@example.com", EmailVerified: true},
+			"gchat-tok":      {Subject: gchatSub, Email: "gchat-adapter@example.com", EmailVerified: true},
+			"unverif-tok":    {Subject: unverifSub, Email: "bff@example.com", EmailVerified: false},
+		},
+		IAPTokenVerifier: mapTokenVerifier{
+			"bff-iap-tok": {Subject: bffIAPSub, Email: "bff-iap@example.com", EmailVerified: true},
+			"bob-iap-tok": {Subject: directBobSub, Email: "bob@example.com", EmailVerified: true},
+		},
+		UserAssertionVerifier: mapTokenVerifier{
+			"alice-assertion": {Subject: endUserSub, Email: "alice@example.com", EmailVerified: true},
+		},
+		TrustedAssertionCallers: []string{
+			"bff@example.com",
+			"bff-iap@example.com",
+			"bff-by-sub",
+		},
+	})
+	h := srv.Handler()
+
+	// Seed a session owned by Alice using the trusted BFF + valid X-User-Assertion.
+	seedReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
+	seedReq.Header.Set("Authorization", "Bearer bff-bearer-tok")
+	seedReq.Header.Set("X-User-Assertion", "alice-assertion")
+	seedRec := httptest.NewRecorder()
+	h.ServeHTTP(seedRec, seedReq)
+	if seedRec.Code != http.StatusCreated {
+		t.Fatalf("seed session = %d %s, want 201", seedRec.Code, seedRec.Body.String())
+	}
+	var seeded struct {
+		SessionID    string `json:"session_id"`
+		OwnerSubject string `json:"owner_subject"`
+	}
+	if err := json.Unmarshal(seedRec.Body.Bytes(), &seeded); err != nil {
+		t.Fatalf("decode seeded session: %v", err)
+	}
+	if seeded.OwnerSubject != endUserSub {
+		t.Fatalf("seeded owner_subject = %q, want %q", seeded.OwnerSubject, endUserSub)
+	}
+
+	// 1. authenticateCaller returns errMissingUserAssertion and logs caller_subject_hash.
+	trustedCreds := []struct {
+		name    string
+		header  string
+		value   string
+		subject string
+	}{
+		{"bearer matched by email", "Authorization", "Bearer bff-bearer-tok", bffBearerSub},
+		{"bearer matched by canonical sub", "Authorization", "Bearer bff-sub-tok", bffSubjectSub},
+		{"iap matched by email", "X-Goog-IAP-JWT-Assertion", "bff-iap-tok", bffIAPSub},
+	}
+	for _, tc := range trustedCreds {
+		t.Run("authenticateCaller_"+tc.name, func(t *testing.T) {
+			logBuf.Reset()
+			req := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+			req.Header.Set(tc.header, tc.value)
+			_, ok, err := srv.authenticateCaller(req)
+			if ok || !errors.Is(err, errMissingUserAssertion) {
+				t.Fatalf("authenticateCaller = (ok=%v, err=%v), want (false, errMissingUserAssertion)", ok, err)
+			}
+			logged := logBuf.String()
+			wantHash := auth.SubjectHash(tc.subject)
+			if !strings.Contains(logged, wantHash) || !strings.Contains(logged, "WARN") {
+				t.Fatalf("expected WARN log with caller_subject_hash %q, got: %s", wantHash, logged)
+			}
+		})
+	}
+
+	// Empty or whitespace-only X-User-Assertion values fail closed as missing.
+	for _, blank := range []string{"", "   "} {
+		req := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer bff-bearer-tok")
+		req.Header.Set("X-User-Assertion", blank)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "missing_user_assertion") {
+			t.Fatalf("blank X-User-Assertion %q = %d %s, want 401 missing_user_assertion", blank, rec.Code, rec.Body.String())
+		}
+	}
+	// Bare "Bearer " without a token trims to "Bearer" and fails closed as 401 invalid_token.
+	bareBearerReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
+	bareBearerReq.Header.Set("Authorization", "Bearer bff-bearer-tok")
+	bareBearerReq.Header.Set("X-User-Assertion", "Bearer ")
+	bareBearerRec := httptest.NewRecorder()
+	h.ServeHTTP(bareBearerRec, bareBearerReq)
+	if bareBearerRec.Code != http.StatusUnauthorized || !strings.Contains(bareBearerRec.Body.String(), "invalid_token") {
+		t.Fatalf("bare Bearer X-User-Assertion = %d %s, want 401 invalid_token", bareBearerRec.Code, bareBearerRec.Body.String())
+	}
+
+	// 2. All authenticated REST endpoints, /v1/auth/finalize, /v1/auth/callback, and /extendedAgentCard return 401.
+	restCases := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/v1/sessions", `{}`},
+		{http.MethodGet, "/v1/sessions", ""},
+		{http.MethodGet, "/v1/sessions/" + seeded.SessionID, ""},
+		{http.MethodDelete, "/v1/sessions/" + seeded.SessionID, ""},
+		{http.MethodPost, "/v1/sessions/" + seeded.SessionID + "/messages", `{"message":"hi"}`},
+		{http.MethodPut, "/v1/sessions/" + seeded.SessionID + "/files/a.txt", "hello"},
+		{http.MethodGet, "/v1/sessions/" + seeded.SessionID + "/files/a.txt", ""},
+		{http.MethodPost, "/v1/auth/finalize", `{"session_id":"` + seeded.SessionID + `","user_id_validation_state":"s","consent_nonce":"n"}`},
+		{http.MethodGet, "/v1/auth/callback?session_id=" + seeded.SessionID + "&userIdValidationState=s", ""},
+		{http.MethodGet, "/extendedAgentCard", ""},
+	}
+	for _, rc := range restCases {
+		for _, cred := range []struct {
+			label string
+			hdr   string
+			val   string
+		}{
+			{"bearer", "Authorization", "Bearer bff-bearer-tok"},
+			{"iap", "X-Goog-IAP-JWT-Assertion", "bff-iap-tok"},
+		} {
+			var bodyReader *strings.Reader
+			if rc.body != "" {
+				bodyReader = strings.NewReader(rc.body)
+			} else {
+				bodyReader = strings.NewReader("")
+			}
+			req := httptest.NewRequest(rc.method, rc.path, bodyReader)
+			if rc.method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			req.Header.Set(cred.hdr, cred.val)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "missing_user_assertion") {
+				t.Fatalf("%s %s (%s) = %d %s, want 401 missing_user_assertion", rc.method, rc.path, cred.label, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// 3. A2A endpoints return JSON-RPC a2aErrUnauthenticated (-31001) when X-User-Assertion is omitted.
+	for _, method := range []string{"SendMessage", "GetTask", "GetExtendedAgentCard"} {
+		a2aReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":{}}`))
+		a2aReq.Header.Set("Authorization", "Bearer bff-bearer-tok")
+		a2aRec := httptest.NewRecorder()
+		h.ServeHTTP(a2aRec, a2aReq)
+		var rpcResp a2aRPCResponse
+		if err := json.Unmarshal(a2aRec.Body.Bytes(), &rpcResp); err != nil {
+			t.Fatalf("decode A2A %s response: %v body=%s", method, err, a2aRec.Body.String())
+		}
+		if rpcResp.Error == nil || rpcResp.Error.Code != a2aErrUnauthenticated || !strings.Contains(rpcResp.Error.Message, "delegated user assertion") {
+			t.Fatalf("A2A %s without X-User-Assertion = %s, want code %d mentioning delegated user assertion", method, a2aRec.Body.String(), a2aErrUnauthenticated)
+		}
+	}
+
+	// 4. Health endpoints still return 200 minimal {"status":"ok"} (no leaked metadata).
+	for _, path := range []string{"/v1/health", "/healthz"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer bff-bearer-tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var payload map[string]any
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &payload) != nil || payload["status"] != "ok" || len(payload) != 1 {
+			t.Fatalf("GET %s without X-User-Assertion = %d %s, want minimal 200 ok", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Public /.well-known/agent-card.json stays 200 (plain public card, not 401)
+	// when a trusted caller omits X-User-Assertion, and returns the authenticated card
+	// when a valid X-User-Assertion is provided.
+	pubReq := httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil)
+	pubReq.Header.Set("Authorization", "Bearer bff-bearer-tok")
+	pubRec := httptest.NewRecorder()
+	h.ServeHTTP(pubRec, pubReq)
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("GET /.well-known/agent-card.json without X-User-Assertion = %d %s, want 200", pubRec.Code, pubRec.Body.String())
+	}
+	var pubCard a2aAgentCard
+	if err := json.Unmarshal(pubRec.Body.Bytes(), &pubCard); err != nil {
+		t.Fatalf("decode public card: %v", err)
+	}
+	if pubCard.Capabilities.ExtendedAgentCard || len(pubCard.SecuritySchemes) != 0 {
+		t.Fatalf("expected plain public card without X-User-Assertion, got: %+v", pubCard)
+	}
+	if cc := pubRec.Header().Get("Cache-Control"); cc != "" {
+		t.Fatalf("expected empty Cache-Control on plain public card, got %q", cc)
+	}
+
+	authedCardReq := httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil)
+	authedCardReq.Header.Set("Authorization", "Bearer bff-bearer-tok")
+	authedCardReq.Header.Set("X-User-Assertion", "alice-assertion")
+	authedCardRec := httptest.NewRecorder()
+	h.ServeHTTP(authedCardRec, authedCardReq)
+	if authedCardRec.Code != http.StatusOK {
+		t.Fatalf("GET /.well-known/agent-card.json with X-User-Assertion = %d %s, want 200", authedCardRec.Code, authedCardRec.Body.String())
+	}
+	var authedCard a2aAgentCard
+	if err := json.Unmarshal(authedCardRec.Body.Bytes(), &authedCard); err != nil {
+		t.Fatalf("decode authenticated card: %v", err)
+	}
+	if !authedCard.Capabilities.ExtendedAgentCard || authedCardRec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("expected authenticated card with Cache-Control private, no-store; got card=%+v cc=%q", authedCard.Capabilities, authedCardRec.Header().Get("Cache-Control"))
+	}
+
+	// 6. Non-trusted authenticated callers omitting X-User-Assertion succeed as themselves.
+	nonTrusted := []struct {
+		name    string
+		hdr     string
+		val     string
+		wantSub string
+	}{
+		{"gchat adapter SA", "Authorization", "Bearer gchat-tok", gchatSub},
+		{"direct IAP user", "X-Goog-IAP-JWT-Assertion", "bob-iap-tok", directBobSub},
+		{"unverified email matching allowlist", "Authorization", "Bearer unverif-tok", unverifSub},
+	}
+	for _, tc := range nonTrusted {
+		t.Run("nontrusted_"+tc.name, func(t *testing.T) {
+			req := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
+			req.Header.Set(tc.hdr, tc.val)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("POST /v1/sessions = %d %s, want 201", rec.Code, rec.Body.String())
+			}
+			var got struct {
+				OwnerSubject string `json:"owner_subject"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("decode session: %v", err)
+			}
+			if got.OwnerSubject != tc.wantSub {
+				t.Fatalf("owner_subject = %q, want %q", got.OwnerSubject, tc.wantSub)
+			}
+
+			extReq := httptest.NewRequest(http.MethodGet, "/extendedAgentCard", nil)
+			extReq.Header.Set(tc.hdr, tc.val)
+			extRec := httptest.NewRecorder()
+			h.ServeHTTP(extRec, extReq)
+			if extRec.Code != http.StatusOK {
+				t.Fatalf("GET /extendedAgentCard = %d %s, want 200", extRec.Code, extRec.Body.String())
+			}
+
+			a2aReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetExtendedAgentCard","params":{}}`))
+			a2aReq.Header.Set(tc.hdr, tc.val)
+			a2aRec := httptest.NewRecorder()
+			h.ServeHTTP(a2aRec, a2aReq)
+			if strings.Contains(a2aRec.Body.String(), `"error"`) {
+				t.Fatalf("A2A GetExtendedAgentCard unexpected error: %s", a2aRec.Body.String())
+			}
+		})
+	}
+
+	// 7. Trusted caller providing valid X-User-Assertion succeeds on /extendedAgentCard, A2A, and passes auth on /v1/auth/finalize.
+	extOK := httptest.NewRequest(http.MethodGet, "/extendedAgentCard", nil)
+	extOK.Header.Set("X-Goog-IAP-JWT-Assertion", "bff-iap-tok")
+	extOK.Header.Set("X-User-Assertion", "alice-assertion")
+	extOKRec := httptest.NewRecorder()
+	h.ServeHTTP(extOKRec, extOK)
+	if extOKRec.Code != http.StatusOK {
+		t.Fatalf("GET /extendedAgentCard with X-User-Assertion = %d %s, want 200", extOKRec.Code, extOKRec.Body.String())
+	}
+
+	a2aOK := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"GetExtendedAgentCard","params":{}}`))
+	a2aOK.Header.Set("Authorization", "Bearer bff-bearer-tok")
+	a2aOK.Header.Set("X-User-Assertion", "alice-assertion")
+	a2aOKRec := httptest.NewRecorder()
+	h.ServeHTTP(a2aOKRec, a2aOK)
+	if strings.Contains(a2aOKRec.Body.String(), `"error"`) {
+		t.Fatalf("A2A GetExtendedAgentCard with X-User-Assertion error: %s", a2aOKRec.Body.String())
+	}
+
+	finOK := newJSONPost("/v1/auth/finalize", strings.NewReader(`{"session_id":"`+seeded.SessionID+`","user_id_validation_state":"s","consent_nonce":"n"}`))
+	finOK.Header.Set("Authorization", "Bearer bff-bearer-tok")
+	finOK.Header.Set("X-User-Assertion", "alice-assertion")
+	finOKRec := httptest.NewRecorder()
+	h.ServeHTTP(finOKRec, finOK)
+	if finOKRec.Code == http.StatusUnauthorized || finOKRec.Code == http.StatusForbidden {
+		t.Fatalf("POST /v1/auth/finalize with X-User-Assertion failed auth: %d %s", finOKRec.Code, finOKRec.Body.String())
+	}
+
+	// 8. When UserAssertionVerifier is nil, omitting X-User-Assertion does not fail closed.
+	noVerifierSrv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{
+			"bff-bearer-tok": {Subject: bffBearerSub, Email: "bff@example.com", EmailVerified: true},
+		},
+		TrustedAssertionCallers: []string{"bff@example.com"},
+	})
+	nvReq := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	nvReq.Header.Set("Authorization", "Bearer bff-bearer-tok")
+	nvCaller, nvOK, nvErr := noVerifierSrv.authenticateCaller(nvReq)
+	if nvErr != nil || !nvOK || nvCaller.Subject != bffBearerSub {
+		t.Fatalf("authenticateCaller without UserAssertionVerifier = (%+v, %v, %v), want (%s, true, nil)", nvCaller, nvOK, nvErr, bffBearerSub)
+	}
+}

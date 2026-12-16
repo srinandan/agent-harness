@@ -720,6 +720,69 @@ func TestLoadFromEnv(t *testing.T) {
 			env:     map[string]string{"MCP_SCHEMA_AUDIT_DRIFT": "nope"},
 			wantErr: "invalid MCP_SCHEMA_AUDIT_DRIFT",
 		},
+		{
+			name: "obo user assertion mode defaults to oidc when audience unset",
+			env:  map[string]string{},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.OBOUserAssertionMode != "oidc" {
+					t.Fatalf("OBOUserAssertionMode = %q, want oidc", cfg.OBOUserAssertionMode)
+				}
+			},
+		},
+		{
+			name: "obo user assertion mode explicit oidc and iap normalized",
+			env: map[string]string{
+				"OBO_USER_ASSERTION_MODE": "  IAP  ",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.OBOUserAssertionMode != "iap" {
+					t.Fatalf("OBOUserAssertionMode = %q, want iap", cfg.OBOUserAssertionMode)
+				}
+			},
+		},
+		{
+			name: "obo user assertion mode explicit iap with audience",
+			env: map[string]string{
+				"CALLER_VERIFY_JWT_AUDIENCE":      "https://harness.example.com",
+				"OBO_TRUSTED_ASSERTION_SUBJECTS":  "bff@example.com",
+				"OBO_USER_ASSERTION_JWT_AUDIENCE": "/projects/000000000001/locations/us-central1/services/demo-bff",
+				"OBO_USER_ASSERTION_MODE":         "iap",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.OBOUserAssertionMode != "iap" {
+					t.Fatalf("OBOUserAssertionMode = %q, want iap", cfg.OBOUserAssertionMode)
+				}
+			},
+		},
+		{
+			name: "obo user assertion mode explicit oidc with audience",
+			env: map[string]string{
+				"CALLER_VERIFY_JWT_AUDIENCE":      "https://harness.example.com",
+				"OBO_TRUSTED_ASSERTION_SUBJECTS":  "bff@example.com",
+				"OBO_USER_ASSERTION_JWT_AUDIENCE": "https://bff.example.com",
+				"OBO_USER_ASSERTION_MODE":         "oidc",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.OBOUserAssertionMode != "oidc" {
+					t.Fatalf("OBOUserAssertionMode = %q, want oidc", cfg.OBOUserAssertionMode)
+				}
+			},
+		},
+		{
+			name:    "invalid obo user assertion mode rejected when audience empty",
+			env:     map[string]string{"OBO_USER_ASSERTION_MODE": "saml"},
+			wantErr: "invalid OBO_USER_ASSERTION_MODE",
+		},
+		{
+			name: "invalid obo user assertion mode rejected when audience set",
+			env: map[string]string{
+				"CALLER_VERIFY_JWT_AUDIENCE":      "https://harness.example.com",
+				"OBO_TRUSTED_ASSERTION_SUBJECTS":  "bff@example.com",
+				"OBO_USER_ASSERTION_JWT_AUDIENCE": "https://bff.example.com",
+				"OBO_USER_ASSERTION_MODE":         "jwt",
+			},
+			wantErr: "invalid OBO_USER_ASSERTION_MODE",
+		},
 	}
 
 	for _, tc := range tests {

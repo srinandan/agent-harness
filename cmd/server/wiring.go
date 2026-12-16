@@ -665,15 +665,30 @@ func buildCallerVerifiers(cfg config.Config, sharedTransport *http.Transport) (c
 		out.iap = auth.NewIAPCallerVerifier(verifier)
 	}
 	if cfg.OBOUserAssertionJWTAudience != "" {
-		verifier, err := gcpauth.NewGoogleOIDCVerifier(gcpauth.OIDCVerifierConfig{
-			Audience:   cfg.OBOUserAssertionJWTAudience,
-			JWKSURL:    cfg.OBOUserAssertionJWKSURL,
-			HTTPClient: jwksClient,
-		})
-		if err != nil {
-			return callerVerifiers{}, fmt.Errorf("init user assertion oidc verifier: %w", err)
+		switch cfg.OBOUserAssertionMode {
+		case "iap":
+			verifier, err := gcpauth.NewIAPVerifier(gcpauth.IAPVerifierConfig{
+				Audience:   cfg.OBOUserAssertionJWTAudience,
+				JWKSURL:    cfg.OBOUserAssertionJWKSURL,
+				HTTPClient: jwksClient,
+			})
+			if err != nil {
+				return callerVerifiers{}, fmt.Errorf("init user assertion iap verifier: %w", err)
+			}
+			out.userAssertion = auth.NewIAPCallerVerifier(verifier)
+		case "", "oidc":
+			verifier, err := gcpauth.NewGoogleOIDCVerifier(gcpauth.OIDCVerifierConfig{
+				Audience:   cfg.OBOUserAssertionJWTAudience,
+				JWKSURL:    cfg.OBOUserAssertionJWKSURL,
+				HTTPClient: jwksClient,
+			})
+			if err != nil {
+				return callerVerifiers{}, fmt.Errorf("init user assertion oidc verifier: %w", err)
+			}
+			out.userAssertion = auth.NewGoogleOIDCCallerVerifier(verifier)
+		default:
+			return callerVerifiers{}, fmt.Errorf("invalid OBO user assertion mode %q: must be \"oidc\" or \"iap\"", cfg.OBOUserAssertionMode)
 		}
-		out.userAssertion = auth.NewGoogleOIDCCallerVerifier(verifier)
 	}
 	return out, nil
 }

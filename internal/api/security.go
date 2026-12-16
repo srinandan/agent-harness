@@ -27,7 +27,10 @@ import (
 
 const authConsentCSRFCookie = "ah_consent_csrf"
 
-var errUntrustedAssertionCaller = errors.New("caller is not authorized to supply delegated user assertions")
+var (
+	errUntrustedAssertionCaller = errors.New("caller is not authorized to supply delegated user assertions")
+	errMissingUserAssertion     = errors.New("delegated user assertion header is required for trusted assertion callers")
+)
 
 type authCallbackConfirmData struct {
 	TargetLabel           string

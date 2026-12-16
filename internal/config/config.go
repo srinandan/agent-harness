@@ -112,6 +112,7 @@ type Config struct {
 	OBOSTSClientSecret             string
 	OBOSTSSubjectTokenType         string
 	OBOUserAssertionHeader         string
+	OBOUserAssertionMode           string
 	OBOUserAssertionJWTAudience    string
 	OBOUserAssertionJWKSURL        string
 	OBOTrustedAssertionSubjects    []string
@@ -349,6 +350,10 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required when OBO_PROVIDER=%s (set OBO_ALLOW_UNVERIFIED_CALLER=true for local dev only)", oboProvider)
 	}
 
+	userAssertionMode := strings.ToLower(envOrDefault(getenv, "OBO_USER_ASSERTION_MODE", "oidc"))
+	if userAssertionMode != "oidc" && userAssertionMode != "iap" {
+		return Config{}, fmt.Errorf("invalid OBO_USER_ASSERTION_MODE %q: must be \"oidc\" or \"iap\"", userAssertionMode)
+	}
 	userAssertionAud := strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWT_AUDIENCE"))
 	trustedAssertionSubjects := parseCSVEnv(getenv("OBO_TRUSTED_ASSERTION_SUBJECTS"))
 	if (len(trustedAssertionSubjects) > 0) != (userAssertionAud != "") {
@@ -503,6 +508,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OBOSTSClientSecret:             getenv("OBO_STS_CLIENT_SECRET"),
 		OBOSTSSubjectTokenType:         strings.TrimSpace(getenv("OBO_STS_SUBJECT_TOKEN_TYPE")),
 		OBOUserAssertionHeader:         envOrDefault(getenv, "OBO_USER_ASSERTION_HEADER", "X-User-Assertion"),
+		OBOUserAssertionMode:           userAssertionMode,
 		OBOUserAssertionJWTAudience:    userAssertionAud,
 		OBOUserAssertionJWKSURL:        strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWKS_URL")),
 		OBOTrustedAssertionSubjects:    trustedAssertionSubjects,

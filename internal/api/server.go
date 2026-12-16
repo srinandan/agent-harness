@@ -828,6 +828,11 @@ func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth
 			writeError(w, http.StatusForbidden, "untrusted_assertion_caller", "caller is not authorized to supply delegated user assertions")
 			return auth.CallerIdentity{}, false
 		}
+		if errors.Is(authErr, errMissingUserAssertion) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
+			writeError(w, http.StatusUnauthorized, "missing_user_assertion", errMissingUserAssertion.Error())
+			return auth.CallerIdentity{}, false
+		}
 		if authErr != nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness", error="invalid_token"`)
 			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid caller authentication token")
@@ -918,6 +923,11 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 		caller.Email = delegatedCaller.Email
 		caller.EmailVerified = delegatedCaller.EmailVerified
 		caller.Assertion = delegatedAssertion
+	} else if s.deps.UserAssertionVerifier != nil && len(s.deps.TrustedAssertionCallers) > 0 && isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
+		s.deps.Logger.WarnContext(r.Context(), "trusted assertion caller omitted delegated user assertion",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return auth.CallerIdentity{}, false, errMissingUserAssertion
 	}
 	if caller.Assertion == "" {
 		caller.Assertion = rawToken

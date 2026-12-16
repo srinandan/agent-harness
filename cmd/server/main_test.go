@@ -17,9 +17,17 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -906,4 +914,251 @@ done
 			t.Fatalf("unexpected served agent card: %d %s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+func signTestES256JWT(t *testing.T, priv *ecdsa.PrivateKey, kid string, payload map[string]any) string {
+	t.Helper()
+	hdr, err := json.Marshal(map[string]any{"alg": "ES256", "typ": "JWT", "kid": kid})
+	if err != nil {
+		t.Fatalf("marshal es256 header: %v", err)
+	}
+	pay, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal es256 payload: %v", err)
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
+	digest := sha256.Sum256([]byte(signingInput))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.Sign: %v", err)
+	}
+	sig := make([]byte, 64)
+	rBytes := r.Bytes()
+	sBytes := s.Bytes()
+	copy(sig[32-len(rBytes):32], rBytes)
+	copy(sig[64-len(sBytes):64], sBytes)
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func signTestRS256JWT(t *testing.T, priv *rsa.PrivateKey, kid string, payload map[string]any) string {
+	t.Helper()
+	hdr, err := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": kid})
+	if err != nil {
+		t.Fatalf("marshal rs256 header: %v", err)
+	}
+	pay, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal rs256 payload: %v", err)
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
+	digest := sha256.Sum256([]byte(signingInput))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatalf("rsa.SignPKCS1v15: %v", err)
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestBuildCallerVerifiersUserAssertionMode(t *testing.T) {
+	ctx := context.Background()
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ec key: %v", err)
+	}
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	ecRaw, err := ecPriv.PublicKey.Bytes()
+	if err != nil || len(ecRaw) != 65 {
+		t.Fatalf("encode ec public key: len=%d err=%v", len(ecRaw), err)
+	}
+	jwksPayload, err := json.Marshal(map[string]any{
+		"keys": []map[string]any{
+			{
+				"kty": "EC",
+				"crv": "P-256",
+				"kid": "iap-k1",
+				"x":   base64.RawURLEncoding.EncodeToString(ecRaw[1:33]),
+				"y":   base64.RawURLEncoding.EncodeToString(ecRaw[33:65]),
+			},
+			{
+				"kty": "RSA",
+				"kid": "oidc-k1",
+				"n":   base64.RawURLEncoding.EncodeToString(rsaPriv.PublicKey.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaPriv.PublicKey.E)).Bytes()),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal jwks: %v", err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwksPayload)
+	}))
+	defer jwksSrv.Close()
+
+	now := time.Now().Unix()
+	const (
+		iapAud    = "/projects/000000000001/locations/us-central1/services/demo-bff"
+		oidcAud   = "https://bff.example.com"
+		callerAud = "https://harness.example.com"
+	)
+
+	iapJWT := signTestES256JWT(t, ecPriv, "iap-k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   iapAud,
+		"sub":   "accounts.google.com:1001",
+		"email": "alice@example.com",
+		"iat":   now - 60,
+		"exp":   now + 300,
+	})
+	iapJWTWithOIDCAud := signTestES256JWT(t, ecPriv, "iap-k1", map[string]any{
+		"iss":   "https://cloud.google.com/iap",
+		"aud":   oidcAud,
+		"sub":   "accounts.google.com:1001",
+		"email": "alice@example.com",
+		"iat":   now - 60,
+		"exp":   now + 300,
+	})
+	oidcJWT := signTestRS256JWT(t, rsaPriv, "oidc-k1", map[string]any{
+		"iss":            "https://accounts.google.com",
+		"aud":            oidcAud,
+		"sub":            "2002",
+		"email":          "bob@example.com",
+		"email_verified": true,
+		"iat":            now - 60,
+		"exp":            now + 300,
+	})
+	oidcJWTWithIAPAud := signTestRS256JWT(t, rsaPriv, "oidc-k1", map[string]any{
+		"iss":            "https://accounts.google.com",
+		"aud":            iapAud,
+		"sub":            "2002",
+		"email":          "bob@example.com",
+		"email_verified": true,
+		"iat":            now - 60,
+		"exp":            now + 300,
+	})
+	bffCallerJWT := signTestRS256JWT(t, rsaPriv, "oidc-k1", map[string]any{
+		"iss":            "https://accounts.google.com",
+		"aud":            callerAud,
+		"sub":            "9009",
+		"email":          "bff@example.com",
+		"email_verified": true,
+		"iat":            now - 60,
+		"exp":            now + 300,
+	})
+
+	tr := newSharedGCPTransport()
+	defer tr.CloseIdleConnections()
+
+	// 1. iap mode accepts ES256 IAP JWT and rejects RS256 Google OIDC JWT.
+	iapVerifiers, err := buildCallerVerifiers(config.Config{
+		OBOUserAssertionMode:        "iap",
+		OBOUserAssertionJWTAudience: iapAud,
+		OBOUserAssertionJWKSURL:     jwksSrv.URL,
+	}, tr)
+	if err != nil {
+		t.Fatalf("buildCallerVerifiers(iap) failed: %v", err)
+	}
+	id, err := iapVerifiers.userAssertion.Verify(ctx, iapJWT)
+	if err != nil {
+		t.Fatalf("iap user assertion verify failed: %v", err)
+	}
+	if id.Subject != "accounts.google.com:1001" || id.Email != "alice@example.com" || !id.EmailVerified {
+		t.Fatalf("unexpected iap identity: %+v", id)
+	}
+	if _, err := iapVerifiers.userAssertion.Verify(ctx, oidcJWTWithIAPAud); err == nil {
+		t.Fatal("expected RS256 OIDC JWT to be rejected in iap mode")
+	}
+
+	// 2. oidc mode (explicit and empty default) accepts RS256 OIDC JWT and rejects ES256 IAP JWT.
+	for _, mode := range []string{"oidc", ""} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			v, err := buildCallerVerifiers(config.Config{
+				OBOUserAssertionMode:        mode,
+				OBOUserAssertionJWTAudience: oidcAud,
+				OBOUserAssertionJWKSURL:     jwksSrv.URL,
+			}, tr)
+			if err != nil {
+				t.Fatalf("buildCallerVerifiers(%q) failed: %v", mode, err)
+			}
+			got, err := v.userAssertion.Verify(ctx, oidcJWT)
+			if err != nil {
+				t.Fatalf("oidc user assertion verify failed: %v", err)
+			}
+			if got.Subject != "accounts.google.com:2002" || got.Email != "bob@example.com" || !got.EmailVerified {
+				t.Fatalf("unexpected oidc identity: %+v", got)
+			}
+			if _, err := v.userAssertion.Verify(ctx, iapJWTWithOIDCAud); err == nil {
+				t.Fatalf("expected ES256 IAP JWT to be rejected in mode %q", mode)
+			}
+		})
+	}
+
+	// 3. Invalid mode is rejected by buildCallerVerifiers.
+	if _, err := buildCallerVerifiers(config.Config{
+		OBOUserAssertionMode:        "bogus",
+		OBOUserAssertionJWTAudience: oidcAud,
+		OBOUserAssertionJWKSURL:     jwksSrv.URL,
+	}, tr); err == nil || !strings.Contains(err.Error(), "invalid OBO user assertion mode") {
+		t.Fatalf("expected invalid mode error, got %v", err)
+	}
+
+	// 4. End-to-end buildServer in iap mode: trusted BFF presents ES256 IAP X-User-Assertion.
+	cfg := baseStubConfig(t)
+	cfg.CallerVerifyJWTAudience = callerAud
+	cfg.A2AJWKSURL = jwksSrv.URL
+	cfg.OBOTrustedAssertionSubjects = []string{"bff@example.com"}
+	cfg.OBOUserAssertionMode = "iap"
+	cfg.OBOUserAssertionJWTAudience = iapAud
+	cfg.OBOUserAssertionJWKSURL = jwksSrv.URL
+	built, err := buildServer(ctx, cfg)
+	if err != nil {
+		t.Fatalf("buildServer(iap) failed: %v", err)
+	}
+	defer func() {
+		_ = built.apiServer.Close(ctx)
+		built.Close(ctx)
+	}()
+	h := built.apiServer.Handler()
+
+	okReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("Authorization", "Bearer "+bffCallerJWT)
+	okReq.Header.Set("X-User-Assertion", iapJWT)
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/sessions with IAP X-User-Assertion = %d %s, want 201", okRec.Code, okRec.Body.String())
+	}
+	var created struct {
+		OwnerSubject string `json:"owner_subject"`
+	}
+	if err := json.Unmarshal(okRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode session response: %v", err)
+	}
+	if created.OwnerSubject != "accounts.google.com:1001" {
+		t.Fatalf("owner_subject = %q, want accounts.google.com:1001", created.OwnerSubject)
+	}
+
+	oidcReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	oidcReq.Header.Set("Content-Type", "application/json")
+	oidcReq.Header.Set("Authorization", "Bearer "+bffCallerJWT)
+	oidcReq.Header.Set("X-User-Assertion", oidcJWTWithIAPAud)
+	oidcRec := httptest.NewRecorder()
+	h.ServeHTTP(oidcRec, oidcReq)
+	if oidcRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /v1/sessions with RS256 OIDC JWT in iap mode = %d %s, want 401", oidcRec.Code, oidcRec.Body.String())
+	}
+
+	missingReq := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	missingReq.Header.Set("Content-Type", "application/json")
+	missingReq.Header.Set("Authorization", "Bearer "+bffCallerJWT)
+	missingRec := httptest.NewRecorder()
+	h.ServeHTTP(missingRec, missingReq)
+	if missingRec.Code != http.StatusUnauthorized || !strings.Contains(missingRec.Body.String(), "missing_user_assertion") {
+		t.Fatalf("POST /v1/sessions omitting X-User-Assertion = %d %s, want 401 missing_user_assertion", missingRec.Code, missingRec.Body.String())
+	}
 }
