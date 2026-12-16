@@ -282,9 +282,11 @@ type Coordinator struct {
 	turnLockCh  chan struct{}
 	activeTurns map[string]struct{}
 
-	sessionSkillsMu    sync.Mutex
-	sessionSkills      map[string]*sessionSkillsEntry
-	sessionSkillsOrder []string
+	sessionSkillsMu         sync.Mutex
+	sessionSkills           map[string]*sessionSkillsEntry
+	sessionSkillsOrder      []string
+	stagedSkillDigests      map[string]map[string]map[string]string
+	stagedSkillDigestsOrder []string
 }
 
 // New constructs a Coordinator over the injected seams. It panics if any
@@ -318,12 +320,13 @@ func New(deps Dependencies) *Coordinator {
 		deps.WorkspaceStore = hands.NoopWorkspaceStore{}
 	}
 	return &Coordinator{
-		deps:          deps,
-		memSem:        make(chan struct{}, maxConcurrentMemoryJobs),
-		evalSem:       make(chan struct{}, maxConcurrentEvalJobs),
-		turnLockCh:    make(chan struct{}),
-		activeTurns:   make(map[string]struct{}),
-		sessionSkills: make(map[string]*sessionSkillsEntry),
+		deps:               deps,
+		memSem:             make(chan struct{}, maxConcurrentMemoryJobs),
+		evalSem:            make(chan struct{}, maxConcurrentEvalJobs),
+		turnLockCh:         make(chan struct{}),
+		activeTurns:        make(map[string]struct{}),
+		sessionSkills:      make(map[string]*sessionSkillsEntry),
+		stagedSkillDigests: make(map[string]map[string]map[string]string),
 	}
 }
 
@@ -466,6 +469,7 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 		c.deps.Logger.ErrorContext(ctx, "clean pre-existing workspace failed", "session_id", sessionID, "error", err)
 		return state.Session{}, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to clean session workspace", Err: err}
 	}
+	c.deleteSessionSkills(sessionID)
 	if c.hasMCPProxy() {
 		c.deps.MCPProxy.RemoveSession(sessionID)
 	}

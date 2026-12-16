@@ -99,6 +99,7 @@ func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhasePa
 			ReadOnly:    p.readOnly,
 			UseRegistry: p.sess.UseRegistry,
 			OnSkill: func(res hands.StagedSkillResult) {
+				c.recordStagedSkillDigests(p.sess.SessionID, res.Name, res.FileDigests)
 				prov := brainSkillFromStaged(res, "lazy_stage_skill")
 				p.recorder.recordSkill(prov)
 				p.turnSpan.RecordSkill(telemetrySkillFromBrain(prov))
