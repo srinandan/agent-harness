@@ -104,8 +104,9 @@ func (c *Coordinator) writeSessionFileWithSession(ctx context.Context, sess stat
 	}
 
 	// S5(d): Screen UTF-8 uploaded content via Model Armor / guardrails BEFORE
-	// writing to disk so blocked uploads never pollute the local workspace.
-	if flushAfterWrite && isUTF8TextBytes(data) {
+	// writing to disk so blocked uploads (including locked A2A FileParts) never
+	// pollute the local workspace or reach the Brain.
+	if isUTF8TextBytes(data) {
 		if screener := c.workspaceFileScreener(c.genAI(), sess.SessionID); screener != nil {
 			if err := screener.ScreenWorkspaceFile(ctx, cleanRel, string(data)); err != nil {
 				return "", &Error{Code: "guardrail_blocked", Kind: KindForbidden, Message: "workspace file blocked by Model Armor guardrail", Err: err}
@@ -133,24 +134,30 @@ func (c *Coordinator) writeSessionFileWithSession(ctx context.Context, sess stat
 
 	if c.deps.MaxWorkspaceBytesPerSession > 0 {
 		dir := workDir
-		var dirErr error
 		if dir == "" {
+			var dirErr error
 			dir, dirErr = c.deps.Hands.PrepareWorkspace(ctx, sessionID)
-		}
-		if dirErr == nil {
-			used, sizeErr := hands.WorkspaceDirSize(dir)
-			var existingSize int64
-			if resolved, resErr := hands.ResolvePath(dir, cleanRel); resErr == nil {
-				if info, statErr := os.Stat(resolved); statErr == nil && info.Mode().IsRegular() {
-					existingSize = info.Size()
-				}
+			if dirErr != nil {
+				c.deps.Logger.ErrorContext(ctx, "prepare workspace for quota check failed", "session_id", sessionID, "path", cleanRel, "error", dirErr)
+				return "", &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare workspace", Err: dirErr}
 			}
-			if sizeErr == nil && used-existingSize+int64(len(data)) > c.deps.MaxWorkspaceBytesPerSession {
-				return "", &Error{
-					Code:    "workspace_quota_exceeded",
-					Kind:    KindTooLarge,
-					Message: fmt.Sprintf("session workspace exceeds maximum quota of %d bytes", c.deps.MaxWorkspaceBytesPerSession),
-				}
+		}
+		used, sizeErr := hands.WorkspaceDirSize(dir)
+		if sizeErr != nil {
+			c.deps.Logger.ErrorContext(ctx, "measure workspace size for quota check failed", "session_id", sessionID, "path", cleanRel, "error", sizeErr)
+			return "", &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to measure session workspace size", Err: sizeErr}
+		}
+		var existingSize int64
+		if resolved, resErr := hands.ResolvePath(dir, cleanRel); resErr == nil {
+			if info, statErr := os.Lstat(resolved); statErr == nil && info.Mode().IsRegular() {
+				existingSize = info.Size()
+			}
+		}
+		if used-existingSize+int64(len(data)) > c.deps.MaxWorkspaceBytesPerSession {
+			return "", &Error{
+				Code:    "workspace_quota_exceeded",
+				Kind:    KindTooLarge,
+				Message: fmt.Sprintf("session workspace exceeds maximum quota of %d bytes", c.deps.MaxWorkspaceBytesPerSession),
 			}
 		}
 	}
@@ -209,7 +216,7 @@ func (c *Coordinator) readSessionFile(ctx context.Context, sessionID, relPath st
 	if err != nil {
 		return nil, "", err
 	}
-	cleanRel, err := sanitizeWorkspaceRelPath(relPath, false)
+	cleanRel, err := sanitizeWorkspaceRelPath(relPath, true)
 	if err != nil {
 		return nil, "", &Error{Code: "invalid_path", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
 	}
@@ -292,7 +299,7 @@ func sanitizeWorkspaceRelPath(raw string, forbidAgentsDir bool) (string, error) 
 	}
 	slashed := filepath.ToSlash(cleaned)
 	if forbidAgentsDir && (slashed == ".agents" || strings.HasPrefix(slashed, ".agents/")) {
-		return "", errors.New("writes under .agents/ are not permitted")
+		return "", errors.New("access under .agents/ is not permitted")
 	}
 	return slashed, nil
 }

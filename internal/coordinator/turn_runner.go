@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
@@ -30,6 +31,8 @@ import (
 	"github.com/srinandan/agent-harness/internal/state"
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
+
+const maxBufferedDeltaBytes = 4 << 20 // 4 MiB cap on buffered text deltas per phase
 
 type harnessPhaseParams struct {
 	genAI            *telemetry.GenAI
@@ -89,10 +92,12 @@ func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhasePa
 		capturedOutput   *outputschema.Result
 		outputSchemaErrs int
 	)
+	phaseCtx, cancelPhase := context.WithCancel(ctx)
 	var unbindHands func()
 	if c.hasHandsMCP() {
-		unbindHands = c.deps.HandsMCP.BindSessionTurnWithOptions(p.sess.SessionID, ctx, hands.TurnBindingOptions{
-			ReadOnly: p.readOnly,
+		unbindHands = c.deps.HandsMCP.BindSessionTurnWithOptions(p.sess.SessionID, phaseCtx, hands.TurnBindingOptions{
+			ReadOnly:    p.readOnly,
+			UseRegistry: p.sess.UseRegistry,
 			OnSkill: func(res hands.StagedSkillResult) {
 				prov := brainSkillFromStaged(res, "lazy_stage_skill")
 				p.recorder.recordSkill(prov)
@@ -114,7 +119,10 @@ func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhasePa
 	} else {
 		unbindHands = func() {}
 	}
-	defer unbindHands()
+	defer func() {
+		cancelPhase()
+		unbindHands()
+	}()
 
 	var (
 		consentMu      sync.Mutex
@@ -144,6 +152,7 @@ func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhasePa
 		turnFinished bool
 		openTools    = make(map[string]func(string, any, error))
 		deltas       []brain.Event
+		deltaBytes   int
 	)
 	closeRemainingTools := func() {
 		cbMu.Lock()
@@ -210,12 +219,33 @@ func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhasePa
 		}
 		if ev.Type == brain.EventTextDelta {
 			if p.bufferTextDeltas {
-				deltas = append(deltas, ev)
+				if delta, ok := ev.Data["delta"].(string); ok {
+					if rem := maxBufferedDeltaBytes - deltaBytes; rem > 0 {
+						if len(delta) > rem {
+							cut := rem
+							for cut > 0 && !utf8.RuneStart(delta[cut]) {
+								cut--
+							}
+							if cut > 0 {
+								data := cloneEventData(ev.Data)
+								data["delta"] = delta[:cut]
+								deltas = append(deltas, brain.Event{Type: ev.Type, Data: data})
+								deltaBytes += cut
+							}
+						} else {
+							deltas = append(deltas, ev)
+							deltaBytes += len(delta)
+						}
+					}
+				}
 				return
 			}
 		}
 		if p.cb.OnEvent != nil {
-			p.cb.OnEvent(ev)
+			outEv, forward := sanitizeEventForStream(ev, c.deps.Guardrail.Enabled())
+			if forward {
+				p.cb.OnEvent(outEv)
+			}
 		}
 	})
 	closeRemainingTools()
@@ -523,6 +553,38 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 		MemoriesUpdated:  memUpdated,
 		ReviewSummary:    p.reviewSummary,
 		Trajectory:       p.recorder.finish("ok", p.resolvedModel, p.finalText, p.usage, nil),
+	}
+}
+
+func sanitizeEventForStream(ev brain.Event, guardrailEnabled bool) (brain.Event, bool) {
+	if !guardrailEnabled {
+		return ev, true
+	}
+	switch ev.Type {
+	case brain.EventPlan:
+		// Raw ACP plan updates bypass screenTurnContent; suppress them while
+		// guardrails are active (plan_mode.go emits its already-screened EventPlan
+		// directly after StageModelResponse approval).
+		return brain.Event{}, false
+	case brain.EventThought:
+		// Preserve the live progress event frame (ADR-0008) while omitting
+		// unscreened reasoning text so zero sensitive deltas leak.
+		data := cloneEventData(ev.Data)
+		delete(data, "delta")
+		if data == nil {
+			data = map[string]any{}
+		}
+		return brain.Event{Type: ev.Type, Data: data}, true
+	case brain.EventToolCall:
+		data := cloneEventData(ev.Data)
+		delete(data, "args")
+		return brain.Event{Type: ev.Type, Data: data}, true
+	case brain.EventToolResult:
+		data := cloneEventData(ev.Data)
+		delete(data, "output")
+		return brain.Event{Type: ev.Type, Data: data}, true
+	default:
+		return ev, true
 	}
 }
 

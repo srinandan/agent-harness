@@ -50,18 +50,26 @@ func EnsureSessionDir(root, sessionID string) (string, error) {
 	if !isWithin(realRoot, dir) {
 		return "", fmt.Errorf("%w: session dir %q", ErrPathEscape, sessionID)
 	}
+	if info, lstatErr := os.Lstat(dir); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 { //nolint:gosec // sessionID is validated by ValidateSessionID and dir is checked with isWithin(realRoot, dir).
+		return "", fmt.Errorf("%w: symlink session dir %q", ErrPathEscape, sessionID)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // sessionID is validated by ValidateSessionID; 0755 is required for Cloud Run Sandbox subPath container traversal.
 		return "", fmt.Errorf("create session workspace: %w", err)
 	}
-	if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // Ensure o+rx even under restrictive process umask so Hands sandbox container can traverse /workspace.
-		return "", fmt.Errorf("chmod session workspace: %w", err)
+	if info, lstatErr := os.Lstat(dir); lstatErr != nil { //nolint:gosec // sessionID is validated by ValidateSessionID and dir is checked with isWithin(realRoot, dir).
+		return "", fmt.Errorf("stat session workspace: %w", lstatErr)
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: symlink session dir %q", ErrPathEscape, sessionID)
 	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return "", fmt.Errorf("eval session workspace symlinks: %w", err)
 	}
-	if !isWithin(realRoot, realDir) {
+	if !isWithin(realRoot, realDir) || realDir == realRoot {
 		return "", fmt.Errorf("%w: symlink session dir %q", ErrPathEscape, sessionID)
+	}
+	if err := os.Chmod(realDir, 0o755); err != nil { //nolint:gosec // Ensure o+rx even under restrictive process umask so Hands sandbox container can traverse /workspace.
+		return "", fmt.Errorf("chmod session workspace: %w", err)
 	}
 	return realDir, nil
 }
@@ -105,7 +113,7 @@ func RemoveSessionDir(root, sessionID string) error {
 }
 
 // WorkspaceDirSize returns the total size in bytes of regular files inside
-// sessionDir (excluding staged read-only skills under .agents/).
+// sessionDir.
 func WorkspaceDirSize(sessionDir string) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(sessionDir, func(p string, d os.DirEntry, walkErr error) error {
@@ -116,10 +124,6 @@ func WorkspaceDirSize(sessionDir string) (int64, error) {
 			return walkErr
 		}
 		if d.IsDir() {
-			rel, err := filepath.Rel(sessionDir, p)
-			if err == nil && (rel == ".agents" || strings.HasPrefix(filepath.ToSlash(rel), ".agents/")) {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		info, err := d.Info()
@@ -173,7 +177,7 @@ func ResolvePath(sessionDir, relPath string) (string, error) {
 func verifyExistingAncestors(realBase, target string) error {
 	cur := target
 	for {
-		info, err := os.Lstat(cur)
+		info, err := os.Lstat(cur) //nolint:gosec // target is cleaned and checked with isWithin(realBase, target) before walking ancestors.
 		if err == nil {
 			resolved, evalErr := filepath.EvalSymlinks(cur)
 			if evalErr != nil {

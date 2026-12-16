@@ -167,14 +167,19 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		return nil, err
 	}
 
+	staticSkills := providers.NewCompositeSkillProvider(logger, provs.staticSkills)
 	compositeSkills := providers.NewCompositeSkillProvider(logger, provs.staticSkills, provs.dynamicSkills)
-	skillStager := func(stageCtx context.Context, sessionID, skillID string) (hands.StagedSkillResult, error) {
-		sk, getErr := compositeSkills.GetSkill(stageCtx, skillID)
-		if getErr != nil {
-			return hands.StagedSkillResult{}, getErr
+	makeSkillStager := func(sp providers.SkillProvider) hands.SkillStager {
+		return func(stageCtx context.Context, sessionID, skillID string) (hands.StagedSkillResult, error) {
+			sk, getErr := sp.GetSkill(stageCtx, skillID)
+			if getErr != nil {
+				return hands.StagedSkillResult{}, getErr
+			}
+			return providers.StageSkill(stageCtx, handsExec, sessionID, sk)
 		}
-		return providers.StageSkill(stageCtx, handsExec, sessionID, sk)
 	}
+	skillStager := makeSkillStager(compositeSkills)
+	staticSkillStager := makeSkillStager(staticSkills)
 
 	sandboxTemplateLabel := "local"
 	if cfg.HandsMode == "cloudrun" && cfg.SandboxTemplate != "" {
@@ -183,6 +188,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	mcpServer, err := hands.StartMCPServer(
 		handsExec,
 		hands.WithSkillStager(skillStager),
+		hands.WithStaticSkillStager(staticSkillStager),
 		hands.WithOutputSchema(outputSchema),
 		hands.WithGenAITelemetry(tel.GenAI),
 		hands.WithGuardrail(toolGuardrail, !cfg.ModelArmorFailClosed, logger),

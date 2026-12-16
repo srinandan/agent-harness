@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -254,6 +255,19 @@ const (
 	DefaultTurnTimeout = 240 * time.Second
 )
 
+var modelNamePattern = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,128}$`)
+
+func validateModelName(raw string) error {
+	m := strings.TrimSpace(raw)
+	if m == "" {
+		return nil
+	}
+	if !modelNamePattern.MatchString(m) {
+		return &Error{Code: "invalid_model", Kind: KindInvalidRequest, Message: "invalid model name format"}
+	}
+	return nil
+}
+
 // Coordinator owns transport-agnostic session lifecycle, per-session turn
 // serialization, provider/skill staging, Model Armor screening, trajectory
 // recording, Plan-Execute-Review orchestration, and async memory/eval workers.
@@ -399,6 +413,9 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 		if err := state.ValidateSessionTTL(req.TTL); err != nil {
 			return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
 		}
+	}
+	if err := validateModelName(req.Model); err != nil {
+		return state.Session{}, err
 	}
 
 	if owner != "" && c.deps.MaxSessionsPerOwner > 0 {
@@ -662,6 +679,9 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 	sessionID := strings.TrimSpace(req.SessionID)
 	if err := state.ValidateSessionID(sessionID); err != nil {
 		return state.Session{}, TurnOutcome{}, &Error{Code: "invalid_session_id", Kind: KindInvalidRequest, Message: "invalid session_id format", Err: err}
+	}
+	if err := validateModelName(req.Options.OverrideModel); err != nil {
+		return state.Session{}, TurnOutcome{}, err
 	}
 
 	releaseTurn, err := c.AcquireSessionTurn(ctx, sessionID)

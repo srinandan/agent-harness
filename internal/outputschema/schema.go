@@ -338,7 +338,7 @@ func rejectExternalRefs(v any) error {
 	switch cur := v.(type) {
 	case map[string]any:
 		for k, val := range cur {
-			if k == "$ref" || k == "$dynamicRef" {
+			if strings.EqualFold(k, "$ref") || strings.EqualFold(k, "$dynamicRef") {
 				ref, ok := val.(string)
 				if !ok {
 					return fmt.Errorf("invalid %s: must be a string", k)

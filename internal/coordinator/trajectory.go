@@ -26,6 +26,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+const maxTrajectorySteps = 512
+
 type trajectoryRecorder struct {
 	mu         sync.Mutex
 	start      time.Time
@@ -81,6 +83,15 @@ func (r *trajectoryRecorder) recordEvent(ev brain.Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if len(r.traj.Steps) >= maxTrajectorySteps {
+		if ev.Type == brain.EventToolResult {
+			if callID, _ := ev.Data["call_id"].(string); callID != "" {
+				delete(r.toolStarts, callID)
+			}
+		}
+		return
+	}
+
 	step := brain.TrajectoryStep{
 		Index:     len(r.traj.Steps),
 		Type:      string(ev.Type),
@@ -112,7 +123,7 @@ func (r *trajectoryRecorder) recordGuardrailBlock(stage guardrails.Stage, reason
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	filters := append([]string(nil), matchedFilters...)
-	r.traj.Steps = append(r.traj.Steps, brain.TrajectoryStep{
+	step := brain.TrajectoryStep{
 		Index:     len(r.traj.Steps),
 		Type:      "guardrail",
 		Timestamp: time.Now().UTC(),
@@ -123,7 +134,13 @@ func (r *trajectoryRecorder) recordGuardrailBlock(stage guardrails.Stage, reason
 			"reason":          reason,
 			"matched_filters": filters,
 		},
-	})
+	}
+	if len(r.traj.Steps) >= maxTrajectorySteps {
+		step.Index = maxTrajectorySteps - 1
+		r.traj.Steps[maxTrajectorySteps-1] = step
+		return
+	}
+	r.traj.Steps = append(r.traj.Steps, step)
 }
 
 func (r *trajectoryRecorder) recordOutputSchema(mode string, emitted bool, validationErrors, repairAttempts int) {

@@ -27,6 +27,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,6 +65,15 @@ type MCPServerOption func(*MCPServer)
 func WithSkillStager(stager SkillStager) MCPServerOption {
 	return func(s *MCPServer) {
 		s.stager = stager
+	}
+}
+
+// WithStaticSkillStager attaches the static-only skill materializer used when
+// a turn is bound with UseRegistry=false so dynamic registry skills cannot be
+// fetched via `stage_skill`.
+func WithStaticSkillStager(stager SkillStager) MCPServerOption {
+	return func(s *MCPServer) {
+		s.staticStager = stager
 	}
 }
 
@@ -111,6 +122,7 @@ type TurnBindingOptions struct {
 	OnStructuredOutput  func(outputschema.Result)
 	OnOutputSchemaError func(string)
 	ReadOnly            bool
+	UseRegistry         bool
 	BeforeToolCall      func() error // optional pre-execution budget/guard gate (B-3)
 }
 
@@ -122,6 +134,7 @@ type activeTurnBinding struct {
 	onStructuredOutput  func(outputschema.Result)
 	onOutputSchemaError func(string)
 	readOnly            bool
+	useRegistry         bool
 	beforeToolCall      func() error
 }
 
@@ -131,6 +144,7 @@ type activeTurnBinding struct {
 type MCPServer struct {
 	executor          Executor
 	stager            SkillStager
+	staticStager      SkillStager
 	outputSchema      *outputschema.Spec
 	genAI             *telemetry.GenAI
 	guardrail         guardrails.Guardrail
@@ -218,6 +232,7 @@ func (s *MCPServer) BindSessionTurnWithOptions(sessionID string, ctx context.Con
 		onStructuredOutput:  opts.OnStructuredOutput,
 		onOutputSchemaError: opts.OnOutputSchemaError,
 		readOnly:            opts.ReadOnly,
+		useRegistry:         opts.UseRegistry,
 		beforeToolCall:      opts.BeforeToolCall,
 	}
 	s.turnMu.Lock()
@@ -326,7 +341,7 @@ func (s *MCPServer) dispatch(ctx context.Context, sessionID string, req rpcReque
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": handsToolSchemas(s.stager != nil, s.outputSchema)},
+			Result:  map[string]any{"tools": handsToolSchemas(s.stager != nil || s.staticStager != nil, s.outputSchema)},
 		}
 	case "tools/call":
 		return s.handleToolCall(ctx, sessionID, req.ID, req.Params)
@@ -372,23 +387,23 @@ func (s *MCPServer) handleToolCall(ctx context.Context, sessionID string, id any
 
 	switch params.Name {
 	case "sandbox_exec":
-		return s.callSandboxExec(ctx, sessionID, id, params.Arguments)
+		return s.callSandboxExec(ctx, sessionID, id, params.Arguments, binding)
 	case "sandbox_read_file":
 		return s.callSandboxReadFile(ctx, sessionID, id, params.Arguments)
 	case "sandbox_write_file":
-		return s.callSandboxWriteFile(ctx, sessionID, id, params.Arguments)
+		return s.callSandboxWriteFile(ctx, sessionID, id, params.Arguments, binding)
 	case "stage_skill":
-		return s.callStageSkill(ctx, sessionID, id, params.Arguments)
+		return s.callStageSkill(ctx, sessionID, id, params.Arguments, binding)
 	default:
 		if s.outputSchema != nil && params.Name == s.outputSchema.ToolName {
-			return s.callEmitStructuredOutput(ctx, sessionID, id, params.Arguments)
+			return s.callEmitStructuredOutput(ctx, sessionID, id, params.Arguments, binding)
 		}
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "unknown tool: " + params.Name}}
 	}
 }
 
-func (s *MCPServer) callSandboxExec(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
-	if binding, ok := s.lookupTurnBinding(sessionID); ok && binding.readOnly {
+func (s *MCPServer) callSandboxExec(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage, binding activeTurnBinding) rpcResponse {
+	if binding.readOnly {
 		return toolErrorResponse(id, "sandbox_exec is denied during the read-only planning phase")
 	}
 	var args struct {
@@ -490,8 +505,8 @@ func (s *MCPServer) screenToolOutput(ctx context.Context, sessionID, toolName, o
 	return true, ""
 }
 
-func (s *MCPServer) callSandboxWriteFile(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
-	if binding, ok := s.lookupTurnBinding(sessionID); ok && binding.readOnly {
+func (s *MCPServer) callSandboxWriteFile(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage, binding activeTurnBinding) rpcResponse {
+	if binding.readOnly {
 		return toolErrorResponse(id, "sandbox_write_file is denied during the read-only planning phase")
 	}
 	var args struct {
@@ -501,18 +516,27 @@ func (s *MCPServer) callSandboxWriteFile(ctx context.Context, sessionID string, 
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErrorResponse(id, "invalid sandbox_write_file arguments")
 	}
-	cleanTarget := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(args.Path), "\\", "/"), "./")
-	if cleanTarget == ".agents" || strings.HasPrefix(cleanTarget, ".agents/") {
+	cleanTarget := filepath.ToSlash(filepath.Clean(strings.ReplaceAll(strings.TrimSpace(args.Path), "\\", "/")))
+	if isAgentsPath(cleanTarget) {
 		return toolErrorResponse(id, "writing under .agents/ is forbidden")
 	}
-	if err := s.executor.WriteFile(ctx, sessionID, args.Path, []byte(args.Content)); err != nil {
+	if err := s.executor.WriteFile(ctx, sessionID, cleanTarget, []byte(args.Content)); err != nil {
 		return toolErrorResponse(id, err.Error())
 	}
 	return toolTextResponse(id, "ok", false)
 }
 
-func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
-	if s.stager == nil {
+func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage, binding activeTurnBinding) rpcResponse {
+	if binding.readOnly {
+		return toolErrorResponse(id, "stage_skill is denied during the read-only planning phase")
+	}
+	stager := s.stager
+	if !binding.useRegistry && s.staticStager != nil {
+		stager = s.staticStager
+	} else if stager == nil {
+		stager = s.staticStager
+	}
+	if stager == nil {
 		return toolErrorResponse(id, "stage_skill is not configured")
 	}
 	var args struct {
@@ -524,8 +548,8 @@ func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any
 	requestedID := strings.TrimSpace(args.SkillID)
 	stageCtx, endStage := s.genAI.StartSkillStage(ctx, sessionID, requestedID, "lazy_stage_skill")
 
-	res, err := s.stager(stageCtx, sessionID, requestedID)
-	endStage(telemetry.SkillProvenance{
+	res, err := stager(stageCtx, sessionID, requestedID)
+	prov := telemetry.SkillProvenance{
 		Name:         res.Name,
 		UID:          res.UID,
 		SkillID:      res.SkillID,
@@ -533,10 +557,23 @@ func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any
 		RevisionID:   res.RevisionID,
 		Source:       res.Source,
 		StageTrigger: "lazy_stage_skill",
-	}, err)
+	}
 	if err != nil {
+		endStage(prov, err)
 		return toolErrorResponse(id, err.Error())
 	}
+
+	payload, _ := json.Marshal(res)
+	screenInput := string(payload)
+	if strings.TrimSpace(res.SkillMD) != "" {
+		screenInput = res.SkillMD + "\n" + screenInput
+	}
+	if ok, blockMsg := s.screenToolOutput(stageCtx, sessionID, "stage_skill", screenInput); !ok {
+		s.removeStagedSkill(stageCtx, sessionID, res.Name)
+		endStage(prov, errors.New(blockMsg))
+		return toolErrorResponse(id, blockMsg)
+	}
+	endStage(prov, nil)
 
 	s.logger.InfoContext(stageCtx, "skill_staged",
 		"session_id", sessionID,
@@ -548,28 +585,42 @@ func (s *MCPServer) callStageSkill(ctx context.Context, sessionID string, id any
 		"skill_source", res.Source,
 		"stage_trigger", "lazy_stage_skill",
 	)
-	if binding, ok := s.lookupTurnBinding(sessionID); ok && binding.onSkill != nil {
+	if binding.onSkill != nil {
 		binding.onSkill(res)
-	}
-
-	payload, _ := json.Marshal(res)
-	if ok, blockMsg := s.screenToolOutput(stageCtx, sessionID, "stage_skill", string(payload)); !ok {
-		return toolErrorResponse(id, blockMsg)
 	}
 	return toolTextResponse(id, string(payload), false)
 }
 
-func (s *MCPServer) callEmitStructuredOutput(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage) rpcResponse {
+func (s *MCPServer) removeStagedSkill(ctx context.Context, sessionID, skillName string) {
+	name := strings.TrimSpace(skillName)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") || s.executor == nil {
+		return
+	}
+	dir, err := s.executor.PrepareWorkspace(ctx, sessionID)
+	if err != nil || dir == "" {
+		return
+	}
+	rfs, err := os.OpenRoot(dir)
+	if err != nil {
+		s.logger.WarnContext(ctx, "open workspace root to remove blocked skill failed", "session_id", sessionID, "skill", name, "error", err)
+		return
+	}
+	defer func() { _ = rfs.Close() }()
+	if err := rfs.RemoveAll(filepath.Join(".agents", "skills", name)); err != nil && !os.IsNotExist(err) {
+		s.logger.WarnContext(ctx, "remove blocked staged skill failed", "session_id", sessionID, "skill", name, "error", err)
+	}
+}
+
+func (s *MCPServer) callEmitStructuredOutput(ctx context.Context, sessionID string, id any, rawArgs json.RawMessage, binding activeTurnBinding) rpcResponse {
 	if s.outputSchema == nil {
 		return toolErrorResponse(id, "structured output schema is not configured")
 	}
-	binding, ok := s.lookupTurnBinding(sessionID)
-	if ok && binding.readOnly {
+	if binding.readOnly {
 		return toolErrorResponse(id, fmt.Sprintf("%s is denied during the read-only planning phase", s.outputSchema.ToolName))
 	}
 	res, err := s.outputSchema.Validate(rawArgs)
 	if err != nil {
-		if ok && binding.onOutputSchemaError != nil {
+		if binding.onOutputSchemaError != nil {
 			binding.onOutputSchemaError(err.Error())
 		}
 		s.logger.WarnContext(ctx, "structured output schema validation failed",
@@ -580,7 +631,7 @@ func (s *MCPServer) callEmitStructuredOutput(ctx context.Context, sessionID stri
 		)
 		return toolErrorResponse(id, "output schema validation failed: "+err.Error())
 	}
-	if ok && binding.onStructuredOutput != nil {
+	if binding.onStructuredOutput != nil {
 		binding.onStructuredOutput(res)
 	}
 	s.logger.InfoContext(ctx, "structured_output_captured",

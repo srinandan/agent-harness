@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -561,8 +562,10 @@ func (a *Adapter) popOldestIdleLocked() (string, string, string, bool) {
 }
 
 func (a *Adapter) closeSessionBestEffort(ctx context.Context, client *Client, acpSessionID, logicalSessionID string) {
-	if err := client.CloseSession(ctx, acpSessionID); err != nil {
-		a.logger.WarnContext(ctx, "acp session close failed",
+	closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := client.CloseSession(closeCtx, acpSessionID); err != nil {
+		a.logger.WarnContext(closeCtx, "acp session close failed",
 			"session_id", logicalSessionID,
 			"acp_session_id", acpSessionID,
 			"error", err,
@@ -673,7 +676,7 @@ func supportsAuthMethod(methods []AuthMethod, target string) bool {
 func ConvertMCPServers(specs []brain.MCPServerSpec) []MCPServer {
 	out := make([]MCPServer, 0, len(specs))
 	for _, s := range specs {
-		stripAuth := !strings.HasPrefix(strings.TrimSpace(s.URL), "http://127.0.0.1:")
+		stripAuth := !isLoopbackControlPlaneURL(s.URL)
 		keys := make([]string, 0, len(s.Headers))
 		for k := range s.Headers {
 			if stripAuth && isSensitiveMCPHeader(k) {
@@ -697,9 +700,18 @@ func ConvertMCPServers(specs []brain.MCPServerSpec) []MCPServer {
 	return out
 }
 
+func isLoopbackControlPlaneURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "http" && u.User == nil && u.Hostname() == "127.0.0.1" && u.Port() != ""
+}
+
 func isSensitiveMCPHeader(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "authorization", "proxy-authorization", "x-user-assertion", "x-goog-api-key":
+	case "authorization", "proxy-authorization", "x-user-assertion", "x-goog-api-key",
+		"x-api-key", "api-key", "cookie", "x-harness-proxy-token":
 		return true
 	default:
 		return false
