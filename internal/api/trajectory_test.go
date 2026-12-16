@@ -40,17 +40,6 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
-type trajectoryTestHarness struct {
-	runFn func(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error)
-}
-
-func (h *trajectoryTestHarness) Name() string                  { return "traj-fake" }
-func (h *trajectoryTestHarness) Start(_ context.Context) error { return nil }
-func (h *trajectoryTestHarness) Close() error                  { return nil }
-func (h *trajectoryTestHarness) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-	return h.runFn(ctx, req, emit)
-}
-
 type nopOTelLogExporter struct{}
 
 func (nopOTelLogExporter) Export(context.Context, []sdklog.Record) error { return nil }
@@ -110,7 +99,7 @@ func TestExecuteTurnAssemblesTrajectoryAndCorrelatesSkillProvenance(t *testing.T
 	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
 	memStore := state.NewInMemoryStore()
-	harness := &trajectoryTestHarness{
+	harness := fakeHarness{
 		runFn: func(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
 			emit(brain.Event{Type: brain.EventThought, Data: map[string]any{"delta": "checking weather skill"}})
 			emit(brain.Event{Type: brain.EventPlan, Data: map[string]any{"entries": []map[string]any{{"content": "Stage skill and fetch forecast", "status": "in_progress"}}}})

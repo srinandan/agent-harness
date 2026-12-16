@@ -21,13 +21,36 @@ import (
 	"time"
 )
 
-func TestLoadFromEnv(t *testing.T) {
-	tests := []struct {
-		name    string
-		env     map[string]string
-		wantErr string
-		check   func(t *testing.T, cfg Config)
-	}{
+type loadEnvCase struct {
+	name    string
+	env     map[string]string
+	wantErr string
+	check   func(t *testing.T, cfg Config)
+}
+
+func runLoadFromEnvCases(t *testing.T, tests []loadEnvCase) {
+	t.Helper()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadFromEnv(func(k string) string { return tc.env[k] })
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.check != nil {
+				tc.check(t, cfg)
+			}
+		})
+	}
+}
+
+func TestLoadFromEnvDefaultsAndCore(t *testing.T) {
+	runLoadFromEnvCases(t, []loadEnvCase{
 		{
 			name: "defaults",
 			env:  map[string]string{},
@@ -64,6 +87,9 @@ func TestLoadFromEnv(t *testing.T) {
 				}
 				if cfg.WorkspaceFirestoreDatabase != "(default)" || cfg.WorkspaceFirestoreCollection != "workspaces" || cfg.WorkspaceFirestoreTTL != 1440*time.Hour || cfg.WorkspacePersistMaxFileBytes != 262144 || cfg.WorkspacePersistMaxFiles != 50 {
 					t.Fatalf("unexpected workspace persistence settings: %+v", cfg)
+				}
+				if cfg.OBOUserAssertionMode != "oidc" {
+					t.Fatalf("OBOUserAssertionMode = %q, want oidc", cfg.OBOUserAssertionMode)
 				}
 			},
 		},
@@ -180,7 +206,7 @@ func TestLoadFromEnv(t *testing.T) {
 			wantErr: "invalid STATE_STORE_MODE",
 		},
 		{
-			name: "warn and error log levels",
+			name: "warn log level",
 			env:  map[string]string{"LOG_LEVEL": "warn"},
 			check: func(t *testing.T, cfg Config) {
 				if cfg.LogLevel != slog.LevelWarn {
@@ -197,6 +223,11 @@ func TestLoadFromEnv(t *testing.T) {
 				}
 			},
 		},
+	})
+}
+
+func TestLoadFromEnvModelArmorAndHarness(t *testing.T) {
+	runLoadFromEnvCases(t, []loadEnvCase{
 		{
 			name: "model armor template synthesized from project and regional location",
 			env: map[string]string{
@@ -250,7 +281,7 @@ func TestLoadFromEnv(t *testing.T) {
 			wantErr: "invalid MODEL_ARMOR_FAIL_CLOSED",
 		},
 		{
-			name: "agent file explicit and none toggle",
+			name: "agent file explicit and max active sessions",
 			env: map[string]string{
 				"HARNESS_AGENT_FILE":          "/app/agents/custom.md",
 				"HARNESS_MAX_ACTIVE_SESSIONS": "4",
@@ -276,7 +307,7 @@ func TestLoadFromEnv(t *testing.T) {
 			wantErr: "invalid HARNESS_MAX_ACTIVE_SESSIONS",
 		},
 		{
-			name: "session max age default and custom and disabled",
+			name: "session max age custom",
 			env: map[string]string{
 				"HARNESS_SESSION_MAX_AGE": "30m",
 			},
@@ -302,6 +333,11 @@ func TestLoadFromEnv(t *testing.T) {
 			env:     map[string]string{"HARNESS_SESSION_MAX_AGE": "-5m"},
 			wantErr: "invalid HARNESS_SESSION_MAX_AGE",
 		},
+	})
+}
+
+func TestLoadFromEnvAuthAndOBO(t *testing.T) {
+	runLoadFromEnvCases(t, []loadEnvCase{
 		{
 			name: "a2a jwt audience and custom jwks url",
 			env: map[string]string{
@@ -504,6 +540,11 @@ func TestLoadFromEnv(t *testing.T) {
 			env:     map[string]string{"OBO_PROVIDER": "bogus"},
 			wantErr: "invalid OBO_PROVIDER",
 		},
+	})
+}
+
+func TestLoadFromEnvEvalAndOutputSchema(t *testing.T) {
+	runLoadFromEnvCases(t, []loadEnvCase{
 		{
 			name: "online evaluation config valid with default gemini-4-hydrogen low thinking",
 			env: map[string]string{
@@ -632,6 +673,11 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 			wantErr: "invalid HARNESS_OUTPUT_MAX_BYTES",
 		},
+	})
+}
+
+func TestLoadFromEnvTTLsAndWorkspacePersistence(t *testing.T) {
+	runLoadFromEnvCases(t, []loadEnvCase{
 		{
 			name: "custom session and memory bank TTLs",
 			env: map[string]string{
@@ -792,6 +838,11 @@ func TestLoadFromEnv(t *testing.T) {
 			env:     map[string]string{"WORKSPACE_PERSIST_MAX_FILES": "0"},
 			wantErr: "invalid WORKSPACE_PERSIST_MAX_FILES",
 		},
+	})
+}
+
+func TestLoadFromEnvRegistrySchemaAndUserAssertion(t *testing.T) {
+	runLoadFromEnvCases(t, []loadEnvCase{
 		{
 			name: "registry schema enforcement custom settings",
 			env: map[string]string{
@@ -827,16 +878,7 @@ func TestLoadFromEnv(t *testing.T) {
 			wantErr: "invalid MCP_SCHEMA_AUDIT_DRIFT",
 		},
 		{
-			name: "obo user assertion mode defaults to oidc when audience unset",
-			env:  map[string]string{},
-			check: func(t *testing.T, cfg Config) {
-				if cfg.OBOUserAssertionMode != "oidc" {
-					t.Fatalf("OBOUserAssertionMode = %q, want oidc", cfg.OBOUserAssertionMode)
-				}
-			},
-		},
-		{
-			name: "obo user assertion mode explicit oidc and iap normalized",
+			name: "obo user assertion mode explicit iap normalized",
 			env: map[string]string{
 				"OBO_USER_ASSERTION_MODE": "  IAP  ",
 			},
@@ -889,25 +931,100 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 			wantErr: "invalid OBO_USER_ASSERTION_MODE",
 		},
+	})
+}
+
+func TestListenAddrAndCloudRunLocalHandsGuard(t *testing.T) {
+	// Off Cloud Run (K_SERVICE unset), LISTEN_ADDR defaults to 127.0.0.1.
+	localCfg, err := LoadFromEnv(func(k string) string { return "" })
+	if err != nil {
+		t.Fatalf("local LoadFromEnv failed: %v", err)
+	}
+	if localCfg.ListenAddr != "127.0.0.1" {
+		t.Fatalf("local ListenAddr = %q, want 127.0.0.1", localCfg.ListenAddr)
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := LoadFromEnv(func(k string) string { return tc.env[k] })
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if tc.check != nil {
-				tc.check(t, cfg)
-			}
-		})
+	// On Cloud Run (K_SERVICE set), HANDS_MODE=local is rejected.
+	_, err = LoadFromEnv(func(k string) string {
+		if k == "K_SERVICE" {
+			return "agent-harness"
+		}
+		if k == "HANDS_MODE" {
+			return "local"
+		}
+		return ""
+	})
+	if err == nil || !strings.Contains(err.Error(), "HANDS_MODE=local is disallowed on Cloud Run") {
+		t.Fatalf("expected Cloud Run local hands rejection, got %v", err)
 	}
+
+	// On Cloud Run with HANDS_MODE=cloudrun, LISTEN_ADDR defaults to "" (all interfaces)
+	// and paired BFF assertion settings + ALLOWED_ORIGINS are parsed.
+	cloudCfg, err := LoadFromEnv(func(k string) string {
+		switch k {
+		case "K_SERVICE":
+			return "agent-harness"
+		case "HANDS_MODE":
+			return "cloudrun"
+		case "IAP_VERIFY_JWT_AUDIENCE":
+			return "/projects/123/locations/us-central1/services/agent-harness"
+		case "OBO_TRUSTED_ASSERTION_SUBJECTS":
+			return "bff@demo.iam.gserviceaccount.com"
+		case "OBO_USER_ASSERTION_JWT_AUDIENCE":
+			return "https://bff.example"
+		case "ALLOWED_ORIGINS":
+			return "https://ui.example/, https://admin.example"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("cloudrun LoadFromEnv failed: %v", err)
+	}
+	if cloudCfg.ListenAddr != "" {
+		t.Fatalf("cloudrun ListenAddr = %q, want empty", cloudCfg.ListenAddr)
+	}
+	if cloudCfg.OBOUserAssertionJWTAudience != "https://bff.example" {
+		t.Fatalf("OBOUserAssertionJWTAudience = %q, want https://bff.example", cloudCfg.OBOUserAssertionJWTAudience)
+	}
+	if len(cloudCfg.AllowedOrigins) != 2 || cloudCfg.AllowedOrigins[0] != "https://ui.example" || cloudCfg.AllowedOrigins[1] != "https://admin.example" {
+		t.Fatalf("AllowedOrigins = %v", cloudCfg.AllowedOrigins)
+	}
+
+	// BFF allowlist and audience must either both be set or both be empty.
+	runLoadFromEnvCases(t, []loadEnvCase{
+		{
+			name: "allowlist without audience rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":        "/projects/123/locations/us-central1/services/agent-harness",
+				"OBO_TRUSTED_ASSERTION_SUBJECTS": "bff@demo.iam.gserviceaccount.com",
+			},
+			wantErr: "both be set or both be empty",
+		},
+		{
+			name: "audience without allowlist rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":         "/projects/123/locations/us-central1/services/agent-harness",
+				"OBO_USER_ASSERTION_JWT_AUDIENCE": "https://bff.example",
+			},
+			wantErr: "both be set or both be empty",
+		},
+		{
+			name: "both set without primary caller verifier rejected",
+			env: map[string]string{
+				"OBO_TRUSTED_ASSERTION_SUBJECTS":  "bff@demo.iam.gserviceaccount.com",
+				"OBO_USER_ASSERTION_JWT_AUDIENCE": "https://bff.example",
+			},
+			wantErr: "CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required",
+		},
+		{
+			name: "invalid ALLOWED_ORIGINS rejected",
+			env: map[string]string{
+				"ALLOWED_ORIGINS": "https://ui.example/with-path",
+			},
+			wantErr: "invalid ALLOWED_ORIGINS",
+		},
+	})
 }
 
 func TestEndpointURLSchemeValidation(t *testing.T) {
@@ -925,54 +1042,44 @@ func TestEndpointURLSchemeValidation(t *testing.T) {
 		"OBO_USER_ASSERTION_JWKS_URL",
 		"WORKSPACE_FIRESTORE_BASE_URL",
 	}
-	rejected := []string{
-		"http://example.com",
-		"http://example.com:8080/v1",
-		"HTTP://example.com",
-		"http://169.254.169.254/computeMetadata/v1",
-		"http://127.0.0.1@evil.example/v1",
-		"http:///nohost",
-		"ftp://example.com/v1",
+	// The full URL-scheme edge-case matrix lives in internal/gcpauth/auth_test.go;
+	// check one valid and one invalid URL per config key here.
+	for _, key := range endpointKeys {
+		t.Run(key+"_reject_http", func(t *testing.T) {
+			_, err := LoadFromEnv(func(k string) string {
+				if k == key {
+					return "http://example.com"
+				}
+				return ""
+			})
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("LoadFromEnv(%s=http://example.com) err = %v, want error mentioning %s", key, err, key)
+			}
+		})
+		t.Run(key+"_accept_https", func(t *testing.T) {
+			if _, err := LoadFromEnv(func(k string) string {
+				if k == key {
+					return "https://example.com/v1"
+				}
+				return ""
+			}); err != nil {
+				t.Fatalf("LoadFromEnv(%s=https://example.com/v1) unexpected err: %v", key, err)
+			}
+		})
 	}
-	accepted := []string{
-		"https://example.com",
+
+	// OTEL_EXPORTER_OTLP_ENDPOINT leaves bare host:port (no scheme) untouched
+	// and allows https:// and loopback http://, while rejecting non-loopback http://.
+	for _, val := range []string{
 		"https://example.com/v1",
 		"http://localhost:8080",
 		"http://LOCALHOST:8080/v1",
 		"http://127.0.0.1:8080",
 		"http://[::1]:8080/v1",
-	}
-	for _, key := range endpointKeys {
-		for _, val := range rejected {
-			t.Run(key+"_reject_"+val, func(t *testing.T) {
-				_, err := LoadFromEnv(func(k string) string {
-					if k == key {
-						return val
-					}
-					return ""
-				})
-				if err == nil || !strings.Contains(err.Error(), key) {
-					t.Fatalf("LoadFromEnv(%s=%q) err = %v, want error mentioning %s", key, val, err, key)
-				}
-			})
-		}
-		for _, val := range accepted {
-			t.Run(key+"_accept_"+val, func(t *testing.T) {
-				if _, err := LoadFromEnv(func(k string) string {
-					if k == key {
-						return val
-					}
-					return ""
-				}); err != nil {
-					t.Fatalf("LoadFromEnv(%s=%q) unexpected err: %v", key, val, err)
-				}
-			})
-		}
-	}
-
-	// OTEL_EXPORTER_OTLP_ENDPOINT leaves bare host:port (no scheme) untouched
-	// and allows https:// and loopback http://, while rejecting non-loopback http://.
-	for _, val := range append(accepted, "collector.internal:4318", "localhost:4318", "[::1]:4318") {
+		"collector.internal:4318",
+		"localhost:4318",
+		"[::1]:4318",
+	} {
 		t.Run("otel_accept_"+val, func(t *testing.T) {
 			cfg, err := LoadFromEnv(func(k string) string {
 				if k == "OTEL_EXPORTER_OTLP_ENDPOINT" {

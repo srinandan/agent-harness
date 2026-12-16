@@ -61,7 +61,10 @@ func TestADCTokenProvider_UsesBackgroundContextAndScopes(t *testing.T) {
 		}
 		cancel()
 
-		if capturedCtx == nil || capturedCtx.Err() != nil {
+		if capturedCtx == nil {
+			t.Fatalf("token source did not receive a context")
+		}
+		if capturedCtx.Err() != nil {
 			t.Fatalf("token source captured canceled request ctx: %v", capturedCtx.Err())
 		}
 		if !slices.Equal(capturedScopes, []string{cloudPlatformScope}) {

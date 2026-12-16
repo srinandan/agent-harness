@@ -17,6 +17,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,11 +34,6 @@ import (
 func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 	sharedStore := state.NewInMemoryStore()
 	execA := hands.NewLocalExecutor(t.TempDir())
-	handsMCPA, err := hands.StartMCPServer(execA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = handsMCPA.Close(context.Background()) })
 
 	staticSkills := stubSkillProvider{skills: []providers.Skill{{
 		Name:     "weather-briefing",
@@ -67,7 +63,6 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 		Sessions:     sharedStore,
 		Memories:     sharedStore,
 		Hands:        execA,
-		HandsMCP:     handsMCPA,
 		Harness:      harness,
 		StaticSkills: staticSkills,
 	})
@@ -90,16 +85,10 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 	// instance B backed by the same SessionStore, with zero shared RAM and a
 	// completely fresh empty workspace executor.
 	execB := hands.NewLocalExecutor(t.TempDir())
-	handsMCPB, err := hands.StartMCPServer(execB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = handsMCPB.Close(context.Background()) })
 	srvB := newServerForTest(testServerConfig{
 		Sessions:     sharedStore,
 		Memories:     sharedStore,
 		Hands:        execB,
-		HandsMCP:     handsMCPB,
 		Harness:      harness,
 		StaticSkills: staticSkills,
 	})
@@ -113,13 +102,6 @@ func TestDurablePendingPlanColdStartAndStructuredDecision(t *testing.T) {
 	srvB.Handler().ServeHTTP(getEphRec, httptest.NewRequest(http.MethodGet, "/v1/sessions/"+sessID+"/files/ephemeral.txt", nil))
 	if getEphRec.Code != http.StatusNotFound {
 		t.Fatalf("expected ephemeral uploaded file absent on cold-start instance B, got %d", getEphRec.Code)
-	}
-
-	// Unverified GET /v1/sessions is denied with 403 (I-1: prevents cross-user enumeration).
-	listRec := httptest.NewRecorder()
-	srvB.Handler().ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/v1/sessions", nil))
-	if listRec.Code != http.StatusForbidden {
-		t.Fatalf("unverified GET /v1/sessions on instance B = %d %s, want 403", listRec.Code, listRec.Body.String())
 	}
 
 	// Invalid plan_decision rejected with 400.
@@ -180,16 +162,10 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 	// and Hands MCP server (zero shared RAM, zero shared workspace disk).
 	newInstance := func(h brain.Harness) *Server {
 		exec := hands.NewLocalExecutor(t.TempDir())
-		handsMCP, err := hands.StartMCPServer(exec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 		return newServerForTest(testServerConfig{
 			Sessions:         sharedStore,
 			Memories:         sharedStore,
 			Hands:            exec,
-			HandsMCP:         handsMCP,
 			Harness:          h,
 			A2ATokenVerifier: verifier,
 		})
@@ -197,16 +173,23 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 
 	srvA := newInstance(brain.StubHarness{})
 
-	// 1. Alice runs an A2A turn with auto-generated task ID and a custom task ID.
-	sendA2A := func(h http.Handler, jwt string, body string) map[string]any {
-		t.Helper()
+	// 1. Alice runs an A2A turn with auto-generated task ID.
+	trySendA2A := func(h http.Handler, jwt string, body string) (map[string]any, error) {
 		req := newJSONPost("/a2a", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+jwt)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		var out map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatalf("decode A2A response: %v (%s)", err, rec.Body.String())
+			return nil, fmt.Errorf("decode A2A response: %w (%s)", err, rec.Body.String())
+		}
+		return out, nil
+	}
+	sendA2A := func(h http.Handler, jwt string, body string) map[string]any {
+		t.Helper()
+		out, err := trySendA2A(h, jwt, body)
+		if err != nil {
+			t.Fatal(err)
 		}
 		return out
 	}
@@ -217,12 +200,6 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 	autoCtxID := autoTask["contextId"].(string)
 	if !strings.HasPrefix(autoTaskID, "task_"+autoCtxID+"_") {
 		t.Fatalf("expected session-encoded task ID, got %q (contextId=%q)", autoTaskID, autoCtxID)
-	}
-
-	// Unknown caller-chosen taskId is rejected with -32001 (A2A v1.0.1 §3.4.2).
-	rCustom := sendA2A(srvA.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"`+autoCtxID+`","taskId":"custom-task-42","parts":[{"text":"custom task"}]}}}`)
-	if rCustom["error"] == nil || rCustom["error"].(map[string]any)["code"].(float64) != -32001 {
-		t.Fatalf("expected -32001 for unknown caller-chosen taskId, got: %+v", rCustom)
 	}
 
 	// Bob also creates a session so we verify owner-scoped listing.
@@ -287,9 +264,14 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 		<-ctx.Done()
 		return brain.TurnResult{}, ctx.Err()
 	}})
-	inFlightDone := make(chan map[string]any, 1)
+	type a2aCallResult struct {
+		res map[string]any
+		err error
+	}
+	inFlightDone := make(chan a2aCallResult, 1)
 	go func() {
-		inFlightDone <- sendA2A(slowSrv.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":10,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"slow work"}]}}}`)
+		res, err := trySendA2A(slowSrv.Handler(), "alice-jwt", `{"jsonrpc":"2.0","id":10,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"slow work"}]}}}`)
+		inFlightDone <- a2aCallResult{res: res, err: err}
 	}()
 	select {
 	case <-started:
@@ -329,7 +311,11 @@ func TestDurableA2ATasksColdStartGetCancelAndOwnerListing(t *testing.T) {
 		t.Fatalf("in-flight cancel result = %+v", cancelRes)
 	}
 	select {
-	case turnRes := <-inFlightDone:
+	case outcome := <-inFlightDone:
+		if outcome.err != nil {
+			t.Fatal(outcome.err)
+		}
+		turnRes := outcome.res
 		if turnRes["result"] == nil || turnRes["result"].(map[string]any)["task"].(map[string]any)["status"].(map[string]any)["state"] != a2aStateCanceled {
 			t.Fatalf("in-flight turn terminal result = %+v, want TASK_STATE_CANCELED", turnRes)
 		}

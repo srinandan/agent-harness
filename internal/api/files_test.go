@@ -21,9 +21,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/coordinator"
@@ -34,12 +35,6 @@ import (
 func TestSessionWorkspaceFileUploadDownloadAndBoundaries(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
-	handsMCP, err := hands.StartMCPServer(exec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
-
 	verifier := mapTokenVerifier{
 		"alice-jwt": {Subject: "sub-alice"},
 		"bob-jwt":   {Subject: "sub-bob"},
@@ -49,7 +44,6 @@ func TestSessionWorkspaceFileUploadDownloadAndBoundaries(t *testing.T) {
 		Sessions:         store,
 		Memories:         store,
 		Hands:            exec,
-		HandsMCP:         handsMCP,
 		Harness:          brain.StubHarness{},
 		A2ATokenVerifier: verifier,
 	})
@@ -63,7 +57,9 @@ func TestSessionWorkspaceFileUploadDownloadAndBoundaries(t *testing.T) {
 	var created struct {
 		SessionID string `json:"session_id"`
 	}
-	_ = json.Unmarshal(cRec.Body.Bytes(), &created)
+	if err := json.Unmarshal(cRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create session: %v (%s)", err, cRec.Body.String())
+	}
 
 	// 1. Alice uploads a CSV file into inputs/q4.csv.
 	csvBody := "store,yoy_pct\nSF-01,-14.2\nLA-09,-11.8\n"
@@ -149,11 +145,6 @@ func TestSessionWorkspaceFileUploadDownloadAndBoundaries(t *testing.T) {
 func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
-	handsMCP, err := hands.StartMCPServer(exec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
 	var seenPrompt string
 	harness := fakeHarness{runFn: func(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
@@ -174,7 +165,6 @@ func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
-		HandsMCP: handsMCP,
 		Harness:  harness,
 	})
 	handler := srv.Handler()
@@ -273,91 +263,248 @@ func TestA2AFilePartInputStagingAndOutputArtifacts(t *testing.T) {
 	}
 }
 
-func TestPerTurnGuardrailBudgets(t *testing.T) {
-	t.Run("turn_timeout emits budget_exceeded", func(t *testing.T) {
-		store := state.NewInMemoryStore()
-		exec := hands.NewLocalExecutor(t.TempDir())
-		handsMCP, _ := hands.StartMCPServer(exec)
-		t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
-
-		srv := newServerForTest(testServerConfig{
-			Sessions:    store,
-			Memories:    store,
-			Hands:       exec,
-			HandsMCP:    handsMCP,
-			TurnTimeout: 40 * time.Millisecond,
-			Harness: fakeHarness{runFn: func(ctx context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
-				<-ctx.Done()
-				return brain.TurnResult{}, ctx.Err()
-			}},
-		})
-		sid := createTestSession(t, srv.Handler())
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, newJSONPost("/v1/sessions/"+sid+"/messages", strings.NewReader(`{"message":"slow"}`)))
-		if !strings.Contains(rec.Body.String(), `"code":"budget_exceeded"`) || !strings.Contains(rec.Body.String(), "turn_timeout") {
-			t.Fatalf("expected budget_exceeded on timeout, got:\n%s", rec.Body.String())
-		}
+func TestA2AOutputFilesStoreReferencesNotBytes(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice-jwt": {Subject: "sub-alice", Email: "alice@example.com"},
+		},
 	})
+	h := srv.Handler()
 
-	t.Run("max_tool_calls_per_turn cancels turn and emits budget_exceeded", func(t *testing.T) {
-		store := state.NewInMemoryStore()
-		exec := hands.NewLocalExecutor(t.TempDir())
-		handsMCP, _ := hands.StartMCPServer(exec)
-		t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
+	// Create session and write a 1 MiB output file into its workspace.
+	cReq := newJSONPost("/v1/sessions", strings.NewReader(`{"scope":"d1-refs"}`))
+	cReq.Header.Set("Authorization", "Bearer alice-jwt")
+	cRec := httptest.NewRecorder()
+	h.ServeHTTP(cRec, cReq)
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create session status = %d body=%s", cRec.Code, cRec.Body.String())
+	}
+	var created struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(cRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create session: %v (%s)", err, cRec.Body.String())
+	}
 
-		srv := newServerForTest(testServerConfig{
-			Sessions:            store,
-			Memories:            store,
-			Hands:               exec,
-			HandsMCP:            handsMCP,
-			MaxToolCallsPerTurn: 2,
-			Harness: fakeHarness{runFn: func(ctx context.Context, _ brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-				for range 5 {
-					emit(brain.Event{Type: brain.EventToolCall, Data: map[string]any{"call_id": "c", "name": "sandbox_exec"}})
-					if ctx.Err() != nil {
-						return brain.TurnResult{}, ctx.Err()
-					}
+	payload := bytes.Repeat([]byte("A"), 1<<20) // 1 MiB
+	if err := exec.WriteFile(context.Background(), created.SessionID, "outputs/report.bin", payload); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Send A2A v1.0 SendMessage requesting metadata.output_files.
+	rpcBody := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "SendMessage",
+		"params": map[string]any{
+			"message": map[string]any{
+				"messageId": "msg-d1-1",
+				"role":      "ROLE_USER",
+				"contextId": created.SessionID,
+				"parts":     []map[string]any{{"text": "return report"}},
+			},
+			"metadata": map[string]any{
+				"output_files": []string{"outputs/report.bin"},
+			},
+		},
+	}
+	rawRPC, _ := json.Marshal(rpcBody)
+	sendReq := newJSONPost("/a2a", bytes.NewReader(rawRPC))
+	sendReq.Header.Set("Authorization", "Bearer alice-jwt")
+	sendRec := httptest.NewRecorder()
+	h.ServeHTTP(sendRec, sendReq)
+	if sendRec.Code != http.StatusOK {
+		t.Fatalf("A2A send status = %d body=%s", sendRec.Code, sendRec.Body.String())
+	}
+	var sendResp struct {
+		Result a2aSendMessageResponse `json:"result"`
+	}
+	if err := json.Unmarshal(sendRec.Body.Bytes(), &sendResp); err != nil {
+		t.Fatalf("decode send response: %v", err)
+	}
+	if sendResp.Result.Task == nil || sendResp.Result.Task.ID == "" {
+		t.Fatalf("missing task ID in response: %s", sendRec.Body.String())
+	}
+	taskID := sendResp.Result.Task.ID
+
+	// Immediate SendMessage response must contain the raw base64 bytes and workspace_path reference.
+	foundImmediateBytes := false
+	for _, art := range sendResp.Result.Task.Artifacts {
+		for _, p := range art.Parts {
+			if p.Raw != "" {
+				decoded, err := base64.StdEncoding.DecodeString(p.Raw)
+				if err != nil || !bytes.Equal(decoded, payload) {
+					t.Fatalf("immediate artifact bytes mismatch")
 				}
-				return brain.TurnResult{FinalText: "should not reach"}, nil
-			}},
-		})
-		sid := createTestSession(t, srv.Handler())
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, newJSONPost("/v1/sessions/"+sid+"/messages", strings.NewReader(`{"message":"loop"}`)))
-		if !strings.Contains(rec.Body.String(), `"code":"budget_exceeded"`) || !strings.Contains(rec.Body.String(), "max_tool_calls_per_turn") {
-			t.Fatalf("expected budget_exceeded on tool call cap, got:\n%s", rec.Body.String())
+				if art.Metadata[artifactMetaWorkspacePath] != "outputs/report.bin" {
+					t.Fatalf("artifact metadata = %+v, want workspace_path=outputs/report.bin", art.Metadata)
+				}
+				foundImmediateBytes = true
+			}
 		}
-		// Partial turn must not be persisted.
-		sess, _ := store.GetSession(context.Background(), sid)
-		if len(sess.Events) != 0 {
-			t.Fatalf("expected 0 persisted events after budget_exceeded, got %d", len(sess.Events))
-		}
-	})
+	}
+	if !foundImmediateBytes {
+		t.Fatalf("expected file bytes in immediate SendMessage response")
+	}
 
-	t.Run("max_tokens_per_turn emits budget_exceeded on REST and A2A", func(t *testing.T) {
-		store := state.NewInMemoryStore()
-		exec := hands.NewLocalExecutor(t.TempDir())
-		handsMCP, _ := hands.StartMCPServer(exec)
-		t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
+	// Persisted sessionState["a2a_tasks"] must stay small (no base64 bytes stored).
+	sess, err := store.GetSession(context.Background(), created.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	stateJSON, err := json.Marshal(sess.State)
+	if err != nil {
+		t.Fatalf("marshal session state: %v", err)
+	}
+	if len(stateJSON) > 16*1024 {
+		t.Fatalf("persisted sessionState size = %d bytes, want < 16 KiB (file bytes must not be persisted)", len(stateJSON))
+	}
 
-		srv := newServerForTest(testServerConfig{
-			Sessions:         store,
-			Memories:         store,
-			Hands:            exec,
-			HandsMCP:         handsMCP,
-			MaxTokensPerTurn: 100,
-			Harness: fakeHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
-				return brain.TurnResult{
-					FinalText: "too expensive",
-					Usage:     brain.TokenUsage{InputTokens: 80, OutputTokens: 50, TotalTokens: 130},
-				}, nil
-			}},
-		})
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, newJSONPost("/a2a",
-			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"expensive"}]}}}`)))
-		if !strings.Contains(rec.Body.String(), `"state":"TASK_STATE_FAILED"`) || !strings.Contains(rec.Body.String(), `"error_code":"budget_exceeded"`) {
-			t.Fatalf("expected A2A failed with budget_exceeded, got: %s", rec.Body.String())
-		}
+	// GetTask must still hydrate the raw file bytes on demand from the workspace.
+	getBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "GetTask",
+		"params":  map[string]any{"id": taskID},
 	})
+	getReq := newJSONPost("/a2a", bytes.NewReader(getBody))
+	getReq.Header.Set("Authorization", "Bearer alice-jwt")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	var getResp struct {
+		Result a2aTask `json:"result"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &getResp); err != nil {
+		t.Fatalf("decode GetTask response: %v", err)
+	}
+	hydrated := false
+	for _, art := range getResp.Result.Artifacts {
+		for _, p := range art.Parts {
+			if p.Raw != "" {
+				decoded, err := base64.StdEncoding.DecodeString(p.Raw)
+				if err == nil && bytes.Equal(decoded, payload) {
+					hydrated = true
+				}
+			}
+		}
+	}
+	if !hydrated {
+		t.Fatalf("expected GetTask to hydrate file bytes from workspace")
+	}
+}
+
+func TestQuotasAndCrossOwnerPutSkipsBodyRead(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness: fakeHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			return brain.TurnResult{FinalText: "ok"}, nil
+		}},
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice": {Subject: "accounts.google.com:alice"},
+			"bob":   {Subject: "accounts.google.com:bob"},
+		},
+		MaxWorkspaceBytesPerSession: 100,
+		MaxSessionsPerOwner:         2,
+	})
+	handler := srv.Handler()
+
+	createFor := func(tok string) (int, string) {
+		req := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out.SessionID
+	}
+
+	// MaxSessionsPerOwner=2 allows 2 sessions for Alice, rejects 3rd with 429,
+	// while Bob can still create a session.
+	code1, sid1 := createFor("alice")
+	code2, _ := createFor("alice")
+	code3, _ := createFor("alice")
+	codeBob, _ := createFor("bob")
+	if code1 != http.StatusCreated || code2 != http.StatusCreated {
+		t.Fatalf("alice first two sessions = (%d, %d), want (201, 201)", code1, code2)
+	}
+	if code3 != http.StatusTooManyRequests {
+		t.Fatalf("alice 3rd session = %d, want 429 session_quota_exceeded", code3)
+	}
+	if codeBob != http.StatusCreated {
+		t.Fatalf("bob 1st session = %d, want 201", codeBob)
+	}
+
+	// Cross-owner PUT returns 403 without reading the upload body.
+	cr := &countingReader{data: bytes.Repeat([]byte("z"), 4096)}
+	putReq := httptest.NewRequest(http.MethodPut, "/v1/sessions/"+sid1+"/files/secret.txt", cr)
+	putReq.Header.Set("Authorization", "Bearer bob")
+	putRec := httptest.NewRecorder()
+	handler.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-owner PUT = %d %s, want 403", putRec.Code, putRec.Body.String())
+	}
+	if cr.reads.Load() != 0 {
+		t.Fatalf("cross-owner PUT read body %d times, want 0", cr.reads.Load())
+	}
+
+	// MaxWorkspaceBytesPerSession=100 allows 60 bytes, rejects additional 60 bytes with 413,
+	// and allows overwriting the existing 60-byte file with 80 bytes.
+	upload := func(path string, n int) int {
+		req := httptest.NewRequest(http.MethodPut, "/v1/sessions/"+sid1+"/files/"+path, bytes.NewReader(bytes.Repeat([]byte("a"), n)))
+		req.Header.Set("Authorization", "Bearer alice")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if got := upload("a.txt", 60); got != http.StatusOK {
+		t.Fatalf("upload 60B = %d, want 200", got)
+	}
+	if got := upload("b.txt", 60); got != http.StatusRequestEntityTooLarge {
+		t.Fatalf("upload extra 60B over 100B quota = %d, want 413", got)
+	}
+	if got := upload("a.txt", 80); got != http.StatusOK {
+		t.Fatalf("overwrite existing file to 80B within 100B quota = %d, want 200", got)
+	}
+}
+
+func TestCreateSessionCleansPreexistingWorkspace(t *testing.T) {
+	// CreateSession clears leftover files for a vanished session ID on disk.
+	root := t.TempDir()
+	staleDir := filepath.Join(root, "sess-leftover01")
+	if err := os.MkdirAll(staleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleFile := filepath.Join(staleDir, "leaked.txt")
+	if err := os.WriteFile(staleFile, []byte("prior-owner-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(root)
+	coord := coordinator.New(coordinator.Dependencies{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness: fakeHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			return brain.TurnResult{}, nil
+		}},
+	})
+	if _, err := coord.CreateSession(context.Background(), coordinator.CreateSessionRequest{SessionID: "sess-leftover01"}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("leftover file %q still exists after CreateSession: err=%v", staleFile, err)
+	}
 }

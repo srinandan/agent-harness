@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +33,22 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/gchat"
 )
+
+func baseTestConfig() gchat.Config {
+	return gchat.Config{
+		Port:              "0",
+		LogLevel:          "error",
+		A2ATargetURL:      "http://localhost:8080",
+		A2ARequestTimeout: 60 * time.Second,
+		OIDCVerifyMode:    gchat.OIDCVerifyNone,
+		AsyncMode:         gchat.AsyncModeCardRefresh,
+		SyncBudget:        5 * time.Second,
+		ChatAPIBaseURL:    gchat.DefaultChatAPIBaseURL,
+		MaxInflightTasks:  8,
+		TaskTTL:           5 * time.Minute,
+		MaxBodyBytes:      gchat.DefaultMaxBodyBytes,
+	}
+}
 
 func TestNewLoggerLevels(t *testing.T) {
 	cases := []struct {
@@ -46,7 +64,11 @@ func TestNewLoggerLevels(t *testing.T) {
 		{"unknown", slog.LevelInfo},
 	}
 	for _, tc := range cases {
-		t.Run(tc.input, func(t *testing.T) {
+		name := tc.input
+		if name == "" {
+			name = "empty"
+		}
+		t.Run(name, func(t *testing.T) {
 			logger := newLogger(tc.input)
 			if !logger.Enabled(context.Background(), tc.level) {
 				t.Fatalf("expected level %v to be enabled for %q", tc.level, tc.input)
@@ -81,21 +103,17 @@ func TestRunConfigValidationAndCloudRunIAMGuard(t *testing.T) {
 
 	t.Run("cloud_run_iam and chat_api wire cleanly when K_SERVICE is set", func(t *testing.T) {
 		t.Setenv("K_SERVICE", "gchat-adapter")
-		cfg := gchat.Config{
-			Port:                "0",
-			LogLevel:            "debug",
-			A2ATargetURL:        "https://brain.example.com",
-			A2ARequestTimeout:   30 * time.Second,
-			OIDCVerifyMode:      gchat.OIDCVerifyCloudRunIAM,
-			HTTPEndpoint:        "https://adapter.example.com",
-			AllowedCallerEmails: []string{"sa@example.iam.gserviceaccount.com"},
-			AsyncMode:           gchat.AsyncModeChatAPI,
-			SyncBudget:          10 * time.Second,
-			ChatAPIBaseURL:      gchat.DefaultChatAPIBaseURL,
-			MaxInflightTasks:    16,
-			TaskTTL:             10 * time.Minute,
-			MaxBodyBytes:        gchat.DefaultMaxBodyBytes,
-		}
+		cfg := baseTestConfig()
+		cfg.LogLevel = "debug"
+		cfg.A2ATargetURL = "https://brain.example.com"
+		cfg.A2ARequestTimeout = 30 * time.Second
+		cfg.OIDCVerifyMode = gchat.OIDCVerifyCloudRunIAM
+		cfg.HTTPEndpoint = "https://adapter.example.com"
+		cfg.AllowedCallerEmails = []string{"sa@example.iam.gserviceaccount.com"}
+		cfg.AsyncMode = gchat.AsyncModeChatAPI
+		cfg.SyncBudget = 10 * time.Second
+		cfg.MaxInflightTasks = 16
+		cfg.TaskTTL = 10 * time.Minute
 		srv, handler, logger, err := buildApp(context.Background(), cfg)
 		if err != nil {
 			t.Fatalf("buildApp failed: %v", err)
@@ -122,19 +140,12 @@ func TestRunWithConfigHealthAndGracefulShutdown(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 
-	cfg := gchat.Config{
-		Port:              "0",
-		LogLevel:          "info",
-		A2ATargetURL:      brainSrv.URL,
-		A2ARequestTimeout: 30 * time.Second,
-		OIDCVerifyMode:    gchat.OIDCVerifyNone,
-		AsyncMode:         gchat.AsyncModeCardRefresh,
-		SyncBudget:        5 * time.Second,
-		ChatAPIBaseURL:    gchat.DefaultChatAPIBaseURL,
-		MaxInflightTasks:  16,
-		TaskTTL:           10 * time.Minute,
-		MaxBodyBytes:      gchat.DefaultMaxBodyBytes,
-	}
+	cfg := baseTestConfig()
+	cfg.LogLevel = "info"
+	cfg.A2ATargetURL = brainSrv.URL
+	cfg.A2ARequestTimeout = 30 * time.Second
+	cfg.MaxInflightTasks = 16
+	cfg.TaskTTL = 10 * time.Minute
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
@@ -195,19 +206,12 @@ func TestRunBoundedShutdownCancelsInflightBackgroundTurns(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 
-	cfg := gchat.Config{
-		Port:              "0",
-		LogLevel:          "warn",
-		A2ATargetURL:      brainSrv.URL,
-		A2ARequestTimeout: 60 * time.Second,
-		OIDCVerifyMode:    gchat.OIDCVerifyNone,
-		AsyncMode:         gchat.AsyncModeCardRefresh,
-		SyncBudget:        40 * time.Millisecond,
-		ChatAPIBaseURL:    gchat.DefaultChatAPIBaseURL,
-		MaxInflightTasks:  16,
-		TaskTTL:           10 * time.Minute,
-		MaxBodyBytes:      gchat.DefaultMaxBodyBytes,
-	}
+	cfg := baseTestConfig()
+	cfg.LogLevel = "warn"
+	cfg.A2ATargetURL = brainSrv.URL
+	cfg.SyncBudget = 40 * time.Millisecond
+	cfg.MaxInflightTasks = 16
+	cfg.TaskTTL = 10 * time.Minute
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
@@ -276,19 +280,8 @@ func (s *stuckAgent) CancelTask(_ context.Context, _ string) (gchat.A2ATask, err
 }
 
 func TestServeRespectsShutdownBudgetWhenBackgroundTurnStuck(t *testing.T) {
-	cfg := gchat.Config{
-		Port:              "0",
-		LogLevel:          "error",
-		A2ATargetURL:      "http://localhost:8080",
-		A2ARequestTimeout: 60 * time.Second,
-		OIDCVerifyMode:    gchat.OIDCVerifyNone,
-		AsyncMode:         gchat.AsyncModeCardRefresh,
-		SyncBudget:        20 * time.Millisecond,
-		ChatAPIBaseURL:    gchat.DefaultChatAPIBaseURL,
-		MaxInflightTasks:  8,
-		TaskTTL:           5 * time.Minute,
-		MaxBodyBytes:      gchat.DefaultMaxBodyBytes,
-	}
+	cfg := baseTestConfig()
+	cfg.SyncBudget = 20 * time.Millisecond
 	verifier, err := gchat.NewVerifier(gchat.VerifierConfig{Mode: gchat.OIDCVerifyNone})
 	if err != nil {
 		t.Fatalf("NewVerifier: %v", err)
@@ -361,12 +354,46 @@ func TestRunEndToEndWithDefaultListenerAndHTTPShutdownTimeout(t *testing.T) {
 		t.Setenv("GCHAT_OIDC_VERIFY", gchat.OIDCVerifyNone)
 		t.Setenv("GCHAT_ASYNC_MODE", gchat.AsyncModeCardRefresh)
 
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("pipe stdout: %v", err)
+		}
+		origStdout := os.Stdout
+		origLogger := slog.Default()
+		os.Stdout = pw
+		scanDone := make(chan struct{})
+		listening := make(chan struct{})
+		go func() {
+			defer close(scanDone)
+			var once sync.Once
+			scanner := bufio.NewScanner(pr)
+			for scanner.Scan() {
+				if strings.Contains(scanner.Text(), "gchat-adapter listening") {
+					once.Do(func() { close(listening) })
+				}
+			}
+		}()
+		t.Cleanup(func() {
+			slog.SetDefault(origLogger)
+			os.Stdout = origStdout
+			_ = pw.Close()
+			<-scanDone
+			_ = pr.Close()
+		})
+
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		errCh := make(chan error, 1)
 		go func() {
 			errCh <- run(ctx)
 		}()
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-listening:
+		case err := <-errCh:
+			t.Fatalf("run exited before listening: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for gchat-adapter to listen")
+		}
 		cancel()
 		select {
 		case err := <-errCh:
@@ -379,20 +406,11 @@ func TestRunEndToEndWithDefaultListenerAndHTTPShutdownTimeout(t *testing.T) {
 	})
 
 	t.Run("serve enforces http shutdown timeout and closes stuck connection", func(t *testing.T) {
-		cfg := gchat.Config{
-			Port:              "0",
-			LogLevel:          "error",
-			A2ATargetURL:      "http://localhost:8080",
-			A2ARequestTimeout: 60 * time.Second,
-			OIDCVerifyMode:    gchat.OIDCVerifyNone,
-			AsyncMode:         gchat.AsyncModeCardRefresh,
-			SyncBudget:        5 * time.Second,
-			ChatAPIBaseURL:    gchat.DefaultChatAPIBaseURL,
-			MaxInflightTasks:  8,
-			TaskTTL:           5 * time.Minute,
-			MaxBodyBytes:      gchat.DefaultMaxBodyBytes,
+		cfg := baseTestConfig()
+		verifier, err := gchat.NewVerifier(gchat.VerifierConfig{Mode: gchat.OIDCVerifyNone})
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
 		}
-		verifier, _ := gchat.NewVerifier(gchat.VerifierConfig{Mode: gchat.OIDCVerifyNone})
 		agent := &stuckAgent{started: make(chan struct{}), release: make(chan struct{})}
 		defer close(agent.release)
 
@@ -450,25 +468,19 @@ func TestRunEndToEndWithDefaultListenerAndHTTPShutdownTimeout(t *testing.T) {
 		}
 	})
 
-	t.Run("serve defaults non-positive budgets and rejects invalid listen address", func(t *testing.T) {
-		cfg := gchat.Config{
-			Port:              "0",
-			LogLevel:          "error",
-			A2ATargetURL:      "http://localhost:8080",
-			A2ARequestTimeout: 60 * time.Second,
-			OIDCVerifyMode:    gchat.OIDCVerifyNone,
-			AsyncMode:         gchat.AsyncModeCardRefresh,
-			SyncBudget:        5 * time.Second,
-			ChatAPIBaseURL:    gchat.DefaultChatAPIBaseURL,
-			MaxInflightTasks:  8,
-			TaskTTL:           5 * time.Minute,
-			MaxBodyBytes:      gchat.DefaultMaxBodyBytes,
+	t.Run("serve rejects invalid listen address with zero budgets", func(t *testing.T) {
+		cfg := baseTestConfig()
+		verifier, err := gchat.NewVerifier(gchat.VerifierConfig{Mode: gchat.OIDCVerifyNone})
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
 		}
-		verifier, _ := gchat.NewVerifier(gchat.VerifierConfig{Mode: gchat.OIDCVerifyNone})
 		agent := &stuckAgent{started: make(chan struct{}), release: make(chan struct{})}
-		handler, _ := gchat.NewHandler(gchat.HandlerDeps{Config: cfg, Verifier: verifier, Agent: agent})
+		handler, err := gchat.NewHandler(gchat.HandlerDeps{Config: cfg, Verifier: verifier, Agent: agent})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
 		srv := &http.Server{Addr: ":-1", Handler: handler.Routes(), ReadHeaderTimeout: 5 * time.Second}
-		err := serve(context.Background(), srv, handler, slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, nil, 0, 0)
+		err = serve(context.Background(), srv, handler, slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, nil, 0, 0)
 		if err == nil || !strings.Contains(err.Error(), "listen") {
 			t.Fatalf("expected listen error, got %v", err)
 		}
@@ -503,19 +515,10 @@ func TestServeCloudRunIAMStartupWarning(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
-			cfg := gchat.Config{
-				Port:              "0",
-				LogLevel:          "warn",
-				A2ATargetURL:      "http://localhost:8080",
-				A2ARequestTimeout: 30 * time.Second,
-				OIDCVerifyMode:    tc.mode,
-				AsyncMode:         gchat.AsyncModeCardRefresh,
-				SyncBudget:        5 * time.Second,
-				ChatAPIBaseURL:    gchat.DefaultChatAPIBaseURL,
-				MaxInflightTasks:  8,
-				TaskTTL:           5 * time.Minute,
-				MaxBodyBytes:      gchat.DefaultMaxBodyBytes,
-			}
+			cfg := baseTestConfig()
+			cfg.LogLevel = "warn"
+			cfg.A2ARequestTimeout = 30 * time.Second
+			cfg.OIDCVerifyMode = tc.mode
 			verifier, err := gchat.NewVerifier(gchat.VerifierConfig{Mode: gchat.OIDCVerifyNone})
 			if err != nil {
 				t.Fatalf("NewVerifier: %v", err)

@@ -16,10 +16,14 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,6 +153,156 @@ func findCookie(t *testing.T, cookies []*http.Cookie, name string) *http.Cookie 
 	}
 	t.Fatalf("cookie %q not found in %+v", name, cookies)
 	return nil
+}
+
+type fakeHarness struct {
+	runFn func(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error)
+}
+
+func (f fakeHarness) Name() string                  { return "fake" }
+func (f fakeHarness) Start(_ context.Context) error { return nil }
+func (f fakeHarness) Close() error                  { return nil }
+func (f fakeHarness) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
+	return f.runFn(ctx, req, emit)
+}
+
+type stubSkillProvider struct{ skills []providers.Skill }
+
+func (s stubSkillProvider) ListSkills(_ context.Context) ([]providers.Skill, error) {
+	return s.skills, nil
+}
+
+func (s stubSkillProvider) GetSkill(_ context.Context, skillID string) (providers.Skill, error) {
+	for _, sk := range s.skills {
+		if sk.Name == skillID {
+			return sk, nil
+		}
+	}
+	return providers.Skill{}, providers.ErrSkillNotFound
+}
+
+type stubRegistryMCP struct{}
+
+func (stubRegistryMCP) MCPServerSpec(_ context.Context) (providers.MCPServerConfig, error) {
+	return providers.MCPServerConfig{Name: "agentregistry", URL: "https://agentregistry.googleapis.com/mcp"}, nil
+}
+
+type stubToolProvider struct{ specs []providers.MCPServerConfig }
+
+func (s stubToolProvider) ListMCPServers(_ context.Context) ([]providers.MCPServerConfig, error) {
+	return s.specs, nil
+}
+
+type fakeGuardrail struct {
+	enabled  bool
+	promptFn func(ctx context.Context, prompt string) (guardrails.Decision, error)
+	respFn   func(ctx context.Context, prompt, response string) (guardrails.Decision, error)
+	toolFn   func(ctx context.Context, toolName, output string) (guardrails.Decision, error)
+}
+
+func (f fakeGuardrail) Enabled() bool { return f.enabled }
+
+func (f fakeGuardrail) ScreenUserPrompt(ctx context.Context, prompt string) (guardrails.Decision, error) {
+	if f.promptFn != nil {
+		return f.promptFn(ctx, prompt)
+	}
+	return guardrails.Decision{Allowed: true, Stage: guardrails.StageUserPrompt}, nil
+}
+
+func (f fakeGuardrail) ScreenModelResponse(ctx context.Context, prompt, response string) (guardrails.Decision, error) {
+	if f.respFn != nil {
+		return f.respFn(ctx, prompt, response)
+	}
+	return guardrails.Decision{Allowed: true, Stage: guardrails.StageModelResponse}, nil
+}
+
+func (f fakeGuardrail) ScreenToolOutput(ctx context.Context, toolName, output string) (guardrails.Decision, error) {
+	if f.toolFn != nil {
+		return f.toolFn(ctx, toolName, output)
+	}
+	return guardrails.Decision{Allowed: true, Stage: guardrails.StageToolOutput}, nil
+}
+
+type mapTokenVerifier map[string]auth.CallerIdentity
+
+func (m mapTokenVerifier) Verify(_ context.Context, rawToken string) (auth.CallerIdentity, error) {
+	if id, ok := m[rawToken]; ok {
+		return id, nil
+	}
+	return auth.CallerIdentity{}, errors.New("invalid jwt")
+}
+
+type listCountingStore struct {
+	*state.InMemoryStore
+	listCalls atomic.Int32
+}
+
+func (l *listCountingStore) ListSessions(ctx context.Context, opts state.ListSessionsOptions) (state.ListSessionsResult, error) {
+	l.listCalls.Add(1)
+	return l.InMemoryStore.ListSessions(ctx, opts)
+}
+
+type countingReader struct {
+	data  []byte
+	reads atomic.Int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	c.reads.Add(1)
+	if len(c.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, c.data)
+	c.data = c.data[n:]
+	return n, nil
+}
+
+func newTestServer(t *testing.T, h brain.Harness) (*Server, *state.InMemoryStore) {
+	t.Helper()
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions:  store,
+		Memories:  store,
+		Hands:     exec,
+		Harness:   h,
+		HandsMode: "local",
+		StateMode: "memory",
+	})
+	return srv, store
+}
+
+func newGuardrailTestServer(t *testing.T, h brain.Harness, g guardrails.Guardrail, failOpen bool) (*Server, *state.InMemoryStore) {
+	t.Helper()
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions:          store,
+		Memories:          store,
+		Hands:             exec,
+		Harness:           h,
+		Guardrail:         g,
+		GuardrailFailOpen: failOpen,
+		HandsMode:         "local",
+		StateMode:         "memory",
+	})
+	return srv, store
+}
+
+func createTestSession(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, newJSONPost("/v1/sessions", strings.NewReader(`{"scope":"guardrail-test"}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create session = %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.SessionID == "" {
+		t.Fatalf("decode session: %v %s", err, rec.Body.String())
+	}
+	return out.SessionID
 }
 
 func testCreateSession(t *testing.T, srv *Server, sessionID, scope, ownerSubject string, skills []string, model string, useRegistry bool, execMode string) state.Session {

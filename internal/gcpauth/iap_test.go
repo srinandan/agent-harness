@@ -255,3 +255,100 @@ func TestIAPVerifier_JWKSErrors(t *testing.T) {
 		t.Fatalf("expected HTTP 502 error, got %v", err)
 	}
 }
+
+func TestIAPVerifier_EmailVerifiedForNonGoogleSubjects(t *testing.T) {
+	priv, _ := getTestECKeys(t)
+	x, y := encodeP256Coords(t, &priv.PublicKey)
+
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(ecJWKSDocument{
+			Keys: []ecJWKEntry{{Kty: "EC", Crv: "P-256", Kid: "k1", X: x, Y: y}},
+		})
+	}))
+	defer jwksSrv.Close()
+
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	const aud = "/projects/123456789012/locations/us-central1/services/agent-harness"
+	v, err := NewIAPVerifier(IAPVerifierConfig{
+		Audience:   aud,
+		JWKSURL:    jwksSrv.URL,
+		HTTPClient: jwksSrv.Client(),
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name         string
+		extraClaims  map[string]any
+		wantVerified bool
+	}{
+		{
+			name:         "google subject defaults true",
+			extraClaims:  map[string]any{"sub": "accounts.google.com:123", "email": "a@example.com"},
+			wantVerified: true,
+		},
+		{
+			name:         "google subject explicit false",
+			extraClaims:  map[string]any{"sub": "accounts.google.com:123", "email": "a@example.com", "email_verified": false},
+			wantVerified: false,
+		},
+		{
+			name:         "google subject empty email",
+			extraClaims:  map[string]any{"sub": "accounts.google.com:123"},
+			wantVerified: false,
+		},
+		{
+			name:         "non-google subject without claim fails closed",
+			extraClaims:  map[string]any{"sub": "gcip-user-1", "email": "u@example.com"},
+			wantVerified: false,
+		},
+		{
+			name:         "non-google subject gcip true",
+			extraClaims:  map[string]any{"sub": "gcip-user-1", "email": "u@example.com", "gcip": map[string]any{"email_verified": true}},
+			wantVerified: true,
+		},
+		{
+			name:         "non-google subject gcip false",
+			extraClaims:  map[string]any{"sub": "gcip-user-1", "email": "u@example.com", "gcip": map[string]any{"email_verified": false}},
+			wantVerified: false,
+		},
+		{
+			name:         "non-google subject gcip non-bool fails closed",
+			extraClaims:  map[string]any{"sub": "gcip-user-1", "email": "u@example.com", "gcip": map[string]any{"email_verified": "true"}},
+			wantVerified: false,
+		},
+		{
+			name:         "non-google subject explicit top-level true",
+			extraClaims:  map[string]any{"sub": "gcip-user-1", "email": "u@example.com", "email_verified": true},
+			wantVerified: true,
+		},
+		{
+			name:         "non-google subject explicit top-level false",
+			extraClaims:  map[string]any{"sub": "gcip-user-1", "email": "u@example.com", "email_verified": false},
+			wantVerified: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := map[string]any{
+				"iss": DefaultGoogleIAPIssuer,
+				"aud": aud,
+				"exp": now.Add(5 * time.Minute).Unix(),
+			}
+			for k, val := range tc.extraClaims {
+				payload[k] = val
+			}
+			tok := signES256JWT(t, priv, map[string]any{"alg": "ES256", "kid": "k1"}, payload)
+			claims, err := v.VerifyClaims(context.Background(), tok)
+			if err != nil {
+				t.Fatalf("VerifyClaims failed: %v", err)
+			}
+			if claims.EmailVerified != tc.wantVerified {
+				t.Fatalf("EmailVerified = %v, want %v (claims=%+v)", claims.EmailVerified, tc.wantVerified, claims)
+			}
+		})
+	}
+}

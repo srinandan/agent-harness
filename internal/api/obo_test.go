@@ -21,7 +21,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,23 +37,9 @@ import (
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
-type mapTokenVerifier map[string]auth.CallerIdentity
-
-func (m mapTokenVerifier) Verify(_ context.Context, rawToken string) (auth.CallerIdentity, error) {
-	if id, ok := m[rawToken]; ok {
-		return id, nil
-	}
-	return auth.CallerIdentity{}, errors.New("invalid jwt")
-}
-
 func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
-	handsMCP, err := hands.StartMCPServer(exec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
 	verifier := mapTokenVerifier{
 		"alice-jwt": {Subject: "sub-alice", Email: "alice@example.com"},
@@ -62,7 +50,6 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 		Sessions:         store,
 		Memories:         store,
 		Hands:            exec,
-		HandsMCP:         handsMCP,
 		Harness:          brain.StubHarness{},
 		A2ATokenVerifier: verifier,
 	})
@@ -168,11 +155,6 @@ func TestSessionOwnerBindingAcrossRESTAndA2A(t *testing.T) {
 func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
-	handsMCP, err := hands.StartMCPServer(exec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
 	// Upstream data-plane MCP server captures outbound Authorization header.
 	var lastUpstreamAuth string
@@ -213,7 +195,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 
 	// Harness fake simulates agy acp calling the loopback MCP proxy URL passed in TurnRequest.MCPServers.
 	var observedSpecs []brain.MCPServerSpec
-	harness := &trajectoryTestHarness{
+	harness := fakeHarness{
 		runFn: func(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
 			observedSpecs = append([]brain.MCPServerSpec(nil), req.MCPServers...)
 			var bqSpec brain.MCPServerSpec
@@ -244,7 +226,6 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
-		HandsMCP: handsMCP,
 		MCPProxy: proxy,
 		Harness:  harness,
 		StaticTools: stubToolProvider{specs: []providers.MCPServerConfig{{
@@ -255,6 +236,7 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		}}},
 		A2ATokenVerifier: mapTokenVerifier{
 			"cloud-run-transport-id-tok": {Subject: "sub-alice", Email: "alice@example.com", EmailVerified: true},
+			"bob-jwt":                    {Subject: "sub-bob", Email: "bob@example.com", EmailVerified: true},
 		},
 		UserAssertionVerifier: mapTokenVerifier{
 			"delegated-user-assertion-jwt": {Subject: "sub-alice", Email: "alice@example.com", EmailVerified: true},
@@ -371,6 +353,16 @@ func TestOBOLoopbackProxy3LOConsentAndDelegatedAssertion(t *testing.T) {
 		t.Fatalf("unauthenticated POST /v1/auth/finalize = %d, want 401", unauthFin.Code)
 	}
 
+	// Bob cannot finalize Alice's session (403 Forbidden).
+	bobFinReq := newJSONPost("/v1/auth/finalize",
+		strings.NewReader(`{"session_id":"`+created.SessionID+`","user_id_validation_state":"enc-state-1","consent_nonce":"nonce-alice-123"}`))
+	bobFinReq.Header.Set("Authorization", "Bearer bob-jwt")
+	bobFinRec := httptest.NewRecorder()
+	handler.ServeHTTP(bobFinRec, bobFinReq)
+	if bobFinRec.Code != http.StatusForbidden {
+		t.Fatalf("bob POST /v1/auth/finalize = %d %s, want 403", bobFinRec.Code, bobFinRec.Body.String())
+	}
+
 	// Alice finalizes using session_id + user_id_validation_state + consent_nonce (provider resolved from persisted session state).
 	finReq := newJSONPost("/v1/auth/finalize",
 		strings.NewReader(`{"session_id":"`+created.SessionID+`","user_id_validation_state":"enc-state-1","consent_nonce":"nonce-alice-123"}`))
@@ -465,4 +457,250 @@ func TestHandsZeroOBOCredentialInvariant(t *testing.T) {
 			t.Fatalf("Hands sandbox leaked secret %q in env:\n%s", forbidden, res.Stdout)
 		}
 	}
+}
+
+func TestConsentFinalizeSecurityAndVendorParams(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+
+	upstreamMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+	}))
+	defer upstreamMCP.Close()
+
+	var (
+		mu           sync.Mutex
+		finalizedReq auth.FinalizeConsentRequest
+	)
+	fakeOBO := auth.NewStaticFakeProvider()
+	fakeOBO.SetResolveFunc(func(_ context.Context, _ auth.OBOContext) (auth.TokenResult, error) {
+		return auth.TokenResult{}, &auth.ConsentRequiredError{
+			ServerName:     "bq",
+			AuthProviderID: "projects/demo-proj/locations/us-central1/authProviders/bq-auth",
+			ConsentURL:     "https://consent.example/auth?secret=1",
+			ConsentNonce:   "nonce-secret-999",
+			UID:            "uuid-alice-777",
+			Message:        "consent required",
+		}
+	})
+	fakeOBO.SetFinalizeFunc(func(_ context.Context, req auth.FinalizeConsentRequest) error {
+		mu.Lock()
+		finalizedReq = req
+		mu.Unlock()
+		return nil
+	})
+
+	proxy, err := mcpproxy.StartProxy(mcpproxy.Options{OBOProvider: fakeOBO})
+	if err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+	defer func() { _ = proxy.Close(context.Background()) }()
+
+	harness := fakeHarness{runFn: func(ctx context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+		for _, spec := range req.MCPServers {
+			if spec.Name == "bq" {
+				httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, spec.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`))
+				for k, v := range spec.Headers {
+					httpReq.Header.Set(k, v)
+				}
+				resp, _ := http.DefaultClient.Do(httpReq)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+			}
+		}
+		return brain.TurnResult{FinalText: "need auth"}, nil
+	}}
+
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		MCPProxy: proxy,
+		Harness:  harness,
+		StaticTools: stubToolProvider{specs: []providers.MCPServerConfig{{
+			Name:           "bq",
+			URL:            upstreamMCP.URL + "/mcp",
+			AuthMode:       auth.ModeOBO,
+			AuthProviderID: "bq-auth",
+		}}},
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice-tok": {Subject: "sub-alice", Email: "alice@example.com"},
+		},
+	})
+	handler := srv.Handler()
+
+	// Trigger 3LO consent via A2A so both pending_consent and a2a_tasks are persisted.
+	a2aReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"run bq"}]}}}`))
+	a2aReq.Header.Set("Authorization", "Bearer alice-tok")
+	a2aRec := httptest.NewRecorder()
+	handler.ServeHTTP(a2aRec, a2aReq)
+	var rpcResp struct {
+		Result a2aSendMessageResponse `json:"result"`
+	}
+	if err := json.Unmarshal(a2aRec.Body.Bytes(), &rpcResp); err != nil || rpcResp.Result.Task == nil {
+		t.Fatalf("unmarshal a2a: %v (%s)", err, a2aRec.Body.String())
+	}
+	sessID := rpcResp.Result.Task.ContextID
+
+	// Persisted a2a_tasks in Session.State must not retain consent_url/consent_nonce/uid.
+	sess, err := store.GetSession(context.Background(), sessID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	rawTasks, _ := json.Marshal(sess.State["a2a_tasks"])
+	for _, secret := range []string{"https://consent.example/auth?secret=1", "nonce-secret-999", "uuid-alice-777"} {
+		if strings.Contains(string(rawTasks), secret) {
+			t.Fatalf("persisted a2a_tasks leaked secret %q: %s", secret, string(rawTasks))
+		}
+	}
+
+	// POST /v1/auth/finalize rejects missing or mismatched consent_nonce (400).
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing", `{"session_id":"` + sessID + `","user_id_validation_state":"enc-1"}`},
+		{"mismatched", `{"session_id":"` + sessID + `","user_id_validation_state":"enc-1","consent_nonce":"wrong"}`},
+	} {
+		req := newJSONPost("/v1/auth/finalize", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer alice-tok")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "consent_nonce") {
+			t.Fatalf("%s consent_nonce = %d %s, want 400 mentioning consent_nonce", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// POST /v1/auth/finalize rejects auth_provider_id that disagrees with session pending consent.
+	badProv := newJSONPost("/v1/auth/finalize",
+		strings.NewReader(`{"session_id":"`+sessID+`","user_id_validation_state":"enc-1","consent_nonce":"nonce-secret-999","auth_provider_id":"projects/other/locations/us-central1/authProviders/evil"}`))
+	badProv.Header.Set("Authorization", "Bearer alice-tok")
+	badProvRec := httptest.NewRecorder()
+	handler.ServeHTTP(badProvRec, badProv)
+	if badProvRec.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched auth_provider_id = %d %s, want 400", badProvRec.Code, badProvRec.Body.String())
+	}
+
+	// GET /v1/auth/callback accepts Auth Manager redirect params without mutating
+	// state on GET, renders a confirmation form + CSRF cookie, and finalizes only
+	// on confirmed POST /v1/auth/finalize.
+	cbReq := httptest.NewRequest(http.MethodGet,
+		"/v1/auth/callback?user_id_validation_state=enc-real-1&auth_provider_name=projects/demo-proj/locations/us-central1/authProviders/bq-auth&uuid=uuid-alice-777",
+		nil)
+	cbReq.Header.Set("Authorization", "Bearer alice-tok")
+	cbRec := httptest.NewRecorder()
+	handler.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusOK || !strings.Contains(cbRec.Body.String(), "Confirm authorization") {
+		t.Fatalf("vendor Auth Manager callback = %d %s, want 200 confirmation form", cbRec.Code, cbRec.Body.String())
+	}
+	mu.Lock()
+	afterGet := finalizedReq
+	mu.Unlock()
+	if afterGet.UserIDValidationState != "" {
+		t.Fatalf("GET /v1/auth/callback mutated state before confirmation: %+v", afterGet)
+	}
+	csrfCookie := findCookie(t, cbRec.Result().Cookies(), authConsentCSRFCookie)
+	formVals := "csrf_token=" + csrfCookie.Value +
+		"&session_id=" + sessID +
+		"&uid=uuid-alice-777" +
+		"&auth_provider_id=projects/demo-proj/locations/us-central1/authProviders/bq-auth" +
+		"&user_id_validation_state=enc-real-1" +
+		"&consent_nonce=nonce-secret-999"
+	confirmReq := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize", strings.NewReader(formVals))
+	confirmReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	confirmReq.Header.Set("Authorization", "Bearer alice-tok")
+	confirmReq.AddCookie(csrfCookie)
+	confirmRec := httptest.NewRecorder()
+	handler.ServeHTTP(confirmRec, confirmReq)
+	if confirmRec.Code != http.StatusOK || !strings.Contains(confirmRec.Body.String(), "Authorization complete") {
+		t.Fatalf("confirmed POST /v1/auth/finalize = %d %s, want 200", confirmRec.Code, confirmRec.Body.String())
+	}
+	mu.Lock()
+	got := finalizedReq
+	mu.Unlock()
+	if got.Caller.Subject != "sub-alice" || got.ConsentNonce != "nonce-secret-999" || got.UserIDValidationState != "enc-real-1" {
+		t.Fatalf("unexpected finalized request from vendor redirect: %+v", got)
+	}
+
+	// Unverified server must never honor user_id body/query fallback on finalize.
+	unverifiedSrv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		MCPProxy: proxy,
+		Harness:  brain.StubHarness{},
+	})
+	unauthFin := newJSONPost("/v1/auth/finalize",
+		strings.NewReader(`{"user_id":"spoofed-alice","user_id_validation_state":"enc","consent_nonce":"n","auth_provider_id":"bq-auth"}`))
+	unauthFinRec := httptest.NewRecorder()
+	unverifiedSrv.Handler().ServeHTTP(unauthFinRec, unauthFin)
+	if unauthFinRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unverified finalize with user_id fallback = %d %s, want 401", unauthFinRec.Code, unauthFinRec.Body.String())
+	}
+}
+
+func TestAuthFinalizeRequiresPendingConsent(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	var finalizeCalls atomic.Int32
+	fakeOBO := auth.NewStaticFakeProvider()
+	fakeOBO.SetFinalizeFunc(func(_ context.Context, _ auth.FinalizeConsentRequest) error {
+		finalizeCalls.Add(1)
+		return nil
+	})
+	proxy, err := mcpproxy.StartProxy(mcpproxy.Options{OBOProvider: fakeOBO})
+	if err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+	t.Cleanup(func() { _ = proxy.Close(context.Background()) })
+
+	srv := newServerForTest(testServerConfig{
+		Sessions:         store,
+		Memories:         store,
+		Hands:            exec,
+		MCPProxy:         proxy,
+		Harness:          brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{"alice-tok": {Subject: "accounts.google.com:alice"}},
+		IAPTokenVerifier: mapTokenVerifier{
+			"iap-alice": {Subject: "accounts.google.com:alice", Email: "alice@example.com", EmailVerified: true},
+		},
+	})
+	h := srv.Handler()
+	sess := testCreateSession(t, srv, "sess-nopend-1", "default", "accounts.google.com:alice", nil, "auto", false, "direct")
+
+	t.Run("json", func(t *testing.T) {
+		for _, body := range []string{
+			`{"session_id":"` + sess.SessionID + `","auth_provider_id":"projects/p/locations/us-central1/authProviders/ap","user_id_validation_state":"st","consent_nonce":"n"}`,
+			`{"uid":"u-unsolicited","auth_provider_id":"projects/p/locations/us-central1/authProviders/ap","user_id_validation_state":"st","consent_nonce":"n"}`,
+		} {
+			req := newJSONPost("/v1/auth/finalize", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer alice-tok")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "no_pending_consent") || finalizeCalls.Load() != 0 {
+				t.Fatalf("POST /v1/auth/finalize(%s) = (%d, %s, calls=%d), want 409 no_pending_consent calls=0", body, rec.Code, rec.Body.String(), finalizeCalls.Load())
+			}
+		}
+	})
+
+	t.Run("form", func(t *testing.T) {
+		form := url.Values{
+			"csrf_token":               {"tok-123"},
+			"session_id":               {sess.SessionID},
+			"auth_provider_id":         {"bq-auth"},
+			"user_id_validation_state": {"state-1"},
+			"consent_nonce":            {"nonce-1"},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-alice")
+		req.AddCookie(&http.Cookie{Name: authConsentCSRFCookie, Value: "tok-123"})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "no_pending_consent") || finalizeCalls.Load() != 0 {
+			t.Fatalf("form finalize without pending consent = (%d, %s, calls=%d), want 409 no_pending_consent calls=0", rec.Code, rec.Body.String(), finalizeCalls.Load())
+		}
+	})
 }

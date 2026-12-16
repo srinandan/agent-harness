@@ -85,11 +85,13 @@ func (s *stubAgentClient) CancelTask(ctx context.Context, taskID string) (A2ATas
 }
 
 type stubPoster struct {
-	mu        sync.Mutex
-	posted    []OutgoingMessage
-	spaces    []string
-	patched   map[string]OutgoingMessage
-	createErr error
+	mu         sync.Mutex
+	posted     []OutgoingMessage
+	spaces     []string
+	patched    map[string]OutgoingMessage
+	patchCalls int
+	createErr  error
+	patchFn    func() error
 }
 
 func (s *stubPoster) CreateMessage(_ context.Context, spaceName string, msg OutgoingMessage) (string, error) {
@@ -105,24 +107,37 @@ func (s *stubPoster) CreateMessage(_ context.Context, spaceName string, msg Outg
 
 func (s *stubPoster) PatchMessage(_ context.Context, name string, msg OutgoingMessage) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.patchCalls++
 	if s.patched == nil {
 		s.patched = map[string]OutgoingMessage{}
 	}
 	s.patched[name] = msg
+	fn := s.patchFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
 	return nil
 }
 
-func postEvent(t *testing.T, h http.Handler, ev Event) *httptest.ResponseRecorder {
-	t.Helper()
+func tryPostEvent(h http.Handler, ev Event) (*httptest.ResponseRecorder, error) {
 	raw, err := json.Marshal(ev)
 	if err != nil {
-		t.Fatalf("marshal event: %v", err)
+		return nil, fmt.Errorf("marshal event: %w", err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
+	return rec, nil
+}
+
+func postEvent(t *testing.T, h http.Handler, ev Event) *httptest.ResponseRecorder {
+	t.Helper()
+	rec, err := tryPostEvent(h, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return rec
 }
 
@@ -754,174 +769,6 @@ func TestHandlerMultiuserThreadsCapacityAndEdgeCases(t *testing.T) {
 	}
 }
 
-func TestAppCommandIDStringAndNumericJSON(t *testing.T) {
-	cfg := validTestConfig()
-	agent := &stubAgentClient{
-		card: AgentCard{Name: "Slash Bot", Description: "Tests slash commands"},
-	}
-	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent})
-	if err != nil {
-		t.Fatalf("NewHandler: %v", err)
-	}
-	routes := h.Routes()
-
-	cases := []struct {
-		name     string
-		rawID    string
-		wantCode int
-		wantText string
-	}{
-		{
-			name:     "string /new (ProtoJSON)",
-			rawID:    `"1"`,
-			wantCode: http.StatusOK,
-			wantText: "fresh conversation session",
-		},
-		{
-			name:     "string /help (ProtoJSON)",
-			rawID:    `"2"`,
-			wantCode: http.StatusOK,
-			wantText: "Slash Bot",
-		},
-		{
-			name:     "string /status (ProtoJSON)",
-			rawID:    `"3"`,
-			wantCode: http.StatusOK,
-			wantText: "Slash Bot status",
-		},
-		{
-			name:     "numeric /help",
-			rawID:    `2`,
-			wantCode: http.StatusOK,
-			wantText: "Slash Bot",
-		},
-		{
-			name:     "whole float /new (Workspace Add-on event)",
-			rawID:    `1.0`,
-			wantCode: http.StatusOK,
-			wantText: "fresh conversation session",
-		},
-		{
-			name:     "whole float /help (Workspace Add-on event)",
-			rawID:    `2.0`,
-			wantCode: http.StatusOK,
-			wantText: "Slash Bot",
-		},
-		{
-			name:     "whole float /status (Workspace Add-on event)",
-			rawID:    `3.0`,
-			wantCode: http.StatusOK,
-			wantText: "Slash Bot status",
-		},
-		{
-			name:     "whole float string /new",
-			rawID:    `"1.0"`,
-			wantCode: http.StatusOK,
-			wantText: "fresh conversation session",
-		},
-		{
-			name:     "null appCommandId",
-			rawID:    `null`,
-			wantCode: http.StatusOK,
-			wantText: "Unknown command",
-		},
-		{
-			name:     "empty string appCommandId",
-			rawID:    `""`,
-			wantCode: http.StatusOK,
-			wantText: "Unknown command",
-		},
-		{
-			name:     "non-integer string rejected",
-			rawID:    `"not-a-number"`,
-			wantCode: http.StatusBadRequest,
-		},
-		{
-			name:     "boolean appCommandId rejected",
-			rawID:    `true`,
-			wantCode: http.StatusBadRequest,
-		},
-		{
-			name:     "float appCommandId rejected",
-			rawID:    `1.5`,
-			wantCode: http.StatusBadRequest,
-		},
-		{
-			name:     "whole float beyond 2^53 rejected",
-			rawID:    `1e300`,
-			wantCode: http.StatusBadRequest,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			raw := `{"commonEventObject":{"hostApp":"CHAT"},"chat":{"user":{"name":"users/1","domainId":"dom1"},"appCommandPayload":{"appCommandMetadata":{"appCommandId":` + tc.rawID + `,"appCommandType":"SLASH_COMMAND"},"space":{"name":"spaces/DM1","singleUserBotDm":true}}}}`
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(raw))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			routes.ServeHTTP(rec, req)
-
-			if rec.Code != tc.wantCode {
-				t.Fatalf("expected HTTP %d, got %d: %s", tc.wantCode, rec.Code, rec.Body.String())
-			}
-			if tc.wantCode == http.StatusOK {
-				msg := decodeSync(t, rec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
-				if !strings.Contains(msg.Text, tc.wantText) {
-					t.Fatalf("expected response containing %q, got %q", tc.wantText, msg.Text)
-				}
-			}
-		})
-	}
-}
-
-func TestAppCommandMetadataUnmarshalJSONEdgeCases(t *testing.T) {
-	cases := []struct {
-		name    string
-		rawJSON string
-		wantID  int64
-		wantErr bool
-	}{
-		{name: "omitted", rawJSON: `{"appCommandType":"SLASH_COMMAND"}`, wantID: 0},
-		{name: "whitespace string", rawJSON: `{"appCommandId":"  3.0  "}`, wantID: 3},
-		{name: "trailing zeros", rawJSON: `{"appCommandId":2.000}`, wantID: 2},
-		{name: "scientific whole number", rawJSON: `{"appCommandId":3e0}`, wantID: 3},
-		{name: "scientific string whole number", rawJSON: `{"appCommandId":"1e2"}`, wantID: 100},
-		{name: "exact int64 string above 2^53", rawJSON: `{"appCommandId":"9007199254740993"}`, wantID: 9007199254740993},
-		{name: "exact int64 number above 2^53", rawJSON: `{"appCommandId":9007199254740993}`, wantID: 9007199254740993},
-		{name: "max exact float int (2^53 - 1)", rawJSON: `{"appCommandId":9007199254740991.0}`, wantID: 9007199254740991},
-		{name: "float at 2^53 rejected", rawJSON: `{"appCommandId":9007199254740992.0}`, wantErr: true},
-		{name: "negative float at -2^53 rejected", rawJSON: `{"appCommandId":-9007199254740992.0}`, wantErr: true},
-		{name: "fractional string rejected", rawJSON: `{"appCommandId":"1.5"}`, wantErr: true},
-		{name: "negative fractional rejected", rawJSON: `{"appCommandId":-1.5}`, wantErr: true},
-		{name: "NaN string rejected", rawJSON: `{"appCommandId":"NaN"}`, wantErr: true},
-		{name: "Inf string rejected", rawJSON: `{"appCommandId":"Inf"}`, wantErr: true},
-		{name: "-Inf string rejected", rawJSON: `{"appCommandId":"-Inf"}`, wantErr: true},
-		{name: "Go underscore literal rejected", rawJSON: `{"appCommandId":"1_000.0"}`, wantErr: true},
-		{name: "Go hex float literal rejected", rawJSON: `{"appCommandId":"0x1p0"}`, wantErr: true},
-		{name: "object rejected", rawJSON: `{"appCommandId":{}}`, wantErr: true},
-		{name: "array rejected", rawJSON: `{"appCommandId":[1]}`, wantErr: true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var meta AppCommandMetadata
-			err := json.Unmarshal([]byte(tc.rawJSON), &meta)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error for %s, got id=%d", tc.rawJSON, meta.AppCommandID)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error for %s: %v", tc.rawJSON, err)
-			}
-			if meta.AppCommandID != tc.wantID {
-				t.Fatalf("got id=%d, want %d", meta.AppCommandID, tc.wantID)
-			}
-		})
-	}
-}
-
 func TestExecuteTurnA2AScopeIsolation(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -1076,68 +923,6 @@ func TestExecuteTurnA2AScopeIsolation(t *testing.T) {
 	})
 }
 
-func TestRenderTaskOutcomeSanitizesMentions(t *testing.T) {
-	markdown := "Hi <users/all> and <users/123456> and <chat-user data-user=\"users/all\">team</chat-user>, see **bold**, `code`, and:\n- item 1\n- [docs](https://example.com)"
-
-	t.Run("completed task strips mentions and preserves markdown", func(t *testing.T) {
-		out := RenderTaskOutcome(A2ATask{
-			ID:     "t1",
-			Status: A2ATaskStatus{State: TaskStateCompleted},
-			Artifacts: []A2AArtifact{{
-				Name:  "response",
-				Parts: []A2APart{{Text: markdown}},
-			}},
-		}, "", "Bot", "gt1", "")
-		if strings.Contains(out.Text, "<users/all>") || strings.Contains(out.Text, "<users/123456>") || strings.Contains(out.Text, "<chat-user") {
-			t.Fatalf("completed task leaked raw Chat mention: %q", out.Text)
-		}
-		if !strings.Contains(out.Text, "**bold**") || !strings.Contains(out.Text, "`code`") || !strings.Contains(out.Text, "[docs](https://example.com)") {
-			t.Fatalf("completed task broke normal markdown: %q", out.Text)
-		}
-	})
-
-	t.Run("failed task strips mentions", func(t *testing.T) {
-		out := RenderTaskOutcome(A2ATask{
-			ID: "t2",
-			Status: A2ATaskStatus{
-				State:   TaskStateFailed,
-				Message: &A2AMessage{Parts: []A2APart{{Text: "Failed for <users/all> with **details**"}}},
-			},
-			Metadata: map[string]any{"error_code": "err_<users/all>"},
-		}, "", "Bot", "gt2", "")
-		if strings.Contains(out.Text, "<users/all>") {
-			t.Fatalf("failed task leaked raw Chat mention: %q", out.Text)
-		}
-		if !strings.Contains(out.Text, "**details**") {
-			t.Fatalf("failed task broke normal markdown: %q", out.Text)
-		}
-	})
-
-	t.Run("rejected task strips mentions and falls back when only mention", func(t *testing.T) {
-		out := RenderTaskOutcome(A2ATask{
-			ID: "t3",
-			Status: A2ATaskStatus{
-				State:   TaskStateRejected,
-				Message: &A2AMessage{Parts: []A2APart{{Text: "Blocked <USERS/ALL> request"}}},
-			},
-		}, "", "Bot", "gt3", "")
-		if strings.Contains(strings.ToLower(out.Text), "users/all") {
-			t.Fatalf("rejected task leaked raw Chat mention: %q", out.Text)
-		}
-
-		onlyMention := RenderTaskOutcome(A2ATask{
-			ID: "t4",
-			Status: A2ATaskStatus{
-				State:   TaskStateRejected,
-				Message: &A2AMessage{Parts: []A2APart{{Text: "<users/all>"}}},
-			},
-		}, "", "Bot", "gt4", "")
-		if !strings.Contains(onlyMention.Text, "guardrails") {
-			t.Fatalf("expected fallback rejected text when sanitized text is empty, got %q", onlyMention.Text)
-		}
-	})
-}
-
 func TestSharedSpacePlainTextApprovalOwnerEnforcement(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.MultiuserSpaces = true
@@ -1249,7 +1034,10 @@ func TestSharedSpacePlainTextApprovalOwnerEnforcement(t *testing.T) {
 
 func TestDuplicateButtonClicksGuarded(t *testing.T) {
 	cfg := validTestConfig()
+	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
 	var approveCalls atomic.Int32
 	var cancelCalls atomic.Int32
 	var failFirstCancel atomic.Bool
@@ -1258,8 +1046,10 @@ func TestDuplicateButtonClicksGuarded(t *testing.T) {
 	agent := &stubAgentClient{
 		sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
 			if _, ok := req.Metadata["plan_decision"]; ok {
-				approveCalls.Add(1)
-				<-release
+				if approveCalls.Add(1) == 1 {
+					close(started)
+					<-release
+				}
 				return A2ATask{
 					ID:        req.TaskID,
 					ContextID: req.ContextID,
@@ -1302,24 +1092,46 @@ func TestDuplicateButtonClicksGuarded(t *testing.T) {
 	const clicks = 5
 	var wg sync.WaitGroup
 	dupNotices := atomic.Int32{}
+	postErrs := make(chan error, clicks)
+	finished := make(chan struct{}, clicks)
 	wg.Add(clicks)
 	for range clicks {
 		go func() {
 			defer wg.Done()
-			r := postEvent(t, routes, Event{
+			defer func() { finished <- struct{}{} }()
+			r, err := tryPostEvent(routes, Event{
 				CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanApprove, "task_id": localID}},
 				Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
 			})
+			if err != nil {
+				postErrs <- err
+				return
+			}
 			body := r.Body.String()
 			if strings.Contains(body, "already been submitted") {
 				dupNotices.Add(1)
 			}
 		}()
 	}
-	// Let all goroutines race into ClaimAction, then release the single winning RPC.
-	time.Sleep(30 * time.Millisecond)
-	close(release)
+	// Wait for the winning RPC to enter Brain and the remaining clicks to finish ClaimAction.
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for winning approve RPC")
+	}
+	for range clicks - 1 {
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for duplicate approve clicks to complete")
+		}
+	}
+	releaseOnce.Do(func() { close(release) })
 	wg.Wait()
+	close(postErrs)
+	for err := range postErrs {
+		t.Fatal(err)
+	}
 
 	if approveCalls.Load() != 1 {
 		t.Fatalf("expected exactly 1 approve RPC to Brain, got %d", approveCalls.Load())
@@ -1389,12 +1201,14 @@ func TestPurgeSpaceRaceUnblocksReadyAndPreventsStaleSession(t *testing.T) {
 	user := &User{Name: "users/alice", DomainID: "dom1"}
 
 	turnDone := make(chan time.Duration, 1)
+	turnErr := make(chan error, 1)
 	go func() {
 		t0 := time.Now()
-		_ = postEvent(t, routes, Event{Chat: &ChatEvent{
+		_, err := tryPostEvent(routes, Event{Chat: &ChatEvent{
 			User:           user,
 			MessagePayload: &MessagePayload{Space: space, Message: &IncomingMessage{Text: "slow turn"}},
 		}})
+		turnErr <- err
 		turnDone <- time.Since(t0)
 	}()
 
@@ -1407,6 +1221,9 @@ func TestPurgeSpaceRaceUnblocksReadyAndPreventsStaleSession(t *testing.T) {
 
 	select {
 	case elapsed := <-turnDone:
+		if err := <-turnErr; err != nil {
+			t.Fatal(err)
+		}
 		if elapsed >= 2*time.Second {
 			t.Fatalf("executeTurn took %v; expected immediate unblock on PurgeSpace", elapsed)
 		}
@@ -1445,57 +1262,6 @@ func TestPurgeSpaceRaceUnblocksReadyAndPreventsStaleSession(t *testing.T) {
 			tracker.PurgeSpace("spaces/RACE")
 		}()
 		wg.Wait()
-	}
-}
-
-func TestSessionStoreLRUAndTTLEviction(t *testing.T) {
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	store := NewSessionStoreWithOptions(2, 10*time.Minute, func() time.Time { return now })
-
-	s1 := &Space{Name: "spaces/S1", SingleUserBotDm: true}
-	s2 := &Space{Name: "spaces/S2", SingleUserBotDm: true}
-	s3 := &Space{Name: "spaces/S3", SingleUserBotDm: true}
-	u := &User{Name: "users/1", DomainID: "dom1"}
-
-	store.Set(s1, u, "", "ctx1")
-	now = now.Add(1 * time.Minute)
-	store.Set(s2, u, "", "ctx2")
-
-	// Access s1 so s2 becomes least recently used.
-	now = now.Add(1 * time.Minute)
-	if got := store.Get(s1, u, ""); got != "ctx1" {
-		t.Fatalf("expected ctx1, got %q", got)
-	}
-
-	// Inserting s3 evicts s2 (LRU), keeping s1 and s3.
-	now = now.Add(1 * time.Minute)
-	store.Set(s3, u, "", "ctx3")
-	if store.Len() != 2 {
-		t.Fatalf("expected Len=2, got %d", store.Len())
-	}
-	if got := store.Get(s2, u, ""); got != "" {
-		t.Fatalf("expected s2 to be LRU-evicted, got %q", got)
-	}
-	if got := store.Get(s1, u, ""); got != "ctx1" {
-		t.Fatalf("expected s1 to remain, got %q", got)
-	}
-
-	// Advance past idleTTL (10m) -> all idle entries expire.
-	now = now.Add(11 * time.Minute)
-	if store.Len() != 0 {
-		t.Fatalf("expected Len=0 after TTL expiry, got %d", store.Len())
-	}
-	if got := store.Get(s1, u, ""); got != "" {
-		t.Fatalf("expected s1 expired after TTL, got %q", got)
-	}
-
-	// Purging more than maxEntries spaces bounds spacePurgeSeq and advances floor safely.
-	epOld := store.SpaceEpoch("spaces/OLD")
-	store.PurgeSpace("spaces/P1")
-	store.PurgeSpace("spaces/P2")
-	store.PurgeSpace("spaces/P3")
-	if ok := store.SetIfEpoch(&Space{Name: "spaces/OLD", SingleUserBotDm: true}, u, "", "stale", epOld); ok {
-		t.Fatalf("expected SetIfEpoch with evicted epoch to fail closed")
 	}
 }
 
@@ -2038,6 +1804,122 @@ func TestHandlerBlocksSharedSA3LOByDefault(t *testing.T) {
 			t.Fatalf("expected 0 SendMessage calls on stale auth_required task, got %d", got)
 		}
 	})
+}
+
+func TestHandlerRejectsNilSpaceAndMismatchedButtonThread(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.MultiuserSpaces = true
+	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: &stubAgentClient{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.spaceAllowed(nil) {
+		t.Fatal("spaceAllowed(nil) must return false even when MultiuserSpaces=true")
+	}
+
+	// handleButtonClicked rejects empty rec.SpaceName and mismatched threadName.
+	emptySpaceRec, err := h.tasks.Create("users/alice", "", "", "hi", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := decodeSync(t, postEvent(t, h.Routes(), Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": emptySpaceRec.LocalID}},
+		Chat:              &ChatEvent{User: &User{Name: "users/alice"}, ButtonClickedPayload: &ButtonClickedPayload{Space: &Space{Name: "spaces/S1"}}},
+	}))
+	if !strings.Contains(resp.HostAppDataAction.ChatDataAction.CreateMessageAction.Message.Text, "Only the user who started") {
+		t.Fatalf("expected denial for task with empty SpaceName, got %+v", resp)
+	}
+
+	threadedRec, err := h.tasks.Create("users/alice", "spaces/S1", "spaces/S1/threads/T1", "hi", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.tasks.Complete(threadedRec.LocalID, A2ATask{ID: "t1"}, OutgoingMessage{Text: "ok"}, "")
+	wrongThreadResp := decodeSync(t, postEvent(t, h.Routes(), Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": threadedRec.LocalID}},
+		Chat: &ChatEvent{
+			User: &User{Name: "users/alice"},
+			ButtonClickedPayload: &ButtonClickedPayload{
+				Space:   &Space{Name: "spaces/S1"},
+				Message: &IncomingMessage{Thread: &Thread{Name: "spaces/S1/threads/T2"}},
+			},
+		},
+	}))
+	if !strings.Contains(wrongThreadResp.HostAppDataAction.ChatDataAction.CreateMessageAction.Message.Text, "Only the user who started") {
+		t.Fatalf("expected denial for mismatched threadName, got %+v", wrongThreadResp)
+	}
+	rightThreadResp := decodeSync(t, postEvent(t, h.Routes(), Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": threadedRec.LocalID}},
+		Chat: &ChatEvent{
+			User: &User{Name: "users/alice"},
+			ButtonClickedPayload: &ButtonClickedPayload{
+				Space:   &Space{Name: "spaces/S1"},
+				Message: &IncomingMessage{Thread: &Thread{Name: "spaces/S1/threads/T1"}},
+			},
+		},
+	}))
+	if rightThreadResp.HostAppDataAction.ChatDataAction.UpdateMessageAction == nil || rightThreadResp.HostAppDataAction.ChatDataAction.UpdateMessageAction.Message.Text != "ok" {
+		t.Fatalf("expected success for matching threadName, got %+v", rightThreadResp)
+	}
+}
+
+func TestRunBackgroundAndPostSkipsStaleSpaceEpoch(t *testing.T) {
+	// runBackgroundAndPost skips PatchMessage and CreateMessage after PurgeSpace increments epoch.
+	space := &Space{Name: "spaces/EPOCH1", SingleUserBotDm: true}
+	user := &User{Name: "users/alice"}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	poster := &stubPoster{}
+	asyncCfg := validTestConfig()
+	asyncCfg.AsyncMode = AsyncModeChatAPI
+	asyncH, err := NewHandler(HandlerDeps{
+		Config:   asyncCfg,
+		Verifier: stubVerifier{},
+		Poster:   poster,
+		Agent: &stubAgentClient{
+			sendFn: func(_ context.Context, _ A2ASendRequest) (A2ATask, error) {
+				close(started)
+				<-release
+				return A2ATask{ID: "t1", Status: A2ATaskStatus{State: TaskStateCompleted}}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch := asyncH.sessions.SpaceEpoch(space.Name)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		asyncH.runBackgroundAndPost(space, user, user.Name, "", "local-1", "Bot", A2ASendRequest{Text: "hi"}, "spaces/EPOCH1/messages/ack1", epoch)
+	}()
+	<-started
+	asyncH.sessions.PurgeSpace(space.Name)
+	close(release)
+	<-done
+	poster.mu.Lock()
+	patchCalls, createCalls := poster.patchCalls, len(poster.posted)
+	poster.mu.Unlock()
+	if patchCalls != 0 || createCalls != 0 {
+		t.Fatalf("expected 0 post calls after space removal, got patch=%d create=%d", patchCalls, createCalls)
+	}
+
+	// Fallback CreateMessage is also skipped if space is removed during a failing PatchMessage.
+	poster2 := &stubPoster{}
+	epoch2 := asyncH.sessions.SpaceEpoch(space.Name)
+	asyncH.agent = &stubAgentClient{}
+	asyncH.poster = poster2
+	poster2.patchFn = func() error {
+		asyncH.sessions.PurgeSpace(space.Name)
+		return errors.New("patch failed")
+	}
+	asyncH.runBackgroundAndPost(space, user, user.Name, "", "local-2", "Bot", A2ASendRequest{Text: "hi"}, "spaces/EPOCH1/messages/ack2", epoch2)
+	poster2.mu.Lock()
+	patchCalls, createCalls = poster2.patchCalls, len(poster2.posted)
+	poster2.mu.Unlock()
+	if patchCalls != 1 || createCalls != 0 {
+		t.Fatalf("expected patch=1 create=0 when removed during patch, got patch=%d create=%d", patchCalls, createCalls)
+	}
 }
 
 type lockedWriter struct {

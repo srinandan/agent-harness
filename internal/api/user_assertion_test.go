@@ -16,7 +16,6 @@ package api
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -37,11 +36,6 @@ func TestTrustedAssertionCallerFailClosedWhenMissing(t *testing.T) {
 
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
-	handsMCP, err := hands.StartMCPServer(exec)
-	if err != nil {
-		t.Fatalf("StartMCPServer: %v", err)
-	}
-	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
 	const (
 		bffBearerSub  = "accounts.google.com:bff-bearer-sub"
@@ -58,7 +52,6 @@ func TestTrustedAssertionCallerFailClosedWhenMissing(t *testing.T) {
 		Sessions: store,
 		Memories: store,
 		Hands:    exec,
-		HandsMCP: handsMCP,
 		Harness:  brain.StubHarness{},
 		A2ATokenVerifier: mapTokenVerifier{
 			"bff-bearer-tok": {Subject: bffBearerSub, Email: "bff@example.com", EmailVerified: true},
@@ -351,5 +344,127 @@ func TestTrustedAssertionCallerFailClosedWhenMissing(t *testing.T) {
 	nvCaller, nvOK, nvErr := noVerifierSrv.authenticateCaller(nvReq)
 	if nvErr != nil || !nvOK || nvCaller.Subject != bffBearerSub {
 		t.Fatalf("authenticateCaller without UserAssertionVerifier = (%+v, %v, %v), want (%s, true, nil)", nvCaller, nvOK, nvErr, bffBearerSub)
+	}
+}
+
+func TestUserAssertionVerificationAndUnverifiedIgnore(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+
+	// 1. When A2ATokenVerifier == nil, X-User-Assertion must be ignored completely.
+	unverifiedSrv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+	})
+	req := newJSONPost("/v1/sessions", nil)
+	req.Header.Set("X-User-Assertion", "forged-jwt")
+	caller, authed, err := unverifiedSrv.authenticateCaller(req)
+	if err != nil || authed || caller.Assertion != "" || caller.Subject != "" {
+		t.Fatalf("unverified authenticateCaller = (%+v, %v, %v), want empty", caller, authed, err)
+	}
+
+	// 2. When TrustedAssertionCallers + UserAssertionVerifier are both set,
+	// untrusted callers sending X-User-Assertion are rejected (403) and trusted
+	// callers with verified email rebind Subject/Email to the verified end user.
+	trustedSrv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{
+			"gw-tok":         {Subject: "sub-gateway", Email: "gw@example.com", EmailVerified: true},
+			"gw-unverif-tok": {Subject: "sub-unverif", Email: "gw@example.com", EmailVerified: false},
+			"other-tok":      {Subject: "sub-random", Email: "random@example.com", EmailVerified: true},
+		},
+		UserAssertionVerifier: mapTokenVerifier{
+			"delegated-user-tok": {Subject: "accounts.google.com:enduser", Email: "enduser@example.com", EmailVerified: true},
+		},
+		TrustedAssertionCallers: []string{"gw@example.com"},
+	})
+	reqUntrusted := newJSONPost("/v1/sessions", nil)
+	reqUntrusted.Header.Set("Authorization", "Bearer other-tok")
+	reqUntrusted.Header.Set("X-User-Assertion", "spoofed-assertion")
+	if _, ok1, err1 := trustedSrv.authenticateCaller(reqUntrusted); ok1 || !errors.Is(err1, errUntrustedAssertionCaller) {
+		t.Fatalf("untrusted caller assertion = (ok=%v, err=%v), want errUntrustedAssertionCaller", ok1, err1)
+	}
+	// Unverified email must not match email entry in TrustedAssertionCallers.
+	reqUnverifEmail := newJSONPost("/v1/sessions", nil)
+	reqUnverifEmail.Header.Set("Authorization", "Bearer gw-unverif-tok")
+	reqUnverifEmail.Header.Set("X-User-Assertion", "delegated-user-tok")
+	if _, okU, errU := trustedSrv.authenticateCaller(reqUnverifEmail); okU || !errors.Is(errU, errUntrustedAssertionCaller) {
+		t.Fatalf("unverified email caller assertion = (ok=%v, err=%v), want errUntrustedAssertionCaller", okU, errU)
+	}
+	reqTrusted := newJSONPost("/v1/sessions", nil)
+	reqTrusted.Header.Set("Authorization", "Bearer gw-tok")
+	reqTrusted.Header.Set("X-User-Assertion", "delegated-user-tok")
+	c2, ok2, err2 := trustedSrv.authenticateCaller(reqTrusted)
+	if err2 != nil || !ok2 || c2.Subject != "accounts.google.com:enduser" || c2.Assertion != "delegated-user-tok" {
+		t.Fatalf("trusted caller assertion = (%+v, %v, %v), want rebinding to accounts.google.com:enduser", c2, ok2, err2)
+	}
+
+	// 3. UserAssertionVerifier without TrustedAssertionCallers must reject X-User-Assertion.
+	noAllowlistSrv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{
+			"gw-tok": {Subject: "sub-gateway"},
+		},
+		UserAssertionVerifier: mapTokenVerifier{
+			"valid-end-user": {Subject: "sub-enduser", Email: "enduser@example.com", EmailVerified: true},
+		},
+	})
+	reqNoAllow := newJSONPost("/v1/sessions", nil)
+	reqNoAllow.Header.Set("Authorization", "Bearer gw-tok")
+	reqNoAllow.Header.Set("X-User-Assertion", "valid-end-user")
+	if _, okNA, errNA := noAllowlistSrv.authenticateCaller(reqNoAllow); okNA || !errors.Is(errNA, errUntrustedAssertionCaller) {
+		t.Fatalf("UserAssertionVerifier with empty allowlist = (ok=%v, err=%v), want errUntrustedAssertionCaller", okNA, errNA)
+	}
+
+	// 4. Invalid X-User-Assertion from a trusted caller fails verification.
+	reqBad := newJSONPost("/v1/sessions", nil)
+	reqBad.Header.Set("Authorization", "Bearer gw-tok")
+	reqBad.Header.Set("X-User-Assertion", "bogus-end-user")
+	if _, ok4, err4 := trustedSrv.authenticateCaller(reqBad); err4 == nil || ok4 || errors.Is(err4, errUntrustedAssertionCaller) {
+		t.Fatalf("expected invalid X-User-Assertion to fail verification, got ok=%v err=%v", ok4, err4)
+	}
+}
+
+func TestDuplicateUserAssertionHeaderRejected(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+		IAPTokenVerifier: mapTokenVerifier{
+			"iap-bff": {Subject: "accounts.google.com:bff", Email: "bff@example.com", EmailVerified: true},
+		},
+		UserAssertionVerifier: mapTokenVerifier{
+			"alice-jwt": {Subject: "accounts.google.com:alice", Email: "alice@example.com", EmailVerified: true},
+		},
+		TrustedAssertionCallers: []string{"bff@example.com"},
+	})
+
+	dupReq := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	dupReq.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-bff")
+	dupReq.Header.Add("X-User-Assertion", "alice-jwt")
+	dupReq.Header.Add("X-User-Assertion", "alice-jwt")
+	dupRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusUnauthorized {
+		t.Fatalf("duplicate X-User-Assertion = (%d, %s), want 401", dupRec.Code, dupRec.Body.String())
+	}
+
+	dupEmptyReq := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	dupEmptyReq.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-bff")
+	dupEmptyReq.Header.Add("X-User-Assertion", "")
+	dupEmptyReq.Header.Add("X-User-Assertion", "alice-jwt")
+	if _, ok, err := srv.authenticateCaller(dupEmptyReq); ok || err == nil {
+		t.Fatalf("duplicate X-User-Assertion with empty first header = (ok=%v, err=%v), want error", ok, err)
 	}
 }
