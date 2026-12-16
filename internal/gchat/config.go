@@ -25,7 +25,14 @@ import (
 )
 
 const (
-	OIDCVerifyStrict      = "strict_oidc"
+	OIDCVerifyStrict = "strict_oidc"
+	// OIDCVerifyCloudRunIAM relies on Cloud Run IAM (roles/run.invoker) as the
+	// trust boundary and accepts GFE-stripped SIGNATURE_REMOVED_BY_GOOGLE tokens.
+	// GCHAT_ALLOWED_CALLER_EMAILS does not defend against another run.routes.invoke
+	// holder sending X-Serverless-Authorization plus a forged
+	// Authorization: Bearer ...SIGNATURE_REMOVED_BY_GOOGLE token; use strict_oidc
+	// behind invoker-iam-disabled when sharing a project with untrusted
+	// run.routes.invoke principals.
 	OIDCVerifyCloudRunIAM = "cloud_run_iam"
 	OIDCVerifyNone        = "none"
 

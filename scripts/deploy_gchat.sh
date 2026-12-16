@@ -221,23 +221,66 @@ if [[ "${GCHAT_HTTP_ENDPOINT}" != "${DEPLOYED_URL}" ]]; then
   render_and_replace
 fi
 
-echo "==> [5/5] Binding least-privilege roles/run.invoker on ${GCHAT_SERVICE_NAME}"
-gcloud run services add-iam-policy-binding "${GCHAT_SERVICE_NAME}" \
+# Reconcile roles/run.invoker declaratively via read-modify-write so stale
+# invokers are removed while preserving etag, version, auditConfigs, and all
+# unrelated role bindings. Omitting GCHAT_SIMULATOR_SA automatically revokes
+# its roles/run.invoker binding on the next deploy.
+echo "==> [5/5] Reconciling least-privilege roles/run.invoker on ${GCHAT_SERVICE_NAME}"
+POLICY_JSON="$(gcloud run services get-iam-policy "${GCHAT_SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
-  --member="serviceAccount:${ADDON_SA}" \
-  --role="roles/run.invoker" \
-  --quiet >/dev/null
-echo "    Granted roles/run.invoker to serviceAccount:${ADDON_SA}"
+  --format=json \
+  --quiet)"
+POLICY_TMP="$(mktemp -t gchat-iam-policy-XXXXXX.json)"
+TMP_FILES+=("${POLICY_TMP}")
+POLICY_JSON="${POLICY_JSON}" ADDON_SA="${ADDON_SA}" GCHAT_SIMULATOR_SA="${GCHAT_SIMULATOR_SA}" python3 - <<'PY' > "${POLICY_TMP}"
+import json
+import os
+import sys
 
-if [[ -n "${GCHAT_SIMULATOR_SA}" ]]; then
-  gcloud run services add-iam-policy-binding "${GCHAT_SERVICE_NAME}" \
-    --project="${PROJECT_ID}" \
-    --region="${REGION}" \
-    --member="serviceAccount:${GCHAT_SIMULATOR_SA}" \
-    --role="roles/run.invoker" \
-    --quiet >/dev/null
-  echo "    Granted roles/run.invoker to serviceAccount:${GCHAT_SIMULATOR_SA}"
+raw_policy = os.environ["POLICY_JSON"].strip()
+if not raw_policy:
+    raise SystemExit("ERROR: get-iam-policy returned empty output")
+policy = json.loads(raw_policy)
+if not isinstance(policy, dict):
+    raise SystemExit("ERROR: unexpected IAM policy JSON (expected object)")
+
+addon_sa = os.environ["ADDON_SA"].strip()
+sim_sa = os.environ.get("GCHAT_SIMULATOR_SA", "").strip()
+desired_members = sorted({
+    f"serviceAccount:{sa}" for sa in (addon_sa, sim_sa) if sa
+})
+if not desired_members:
+    raise SystemExit("ERROR: ADDON_SA is empty; refusing to clear roles/run.invoker")
+
+kept_bindings = []
+for binding in policy.get("bindings") or []:
+    if isinstance(binding, dict) and binding.get("role") == "roles/run.invoker":
+        cond = binding.get("condition")
+        if cond:
+            title = cond.get("title") if isinstance(cond, dict) else None
+            print(
+                f"    WARNING: replacing conditional roles/run.invoker binding ({title or 'unnamed'})",
+                file=sys.stderr,
+            )
+        continue
+    kept_bindings.append(binding)
+
+kept_bindings.append({
+    "role": "roles/run.invoker",
+    "members": desired_members,
+})
+policy["bindings"] = kept_bindings
+print(json.dumps(policy, indent=2))
+PY
+gcloud run services set-iam-policy "${GCHAT_SERVICE_NAME}" "${POLICY_TMP}" \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --quiet >/dev/null
+rm -f "${POLICY_TMP}"
+echo "    Set roles/run.invoker to serviceAccount:${ADDON_SA}"
+if [[ -n "${GCHAT_SIMULATOR_SA}" && "${GCHAT_SIMULATOR_SA}" != "${ADDON_SA}" ]]; then
+  echo "    Set roles/run.invoker to serviceAccount:${GCHAT_SIMULATOR_SA}"
 fi
 
 echo ""

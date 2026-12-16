@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -472,4 +473,87 @@ func TestRunEndToEndWithDefaultListenerAndHTTPShutdownTimeout(t *testing.T) {
 			t.Fatalf("expected listen error, got %v", err)
 		}
 	})
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestServeCloudRunIAMStartupWarning(t *testing.T) {
+	cases := []struct {
+		mode     string
+		wantWarn bool
+	}{
+		{mode: gchat.OIDCVerifyCloudRunIAM, wantWarn: true},
+		{mode: gchat.OIDCVerifyStrict, wantWarn: false},
+		{mode: gchat.OIDCVerifyNone, wantWarn: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			cfg := gchat.Config{
+				Port:              "0",
+				LogLevel:          "warn",
+				A2ATargetURL:      "http://localhost:8080",
+				A2ARequestTimeout: 30 * time.Second,
+				OIDCVerifyMode:    tc.mode,
+				AsyncMode:         gchat.AsyncModeCardRefresh,
+				SyncBudget:        5 * time.Second,
+				ChatAPIBaseURL:    gchat.DefaultChatAPIBaseURL,
+				MaxInflightTasks:  8,
+				TaskTTL:           5 * time.Minute,
+				MaxBodyBytes:      gchat.DefaultMaxBodyBytes,
+			}
+			verifier, err := gchat.NewVerifier(gchat.VerifierConfig{Mode: gchat.OIDCVerifyNone})
+			if err != nil {
+				t.Fatalf("NewVerifier: %v", err)
+			}
+			handler, err := gchat.NewHandler(gchat.HandlerDeps{
+				Config:   cfg,
+				Verifier: verifier,
+				Agent:    &stuckAgent{started: make(chan struct{}), release: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewHandler: %v", err)
+			}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			defer func() { _ = ln.Close() }()
+
+			var logs syncBuffer
+			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			srv := &http.Server{Handler: handler.Routes(), ReadHeaderTimeout: 5 * time.Second}
+			if err := serve(ctx, srv, handler, logger, cfg, ln, time.Second, 500*time.Millisecond); err != nil {
+				t.Fatalf("serve returned error: %v", err)
+			}
+
+			out := logs.String()
+			gotWarn := strings.Contains(out, "run.routes.invoke")
+			if gotWarn != tc.wantWarn {
+				t.Fatalf("mode %q: got warning=%v, want %v; logs=%q", tc.mode, gotWarn, tc.wantWarn, out)
+			}
+			if tc.wantWarn {
+				if !strings.Contains(out, `"level":"WARN"`) || !strings.Contains(out, "GCHAT_OIDC_VERIFY=strict_oidc") {
+					t.Fatalf("mode %q: warning missing expected fields: %q", tc.mode, out)
+				}
+			}
+		})
+	}
 }
