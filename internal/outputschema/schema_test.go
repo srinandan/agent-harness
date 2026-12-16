@@ -148,6 +148,26 @@ func TestParseRejectsUnsafeOrInvalidSchemas(t *testing.T) {
 			wantErr: "external $dynamicRef",
 		},
 		{
+			name:    "external mixed-case $Ref",
+			raw:     `{"type":"object","properties":{"x":{"$Ref":"https://evil.example/schema.json"}}}`,
+			wantErr: "external $Ref",
+		},
+		{
+			name:    "external uppercase $REF",
+			raw:     `{"type":"object","properties":{"x":{"$REF":"https://evil.example/schema.json"}}}`,
+			wantErr: "external $REF",
+		},
+		{
+			name:    "external mixed-case $DynamicRef",
+			raw:     `{"type":"object","properties":{"x":{"$DynamicRef":"https://evil.example/schema.json"}}}`,
+			wantErr: "external $DynamicRef",
+		},
+		{
+			name:    "external uppercase $DYNAMICREF",
+			raw:     `{"type":"object","properties":{"x":{"$DYNAMICREF":"https://evil.example/schema.json"}}}`,
+			wantErr: "external $DYNAMICREF",
+		},
+		{
 			name:    "invalid mode",
 			raw:     `{"type":"object"}`,
 			opts:    LoadOptions{Mode: Mode("strict")},

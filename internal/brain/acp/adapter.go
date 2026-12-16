@@ -86,8 +86,9 @@ type activeSession struct {
 // subprocess with LRU session eviction, in-flight turn pinning, TTL refresh,
 // and portable cold-start prompt hydration.
 type Adapter struct {
-	opts   AdapterOptions
-	logger *slog.Logger
+	opts                AdapterOptions
+	logger              *slog.Logger
+	closeSessionTimeout time.Duration
 
 	// startMu serializes subprocess startup/initialization (BeforeStart,
 	// Start, Initialize, Authenticate) so a.mu is never held across blocking
@@ -785,7 +786,11 @@ func (a *Adapter) popOldestIdleLocked() (evictedSession, bool) {
 }
 
 func (a *Adapter) closeSessionBestEffort(ctx context.Context, client *Client, acpSessionID, logicalSessionID string) {
-	closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	timeout := a.closeSessionTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	closeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := client.CloseSession(closeCtx, acpSessionID); err != nil {
 		a.logger.WarnContext(closeCtx, "acp session close failed",

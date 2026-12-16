@@ -143,7 +143,7 @@ func TestAdapterStagesProfileIntoHomeAndRunsFakeAgyBinary(t *testing.T) {
 	argsFile := filepath.Join(binDir, "invoked_args.txt")
 	homesFile := filepath.Join(binDir, "invoked_homes.txt")
 	fakeAgy := filepath.Join(binDir, "agy")
-	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nprintf '%%s\\n' \"$HOME|$TMPDIR\" >> %q\nexec %q -test.run=TestHelperAgyProcess\n", argsFile, homesFile, os.Args[0])
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nprintf '%%s\\n' \"$HOME|$TMPDIR\" >> %q\nexec %q '-test.run=^TestHelperAgyProcess$'\n", argsFile, homesFile, os.Args[0])
 	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake agy script: %v", err)
 	}
@@ -247,5 +247,47 @@ func TestAdapterStagesProfileIntoHomeAndRunsFakeAgyBinary(t *testing.T) {
 	}
 	if strings.Contains(string(stagedBytes), "session_ttl") || strings.Contains(string(stagedBytes), "memory_bank_ttl") {
 		t.Fatalf("staged agy profile leaked TTL frontmatter keys:\n%s", string(stagedBytes))
+	}
+}
+
+func TestStageAgentProfileValidationAndSymlinkRejection(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(home, ".gemini", "config", "agents"), 0o700) })
+
+	if _, err := stageAgentProfile(nil); err == nil {
+		t.Fatal("expected error for nil profile")
+	}
+	for _, bad := range []string{"", "../evil", "BAD", "a/b", "a\\b"} {
+		if _, err := stageAgentProfile(&brain.AgentProfile{Name: bad, Raw: []byte("x")}); err == nil {
+			t.Fatalf("expected error for invalid profile name %q", bad)
+		}
+	}
+
+	outside := filepath.Join(t.TempDir(), "victim.md")
+	if err := os.WriteFile(outside, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agentsDir := filepath.Join(home, ".gemini", "config", "agents")
+	if err := os.MkdirAll(agentsDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(agentsDir, "demo.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageAgentProfile(&brain.AgentProfile{Name: "demo", Raw: []byte("overwritten")}); err == nil {
+		t.Fatal("expected error when staging over symlink")
+	}
+	got, err := os.ReadFile(outside)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("symlink target was modified: (%q, %v)", string(got), err)
+	}
+
+	dst, err := stageAgentProfile(&brain.AgentProfile{Name: "valid-agent", Raw: []byte("---\nname: valid-agent\n---\nhi\n")})
+	if err != nil {
+		t.Fatalf("valid profile failed: %v", err)
+	}
+	if data, err := os.ReadFile(dst); err != nil || string(data) != "---\nname: valid-agent\n---\nhi\n" {
+		t.Fatalf("unexpected staged profile: (%q, %v)", string(data), err)
 	}
 }

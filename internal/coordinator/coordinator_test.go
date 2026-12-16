@@ -21,64 +21,34 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/hands"
-	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
-type cacheableBoundToolProvider struct {
-	specs         []providers.MCPServerConfig
-	invalidations atomic.Int32
-}
-
-func (p *cacheableBoundToolProvider) ListMCPServers(_ context.Context) ([]providers.MCPServerConfig, error) {
-	return p.specs, nil
-}
-
-func (p *cacheableBoundToolProvider) InvalidateBindingsCache() {
-	p.invalidations.Add(1)
-}
-
 func TestCoordinatorTransportAgnosticLifecycleAndBindingsInvalidation(t *testing.T) {
 	ctx := context.Background()
-	store := state.NewInMemoryStore()
-	exec := hands.NewLocalExecutor(t.TempDir())
-	handsMCP, err := hands.StartMCPServer(exec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = handsMCP.Close(ctx) })
-
-	boundTools := &cacheableBoundToolProvider{
+	boundTools := &fakeToolProvider{
 		specs: []providers.MCPServerConfig{{Name: "maps", URL: "https://mapstools.googleapis.com/mcp"}},
 	}
-
-	coord := New(Dependencies{
-		Sessions:   store,
-		Memories:   store,
-		Hands:      exec,
-		HandsMCP:   handsMCP,
-		Harness:    brain.StubHarness{},
-		BoundTools: boundTools,
-		HandsMode:  "local",
-		StateMode:  "memory",
-		OTelMode:   "noop",
+	coord, _, _ := newTestCoordinator(t, func(d *Dependencies) {
+		d.HandsMCP = startTestHandsMCP(t, d.Hands)
+		d.BoundTools = boundTools
+		d.HandsMode = "local"
+		d.StateMode = "memory"
+		d.OTelMode = "noop"
 	})
 
-	// Health reflects configured runtime without any HTTP server.
 	h := coord.Health()
 	if h.Status != "ok" || h.Harness != "stub" || h.HandsMode != "local" {
 		t.Fatalf("unexpected health: %+v", h)
 	}
 
-	// Create owner-bound session.
 	alice := auth.CallerIdentity{Subject: "sub-alice"}
 	bob := auth.CallerIdentity{Subject: "sub-bob"}
 	sess, err := coord.CreateSession(ctx, CreateSessionRequest{
@@ -92,13 +62,10 @@ func TestCoordinatorTransportAgnosticLifecycleAndBindingsInvalidation(t *testing
 	if sess.OwnerSubject != alice.Subject {
 		t.Fatalf("OwnerSubject = %q, want %q", sess.OwnerSubject, alice.Subject)
 	}
-
-	// Memory scope namespaces by owner subject hash.
 	if got := MemoryScopeForSession(sess); got != "owner:"+auth.SubjectHash(alice.Subject)+":analytics" {
 		t.Fatalf("MemoryScopeForSession = %q", got)
 	}
 
-	// Cross-owner GetSession and DeleteSession return forbidden coordinator.Error.
 	var coordErr *Error
 	if _, err := coord.GetSession(ctx, sess.SessionID, bob); !errors.As(err, &coordErr) || coordErr.Kind != KindForbidden {
 		t.Fatalf("bob GetSession err = %v, want forbidden", err)
@@ -107,7 +74,6 @@ func TestCoordinatorTransportAgnosticLifecycleAndBindingsInvalidation(t *testing
 		t.Fatalf("bob DeleteSession err = %v, want forbidden", err)
 	}
 
-	// RunTurn with RefreshProviders=true invalidates bindings cache.
 	_, outcome, err := coord.RunTurn(ctx, RunTurnRequest{
 		SessionID: sess.SessionID,
 		Message:   "hello",
@@ -123,7 +89,6 @@ func TestCoordinatorTransportAgnosticLifecycleAndBindingsInvalidation(t *testing
 		t.Fatalf("expected RefreshProviders to invalidate bindings cache once, got %d", boundTools.invalidations.Load())
 	}
 
-	// Owner DeleteSession cleans up session, skills, and workspace.
 	if err := coord.DeleteSession(ctx, sess.SessionID, alice); err != nil {
 		t.Fatalf("alice DeleteSession failed: %v", err)
 	}
@@ -134,14 +99,8 @@ func TestCoordinatorTransportAgnosticLifecycleAndBindingsInvalidation(t *testing
 
 func TestCoordinatorMaxSessionsPerOwnerAbove200(t *testing.T) {
 	ctx := context.Background()
-	store := state.NewInMemoryStore()
-	exec := hands.NewLocalExecutor(t.TempDir())
-	coord := New(Dependencies{
-		Sessions:            store,
-		Memories:            store,
-		Hands:               exec,
-		Harness:             brain.StubHarness{},
-		MaxSessionsPerOwner: 250,
+	coord, store, _ := newTestCoordinator(t, func(d *Dependencies) {
+		d.MaxSessionsPerOwner = 250
 	})
 
 	owner := "accounts.google.com:alice"
@@ -167,38 +126,18 @@ func TestCoordinatorMaxSessionsPerOwnerAbove200(t *testing.T) {
 	}
 }
 
-type capturingMCPProxyBridge struct {
-	specs []mcpproxy.UpstreamSpec
-}
-
-func (b *capturingMCPProxyBridge) OBOProviderName() string { return "none" }
-func (b *capturingMCPProxyBridge) EndpointForSession(_ string, spec mcpproxy.UpstreamSpec) (brain.MCPServerSpec, error) {
-	b.specs = append(b.specs, spec)
-	return brain.MCPServerSpec{Name: spec.Name, URL: "http://127.0.0.1:9999/mcp"}, nil
-}
-func (b *capturingMCPProxyBridge) BindSessionTurn(string, context.Context, mcpproxy.TurnBinding) func() {
-	return func() {}
-}
-func (b *capturingMCPProxyBridge) RemoveSession(string) {}
-func (b *capturingMCPProxyBridge) FinalizeConsent(context.Context, auth.FinalizeConsentRequest) error {
-	return nil
-}
-
 type eventsFailingStore struct {
 	*state.InMemoryStore
 }
 
-func (s eventsFailingStore) GetSession(context.Context, string) (state.Session, error) {
+func (eventsFailingStore) GetSession(context.Context, string) (state.Session, error) {
 	return state.Session{}, errors.New("events endpoint 8 MiB overflow")
 }
 
 func TestCoordinatorForwardsCloudRunIAMAndDeletesViaMetadata(t *testing.T) {
 	ctx := context.Background()
-	mem := state.NewInMemoryStore()
-	store := eventsFailingStore{InMemoryStore: mem}
-	exec := hands.NewLocalExecutor(t.TempDir())
-	proxyBridge := &capturingMCPProxyBridge{}
-	boundTools := &cacheableBoundToolProvider{
+	proxyBridge := &fakeMCPProxyBridge{}
+	boundTools := &fakeToolProvider{
 		specs: []providers.MCPServerConfig{{
 			Name:             "cr_mcp",
 			URL:              "https://svc.run.app/mcp",
@@ -208,14 +147,11 @@ func TestCoordinatorForwardsCloudRunIAMAndDeletesViaMetadata(t *testing.T) {
 			CloudRunAudience: "https://svc.run.app",
 		}},
 	}
-
-	coord := New(Dependencies{
-		Sessions:   store,
-		Memories:   mem,
-		Hands:      exec,
-		Harness:    brain.StubHarness{},
-		MCPProxy:   proxyBridge,
-		BoundTools: boundTools,
+	coord, _, _ := newTestCoordinator(t, func(d *Dependencies) {
+		mem := d.Sessions.(*state.InMemoryStore)
+		d.Sessions = eventsFailingStore{InMemoryStore: mem}
+		d.MCPProxy = proxyBridge
+		d.BoundTools = boundTools
 	})
 
 	alice := auth.CallerIdentity{Subject: "accounts.google.com:alice"}
@@ -231,7 +167,6 @@ func TestCoordinatorForwardsCloudRunIAMAndDeletesViaMetadata(t *testing.T) {
 		t.Fatalf("expected CloudRunIAM + CloudRunAudience + AuthMode forwarded, got %+v", proxyBridge.specs)
 	}
 
-	// DeleteSession must succeed via GetSessionMetadata even when GetSession (/events) fails.
 	if err := coord.DeleteSession(ctx, sess.SessionID, alice); err != nil {
 		t.Fatalf("DeleteSession should use GetSessionMetadata and succeed, got %v", err)
 	}
@@ -251,14 +186,12 @@ func TestCoordinatorCreateSessionTTLValidationAndForwarding(t *testing.T) {
 		Harness:  brain.StubHarness{},
 	})
 
-	// Non-zero TTL below 24h minimum fails with KindInvalidRequest.
 	_, err := coord.CreateSession(ctx, CreateSessionRequest{Scope: "default", TTL: 12 * time.Hour})
 	var coordErr *Error
 	if !errors.As(err, &coordErr) || coordErr.Kind != KindInvalidRequest {
 		t.Fatalf("CreateSession(12h) err = %v, want KindInvalidRequest", err)
 	}
 
-	// Valid per-session TTL override (48h) is forwarded to SessionStore.
 	sess, err := coord.CreateSession(ctx, CreateSessionRequest{Scope: "default", TTL: 48 * time.Hour})
 	if err != nil {
 		t.Fatalf("CreateSession(48h): %v", err)
@@ -283,13 +216,9 @@ func (s listFailingStore) ListSessions(context.Context, state.ListSessionsOption
 
 func TestCoordinatorMaxSessionsPerOwnerFailsClosedOnLookupError(t *testing.T) {
 	ctx := context.Background()
-	mem := state.NewInMemoryStore()
-	coord := New(Dependencies{
-		Sessions:            listFailingStore{InMemoryStore: mem, listErr: errors.New("state backend unavailable")},
-		Memories:            mem,
-		Hands:               hands.NewLocalExecutor(t.TempDir()),
-		Harness:             brain.StubHarness{},
-		MaxSessionsPerOwner: 10,
+	coord, mem, _ := newTestCoordinator(t, func(d *Dependencies) {
+		d.Sessions = listFailingStore{InMemoryStore: d.Sessions.(*state.InMemoryStore), listErr: errors.New("state backend unavailable")}
+		d.MaxSessionsPerOwner = 10
 	})
 
 	_, err := coord.CreateSession(ctx, CreateSessionRequest{
@@ -306,25 +235,12 @@ func TestCoordinatorMaxSessionsPerOwnerFailsClosedOnLookupError(t *testing.T) {
 	}
 }
 
-type failingCloserHarness struct {
-	brain.StubHarness
-	closeErr error
-}
-
-func (h failingCloserHarness) CloseSession(context.Context, string) error {
-	return h.closeErr
-}
-
 func TestCoordinatorDeleteSessionLogsCloseSessionError(t *testing.T) {
 	ctx := context.Background()
-	mem := state.NewInMemoryStore()
 	var logBuf bytes.Buffer
-	coord := New(Dependencies{
-		Logger:   slog.New(slog.NewJSONHandler(&logBuf, nil)),
-		Sessions: mem,
-		Memories: mem,
-		Hands:    hands.NewLocalExecutor(t.TempDir()),
-		Harness:  failingCloserHarness{closeErr: errors.New("close boom")},
+	coord, _, _ := newTestCoordinator(t, func(d *Dependencies) {
+		d.Logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+		d.Harness = &funcHarness{closeErr: errors.New("close boom")}
 	})
 
 	alice := auth.CallerIdentity{Subject: "accounts.google.com:alice"}
@@ -337,5 +253,96 @@ func TestCoordinatorDeleteSessionLogsCloseSessionError(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "close harness session failed") || !strings.Contains(logBuf.String(), "close boom") {
 		t.Fatalf("expected DeleteSession to log CloseSession error, got %q", logBuf.String())
+	}
+}
+
+func TestCoordinatorNewFailsFastOnNilRequiredDeps(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	harness := brain.StubHarness{}
+
+	cases := []struct {
+		name string
+		deps Dependencies
+	}{
+		{"nil Sessions", Dependencies{Memories: store, Hands: exec, Harness: harness}},
+		{"nil Memories", Dependencies{Sessions: store, Hands: exec, Harness: harness}},
+		{"nil Hands", Dependencies{Sessions: store, Memories: store, Harness: harness}},
+		{"nil Harness", Dependencies{Sessions: store, Memories: store, Hands: exec}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("coordinator.New(%s) did not panic", tc.name)
+				}
+			}()
+			_ = New(tc.deps)
+		})
+	}
+}
+
+func TestCoordinatorScopeValidationAndMemoryScopeCollision(t *testing.T) {
+	ctx := context.Background()
+	coord, _, _ := newTestCoordinator(t, func(d *Dependencies) {
+		d.HandsMCP = startTestHandsMCP(t, d.Hands)
+	})
+
+	badScopes := []struct {
+		name  string
+		owner string
+		scope string
+	}{
+		{name: "too long", owner: "sub-alice", scope: strings.Repeat("a", 129)},
+		{name: "nul byte", owner: "sub-alice", scope: "foo\x00bar"},
+		{name: "newline", owner: "sub-alice", scope: "foo\nbar"},
+		{name: "del char", owner: "", scope: "foo\x7fbar"},
+		{name: "unverified owner prefix", owner: "", scope: "owner:deadbeef:default"},
+	}
+	for _, tc := range badScopes {
+		t.Run(tc.name, func(t *testing.T) {
+			var ce *Error
+			if _, err := coord.CreateSession(ctx, CreateSessionRequest{OwnerSubject: tc.owner, Scope: tc.scope}); !errors.As(err, &ce) || ce.Kind != KindInvalidRequest {
+				t.Fatalf("CreateSession(%q, %q) err = %v, want KindInvalidRequest", tc.owner, tc.scope, err)
+			}
+		})
+	}
+
+	if _, err := coord.CreateSession(ctx, CreateSessionRequest{OwnerSubject: "", Scope: strings.Repeat("a", 128)}); err != nil {
+		t.Fatalf("128-byte scope should be allowed: %v", err)
+	}
+	if _, err := coord.CreateSession(ctx, CreateSessionRequest{OwnerSubject: "sub-alice", Scope: "owner:literal"}); err != nil {
+		t.Fatalf("verified caller scope starting with owner: should be allowed: %v", err)
+	}
+
+	if got := MemoryScopeForSession(state.Session{Scope: "analytics"}); got != "analytics" {
+		t.Fatalf("unverified normal scope = %q, want analytics", got)
+	}
+	if got := MemoryScopeForSession(state.Session{Scope: "owner:deadbeef:default"}); got != "unverified:owner:deadbeef:default" {
+		t.Fatalf("unverified owner-prefixed scope = %q, want unverified:owner:deadbeef:default", got)
+	}
+}
+
+func TestCoordinatorModelValidation(t *testing.T) {
+	coord, _, _ := newTestCoordinator(t, nil)
+	for _, bad := range []string{"bad model", "bad\nmodel", "bad$model", strings.Repeat("a", 129)} {
+		_, err := coord.CreateSession(context.Background(), CreateSessionRequest{Model: bad})
+		var ce *Error
+		if !errors.As(err, &ce) || ce.Kind != KindInvalidRequest {
+			t.Fatalf("CreateSession(%q) = %v, want KindInvalidRequest", bad, err)
+		}
+		_, _, err = coord.RunTurn(context.Background(), RunTurnRequest{
+			SessionID: "sess-bad-model",
+			Message:   "hi",
+			Options:   TurnOptions{OverrideModel: bad},
+		}, TurnCallbacks{})
+		if !errors.As(err, &ce) || ce.Kind != KindInvalidRequest {
+			t.Fatalf("RunTurn OverrideModel(%q) = %v, want KindInvalidRequest", bad, err)
+		}
+	}
+	for _, good := range []string{"", "gemini-4-hydrogen-medium", "publishers/google/models/gemini:1.0", strings.Repeat("a", 128)} {
+		if _, err := coord.CreateSession(context.Background(), CreateSessionRequest{Model: good}); err != nil {
+			t.Fatalf("CreateSession(%q) unexpected error: %v", good, err)
+		}
 	}
 }
