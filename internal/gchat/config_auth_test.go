@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -50,8 +51,48 @@ func TestLoadConfigAndValidate(t *testing.T) {
 		if len(cfg.AllowedCallerEmails) != 2 {
 			t.Fatalf("expected 2 allowed emails, got %v", cfg.AllowedCallerEmails)
 		}
-		if !cfg.MultiuserSpaces || cfg.SyncBudget != 18*time.Second {
+		if !cfg.MultiuserSpaces || cfg.SyncBudget != 18*time.Second || cfg.AllowSharedSA3LO {
 			t.Fatalf("unexpected parsed flags: %+v", cfg)
+		}
+	})
+
+	t.Run("GCHAT_ALLOW_SHARED_SA_3LO parsing", func(t *testing.T) {
+		cases := []struct {
+			name string
+			set  bool
+			val  string
+			want bool
+		}{
+			{name: "unset defaults false", set: false, want: false},
+			{name: "empty defaults false", set: true, val: "", want: false},
+			{name: "false", set: true, val: "false", want: false},
+			{name: "FALSE", set: true, val: "FALSE", want: false},
+			{name: "true", set: true, val: "true", want: true},
+			{name: "True", set: true, val: "True", want: true},
+			{name: "TRUE", set: true, val: "TRUE", want: true},
+			{name: "mixed case TrUe", set: true, val: "TrUe", want: true},
+			{name: "invalid fails closed", set: true, val: "yes-please", want: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("A2A_TARGET_URL", "https://brain.example.com")
+				t.Setenv("GCHAT_OIDC_VERIFY", OIDCVerifyNone)
+				if tc.set {
+					t.Setenv("GCHAT_ALLOW_SHARED_SA_3LO", tc.val)
+				} else {
+					t.Setenv("GCHAT_ALLOW_SHARED_SA_3LO", "")
+					if err := os.Unsetenv("GCHAT_ALLOW_SHARED_SA_3LO"); err != nil {
+						t.Fatalf("unsetenv: %v", err)
+					}
+				}
+				cfg, err := LoadConfig()
+				if err != nil {
+					t.Fatalf("LoadConfig failed: %v", err)
+				}
+				if cfg.AllowSharedSA3LO != tc.want {
+					t.Fatalf("AllowSharedSA3LO = %v, want %v (set=%v val=%q)", cfg.AllowSharedSA3LO, tc.want, tc.set, tc.val)
+				}
+			})
 		}
 	})
 

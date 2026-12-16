@@ -331,6 +331,10 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 
 	rec, ok := h.tasks.Get(localTaskID)
 	if !ok {
+		if !h.cfg.AllowSharedSA3LO && actionName == actionAuthResume {
+			h.logger.Warn("blocked 3LO auth resume because GCHAT_ALLOW_SHARED_SA_3LO is false", "task_id", localTaskID)
+			return BuildSyncUpdate(renderAuthDisabledMessage(threadName)), false
+		}
 		return BuildSyncUpdate(OutgoingMessage{
 			Text:         "This task has expired. Please send your message again.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
@@ -354,6 +358,15 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
 		}), false
+	}
+
+	if !h.cfg.AllowSharedSA3LO && actionName == actionAuthResume {
+		h.logger.Warn("blocked 3LO auth resume because GCHAT_ALLOW_SHARED_SA_3LO is false", "task_id", localTaskID)
+		return BuildSyncUpdate(renderAuthDisabledMessage(rec.ThreadName)), false
+	}
+	if !h.cfg.AllowSharedSA3LO && rec.A2AState == TaskStateAuthRequired && (actionName == actionRefresh || actionName == actionPlanApprove) {
+		h.logger.Warn("blocked 3LO auth_required task action because GCHAT_ALLOW_SHARED_SA_3LO is false", "action", actionName, "task_id", localTaskID)
+		return BuildSyncUpdate(renderAuthDisabledMessage(rec.ThreadName)), false
 	}
 
 	card := h.fetchAgentCardBestEffort(ctx)
@@ -613,13 +626,21 @@ func (h *Handler) runBackgroundTurn(space *Space, user *User, ownerName, threadN
 	if task.ContextID != "" {
 		h.sessions.SetIfEpoch(space, user, threadName, task.ContextID, spaceEpoch)
 	}
+	if task.Status.State == TaskStateAuthRequired && !h.cfg.AllowSharedSA3LO {
+		h.sessions.ClearPendingOwner(space, user, threadName)
+		h.logger.Warn("blocked 3LO auth_required because GCHAT_ALLOW_SHARED_SA_3LO is false", "task_id", localID)
+		msg := renderAuthDisabledMessage(threadName)
+		// Omit A2A task metadata so TaskTracker retains no resumable auth_required record.
+		h.tasks.Complete(localID, A2ATask{}, msg, "shared_sa_3lo_disabled")
+		return msg
+	}
 	switch task.Status.State {
 	case TaskStateInputRequired, TaskStateAuthRequired:
 		h.sessions.SetPendingOwnerIfEpoch(space, user, threadName, ownerName, spaceEpoch)
 	default:
 		h.sessions.ClearPendingOwner(space, user, threadName)
 	}
-	msg := RenderTaskOutcome(task, h.cfg.ActionEndpoint(), cardTitle, localID, threadName)
+	msg := renderTaskOutcome(task, h.cfg.ActionEndpoint(), cardTitle, localID, threadName, h.cfg.AllowSharedSA3LO)
 	h.tasks.Complete(localID, task, msg, "")
 	return msg
 }
