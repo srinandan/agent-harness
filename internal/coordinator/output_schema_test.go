@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/srinandan/agent-harness/internal/brain"
@@ -29,40 +28,6 @@ import (
 	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/state"
 )
-
-type scriptedOutputHarness struct {
-	mu      sync.Mutex
-	turns   []func(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error)
-	calls   int
-	closed  []string
-	prompts []string
-}
-
-func (h *scriptedOutputHarness) Name() string                { return "scripted" }
-func (h *scriptedOutputHarness) Start(context.Context) error { return nil }
-func (h *scriptedOutputHarness) Close() error                { return nil }
-func (h *scriptedOutputHarness) CloseSession(_ context.Context, sessionID string) error {
-	h.mu.Lock()
-	h.closed = append(h.closed, sessionID)
-	h.mu.Unlock()
-	return nil
-}
-
-func (h *scriptedOutputHarness) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-	h.mu.Lock()
-	idx := h.calls
-	h.calls++
-	h.prompts = append(h.prompts, req.Message)
-	var fn func(context.Context, brain.TurnRequest, func(brain.Event)) (brain.TurnResult, error)
-	if idx < len(h.turns) {
-		fn = h.turns[idx]
-	}
-	h.mu.Unlock()
-	if fn == nil {
-		return brain.TurnResult{FinalText: "default"}, nil
-	}
-	return fn(ctx, req, emit)
-}
 
 func invokeHandsOutputTool(t *testing.T, req brain.TurnRequest, toolName string, args map[string]any) bool {
 	t.Helper()
@@ -106,24 +71,6 @@ func invokeHandsOutputTool(t *testing.T, req brain.TurnRequest, toolName string,
 		t.Fatal(err)
 	}
 	return !decoded.Result.IsError
-}
-
-type blockingResponseGuardrail struct {
-	blockSubstr string
-}
-
-func (g blockingResponseGuardrail) Enabled() bool { return true }
-func (g blockingResponseGuardrail) ScreenUserPrompt(context.Context, string) (guardrails.Decision, error) {
-	return guardrails.Decision{Allowed: true}, nil
-}
-func (g blockingResponseGuardrail) ScreenModelResponse(_ context.Context, _, response string) (guardrails.Decision, error) {
-	if strings.Contains(response, g.blockSubstr) {
-		return guardrails.Decision{Allowed: false, Reason: "policy_violation", MatchedFilters: []string{"sdp"}}, nil
-	}
-	return guardrails.Decision{Allowed: true}, nil
-}
-func (g blockingResponseGuardrail) ScreenToolOutput(context.Context, string, string) (guardrails.Decision, error) {
-	return guardrails.Decision{Allowed: true}, nil
 }
 
 func newOutputSchemaTestCoordinator(t *testing.T, spec *outputschema.Spec, harness brain.Harness, g guardrails.Guardrail) (*Coordinator, *state.InMemoryStore) {
@@ -178,23 +125,21 @@ func mustTestSchema(t *testing.T, mode outputschema.Mode, artifactName string, m
 
 func TestCoordinatorOptionalStructuredOutputMixedMode(t *testing.T) {
 	spec := mustTestSchema(t, outputschema.ModeOptional, "hitl_proposal", 1)
-	h := &scriptedOutputHarness{
-		turns: []func(context.Context, brain.TurnRequest, func(brain.Event)) (brain.TurnResult, error){
-			// Turn 1: conversational Q&A without calling structured output tool.
-			func(_ context.Context, _ brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-				emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "I can help analyze your portfolio."}})
-				return brain.TurnResult{FinalText: "I can help analyze your portfolio."}, nil
-			},
-			// Turn 2: emits both prose and a validated structured payload.
-			func(_ context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-				if !invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 0.95}) {
-					t.Fatal("expected valid structured output tool call to succeed")
-				}
-				emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "Proposal drafted."}})
-				return brain.TurnResult{FinalText: "Proposal drafted."}, nil
-			},
+	h := newScriptedHarness(
+		// Turn 1: conversational Q&A without calling structured output tool.
+		func(_ context.Context, _ brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
+			emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "I can help analyze your portfolio."}})
+			return brain.TurnResult{FinalText: "I can help analyze your portfolio."}, nil
 		},
-	}
+		// Turn 2: emits both prose and a validated structured payload.
+		func(_ context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
+			if !invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 0.95}) {
+				t.Fatal("expected valid structured output tool call to succeed")
+			}
+			emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "Proposal drafted."}})
+			return brain.TurnResult{FinalText: "Proposal drafted."}, nil
+		},
+	)
 
 	coord, _ := newOutputSchemaTestCoordinator(t, spec, h, nil)
 	health := coord.Health()
@@ -235,24 +180,22 @@ func TestCoordinatorOptionalStructuredOutputMixedMode(t *testing.T) {
 func TestCoordinatorRequiredStructuredOutputRepairAndFailClosed(t *testing.T) {
 	t.Run("bounded repair turn succeeds", func(t *testing.T) {
 		spec := mustTestSchema(t, outputschema.ModeRequired, "reviewer_verdict", 1)
-		h := &scriptedOutputHarness{
-			turns: []func(context.Context, brain.TurnRequest, func(brain.Event)) (brain.TurnResult, error){
-				// Primary turn forgets tool.
-				func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
-					return brain.TurnResult{FinalText: "Trade looks compliant.", Usage: brain.TokenUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}}, nil
-				},
-				// Repair turn emits valid JSON.
-				func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
-					if invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "maybe", "score": 1}) {
-						t.Fatal("expected invalid enum to fail")
-					}
-					if !invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 1}) {
-						t.Fatal("expected corrected call to succeed")
-					}
-					return brain.TurnResult{FinalText: "", Usage: brain.TokenUsage{InputTokens: 8, OutputTokens: 4, TotalTokens: 12}}, nil
-				},
+		h := newScriptedHarness(
+			// Primary turn forgets tool.
+			func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+				return brain.TurnResult{FinalText: "Trade looks compliant.", Usage: brain.TokenUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}}, nil
 			},
-		}
+			// Repair turn emits valid JSON.
+			func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+				if invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "maybe", "score": 1}) {
+					t.Fatal("expected invalid enum to fail")
+				}
+				if !invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 1}) {
+					t.Fatal("expected corrected call to succeed")
+				}
+				return brain.TurnResult{FinalText: "", Usage: brain.TokenUsage{InputTokens: 8, OutputTokens: 4, TotalTokens: 12}}, nil
+			},
+		)
 
 		coord, _ := newOutputSchemaTestCoordinator(t, spec, h, nil)
 		_, out, err := coord.RunTurn(context.Background(), RunTurnRequest{
@@ -276,17 +219,15 @@ func TestCoordinatorRequiredStructuredOutputRepairAndFailClosed(t *testing.T) {
 
 	t.Run("fails closed, buffers deltas, evicts warm session, skips assistant history", func(t *testing.T) {
 		spec := mustTestSchema(t, outputschema.ModeRequired, "reviewer_verdict", 1)
-		h := &scriptedOutputHarness{
-			turns: []func(context.Context, brain.TurnRequest, func(brain.Event)) (brain.TurnResult, error){
-				func(_ context.Context, _ brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-					emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "partial leaked prose"}})
-					return brain.TurnResult{FinalText: "partial leaked prose"}, nil
-				},
-				func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
-					return brain.TurnResult{FinalText: "still forgot tool"}, nil
-				},
+		h := newScriptedHarness(
+			func(_ context.Context, _ brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
+				emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "partial leaked prose"}})
+				return brain.TurnResult{FinalText: "partial leaked prose"}, nil
 			},
-		}
+			func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+				return brain.TurnResult{FinalText: "still forgot tool"}, nil
+			},
+		)
 
 		coord, store := newOutputSchemaTestCoordinator(t, spec, h, nil)
 		var leakedDeltas int
@@ -310,8 +251,8 @@ func TestCoordinatorRequiredStructuredOutputRepairAndFailClosed(t *testing.T) {
 		if leakedDeltas != 0 {
 			t.Fatalf("expected 0 leaked text deltas on required-mode failure, got %d", leakedDeltas)
 		}
-		if len(h.closed) != 1 || h.closed[0] != "sess_req_fail" {
-			t.Fatalf("expected warm ACP session eviction, got closed=%v", h.closed)
+		if closed := h.closedSessions(); len(closed) != 1 || closed[0] != "sess_req_fail" {
+			t.Fatalf("expected warm ACP session eviction, got closed=%v", closed)
 		}
 		sess, err := store.GetSession(context.Background(), "sess_req_fail")
 		if err != nil {
@@ -324,14 +265,14 @@ func TestCoordinatorRequiredStructuredOutputRepairAndFailClosed(t *testing.T) {
 
 	t.Run("empty FinalText still persists structured summary to history", func(t *testing.T) {
 		spec := mustTestSchema(t, outputschema.ModeRequired, "reviewer_verdict", 0)
-		h := &scriptedOutputHarness{
-			turns: []func(context.Context, brain.TurnRequest, func(brain.Event)) (brain.TurnResult, error){
-				func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
-					invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 0.9})
-					return brain.TurnResult{FinalText: ""}, nil
-				},
+		h := newScriptedHarness(
+			func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+				if !invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 0.9}) {
+					t.Fatal("expected structured output tool call to succeed")
+				}
+				return brain.TurnResult{FinalText: ""}, nil
 			},
-		}
+		)
 		coord, store := newOutputSchemaTestCoordinator(t, spec, h, nil)
 		_, out, err := coord.RunTurn(context.Background(), RunTurnRequest{
 			SessionID:       "sess_req_empty_text",
@@ -353,16 +294,16 @@ func TestCoordinatorRequiredStructuredOutputRepairAndFailClosed(t *testing.T) {
 
 func TestCoordinatorScreensStructuredOutputWithModelArmor(t *testing.T) {
 	spec := mustTestSchema(t, outputschema.ModeOptional, "reviewer_verdict", 0)
-	h := &scriptedOutputHarness{
-		turns: []func(context.Context, brain.TurnRequest, func(brain.Event)) (brain.TurnResult, error){
-			func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
-				invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "fail", "score": 999})
-				return brain.TurnResult{FinalText: "Clean prose only."}, nil
-			},
+	h := newScriptedHarness(
+		func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			if !invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "fail", "score": 999}) {
+				t.Fatal("expected structured output tool call to succeed before response screening")
+			}
+			return brain.TurnResult{FinalText: "Clean prose only."}, nil
 		},
-	}
+	)
 
-	coord, _ := newOutputSchemaTestCoordinator(t, spec, h, blockingResponseGuardrail{blockSubstr: "999"})
+	coord, _ := newOutputSchemaTestCoordinator(t, spec, h, blockResponseGuardrail("999"))
 	_, out, err := coord.RunTurn(context.Background(), RunTurnRequest{
 		SessionID:       "sess_ma_struct",
 		Message:         "audit",
@@ -374,31 +315,29 @@ func TestCoordinatorScreensStructuredOutputWithModelArmor(t *testing.T) {
 	if !out.GuardrailBlocked || out.BlockStage != guardrails.StageModelResponse || out.StructuredOutput != nil || out.FinalText != "" {
 		t.Fatalf("expected Model Armor block discarding both FinalText and StructuredOutput, got %+v", out)
 	}
-	if len(h.closed) != 1 || h.closed[0] != "sess_ma_struct" {
-		t.Fatalf("expected warm session eviction on Model Armor block, got %v", h.closed)
+	if closed := h.closedSessions(); len(closed) != 1 || closed[0] != "sess_ma_struct" {
+		t.Fatalf("expected warm session eviction on Model Armor block, got %v", closed)
 	}
 }
 
 func TestCoordinatorPlanExecuteReviewStructuredOutput(t *testing.T) {
 	spec := mustTestSchema(t, outputschema.ModeRequired, "reviewer_verdict", 1)
-	h := &scriptedOutputHarness{
-		turns: []func(context.Context, brain.TurnRequest, func(brain.Event)) (brain.TurnResult, error){
-			// Phase 1: planning (read-only) — attempting emit_structured_output must be denied.
-			func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
-				if invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 1}) {
-					t.Fatal("expected emit_structured_output denied during read-only planning phase")
-				}
-				return brain.TurnResult{FinalText: `{"steps":["Audit trade"],"acceptance_criteria":["Emit verdict"]}`}, nil
-			},
-			// Phase 2: execution — emits valid structured output.
-			func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
-				if !invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 0.92}) {
-					t.Fatal("expected emit_structured_output allowed during execute phase")
-				}
-				return brain.TurnResult{FinalText: "Audit complete."}, nil
-			},
+	h := newScriptedHarness(
+		// Phase 1: planning (read-only): attempting emit_structured_output must be denied.
+		func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			if invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 1}) {
+				t.Fatal("expected emit_structured_output denied during read-only planning phase")
+			}
+			return brain.TurnResult{FinalText: `{"steps":["Audit trade"],"acceptance_criteria":["Emit verdict"]}`}, nil
 		},
-	}
+		// Phase 2: execution: emits valid structured output.
+		func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			if !invokeHandsOutputTool(t, req, spec.ToolName, map[string]any{"verdict": "pass", "score": 0.92}) {
+				t.Fatal("expected emit_structured_output allowed during execute phase")
+			}
+			return brain.TurnResult{FinalText: "Audit complete."}, nil
+		},
+	)
 
 	coord, _ := newOutputSchemaTestCoordinator(t, spec, h, nil)
 	_, out, err := coord.RunTurn(context.Background(), RunTurnRequest{

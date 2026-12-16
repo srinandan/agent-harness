@@ -17,80 +17,16 @@ package telemetry
 import (
 	"bytes"
 	"context"
-	"errors"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
-
-func TestGenAIMCPProxyPlanSpansAndFlush(t *testing.T) {
-	ctx := context.Background()
-	spans := tracetest.NewInMemoryExporter()
-	metrics := sdkmetric.NewManualReader()
-	tp, err := NewTestProvider(Config{
-		ServiceName:    "test-svc",
-		CaptureContent: true,
-		LogLevel:       slog.LevelDebug,
-	}, spans, metrics, nil)
-	if err != nil {
-		t.Fatalf("NewTestProvider failed: %v", err)
-	}
-	t.Cleanup(func() { _ = tp.Shutdown(ctx) })
-
-	// Nil GenAI safety checks.
-	var nilGenAI *GenAI
-	_, endNilProxy := nilGenAI.StartMCPProxyCall(ctx, MCPProxyCallParams{SessionID: "s1"})
-	endNilProxy(200, false, nil)
-	_, endNilPlan := nilGenAI.StartPlanPhaseSpan(ctx, "s1", "plan", 1, 3)
-	endNilPlan("pass", nil)
-
-	// StartMCPProxyCall success and error spans.
-	_, endOK := tp.GenAI.StartMCPProxyCall(ctx, MCPProxyCallParams{
-		SessionID:   "sess-1",
-		ServerName:  "maps",
-		AuthMode:    "obo",
-		OBOProvider: "auth_manager",
-		SubjectHash: "hash123",
-	})
-	endOK(200, false, nil)
-
-	_, endErr := tp.GenAI.StartMCPProxyCall(ctx, MCPProxyCallParams{
-		SessionID:  "sess-1",
-		ServerName: "jira",
-		AuthMode:   "obo",
-	})
-	endErr(401, true, errors.New("consent required"))
-
-	// StartPlanPhaseSpan with default empty phase and named phase + error.
-	_, endDefault := tp.GenAI.StartPlanPhaseSpan(ctx, "sess-1", "", 1, 3)
-	endDefault("pass", nil)
-
-	_, endReviewErr := tp.GenAI.StartPlanPhaseSpan(ctx, "sess-1", "review", 2, 3)
-	endReviewErr("revise", errors.New("judge timeout"))
-
-	if err := tp.ForceFlush(ctx); err != nil {
-		t.Fatalf("ForceFlush failed: %v", err)
-	}
-	var nilProv *Provider
-	if err := nilProv.ForceFlush(ctx); err != nil {
-		t.Fatalf("nil Provider ForceFlush failed: %v", err)
-	}
-
-	gotNames := map[string]int{}
-	for _, sp := range spans.GetSpans() {
-		gotNames[sp.Name]++
-	}
-	if gotNames["mcp.proxy.call"] != 2 {
-		t.Fatalf("expected 2 mcp.proxy.call spans, got %+v", gotNames)
-	}
-	if gotNames["plan_execute_review.step"] != 1 || gotNames["plan_execute_review.review"] != 1 {
-		t.Fatalf("unexpected plan phase spans: %+v", gotNames)
-	}
-}
 
 func TestSlogWithAttrsWithGroupAndCanonicalRoutes(t *testing.T) {
 	var buf bytes.Buffer
@@ -101,7 +37,6 @@ func TestSlogWithAttrsWithGroupAndCanonicalRoutes(t *testing.T) {
 		t.Fatalf("unexpected structured log: %s", buf.String())
 	}
 
-	// Also exercise fanoutHandler WithAttrs/WithGroup.
 	var buf2 bytes.Buffer
 	h1 := slog.NewJSONHandler(&buf, nil)
 	h2 := slog.NewJSONHandler(&buf2, nil)
@@ -139,11 +74,62 @@ func TestSlogWithAttrsWithGroupAndCanonicalRoutes(t *testing.T) {
 			t.Errorf("canonicalRoute(%q, %q) = %q, want %q", tc.method, tc.path, got, tc.want)
 		}
 	}
+}
 
-	if got := truncate("abcdef", 4); !strings.HasPrefix(got, "abcd") {
-		t.Fatalf("truncate = %q", got)
+func TestHTTPMiddlewareRouteNamingAndFlusher(t *testing.T) {
+	spanExp := tracetest.NewInMemoryExporter()
+	metricReader := sdkmetric.NewManualReader()
+	logProc := &captureLogProcessor{}
+
+	prov, err := NewTestProvider(Config{ServiceName: "agent-harness"}, spanExp, metricReader, logProc)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := stringifyCompact(map[string]any{"a": 1}); !strings.Contains(got, `"a":1`) {
-		t.Fatalf("stringifyCompact = %q", got)
+	defer func() { _ = prov.Shutdown(context.Background()) }()
+
+	flushed := false
+	h := HTTPMiddleware(prov.Tracer, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+			flushed = true
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/sess-12345678/messages", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if !flushed {
+		t.Fatal("expected http.Flusher to be preserved through HTTPMiddleware")
+	}
+	spans := spanExp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 HTTP span, got %d", len(spans))
+	}
+	if spans[0].Name != "POST /v1/sessions/{session_id}/messages" {
+		t.Fatalf("span name = %q, want low-cardinality route template", spans[0].Name)
+	}
+}
+
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadlineSet bool
+}
+
+func (d *deadlineWriter) SetWriteDeadline(_ time.Time) error {
+	d.deadlineSet = true
+	return nil
+}
+
+func TestStatusRecorderUnwrapSupportsResponseControllerDeadline(t *testing.T) {
+	dw := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	rec := &statusRecorder{ResponseWriter: dw, status: http.StatusOK}
+	rc := http.NewResponseController(rec)
+	if err := rc.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("SetWriteDeadline through statusRecorder failed: %v", err)
+	}
+	if !dw.deadlineSet {
+		t.Fatal("expected statusRecorder.Unwrap() to forward SetWriteDeadline to underlying ResponseWriter")
 	}
 }

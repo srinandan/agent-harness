@@ -227,3 +227,14 @@ You are a weather specialist.
 		}
 	})
 }
+
+func TestShippedDefaultProfileDisablesCustomizations(t *testing.T) {
+	profilePath := filepath.Join("..", "..", "agents", "default.md")
+	raw, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatalf("read shipped profile %s: %v", profilePath, err)
+	}
+	if !strings.Contains(string(raw), "inheritCustomizations: false") {
+		t.Fatalf("shipped agents/default.md missing inheritCustomizations: false")
+	}
+}

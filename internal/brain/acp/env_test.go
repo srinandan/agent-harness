@@ -16,7 +16,6 @@ package acp
 
 import (
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -37,29 +36,14 @@ func TestSanitizedHarnessEnvStripsControlPlaneSecrets(t *testing.T) {
 	}
 
 	got := SanitizedHarnessEnv(in)
-
-	for _, want := range []string{
+	want := []string{
 		"PATH=/usr/local/bin:/usr/bin",
 		"HOME=/tmp",
 		"GOOGLE_CLOUD_PROJECT=demo-proj",
 		"AGY_ADC_AUTH=true",
 		"VERTEX_AI_ENDPOINT=https://aiplatform.googleapis.com",
-	} {
-		if !slices.Contains(got, want) {
-			t.Fatalf("SanitizedHarnessEnv missing allowlisted %q; got %v", want, got)
-		}
 	}
-	for _, forbidden := range []string{
-		"OBO_STS_CLIENT_SECRET",
-		"OBO_STS_CLIENT_ID",
-		"GEAP_AGENT_ENGINE_ID",
-		"MODEL_ARMOR_TEMPLATE",
-		"UNRELATED_SECRET",
-	} {
-		for _, kv := range got {
-			if strings.HasPrefix(kv, forbidden+"=") {
-				t.Fatalf("SanitizedHarnessEnv leaked %q in %v", kv, got)
-			}
-		}
+	if !slices.Equal(got, want) {
+		t.Fatalf("SanitizedHarnessEnv() = %v, want exact %v", got, want)
 	}
 }

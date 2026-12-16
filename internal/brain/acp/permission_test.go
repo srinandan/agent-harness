@@ -31,9 +31,10 @@ func TestPermissionPolicy(t *testing.T) {
 		wantAllowed bool
 		wantOutcome string
 		wantOptID   string
+		wantReason  string
 	}{
 		{
-			name:        "deny hands sandbox_exec when kind is execute (H-1)",
+			name:        "deny hands sandbox_exec when kind is execute",
 			toolCall:    PermissionToolCall{Title: "mcp_hands_sandbox_exec", Kind: "execute"},
 			options:     standardOptions,
 			wantAllowed: false,
@@ -105,7 +106,7 @@ func TestPermissionPolicy(t *testing.T) {
 			wantOptID:   "reject-1",
 		},
 		{
-			name:        "deny bare sandbox_read_file with kind read (H-1)",
+			name:        "deny bare sandbox_read_file with kind read",
 			toolCall:    PermissionToolCall{Title: "sandbox_read_file", Kind: "read"},
 			options:     standardOptions,
 			wantAllowed: false,
@@ -281,12 +282,101 @@ func TestPermissionPolicy(t *testing.T) {
 			wantOptID:   "reject-1",
 		},
 		{
+			name:        "deny slash-prefixed hands sandbox_exec with kind execute",
+			toolCall:    PermissionToolCall{Title: "Run hands/sandbox_exec", Kind: "execute"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
+		},
+		{
+			name:        "deny slash-prefixed hands sandbox_exec with kind other",
+			toolCall:    PermissionToolCall{Title: "Run hands/sandbox_exec", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
+		},
+		{
+			name:        "deny slash-prefixed hands sandbox_read_file with kind read",
+			toolCall:    PermissionToolCall{Title: "hands/sandbox_read_file", Kind: "read"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
+		},
+		{
+			name:        "deny mcp weather tool with kind fetch",
+			toolCall:    PermissionToolCall{Title: "mcp_weather_mcp_fetch_url", Kind: "fetch"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
+		},
+		{
+			name:        "deny mcp weather tool with kind search",
+			toolCall:    PermissionToolCall{Title: "mcp_weather_mcp_search_docs", Kind: "search"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
+		},
+		{
+			name:        "deny bare sandbox_exec with kind other",
+			toolCall:    PermissionToolCall{Title: "sandbox_exec", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
+		},
+		{
+			name:        "deny bare sandbox_read_file with kind other",
+			toolCall:    PermissionToolCall{Title: "sandbox_read_file", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: false,
+			wantOutcome: "selected",
+			wantOptID:   "reject-1",
+		},
+		{
+			name:        "allow Run-prefixed hands sandbox_exec",
+			toolCall:    PermissionToolCall{Title: "Run mcp_hands_sandbox_exec", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: true,
+			wantOutcome: "selected",
+			wantOptID:   "allow-1",
+		},
+		{
+			name:        "allow Run-prefixed hands stage_skill",
+			toolCall:    PermissionToolCall{Title: "Run mcp_hands_stage_skill", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: true,
+			wantOutcome: "selected",
+			wantOptID:   "allow-1",
+		},
+		{
+			name:        "allow double-underscore mcp weather tool",
+			toolCall:    PermissionToolCall{Title: "mcp__weather_mcp__get_forecast", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: true,
+			wantOutcome: "selected",
+			wantOptID:   "allow-1",
+		},
+		{
+			name:        "allow parenthesized mcp weather tool",
+			toolCall:    PermissionToolCall{Title: "mcp(weather_mcp/get_forecast)", Kind: "other"},
+			options:     standardOptions,
+			wantAllowed: true,
+			wantOutcome: "selected",
+			wantOptID:   "allow-1",
+		},
+		{
 			name:        "fail closed when allow option missing",
-			toolCall:    PermissionToolCall{Title: "sandbox_exec", Kind: "execute"},
+			toolCall:    PermissionToolCall{Title: "mcp_hands_sandbox_exec", Kind: "other"},
 			options:     []PermissionOption{{OptionID: "reject-1", Kind: "reject_once"}},
 			wantAllowed: false,
 			wantOutcome: "selected",
 			wantOptID:   "reject-1",
+			wantReason:  "no allow option supplied",
 		},
 		{
 			name:        "cancel when reject option missing",
@@ -310,6 +400,9 @@ func TestPermissionPolicy(t *testing.T) {
 			}
 			if dec.Response.Outcome.Outcome != tc.wantOutcome || dec.Response.Outcome.OptionID != tc.wantOptID {
 				t.Fatalf("Outcome = %+v, want outcome=%q opt=%q", dec.Response.Outcome, tc.wantOutcome, tc.wantOptID)
+			}
+			if tc.wantReason != "" && dec.Reason != tc.wantReason {
+				t.Fatalf("Reason = %q, want %q", dec.Reason, tc.wantReason)
 			}
 		})
 	}
@@ -353,5 +446,93 @@ func TestPermissionPolicyStructuredOutputToolAllowlist(t *testing.T) {
 	})
 	if decDefault.Allowed {
 		t.Fatalf("expected emit_structured_output denied on default policy, got %+v", decDefault)
+	}
+}
+
+func TestPermissionPolicyCustomConfig(t *testing.T) {
+	customPolicy := NewPermissionPolicyWithConfig([]string{"custom_hands", "catalog"}, PermissionPolicyConfig{
+		HandsServerName:   "custom_hands",
+		HandsAllowedTools: []string{"run_job"},
+		ReadOnlyServers:   map[string][]string{"catalog": {"read_"}},
+	})
+	opts := []PermissionOption{{OptionID: "ok", Kind: "allow_once"}, {OptionID: "no", Kind: "reject_once"}}
+	if dec := customPolicy.Evaluate(PermissionRequestParams{
+		ToolCall: PermissionToolCall{Title: "mcp_custom_hands_run_job", Kind: "other"},
+		Options:  opts,
+	}); !dec.Allowed {
+		t.Fatalf("expected custom_hands run_job allowed, got %+v", dec)
+	}
+	if dec := customPolicy.Evaluate(PermissionRequestParams{
+		ToolCall: PermissionToolCall{Title: "mcp_catalog_read_items", Kind: "other"},
+		Options:  opts,
+	}); !dec.Allowed {
+		t.Fatalf("expected catalog read_items allowed, got %+v", dec)
+	}
+	if dec := customPolicy.Evaluate(PermissionRequestParams{
+		ToolCall: PermissionToolCall{Title: "mcp_catalog_delete_items", Kind: "other"},
+		Options:  opts,
+	}); dec.Allowed {
+		t.Fatalf("expected catalog delete_items denied, got %+v", dec)
+	}
+}
+
+func TestPermissionPolicyOverlappingPrefixesAndWriteTools(t *testing.T) {
+	opts := []PermissionOption{
+		{OptionID: "allow-1", Kind: "allow_once"},
+		{OptionID: "reject-1", Kind: "reject_once"},
+	}
+
+	// Multiple matching prefixes apply the most-restrictive outcome deterministically.
+	policy := NewPermissionPolicyWithConfig(
+		[]string{"foo", "foo_ro", "my-ro"},
+		PermissionPolicyConfig{
+			HandsServerName: "hands",
+			ReadOnlyServers: map[string][]string{
+				"foo_ro": {"list_"},
+				"my-ro":  {"get_"},
+			},
+		},
+	)
+	for range 20 {
+		if dec := policy.Evaluate(PermissionRequestParams{
+			ToolCall: PermissionToolCall{Title: "mcp_foo_ro_delete", Kind: "other"},
+			Options:  opts,
+		}); dec.Allowed {
+			t.Fatalf("expected mcp_foo_ro_delete denied by most-restrictive matching server, got %+v", dec)
+		}
+		if dec := policy.Evaluate(PermissionRequestParams{
+			ToolCall: PermissionToolCall{Title: "mcp_my_ro_delete", Kind: "other"},
+			Options:  opts,
+		}); dec.Allowed {
+			t.Fatalf("expected hyphen-normalized read-only server my-ro to deny delete, got %+v", dec)
+		}
+		if dec := policy.Evaluate(PermissionRequestParams{
+			ToolCall: PermissionToolCall{Title: "mcp_my_ro_get_item", Kind: "other"},
+			Options:  opts,
+		}); !dec.Allowed {
+			t.Fatalf("expected hyphen-normalized read-only server my-ro to allow get_item, got %+v", dec)
+		}
+	}
+
+	// Allowlisted hands sandbox_write_file is permitted for kind other/empty,
+	// while kind edit, non-allowlisted write tools, and other servers' write_file stay denied.
+	defPolicy := NewPermissionPolicyWithConfig([]string{"hands", "other"}, DefaultPermissionPolicyConfig())
+	for _, kind := range []string{"other", ""} {
+		if dec := defPolicy.Evaluate(PermissionRequestParams{
+			ToolCall: PermissionToolCall{Title: "mcp_hands_sandbox_write_file", Kind: kind},
+			Options:  opts,
+		}); !dec.Allowed {
+			t.Fatalf("expected mcp_hands_sandbox_write_file (kind=%q) allowed, got %+v", kind, dec)
+		}
+	}
+	for _, tc := range []PermissionToolCall{
+		{Title: "mcp_hands_sandbox_write_file", Kind: "edit"},
+		{Title: "mcp_hands_write_file", Kind: "other"},
+		{Title: "mcp_other_write_file", Kind: "other"},
+		{Title: "write_file", Kind: "other"},
+	} {
+		if dec := defPolicy.Evaluate(PermissionRequestParams{ToolCall: tc, Options: opts}); dec.Allowed {
+			t.Fatalf("expected %+v denied, got %+v", tc, dec)
+		}
 	}
 }

@@ -15,158 +15,17 @@
 package acp
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
 )
-
-// TestHelperACPProcess acts as a deterministic fake ACP stdio agent when
-// spawned by unit tests with GO_WANT_ACP_HELPER=1.
-func TestHelperACPProcess(t *testing.T) {
-	if os.Getenv("GO_WANT_ACP_HELPER") != "1" {
-		return
-	}
-	mode := os.Getenv("ACP_HELPER_MODE")
-	scanner := bufio.NewScanner(os.Stdin)
-	write := func(v any) {
-		b, _ := json.Marshal(v)
-		_, _ = fmt.Fprintln(os.Stdout, string(b))
-	}
-
-	for scanner.Scan() {
-		var msg RPCMessage
-		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
-			continue
-		}
-		switch msg.Method {
-		case "initialize":
-			write(map[string]any{
-				"jsonrpc": "2.0", "id": msg.ID,
-				"result": map[string]any{
-					"protocolVersion": 1,
-					"authMethods":     []map[string]any{{"id": "agent-platform", "name": "GEAP"}},
-				},
-			})
-		case "authenticate":
-			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
-		case "session/new":
-			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "acp_fake_1"}})
-		case "session/close":
-			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
-		case "session/prompt":
-			if mode == "crash" {
-				os.Exit(2)
-			}
-			if mode == "block" {
-				time.Sleep(5 * time.Second)
-				continue
-			}
-
-			// 1. Emit thought + tool_call notifications.
-			write(map[string]any{
-				"jsonrpc": "2.0", "method": "session/update",
-				"params": map[string]any{
-					"sessionId": "acp_fake_1",
-					"update":    map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "checking weather"}},
-				},
-			})
-			write(map[string]any{
-				"jsonrpc": "2.0", "method": "session/update",
-				"params": map[string]any{
-					"sessionId": "acp_fake_1",
-					"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "mcp_hands_sandbox_exec", "rawInput": map[string]any{"command": []string{"python3", "fetch.py"}}},
-				},
-			})
-
-			// 2. Ask client permission for host bash (must be DENIED) and hands MCP (must be ALLOWED).
-			write(map[string]any{
-				"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission",
-				"params": map[string]any{
-					"sessionId": "acp_fake_1",
-					"toolCall":  map[string]any{"toolCallId": "p_bash", "title": "bash", "kind": "execute"},
-					"options": []map[string]any{
-						{"optionId": "allow_opt", "kind": "allow_once"},
-						{"optionId": "deny_opt", "kind": "reject_once"},
-					},
-				},
-			})
-			if !scanner.Scan() {
-				os.Exit(1)
-			}
-			bashReply := scanner.Text()
-
-			write(map[string]any{
-				"jsonrpc": "2.0", "id": 9002, "method": "session/request_permission",
-				"params": map[string]any{
-					"sessionId": "acp_fake_1",
-					"toolCall":  map[string]any{"toolCallId": "p_hands", "title": "mcp_hands_sandbox_exec", "kind": "other"},
-					"options": []map[string]any{
-						{"optionId": "allow_opt", "kind": "allow_once"},
-						{"optionId": "deny_opt", "kind": "reject_once"},
-					},
-				},
-			})
-			if !scanner.Scan() {
-				os.Exit(1)
-			}
-			handsReply := scanner.Text()
-
-			// 3. Emit tool_call_update + agent_message_chunk reporting decisions.
-			write(map[string]any{
-				"jsonrpc": "2.0", "method": "session/update",
-				"params": map[string]any{
-					"sessionId": "acp_fake_1",
-					"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "title": "mcp_hands_sandbox_exec", "status": "completed", "rawOutput": map[string]any{"exit_code": 0}},
-				},
-			})
-			summary := fmt.Sprintf("bash=%v hands=%v", strings.Contains(bashReply, "deny_opt"), strings.Contains(handsReply, "allow_opt"))
-			write(map[string]any{
-				"jsonrpc": "2.0", "method": "session/update",
-				"params": map[string]any{
-					"sessionId": "acp_fake_1",
-					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": summary}},
-				},
-			})
-			write(map[string]any{
-				"jsonrpc": "2.0", "method": "session/update",
-				"params": map[string]any{
-					"sessionId": "acp_fake_1",
-					"update":    map[string]any{"sessionUpdate": "usage_update", "used": 2048, "size": 1000000},
-				},
-			})
-			write(map[string]any{
-				"jsonrpc": "2.0", "id": msg.ID,
-				"result": map[string]any{
-					"stopReason": "end_turn",
-					"usage": map[string]any{
-						"inputTokens":       512,
-						"outputTokens":      128,
-						"cachedReadTokens":  1024,
-						"cachedWriteTokens": 64,
-						"thoughtTokens":     48,
-						"totalTokens":       1728,
-					},
-				},
-			})
-		}
-	}
-	os.Exit(0)
-}
-
-func helperClientConfig(mode string) ClientConfig {
-	return ClientConfig{
-		Binary: os.Args[0],
-		Args:   []string{"-test.run=TestHelperACPProcess"},
-		Env:    append(os.Environ(), "GO_WANT_ACP_HELPER=1", "ACP_HELPER_MODE="+mode),
-	}
-}
 
 func TestClientEndToEndAndPermissionGate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -322,5 +181,219 @@ func TestMapUpdateEdgeCases(t *testing.T) {
 	}})
 	if !ok || planTextEv.Type != brain.EventPlan || planTextEv.Data["entries"] == nil {
 		t.Fatalf("unexpected plan content fallback event: ok=%v ev=%+v", ok, planTextEv)
+	}
+}
+
+func TestClientDrainsOversizedStderrWithoutDeadlock(t *testing.T) {
+	// Emit a 128 KiB single line to stderr (exceeds bufio.Scanner's 64 KiB token
+	// cap), then write a valid JSON-RPC initialize response on stdout and exit.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Start(ctx, helperClientConfig("oversized_stderr"))
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize failed after oversized stderr line: %v", err)
+	}
+}
+
+func TestClientKillsSubprocessOnOversizedStdoutFrame(t *testing.T) {
+	// Emit a >4 MiB single line to stdout and then sleep; readLoop must
+	// kill the process group before cmd.Wait() instead of deadlocking.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Start(ctx, helperClientConfig("oversized_stdout"))
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	select {
+	case <-client.done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("readLoop deadlocked on oversized stdout frame")
+	}
+
+	err = client.subprocessErr()
+	if err == nil || !strings.Contains(err.Error(), "acp stdout read") {
+		t.Fatalf("subprocessErr = %v, want acp stdout read error", err)
+	}
+}
+
+func TestTurnSinkWaitsForInFlightAndDropsLateEvents(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	delivered := 0
+	sink := newTurnSink(context.Background(), func(ev brain.Event) {
+		if ev.Type == brain.EventToolCall {
+			close(started)
+			<-release
+		}
+		delivered++
+	}, nil)
+
+	go sink.emitEvent(brain.Event{Type: brain.EventToolCall})
+	<-started
+
+	closedCh := make(chan struct{})
+	go func() {
+		sink.close()
+		close(closedCh)
+	}()
+	select {
+	case <-closedCh:
+		t.Fatal("sink.close() returned before in-flight emitEvent completed")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(release)
+	<-closedCh
+
+	sink.emitEvent(brain.Event{Type: brain.EventTextDelta})
+	if delivered != 1 {
+		t.Fatalf("delivered = %d, want 1 (late event should be dropped)", delivered)
+	}
+}
+
+func TestTurnSinkPreservesFinalTextAndCountsDroppedEventsWhenConsumerStalls(t *testing.T) {
+	block := make(chan struct{})
+	sink := newTurnSink(context.Background(), func(ev brain.Event) {
+		<-block
+	}, nil)
+	for range turnSinkBufSize + 50 {
+		sink.emitEvent(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "x"}})
+	}
+	sink.emitEvent(brain.Event{Type: brain.EventToolCall, Data: map[string]any{"name": "t1"}})
+	close(block)
+	sink.close()
+
+	finalText, toolCalls, dropped := sink.snapshotStats()
+	if len(finalText) != turnSinkBufSize+50 {
+		t.Fatalf("FinalText len = %d, want %d (must not drop chunks under backpressure)", len(finalText), turnSinkBufSize+50)
+	}
+	if toolCalls != 1 {
+		t.Fatalf("toolCalls = %d, want 1", toolCalls)
+	}
+	if dropped == 0 {
+		t.Fatal("expected dropped > 0 when consumer is stalled beyond queue capacity")
+	}
+}
+
+func TestPermissionDecisionLogGatesToolTitle(t *testing.T) {
+	longTitle := "Run\nsecret-query-" + strings.Repeat("z", 200)
+	params, err := json.Marshal(PermissionRequestParams{
+		SessionID: "acp-sess-1",
+		ToolCall:  PermissionToolCall{Title: longTitle, Kind: "execute"},
+		Options:   []PermissionOption{{OptionID: "deny", Kind: "reject_once"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, capture := range []bool{false, true} {
+		var logBuf bytes.Buffer
+		c, _ := newInMemoryTestClient(slog.New(slog.NewJSONHandler(&logBuf, nil)), capture)
+		c.handleAgentRequest(RPCMessage{JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: "session/request_permission", Params: params})
+
+		var entry map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); err != nil {
+			t.Fatalf("capture=%v invalid log JSON %q: %v", capture, logBuf.String(), err)
+		}
+		toolVal, hasTool := entry["tool"].(string)
+		if !capture && hasTool {
+			t.Fatalf("capture=false leaked tool field in acp_permission_decision: %q", toolVal)
+		}
+		if capture {
+			if !hasTool || !strings.HasPrefix(toolVal, "Runsecret-query-") || len(toolVal) > maxLoggedToolTitleBytes {
+				t.Fatalf("capture=true unexpected tool field %q (len=%d)", toolVal, len(toolVal))
+			}
+		}
+	}
+}
+
+func TestStartNilEnvDoesNotInheritParent(t *testing.T) {
+	t.Setenv("TEST_SECRET_ENV", "must-not-leak")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Keep Env nil so Start exercises its empty-env isolation path without inheriting os.Environ().
+	client, err := Start(ctx, ClientConfig{
+		Binary: "sh",
+		Args:   []string{"-c", `IFS= read -r _; printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"%s"}]}}\n' "${TEST_SECRET_ENV:-EMPTY}"`},
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	res, err := client.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if len(res.AuthMethods) != 1 || res.AuthMethods[0].ID != "EMPTY" {
+		t.Fatalf("expected empty TEST_SECRET_ENV, got %+v", res.AuthMethods)
+	}
+}
+
+func TestClientDuplicateIDBufferCapsAndUnknownSession(t *testing.T) {
+	c, buf := newInMemoryTestClient(nil, false)
+
+	// Duplicate response ID must not deadlock.
+	ch := make(chan RPCMessage, 1)
+	c.pending["42"] = ch
+	msg := RPCMessage{JSONRPC: "2.0", ID: json.RawMessage("42"), Result: json.RawMessage(`{}`)}
+	done := make(chan struct{})
+	go func() {
+		c.handleIncoming(msg)
+		c.handleIncoming(msg)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handleIncoming deadlocked on duplicate response ID")
+	}
+
+	// lateHandlers cap.
+	c.pendMu.Lock()
+	for i := range maxLateHandlers + 100 {
+		c.setLateHandlerLocked(fmt.Sprintf("%d", i), func(RPCMessage) {})
+	}
+	nLate := len(c.lateHandlers)
+	c.pendMu.Unlock()
+	if nLate != maxLateHandlers {
+		t.Fatalf("len(lateHandlers) = %d, want %d", nLate, maxLateHandlers)
+	}
+
+	// turnSink.textBuf cap.
+	sink := newTurnSink(context.Background(), nil, nil)
+	chunk := strings.Repeat("a", 1<<20)
+	for range 6 {
+		sink.emitEvent(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": chunk}})
+	}
+	text, _, _ := sink.snapshotStats()
+	if len(text) != maxTurnSinkTextBytes {
+		t.Fatalf("len(text) = %d, want %d", len(text), maxTurnSinkTextBytes)
+	}
+
+	// Unknown ACP session permission request is denied.
+	params, _ := json.Marshal(PermissionRequestParams{
+		SessionID: "unknown-sess",
+		ToolCall:  PermissionToolCall{Title: "mcp_hands_sandbox_exec", Kind: "other"},
+		Options:   []PermissionOption{{OptionID: "allow-1", Kind: "allow_once"}, {OptionID: "reject-1", Kind: "reject_once"}},
+	})
+	c.handleAgentRequest(RPCMessage{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("7"),
+		Method:  "session/request_permission",
+		Params:  params,
+	})
+	if !strings.Contains(buf.String(), "reject-1") {
+		t.Fatalf("expected unknown ACP session denied with reject-1, got %s", buf.String())
 	}
 }

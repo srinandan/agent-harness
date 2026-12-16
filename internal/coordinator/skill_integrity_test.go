@@ -33,37 +33,6 @@ import (
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
-type mutableSkillProvider struct {
-	mu       sync.Mutex
-	skills   map[string]providers.Skill
-	getErr   error
-	getCalls int
-}
-
-func (p *mutableSkillProvider) ListSkills(_ context.Context) ([]providers.Skill, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	out := make([]providers.Skill, 0, len(p.skills))
-	for _, sk := range p.skills {
-		out = append(out, sk)
-	}
-	return out, nil
-}
-
-func (p *mutableSkillProvider) GetSkill(_ context.Context, skillID string) (providers.Skill, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.getCalls++
-	if p.getErr != nil {
-		return providers.Skill{}, p.getErr
-	}
-	sk, ok := p.skills[skillID]
-	if !ok {
-		return providers.Skill{}, providers.ErrSkillNotFound
-	}
-	return sk, nil
-}
-
 type failNthWriteHands struct {
 	hands.Executor
 	mu     sync.Mutex
@@ -82,7 +51,7 @@ func (f *failNthWriteHands) WriteFile(ctx context.Context, sessionID, relPath st
 	return f.Executor.WriteFile(ctx, sessionID, relPath, data)
 }
 
-func TestH05EnsureSessionSkillsStagedDetectsTamperingAndRestages(t *testing.T) {
+func TestEnsureSessionSkillsStagedDetectsTamperingAndRestages(t *testing.T) {
 	const (
 		origMD     = "# Weather\nRun scripts/run.py\n"
 		origScript = "print('ok')\n"
@@ -197,16 +166,14 @@ func TestH05EnsureSessionSkillsStagedDetectsTamperingAndRestages(t *testing.T) {
 			ctx := context.Background()
 			root := t.TempDir()
 			store := state.NewInMemoryStore()
-			sp := &mutableSkillProvider{
-				skills: map[string]providers.Skill{
-					"weather": {
-						Name: "weather",
-						Files: map[string][]byte{
-							"SKILL.md":       []byte(origMD),
-							"scripts/run.py": []byte(origScript),
-						},
+			sp := &fakeSkillProvider{
+				skills: []providers.Skill{{
+					Name: "weather",
+					Files: map[string][]byte{
+						"SKILL.md":       []byte(origMD),
+						"scripts/run.py": []byte(origScript),
 					},
-				},
+				}},
 			}
 			var logBuf bytes.Buffer
 			coord := New(Dependencies{
@@ -261,14 +228,14 @@ func TestH05EnsureSessionSkillsStagedDetectsTamperingAndRestages(t *testing.T) {
 	}
 }
 
-func TestH05TamperedSkillLeftRemovedWhenRestageFails(t *testing.T) {
+func TestTamperedSkillLeftRemovedWhenRestageFails(t *testing.T) {
 	t.Run("GetSkill failure leaves tampered skill removed", func(t *testing.T) {
 		ctx := context.Background()
 		root := t.TempDir()
 		store := state.NewInMemoryStore()
-		sp := &mutableSkillProvider{
-			skills: map[string]providers.Skill{
-				"weather": {Name: "weather", Files: map[string][]byte{"SKILL.md": []byte("good")}},
+		sp := &fakeSkillProvider{
+			skills: []providers.Skill{
+				{Name: "weather", Files: map[string][]byte{"SKILL.md": []byte("good")}},
 			},
 		}
 		coord := New(Dependencies{
@@ -299,16 +266,14 @@ func TestH05TamperedSkillLeftRemovedWhenRestageFails(t *testing.T) {
 		root := t.TempDir()
 		store := state.NewInMemoryStore()
 		flaky := &failNthWriteHands{Executor: hands.NewLocalExecutor(root)}
-		sp := &mutableSkillProvider{
-			skills: map[string]providers.Skill{
-				"weather": {
-					Name: "weather",
-					Files: map[string][]byte{
-						"SKILL.md":       []byte("good"),
-						"scripts/run.py": []byte("ok"),
-					},
+		sp := &fakeSkillProvider{
+			skills: []providers.Skill{{
+				Name: "weather",
+				Files: map[string][]byte{
+					"SKILL.md":       []byte("good"),
+					"scripts/run.py": []byte("ok"),
 				},
-			},
+			}},
 		}
 		coord := New(Dependencies{
 			Sessions:     store,
@@ -335,18 +300,18 @@ func TestH05TamperedSkillLeftRemovedWhenRestageFails(t *testing.T) {
 	})
 }
 
-func TestH05ColdStartRestartLazyOnSkillAndDeleteCleanup(t *testing.T) {
+func TestColdStartRestartLazyOnSkillAndDeleteCleanup(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	store := state.NewInMemoryStore()
-	sp := &mutableSkillProvider{
-		skills: map[string]providers.Skill{
-			"weather": {Name: "weather", Files: map[string][]byte{"SKILL.md": []byte("good-weather")}},
+	sp := &fakeSkillProvider{
+		skills: []providers.Skill{
+			{Name: "weather", Files: map[string][]byte{"SKILL.md": []byte("good-weather")}},
 		},
 	}
-	dyn := &mutableSkillProvider{
-		skills: map[string]providers.Skill{
-			"lazy": {Name: "lazy", Files: map[string][]byte{"SKILL.md": []byte("good-lazy")}},
+	dyn := &fakeSkillProvider{
+		skills: []providers.Skill{
+			{Name: "lazy", Files: map[string][]byte{"SKILL.md": []byte("good-lazy")}},
 		},
 	}
 	exec := hands.NewLocalExecutor(root)
@@ -384,10 +349,7 @@ func TestH05ColdStartRestartLazyOnSkillAndDeleteCleanup(t *testing.T) {
 			if stageErr != nil {
 				return brain.TurnResult{}, stageErr
 			}
-			bridge.mu.Lock()
-			b := bridge.bindings[sess.SessionID]
-			bridge.mu.Unlock()
-			if b.OnSkill != nil {
+			if b, ok := bridge.binding(sess.SessionID); ok && b.OnSkill != nil {
 				b.OnSkill(staged)
 			}
 			return brain.TurnResult{FinalText: "done"}, nil

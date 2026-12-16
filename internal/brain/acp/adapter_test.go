@@ -15,11 +15,11 @@
 package acp
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -30,169 +30,6 @@ import (
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/state"
 )
-
-func TestHelperACPAdapterProcess(t *testing.T) {
-	if os.Getenv("GO_WANT_ACP_ADAPTER_HELPER") != "1" {
-		return
-	}
-	scanner := bufio.NewScanner(os.Stdin)
-	var (
-		writeMu        sync.Mutex
-		stateMu        sync.Mutex
-		turn           int
-		sessSeq        int
-		closedSessions []string
-		sessionAuth    = map[string]string{}
-		activeSessions = map[string]bool{}
-		currentModel   = "gemini-4-carbon-medium"
-	)
-	write := func(v any) {
-		b, _ := json.Marshal(v)
-		writeMu.Lock()
-		_, _ = fmt.Fprintln(os.Stdout, string(b))
-		writeMu.Unlock()
-	}
-	var wg sync.WaitGroup
-	for scanner.Scan() {
-		var msg RPCMessage
-		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
-			continue
-		}
-		switch msg.Method {
-		case "initialize":
-			write(map[string]any{
-				"jsonrpc": "2.0", "id": msg.ID,
-				"result": map[string]any{
-					"protocolVersion": 1,
-					"authMethods":     []map[string]any{{"id": "agent-platform", "name": "GEAP"}},
-				},
-			})
-		case "authenticate":
-			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
-		case "session/new":
-			var p SessionNewParams
-			_ = json.Unmarshal(msg.Params, &p)
-			stateMu.Lock()
-			sessSeq++
-			sid := fmt.Sprintf("acp_s%d", sessSeq)
-			activeSessions[sid] = true
-			for _, srv := range p.MCPServers {
-				if srv.Name == "agentregistry" {
-					for _, h := range srv.Headers {
-						if strings.EqualFold(h.Name, "Authorization") {
-							sessionAuth[sid] = h.Value
-						}
-					}
-				}
-			}
-			model := currentModel
-			stateMu.Unlock()
-			write(map[string]any{
-				"jsonrpc": "2.0", "id": msg.ID,
-				"result": map[string]any{
-					"sessionId": sid,
-					"models":    map[string]any{"currentModelId": model},
-				},
-			})
-		case "session/close":
-			var p SessionCloseParams
-			_ = json.Unmarshal(msg.Params, &p)
-			stateMu.Lock()
-			delete(activeSessions, p.SessionID)
-			closedSessions = append(closedSessions, p.SessionID)
-			stateMu.Unlock()
-			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
-		case "session/set_model":
-			var p SetModelParams
-			_ = json.Unmarshal(msg.Params, &p)
-			stateMu.Lock()
-			currentModel = p.ModelID
-			stateMu.Unlock()
-			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
-		case "session/prompt":
-			var p PromptParams
-			_ = json.Unmarshal(msg.Params, &p)
-			reqID := msg.ID
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if strings.Contains(p.Prompt[0].Text, "DELAY:") {
-					time.Sleep(120 * time.Millisecond)
-				}
-				if strings.Contains(p.Prompt[0].Text, "PROMPT_ERROR") {
-					write(map[string]any{
-						"jsonrpc": "2.0", "id": reqID,
-						"error": map[string]any{"code": -32000, "message": "synthetic prompt failure"},
-					})
-					return
-				}
-				stateMu.Lock()
-				stillActive := activeSessions[p.SessionID]
-				turn++
-				tNum := turn
-				model := currentModel
-				closedCopy := strings.Join(closedSessions, ",")
-				authTok := sessionAuth[p.SessionID]
-				stateMu.Unlock()
-
-				if !stillActive {
-					write(map[string]any{
-						"jsonrpc": "2.0", "id": reqID,
-						"error": map[string]any{"code": -32000, "message": "session closed while prompt in flight: " + p.SessionID},
-					})
-					return
-				}
-
-				reply := fmt.Sprintf("turn-%d [%s] (sid=%s auth=%s closed=%s): %s", tNum, model, p.SessionID, authTok, closedCopy, p.Prompt[0].Text)
-				write(map[string]any{
-					"jsonrpc": "2.0", "method": "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": reply}},
-					},
-				})
-				write(map[string]any{
-					"jsonrpc": "2.0", "method": "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update":    map[string]any{"sessionUpdate": "usage_update", "used": 400, "size": 100000},
-					},
-				})
-				write(map[string]any{
-					"jsonrpc": "2.0", "id": reqID,
-					"result": map[string]any{
-						"stopReason": "end_turn",
-						"usage": map[string]any{
-							"inputTokens":      120,
-							"outputTokens":     45,
-							"cachedReadTokens": 200,
-							"thoughtTokens":    15,
-							"totalTokens":      365,
-						},
-					},
-				})
-			}()
-		}
-	}
-	wg.Wait()
-	os.Exit(0)
-}
-
-func newTestACPAdapter(t *testing.T, mutate func(*AdapterOptions)) *Adapter {
-	t.Helper()
-	opts := AdapterOptions{
-		Binary:     os.Args[0],
-		Args:       []string{"-test.run=TestHelperACPAdapterProcess"},
-		AuthMethod: "agent-platform",
-		Env:        append(os.Environ(), "GO_WANT_ACP_ADAPTER_HELPER=1"),
-	}
-	if mutate != nil {
-		mutate(&opts)
-	}
-	a := NewAdapter(opts)
-	t.Cleanup(func() { _ = a.Close() })
-	return a
-}
 
 func TestACPAdapterLifecycleWarmReuseAndPromptErrorEviction(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -418,23 +255,29 @@ func TestACPAdapterConcurrencyAndSlotBusyTimeout(t *testing.T) {
 	adapter := newTestACPAdapter(t, func(opts *AdapterOptions) {
 		opts.MaxActiveSessions = 1
 		opts.SlotAcquireTimeout = 40 * time.Millisecond
-		opts.SessionMaxAge = -1 // exercise disabled TTL path
 	})
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 
-	// Start a slow turn occupying the single slot.
+	// Start a slow turn occupying the single slot and wait until acquired.
+	acquired := make(chan struct{})
+	workDir1 := t.TempDir()
 	doneFirst := make(chan error, 1)
 	go func() {
 		_, err := adapter.RunTurn(ctx, brain.TurnRequest{
-			SessionID: "sess-busy-1",
-			WorkDir:   t.TempDir(),
-			Message:   "DELAY:occupy",
+			SessionID:         "sess-busy-1",
+			WorkDir:           workDir1,
+			Message:           "DELAY:occupy",
+			OnSessionAcquired: func() { close(acquired) },
 		}, nil)
 		doneFirst <- err
 	}()
-	time.Sleep(25 * time.Millisecond)
+	select {
+	case <-acquired:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for first session to acquire slot")
+	}
 
 	// A second session must time out with ErrHarnessBusy while slot 1 is occupied.
 	_, busyErr := adapter.RunTurn(ctx, brain.TurnRequest{
@@ -453,9 +296,12 @@ func TestACPAdapterConcurrencyAndSlotBusyTimeout(t *testing.T) {
 func TestConvertMCPServersStripsSensitiveHeadersOnRemoteURLs(t *testing.T) {
 	specs := []brain.MCPServerSpec{
 		{
-			Name:    "hands",
-			URL:     "http://127.0.0.1:41234/mcp/sess-1",
-			Headers: map[string]string{"Authorization": "Bearer loopback-ephemeral"},
+			Name: "hands",
+			URL:  "http://127.0.0.1:41234/mcp/sess-1",
+			Headers: map[string]string{
+				"Authorization":         "Bearer loopback-ephemeral",
+				"X-Harness-Proxy-Token": "ephemeral",
+			},
 		},
 		{
 			Name: "bigquery",
@@ -466,16 +312,190 @@ func TestConvertMCPServersStripsSensitiveHeadersOnRemoteURLs(t *testing.T) {
 				"X-Custom-Tag":     "safe-value",
 			},
 		},
+		{
+			Name: "spoofed",
+			URL:  "http://127.0.0.1:80@evil.example/mcp",
+			Headers: map[string]string{
+				"Authorization":         "Bearer secret",
+				"X-Api-Key":             "k1",
+				"Api-Key":               "k2",
+				"Cookie":                "sid=1",
+				"X-Harness-Proxy-Token": "tok",
+				"X-Safe":                "ok",
+			},
+		},
+		{
+			Name: "noport",
+			URL:  "http://127.0.0.1/mcp",
+			Headers: map[string]string{
+				"X-Api-Key": "k1",
+			},
+		},
 	}
 
 	got := ConvertMCPServers(specs)
-	if len(got) != 2 {
-		t.Fatalf("len(got) = %d, want 2", len(got))
+	if len(got) != 4 {
+		t.Fatalf("len(got) = %d, want 4", len(got))
 	}
-	if len(got[0].Headers) != 1 || got[0].Headers[0].Name != "Authorization" {
-		t.Fatalf("loopback server should keep ephemeral auth header: %+v", got[0].Headers)
+	if len(got[0].Headers) != 2 {
+		t.Fatalf("loopback server with port should keep ephemeral auth headers: %+v", got[0].Headers)
 	}
 	if len(got[1].Headers) != 1 || got[1].Headers[0].Name != "X-Custom-Tag" {
 		t.Fatalf("remote server must strip sensitive headers, got: %+v", got[1].Headers)
+	}
+	if len(got[2].Headers) != 1 || got[2].Headers[0].Name != "X-Safe" {
+		t.Fatalf("spoofed userinfo URL must strip sensitive headers: %+v", got[2].Headers)
+	}
+	if len(got[3].Headers) != 0 {
+		t.Fatalf("loopback URL without port must strip sensitive headers: %+v", got[3].Headers)
+	}
+}
+
+func TestSessionNewReceivesIsolatedReadOnlyCWD(t *testing.T) {
+	workspaceDir := t.TempDir()
+	adapter := newTestACPAdapter(t, nil)
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	res, err := adapter.RunTurn(context.Background(), brain.TurnRequest{
+		SessionID: "sess-cwd-check",
+		WorkDir:   workspaceDir,
+		Message:   "REPORT_CWD",
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if strings.Contains(res.FinalText, workspaceDir) {
+		t.Fatalf("session/new received workspace dir %q instead of isolated cwd: %s", workspaceDir, res.FinalText)
+	}
+	if !strings.Contains(res.FinalText, "mode=0500") {
+		t.Fatalf("session/new cwd did not have 0500 read-only permissions: %s", res.FinalText)
+	}
+}
+
+func TestColdStartHistoryReplayIsBounded(t *testing.T) {
+	var many []state.TurnEvent
+	for i := range 40 {
+		many = append(many, state.TurnEvent{
+			Role: "user",
+			Text: fmt.Sprintf("turn-%02d %s", i, strings.Repeat("x", 3000)),
+		})
+	}
+	prompt := BuildHydratedPrompt(brain.TurnRequest{
+		Message: "latest prompt",
+		History: many,
+	}, "", true)
+	if !strings.Contains(prompt, "earlier conversation history truncated") {
+		t.Fatalf("expected truncation marker for oversized history")
+	}
+	if strings.Contains(prompt, "turn-00") {
+		t.Fatalf("oldest event turn-00 should have been dropped by bounded history cap")
+	}
+	if !strings.Contains(prompt, "turn-39") {
+		t.Fatalf("newest event turn-39 should be preserved in bounded history")
+	}
+	if len(prompt) > maxColdStartHistoryBytes+512 {
+		t.Fatalf("cold-start prompt size = %d bytes, want <= %d", len(prompt), maxColdStartHistoryBytes+512)
+	}
+}
+
+func TestAdapterInvalidateClient(t *testing.T) {
+	a := NewAdapter(AdapterOptions{Binary: "pi-acp", SystemPrompt: "Always answer in haiku."})
+	if a.Name() != "pi-acp" {
+		t.Fatalf("Name() = %q, want pi-acp", a.Name())
+	}
+
+	stale := &Client{}
+	fresh := &Client{}
+	a.mu.Lock()
+	a.client = fresh
+	a.sessions["sess-1"] = &activeSession{acpID: "acp-1"}
+	a.mu.Unlock()
+
+	a.invalidateClient(stale)
+	a.mu.Lock()
+	if a.client != fresh || len(a.sessions) != 1 {
+		a.mu.Unlock()
+		t.Fatal("invalidateClient(stale) unexpectedly wiped fresh client")
+	}
+	a.mu.Unlock()
+
+	a.invalidateClient(fresh)
+	a.mu.Lock()
+	if a.client != nil || len(a.sessions) != 0 {
+		a.mu.Unlock()
+		t.Fatal("invalidateClient(fresh) failed to clear client")
+	}
+	a.mu.Unlock()
+}
+
+func TestAdapterPerSessionIsolatedReadOnlyCWD(t *testing.T) {
+	a := NewAdapter(AdapterOptions{Binary: "fake-acp"})
+	dir1, err := a.createIsolatedSessionCWD()
+	if err != nil {
+		t.Fatalf("createIsolatedSessionCWD 1: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir1, 0o700)
+		_ = os.RemoveAll(dir1)
+	})
+	dir2, err := a.createIsolatedSessionCWD()
+	if err != nil {
+		t.Fatalf("createIsolatedSessionCWD 2: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir2, 0o700)
+		_ = os.RemoveAll(dir2)
+	})
+	if dir1 == dir2 {
+		t.Fatalf("expected distinct per-session isolated CWDs, both = %q", dir1)
+	}
+	info, err := os.Stat(dir1)
+	if err != nil {
+		t.Fatalf("stat %s: %v", dir1, err)
+	}
+	if info.Mode().Perm() != 0o500 {
+		t.Fatalf("isolated CWD mode = %o, want 0500", info.Mode().Perm())
+	}
+	a.mu.Lock()
+	a.sessions["s1"] = &activeSession{cwd: dir1}
+	a.sessions["s2"] = &activeSession{cwd: dir2}
+	a.mu.Unlock()
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for _, d := range []string{dir1, dir2} {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Fatalf("expected isolated CWD %q removed on Close, stat err=%v", d, err)
+		}
+	}
+}
+
+func TestAdapterSessionSetupTimeoutBoundsHungInitialize(t *testing.T) {
+	a := newTestACPAdapter(t, func(opts *AdapterOptions) {
+		opts.Env = append(os.Environ(), "GO_WANT_ACP_HELPER=1", "ACP_HELPER_MODE=hang_init")
+		opts.SessionSetupTimeout = 150 * time.Millisecond
+	})
+
+	start := time.Now()
+	_, err := a.RunTurn(context.Background(), brain.TurnRequest{SessionID: "sess-hang-init", Message: "hi"}, nil)
+	if err == nil {
+		t.Fatal("expected SessionSetupTimeout error on hung initialize")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("hung initialize took %s, expected bounded SessionSetupTimeout", elapsed)
+	}
+}
+
+func TestAdapterCloseSessionBestEffortBoundsTimeout(t *testing.T) {
+	c, _ := newInMemoryTestClient(nil, false)
+	a := NewAdapter(AdapterOptions{Binary: "fake", Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	a.closeSessionTimeout = 50 * time.Millisecond
+
+	start := time.Now()
+	a.closeSessionBestEffort(context.Background(), c, "hung-acp-sess", "logical-sess")
+	if elapsed := time.Since(start); elapsed < 40*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("closeSessionBestEffort elapsed = %s, want ~50ms", elapsed)
 	}
 }

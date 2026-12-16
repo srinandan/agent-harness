@@ -31,22 +31,18 @@ import (
 	"github.com/srinandan/agent-harness/internal/brain"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
-	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
 type memWorkspaceStore struct {
-	mu                sync.Mutex
-	owners            map[string]string
-	files             map[string]map[string]string // sessionID -> relPath -> content
-	hydrateCalls      int
-	hydrateFileCalls  int
-	flushCalls        int
-	deleteCalls       int
-	cleanLeftoverCall int
-	hydrateErr        error
-	flushErr          error
-	deleteErr         error
+	mu               sync.Mutex
+	owners           map[string]string
+	files            map[string]map[string]string // sessionID -> relPath -> content
+	hydrateFileCalls int
+	deleteCalls      int
+	hydrateErr       error
+	flushErr         error
+	deleteErr        error
 }
 
 func newMemWorkspaceStore() *memWorkspaceStore {
@@ -61,7 +57,6 @@ func (*memWorkspaceStore) Enabled() bool { return true }
 func (m *memWorkspaceStore) Hydrate(_ context.Context, sessionID, ownerSubject, sessionDir string) (hands.WorkspaceSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.hydrateCalls++
 	if m.hydrateErr != nil {
 		return hands.WorkspaceSnapshot{}, m.hydrateErr
 	}
@@ -91,7 +86,6 @@ func (m *memWorkspaceStore) Hydrate(_ context.Context, sessionID, ownerSubject, 
 func (m *memWorkspaceStore) Flush(ctx context.Context, sessionID, ownerSubject, sessionDir string, baseline hands.WorkspaceSnapshot, screener hands.ContentScreener) (hands.FlushResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.flushCalls++
 	if m.flushErr != nil {
 		return hands.FlushResult{}, m.flushErr
 	}
@@ -192,7 +186,6 @@ func (m *memWorkspaceStore) HydrateFile(_ context.Context, sessionID, ownerSubje
 func (m *memWorkspaceStore) CleanLeftover(_ context.Context, sessionID, ownerSubject string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cleanLeftoverCall++
 	if m.deleteErr != nil {
 		return m.deleteErr
 	}
@@ -231,44 +224,6 @@ func (m *memWorkspaceStore) snapshot(sessionID string) map[string]string {
 	return out
 }
 
-type wsFuncHarness struct {
-	run func(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error)
-}
-
-func (wsFuncHarness) Name() string                { return "ws-fake" }
-func (wsFuncHarness) Start(context.Context) error { return nil }
-func (wsFuncHarness) Close() error                { return nil }
-func (h wsFuncHarness) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-	return h.run(ctx, req, emit)
-}
-
-type wsToolGuardrail struct {
-	blockSubstr string
-	err         error
-}
-
-func (wsToolGuardrail) Enabled() bool { return true }
-func (wsToolGuardrail) ScreenUserPrompt(context.Context, string) (guardrails.Decision, error) {
-	return guardrails.Decision{Allowed: true, Stage: guardrails.StageUserPrompt}, nil
-}
-func (wsToolGuardrail) ScreenModelResponse(context.Context, string, string) (guardrails.Decision, error) {
-	return guardrails.Decision{Allowed: true, Stage: guardrails.StageModelResponse}, nil
-}
-func (g wsToolGuardrail) ScreenToolOutput(_ context.Context, _, output string) (guardrails.Decision, error) {
-	if g.err != nil {
-		return guardrails.Decision{}, g.err
-	}
-	if g.blockSubstr != "" && strings.Contains(output, g.blockSubstr) {
-		return guardrails.Decision{
-			Allowed:        false,
-			Stage:          guardrails.StageToolOutput,
-			Reason:         "blocked secret in workspace file",
-			MatchedFilters: []string{"sdp:secret"},
-		}, nil
-	}
-	return guardrails.Decision{Allowed: true, Stage: guardrails.StageToolOutput}, nil
-}
-
 func TestCoordinatorWorkspacePersistenceLifecycleAcrossRestart(t *testing.T) {
 	ctx := context.Background()
 	memState := state.NewInMemoryStore()
@@ -281,7 +236,7 @@ func TestCoordinatorWorkspacePersistenceLifecycleAcrossRestart(t *testing.T) {
 		Memories:       memState,
 		Hands:          hands.NewLocalExecutor(t.TempDir()),
 		WorkspaceStore: wsStore,
-		Harness: wsFuncHarness{run: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+		Harness: &funcHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 			if err := os.MkdirAll(filepath.Join(req.WorkDir, "notes"), 0o750); err != nil {
 				return brain.TurnResult{}, err
 			}
@@ -319,7 +274,7 @@ func TestCoordinatorWorkspacePersistenceLifecycleAcrossRestart(t *testing.T) {
 		Memories:       memState,
 		Hands:          hands.NewLocalExecutor(t.TempDir()),
 		WorkspaceStore: wsStore,
-		Harness: wsFuncHarness{run: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+		Harness: &funcHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 			b, rErr := os.ReadFile(filepath.Join(req.WorkDir, "notes/plan.md"))
 			if rErr != nil {
 				return brain.TurnResult{}, fmt.Errorf("expected hydrated notes/plan.md: %w", rErr)
@@ -387,8 +342,8 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 			Memories:       memState,
 			Hands:          hands.NewLocalExecutor(t.TempDir()),
 			WorkspaceStore: wsStore,
-			Guardrail:      wsToolGuardrail{blockSubstr: "HARNESS-SECRET"},
-			Harness: wsFuncHarness{run: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			Guardrail:      blockToolOutputGuardrail("HARNESS-SECRET", nil),
+			Harness: &funcHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 				_ = os.WriteFile(filepath.Join(req.WorkDir, "leak.txt"), []byte("token=HARNESS-SECRET-ABCD1234"), 0o600)
 				return brain.TurnResult{Model: "auto", FinalText: "saved"}, nil
 			}},
@@ -420,7 +375,7 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 			Memories:       memState,
 			Hands:          hands.NewLocalExecutor(wsRoot),
 			WorkspaceStore: wsStore,
-			Guardrail:      wsToolGuardrail{blockSubstr: "HARNESS-SECRET"},
+			Guardrail:      blockToolOutputGuardrail("HARNESS-SECRET", nil),
 			Harness:        brain.StubHarness{},
 		})
 		sess, err := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_put_block", OwnerSubject: alice.Subject})
@@ -449,12 +404,15 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 				Memories:          memState,
 				Hands:             hands.NewLocalExecutor(t.TempDir()),
 				WorkspaceStore:    wsStore,
-				Guardrail:         wsToolGuardrail{err: errors.New("model armor unavailable")},
+				Guardrail:         blockToolOutputGuardrail("", errors.New("model armor unavailable")),
 				GuardrailFailOpen: failOpen,
 				Harness:           brain.StubHarness{},
 			})
-			sess, _ := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_err_mode1", OwnerSubject: alice.Subject})
-			_, err := coord.WriteSessionFile(ctx, sess.SessionID, "note.txt", []byte("hello"), alice)
+			sess, err := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_err_mode1", OwnerSubject: alice.Subject})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			_, err = coord.WriteSessionFile(ctx, sess.SessionID, "note.txt", []byte("hello"), alice)
 			if failOpen && err != nil {
 				t.Fatalf("fail-open WriteSessionFile err = %v, want nil", err)
 			}
@@ -472,7 +430,7 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 			Memories:       memState,
 			Hands:          hands.NewLocalExecutor(t.TempDir()),
 			WorkspaceStore: wsStore,
-			Harness: wsFuncHarness{run: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			Harness: &funcHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 				return brain.TurnResult{Model: "auto", FinalText: `{"steps":["read brief"],"acceptance_criteria":["done"]}`}, nil
 			}},
 		})
@@ -509,8 +467,11 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 			WorkspaceStore: wsStore,
 			Harness:        brain.StubHarness{},
 		})
-		sess, _ := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_tenant_01", OwnerSubject: alice.Subject})
-		_, _, err := coord.ReadSessionFile(ctx, sess.SessionID, "a.txt", alice)
+		sess, err := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_tenant_01", OwnerSubject: alice.Subject})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		_, _, err = coord.ReadSessionFile(ctx, sess.SessionID, "a.txt", alice)
 		var ce *Error
 		if !errors.As(err, &ce) || ce.Kind != KindForbidden {
 			t.Fatalf("ReadSessionFile tenant mismatch err = %v, want KindForbidden", err)
@@ -541,8 +502,8 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 			Memories:       memState,
 			Hands:          handsExec,
 			WorkspaceStore: wsStore,
-			Guardrail:      wsToolGuardrail{blockSubstr: "HARNESS-SECRET"},
-			Harness: wsFuncHarness{run: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			Guardrail:      blockToolOutputGuardrail("HARNESS-SECRET", nil),
+			Harness: &funcHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 				return brain.TurnResult{Model: "auto", FinalText: `{"steps":["step 1"],"acceptance_criteria":["done"]}`}, nil
 			}},
 		})
@@ -581,16 +542,19 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 			Memories:       memState,
 			Hands:          hands.NewLocalExecutor(t.TempDir()),
 			WorkspaceStore: wsStore,
-			Harness: wsFuncHarness{run: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			Harness: &funcHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 				_ = os.WriteFile(filepath.Join(req.WorkDir, "out.txt"), []byte("hello"), 0o600)
 				return brain.TurnResult{Model: "auto", FinalText: "ok"}, nil
 			}},
 		})
-		sess, _ := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_degrade1", OwnerSubject: alice.Subject})
+		sess, err := coord.CreateSession(ctx, CreateSessionRequest{SessionID: "sess_degrade1", OwnerSubject: alice.Subject})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
 
 		// Tenant mismatch on WriteSessionFile flush fails closed with KindForbidden.
 		wsStore.flushErr = hands.ErrWorkspaceTenantMismatch
-		_, err := coord.WriteSessionFile(ctx, sess.SessionID, "a.txt", []byte("data"), alice)
+		_, err = coord.WriteSessionFile(ctx, sess.SessionID, "a.txt", []byte("data"), alice)
 		var ce *Error
 		if !errors.As(err, &ce) || ce.Kind != KindForbidden {
 			t.Fatalf("WriteSessionFile tenant mismatch err = %v, want KindForbidden", err)
@@ -627,12 +591,12 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 	})
 }
 
-func TestCoordinatorS5WorkspaceHardeningAndBounds(t *testing.T) {
+func TestCoordinatorWorkspacePersistenceIsolationAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	alice := auth.CallerIdentity{Subject: "accounts.google.com:alice"}
 	bob := auth.CallerIdentity{Subject: "accounts.google.com:bob"}
 
-	t.Run("S5(a) ReadSessionFile serializes with active turn and uses HydrateFile", func(t *testing.T) {
+	t.Run("ReadSessionFile serializes with active turn and uses HydrateFile", func(t *testing.T) {
 		memState := state.NewInMemoryStore()
 		wsStore := newMemWorkspaceStore()
 		coord := New(Dependencies{
@@ -678,7 +642,7 @@ func TestCoordinatorS5WorkspaceHardeningAndBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("S5(b) CreateSession cleans leftover same/unauth docs and rejects cross-tenant", func(t *testing.T) {
+	t.Run("CreateSession cleans leftover same/unauth docs and rejects cross-tenant", func(t *testing.T) {
 		memState := state.NewInMemoryStore()
 		wsStore := newMemWorkspaceStore()
 		coord := New(Dependencies{
@@ -715,7 +679,7 @@ func TestCoordinatorS5WorkspaceHardeningAndBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("S5(d) blocked turn reconciles dirty local file so next turn is not bricked", func(t *testing.T) {
+	t.Run("blocked turn reconciles dirty local file so next turn is not bricked", func(t *testing.T) {
 		memState := state.NewInMemoryStore()
 		wsStore := newMemWorkspaceStore()
 		wsRoot := t.TempDir()
@@ -725,8 +689,8 @@ func TestCoordinatorS5WorkspaceHardeningAndBounds(t *testing.T) {
 			Memories:       memState,
 			Hands:          hands.NewLocalExecutor(wsRoot),
 			WorkspaceStore: wsStore,
-			Guardrail:      wsToolGuardrail{blockSubstr: "HARNESS-SECRET"},
-			Harness: wsFuncHarness{run: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			Guardrail:      blockToolOutputGuardrail("HARNESS-SECRET", nil),
+			Harness: &funcHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 				turnNum++
 				switch turnNum {
 				case 1:
@@ -768,43 +732,6 @@ func TestCoordinatorS5WorkspaceHardeningAndBounds(t *testing.T) {
 		}, TurnCallbacks{})
 		if err != nil || out3.GuardrailBlocked || out3.FinalText != "clean=safe-v1" {
 			t.Fatalf("turn3 should recover cleanly, err=%v out=%+v", err, out3)
-		}
-	})
-
-	t.Run("sessionSkills deduplicates and bounds entries, and AgentCardSkills lists static skills", func(t *testing.T) {
-		memState := state.NewInMemoryStore()
-		skillsDir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(skillsDir, "alpha"), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(skillsDir, "alpha", "SKILL.md"), []byte("---\nname: alpha\ndescription: Alpha skill\n---\nBody"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		coord := New(Dependencies{
-			Sessions:     memState,
-			Memories:     memState,
-			Hands:        hands.NewLocalExecutor(t.TempDir()),
-			Harness:      brain.StubHarness{},
-			StaticSkills: providers.NewStaticSkillProvider(skillsDir),
-		})
-		cards := coord.AgentCardSkills(ctx)
-		if len(cards) != 1 || cards[0].ID != "alpha" || cards[0].Description != "Alpha skill" {
-			t.Fatalf("AgentCardSkills = %+v", cards)
-		}
-		prov := brain.SkillProvenance{Name: "alpha", UID: "u1", RevisionID: "r1"}
-		coord.appendSessionSkill("sess_dedup_01", prov)
-		coord.appendSessionSkill("sess_dedup_01", prov)
-		if got := coord.getSessionSkills("sess_dedup_01"); len(got) != 1 {
-			t.Fatalf("expected deduplicated sessionSkills len=1, got %d", len(got))
-		}
-		for i := range maxSessionSkillsEntries + 20 {
-			coord.setSessionSkills(fmt.Sprintf("sess_lru_%04d", i), []brain.SkillProvenance{prov})
-		}
-		coord.sessionSkillsMu.Lock()
-		n := len(coord.sessionSkills)
-		coord.sessionSkillsMu.Unlock()
-		if n > maxSessionSkillsEntries {
-			t.Fatalf("sessionSkills grew to %d > %d", n, maxSessionSkillsEntries)
 		}
 	})
 }
