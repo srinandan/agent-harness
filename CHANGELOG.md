@@ -2,6 +2,28 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.9.6] - 2026-12-16
+
+### Added
+- **Configurable A2A v1.0 Agent Card templates (`ADR-0027`, #166, #167):** Added `HARNESS_AGENT_CARD_FILE` and `HARNESS_EXTENDED_AGENT_CARD_FILE` (`<= 128 KiB` endpoint-agnostic JSON templates) with startup validation, inheritance onto profile/harness defaults, and runtime `supportedInterfaces` injection from `PUBLIC_BASE_URL` or `X-Forwarded-Proto` + `Host`.
+- **IAP ES256 `X-User-Assertion` verification (#171):** Added `OBO_USER_ASSERTION_MODE` (`oidc` | `iap`) supporting ES256 IAP assertions from trusted callers and failing closed when `X-User-Assertion` is omitted on protected routes.
+- **Opt-in per-target MCP `forward_headers` allowlist (#176):** Added `forward_headers` validation and per-turn forwarding in `STATIC_MCP_CONFIG`, `internal/auth`, and `internal/mcpproxy` so callers can pass out-of-band scoped headers without embedding secrets in model prompts or JSON-RPC arguments.
+
+### Changed
+- Bumped `internal/version.Version` and `docs/spec/03-contracts.md` example version to `0.9.6`.
+- **Google Chat adapter shared-SA 3LO guard (#172):** Blocked `TASK_STATE_AUTH_REQUIRED` 3LO flows by default in `gchat-adapter` when sharing a service account (`GCHAT_ALLOW_SHARED_SA_3LO`, default `false`).
+- **Model Armor BYO template docs (#175):** Marked the bundled `agent-harness` Model Armor template as test-only and documented the BYO Layer 2 template requirement in `docs/forking.md`.
+- **README and forking docs (#165):** Aligned `README.md` and `docs/forking.md` with `v0.9.3` to `v0.9.5` features.
+- **Test suite reorganization and CI hygiene (#180, #181, #182, #183):** Reorganized Go test files to mirror production files 1:1 (117 -> 99 files, -2,513 lines), removed sprint/finding-ID/umbrella filenames and test names, consolidated duplicated fakes, fixed false-positive/flaky/sleep-based tests, updated `.agent/skills/unit-testing/SKILL.md` (v0.2.0), hardened `scripts/smoke_test.sh`, and enabled a full-tree test-filename check in `.github/workflows/ci.yml`.
+
+### Fixed
+- **Staged skill integrity and sandbox workspace quota (#173):** Mounted `/workspace/.agents` read-only via `subPath: $(SESSION_DIR)/.agents`, verified and re-staged skills with SHA-256 on turn start, and enforced `MaxWorkspaceBytesPerSession`.
+- **Google Chat invoker IAM (#174):** Dropped the dead `X-Serverless-Authorization` check, switched `scripts/deploy_gchat.sh` to declarative `roles/run.invoker` with `etag`, and added startup warnings/docs for `cloud_run_iam`.
+- **Auth, OBO, and extended Agent Card guards (#177):** Required `GOOGLE_CLOUD_PROJECT` for `auth_manager`, required pending consent on JSON `POST /v1/auth/finalize`, failed closed on `/extendedAgentCard` without a caller verifier, and rejected `OBO_ALLOW_UNVERIFIED_CALLER=true` on Cloud Run or non-loopback `LISTEN_ADDR` (removing it from deploy templates/scripts).
+- **Brain sandbox/home isolation, transactional workspace flush, and telemetry gating (#178):** Enforced `agy` `--sandbox` unless `HARNESS_ALLOW_UNSANDBOXED=true`, isolated per-session `HOME`/`TMPDIR` with read-only `0400`/`0500` staged profiles while preserving `--process-per-session`, wrapped `FirestoreWorkspaceStore.Flush` in Firestore REST v1 read-write transactions with `currentDocument` preconditions and `409 workspace_conflict`, and gated/truncated tool names, sandbox command binaries, and `tool_loop_free` explanations on `OTEL_GENAI_CAPTURE_CONTENT`.
+- **Endpoint schemes, drift-audit pagination, and plan execution guards (#179):** Enforced `https://` (or loopback `http://`) across outbound/JWKS/OTLP endpoints, restricted `adcRoundTripper` to `https://*.googleapis.com`, failed closed on `MAX_SESSIONS_PER_OWNER` lookup errors, paginated Tier 1 drift audits (`cursor`/`nextCursor`, cap 20, cycle guard), and added `PendingPlan.Executing` (`409 plan_already_executing`) protection.
+- **Security bug-fix batches (#168, #169, #170):** Remediated security audit bugs across `mcpproxy`, `providers`, `guardrails`, `api`, `auth`, `gchat`, `brain`, `hands`, and `coordinator`.
+
 ## [v0.9.5] - 2026-12-15
 
 ### Changed
