@@ -25,6 +25,7 @@ import (
 func TestTrack2M17StageAgentProfileValidationAndSymlink(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(home, ".gemini", "config", "agents"), 0o700) })
 
 	if _, err := stageAgentProfile(nil); err == nil {
 		t.Fatal("expected error for nil profile")

@@ -92,7 +92,7 @@ func (c *Coordinator) scheduleEvaluation(ctx context.Context, traj brain.Traject
 		captureContent := genAI.CaptureContent()
 		skillsUsed, skillUIDs, skillRevs := summarizeTrajectorySkills(traj.StagedSkills)
 		for _, res := range report.Results {
-			includeExplanation := res.Category != eval.CategoryLLMJudge || captureContent
+			includeExplanation := captureContent || (res.Category != eval.CategoryLLMJudge && res.Metric != "tool_loop_free")
 			explanation := ""
 			if includeExplanation {
 				explanation = res.Explanation

@@ -548,12 +548,14 @@ func buildAndStartHarness(
 		harness = agy.NewAdapter(agy.Options{
 			Binary:            cfg.HarnessBin,
 			Args:              cfg.HarnessArgs,
+			AllowUnsandboxed:  cfg.HarnessAllowUnsandboxed,
 			AuthMethod:        cfg.HarnessAuthMethod,
 			DefaultModel:      cfg.HarnessModel,
 			AgentProfile:      agentProfile,
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
 			SessionMaxAge:     cfg.HarnessSessionMaxAge,
 			PermissionConfig:  permCfg,
+			CaptureContent:    cfg.OTelCaptureContent,
 			Env:               acp.SanitizedHarnessEnv(os.Environ()),
 			Logger:            logger,
 		})
@@ -571,6 +573,7 @@ func buildAndStartHarness(
 			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
 			SessionMaxAge:     cfg.HarnessSessionMaxAge,
 			PermissionConfig:  permCfg,
+			CaptureContent:    cfg.OTelCaptureContent,
 			Env:               acp.SanitizedHarnessEnv(os.Environ()),
 			Logger:            logger,
 		})

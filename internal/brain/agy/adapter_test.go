@@ -77,6 +77,8 @@ func TestHelperAgyProcess(t *testing.T) {
 				"jsonrpc": "2.0", "id": msg.ID,
 				"result": map[string]any{"stopReason": "end_turn"},
 			})
+		case "session/close":
+			write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		}
 	}
 	os.Exit(0)
@@ -97,13 +99,33 @@ func TestNewAdapterDefaultsAndFlags(t *testing.T) {
 		t.Fatalf("expected --process-per-session and --agent weather-advisor, got %v", withProfile.opts.Args)
 	}
 
-	// Explicit flags should not be duplicated.
+	// Explicit flags should not be duplicated; --sandbox is still enforced unless opted out.
 	explicit := NewAdapter(Options{
 		Args:         []string{"acp", "--process-per-session", "--agent=custom"},
 		AgentProfile: profile,
 	})
-	if len(explicit.opts.Args) != 3 {
-		t.Fatalf("expected no duplicate flags, got %v", explicit.opts.Args)
+	if len(explicit.opts.Args) != 4 || !slices.Contains(explicit.opts.Args, "--sandbox") {
+		t.Fatalf("expected --sandbox enforced with no duplicate flags, got %v", explicit.opts.Args)
+	}
+	explicitWithSandbox := NewAdapter(Options{
+		Args:         []string{"acp", "--sandbox", "--process-per-session", "--agent=custom"},
+		AgentProfile: profile,
+	})
+	if len(explicitWithSandbox.opts.Args) != 4 {
+		t.Fatalf("expected no duplicate --sandbox flag, got %v", explicitWithSandbox.opts.Args)
+	}
+	optedOut := NewAdapter(Options{
+		Args:             []string{"acp", "--log-level", "debug"},
+		AllowUnsandboxed: true,
+	})
+	if slices.Contains(optedOut.opts.Args, "--sandbox") {
+		t.Fatalf("expected AllowUnsandboxed to skip forcing --sandbox, got %v", optedOut.opts.Args)
+	}
+	for _, bad := range [][]string{{"acp", "--no-sandbox"}, {"acp", "--sandbox=false"}} {
+		badAdapter := NewAdapter(Options{Binary: "sh", Args: bad})
+		if err := badAdapter.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "HARNESS_ALLOW_UNSANDBOXED") {
+			t.Fatalf("Start(%v) err = %v, want HARNESS_ALLOW_UNSANDBOXED error", bad, err)
+		}
 	}
 }
 
@@ -113,13 +135,15 @@ func TestAdapterStagesProfileIntoHomeAndRunsFakeAgyBinary(t *testing.T) {
 
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(fakeHome, ".gemini", "config", "agents"), 0o700) })
 
 	// Create a fake `agy` executable wrapper that records its invoked flags
-	// and execs the Go test helper subprocess.
+	// and HOME/TMPDIR on every spawn, and execs the Go test helper subprocess.
 	binDir := t.TempDir()
 	argsFile := filepath.Join(binDir, "invoked_args.txt")
+	homesFile := filepath.Join(binDir, "invoked_homes.txt")
 	fakeAgy := filepath.Join(binDir, "agy")
-	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexec %q -test.run=TestHelperAgyProcess\n", argsFile, os.Args[0])
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nprintf '%%s\\n' \"$HOME|$TMPDIR\" >> %q\nexec %q -test.run=TestHelperAgyProcess\n", argsFile, homesFile, os.Args[0])
 	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake agy script: %v", err)
 	}
@@ -141,20 +165,9 @@ func TestAdapterStagesProfileIntoHomeAndRunsFakeAgyBinary(t *testing.T) {
 		t.Fatalf("Start failed: %v", err)
 	}
 
-	stagedPath := filepath.Join(fakeHome, ".gemini", "config", "agents", "agent-harness-default.md")
-	gotRaw, err := os.ReadFile(stagedPath)
-	if err != nil || string(gotRaw) != string(profile.Raw) {
-		t.Fatalf("staged profile = (%q, %v), want %q", string(gotRaw), err, string(profile.Raw))
-	}
-
-	gotArgs, err := os.ReadFile(argsFile)
-	if err != nil {
-		t.Fatalf("read invoked args: %v", err)
-	}
-	for _, wantFlag := range []string{"acp", "--process-per-session", "--agent", "agent-harness-default"} {
-		if !strings.Contains(string(gotArgs), wantFlag) {
-			t.Fatalf("fake agy args missing %q:\n%s", wantFlag, string(gotArgs))
-		}
+	// Host HOME must not be written to when IsolateSessionHome is enabled.
+	if _, err := os.Stat(filepath.Join(fakeHome, ".gemini", "config", "agents", "agent-harness-default.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected host HOME untouched, stat err = %v", err)
 	}
 
 	res, err := adapter.RunTurn(ctx, brain.TurnRequest{
@@ -167,6 +180,56 @@ func TestAdapterStagesProfileIntoHomeAndRunsFakeAgyBinary(t *testing.T) {
 	}
 	if !strings.Contains(res.FinalText, "agy-ok: hello agy") {
 		t.Fatalf("unexpected reply: %q", res.FinalText)
+	}
+
+	gotArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read invoked args: %v", err)
+	}
+	for _, wantFlag := range []string{"acp", "--sandbox", "--process-per-session", "--agent", "agent-harness-default"} {
+		if !strings.Contains(string(gotArgs), wantFlag) {
+			t.Fatalf("fake agy args missing %q:\n%s", wantFlag, string(gotArgs))
+		}
+	}
+
+	// Second session gets a distinct private HOME/TMPDIR with a read-only staged profile.
+	if _, err := adapter.RunTurn(ctx, brain.TurnRequest{
+		SessionID: "sess_agy_02",
+		WorkDir:   t.TempDir(),
+		Message:   "second session",
+	}, nil); err != nil {
+		t.Fatalf("second RunTurn failed: %v", err)
+	}
+	homesRaw, err := os.ReadFile(homesFile)
+	if err != nil {
+		t.Fatalf("read invoked homes: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(homesRaw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 isolated agy spawns, got %v", lines)
+	}
+	home1, tmp1, _ := strings.Cut(lines[0], "|")
+	home2, tmp2, _ := strings.Cut(lines[1], "|")
+	if home1 == "" || home2 == "" || home1 == home2 || home1 == fakeHome || home2 == fakeHome || tmp1 == tmp2 {
+		t.Fatalf("expected distinct isolated HOME/TMPDIR, got (%q,%q) vs (%q,%q) host=%q", home1, tmp1, home2, tmp2, fakeHome)
+	}
+	stagedPath := filepath.Join(home1, ".gemini", "config", "agents", "agent-harness-default.md")
+	gotRaw, err := os.ReadFile(stagedPath)
+	if err != nil || string(gotRaw) != string(profile.Raw) {
+		t.Fatalf("staged profile = (%q, %v), want %q", string(gotRaw), err, string(profile.Raw))
+	}
+	if info, err := os.Stat(stagedPath); err != nil || info.Mode().Perm() != 0o400 {
+		t.Fatalf("staged profile mode = %v (%v), want 0400", info, err)
+	}
+	if info, err := os.Stat(filepath.Dir(stagedPath)); err != nil || info.Mode().Perm() != 0o500 {
+		t.Fatalf("staged agents dir mode = %v (%v), want 0500", info, err)
+	}
+	// Closing session 1 removes its isolated HOME directory cleanly.
+	if err := adapter.CloseSession(ctx, "sess_agy_01"); err != nil {
+		t.Fatalf("CloseSession failed: %v", err)
+	}
+	if _, err := os.Stat(home1); !os.IsNotExist(err) {
+		t.Fatalf("expected closed session HOME removed, stat err = %v", err)
 	}
 
 	// Staging a profile with harness-only TTL keys strips them before writing to disk.

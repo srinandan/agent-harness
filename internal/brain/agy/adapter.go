@@ -35,12 +35,14 @@ import (
 type Options struct {
 	Binary            string
 	Args              []string
+	AllowUnsandboxed  bool
 	AuthMethod        string
 	DefaultModel      string
 	AgentProfile      *brain.AgentProfile
 	MaxActiveSessions int           // defaults to 2 when --process-per-session is enabled
 	SessionMaxAge     time.Duration // defaults to 45m; negative disables automatic TTL refresh
 	PermissionConfig  acp.PermissionPolicyConfig
+	CaptureContent    bool
 	Now               func() time.Time
 	Env               []string
 	Logger            *slog.Logger
@@ -58,7 +60,8 @@ func NewAdapter(opts Options) *Adapter {
 	if opts.Binary == "" {
 		opts.Binary = "agy"
 	}
-	resolvedArgs := resolveAgyArgs(opts.Args, opts.AgentProfile)
+	rawArgs := append([]string(nil), opts.Args...)
+	resolvedArgs := resolveAgyArgs(opts.Args, opts.AgentProfile, opts.AllowUnsandboxed)
 	opts.Args = resolvedArgs
 
 	logger := opts.Logger
@@ -66,11 +69,20 @@ func NewAdapter(opts Options) *Adapter {
 		logger = slog.Default()
 	}
 
-	var beforeStart func(context.Context) error
+	beforeStart := func(_ context.Context) error {
+		if !opts.AllowUnsandboxed && HasSandboxDisableFlag(rawArgs) {
+			return fmt.Errorf("HARNESS_ARGS disables --sandbox; set HARNESS_ALLOW_UNSANDBOXED=true to opt out explicitly")
+		}
+		if opts.AgentProfile != nil && !agentNamePattern.MatchString(opts.AgentProfile.Name) {
+			return fmt.Errorf("invalid agent profile name")
+		}
+		return nil
+	}
+	var prepareHome func(context.Context, string) error
 	if opts.AgentProfile != nil {
 		profile := opts.AgentProfile
-		beforeStart = func(ctx context.Context) error {
-			stagedPath, err := stageAgentProfile(profile)
+		prepareHome = func(ctx context.Context, homeDir string) error {
+			stagedPath, err := stageAgentProfileInHome(homeDir, profile)
 			if err != nil {
 				return fmt.Errorf("stage agent profile: %w", err)
 			}
@@ -82,26 +94,36 @@ func NewAdapter(opts Options) *Adapter {
 	}
 
 	base := acp.NewAdapter(acp.AdapterOptions{
-		Binary:            opts.Binary,
-		Args:              resolvedArgs,
-		AuthMethod:        opts.AuthMethod,
-		DefaultModel:      opts.DefaultModel,
-		BeforeStart:       beforeStart,
-		ProcessPerSession: slices.Contains(resolvedArgs, "--process-per-session"),
-		MaxActiveSessions: opts.MaxActiveSessions,
-		SessionMaxAge:     opts.SessionMaxAge,
-		PermissionConfig:  opts.PermissionConfig,
-		Now:               opts.Now,
-		Env:               opts.Env,
-		Logger:            logger,
+		Binary:             opts.Binary,
+		Args:               resolvedArgs,
+		AuthMethod:         opts.AuthMethod,
+		DefaultModel:       opts.DefaultModel,
+		BeforeStart:        beforeStart,
+		IsolateSessionHome: true,
+		PrepareSessionHome: prepareHome,
+		ProcessPerSession:  slices.Contains(resolvedArgs, "--process-per-session"),
+		MaxActiveSessions:  opts.MaxActiveSessions,
+		SessionMaxAge:      opts.SessionMaxAge,
+		PermissionConfig:   opts.PermissionConfig,
+		CaptureContent:     opts.CaptureContent,
+		Now:                opts.Now,
+		Env:                opts.Env,
+		Logger:             logger,
 	})
 	return &Adapter{Adapter: base, opts: opts}
 }
 
-func resolveAgyArgs(baseArgs []string, profile *brain.AgentProfile) []string {
+func resolveAgyArgs(baseArgs []string, profile *brain.AgentProfile, allowUnsandboxed bool) []string {
 	args := append([]string(nil), baseArgs...)
 	if len(args) == 0 {
-		args = []string{"acp", "--disable-telemetry", "--sandbox"}
+		if allowUnsandboxed {
+			args = []string{"acp", "--disable-telemetry"}
+		} else {
+			args = []string{"acp", "--disable-telemetry", "--sandbox"}
+		}
+	}
+	if !allowUnsandboxed && !hasSandboxFlag(args) {
+		args = append(args, "--sandbox")
 	}
 	if !slices.Contains(args, "--process-per-session") {
 		args = append(args, "--process-per-session")
@@ -113,6 +135,41 @@ func resolveAgyArgs(baseArgs []string, profile *brain.AgentProfile) []string {
 		args = append(args, "--agent", profile.Name)
 	}
 	return args
+}
+
+func hasSandboxFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--sandbox" {
+			return true
+		}
+		if val, ok := strings.CutPrefix(a, "--sandbox="); ok && !isFalseFlagValue(val) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasSandboxDisableFlag reports whether args explicitly disables agy's --sandbox
+// flag (for example via --no-sandbox or --sandbox=false).
+func HasSandboxDisableFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--no-sandbox" {
+			return true
+		}
+		if val, ok := strings.CutPrefix(a, "--sandbox="); ok && isFalseFlagValue(val) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFalseFlagValue(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "false", "0", "no", "off":
+		return true
+	default:
+		return false
+	}
 }
 
 func hasAgentFlag(args []string) bool {
@@ -127,18 +184,32 @@ func hasAgentFlag(args []string) bool {
 var agentNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 func stageAgentProfile(profile *brain.AgentProfile) (string, error) {
-	if profile == nil || !agentNamePattern.MatchString(profile.Name) {
-		return "", fmt.Errorf("invalid agent profile name")
-	}
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve user home dir: %w", err)
 	}
-	agentsDir := filepath.Join(homeDir, ".gemini", "config", "agents")
-	if info, lstatErr := os.Lstat(agentsDir); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("agents dir %q must not be a symlink", agentsDir)
+	return stageAgentProfileInHome(homeDir, profile)
+}
+
+func stageAgentProfileInHome(homeDir string, profile *brain.AgentProfile) (string, error) {
+	if profile == nil || !agentNamePattern.MatchString(profile.Name) {
+		return "", fmt.Errorf("invalid agent profile name")
 	}
-	if err := os.MkdirAll(agentsDir, 0o750); err != nil {
+	if strings.TrimSpace(homeDir) == "" {
+		return "", fmt.Errorf("resolve user home dir: empty home directory")
+	}
+	agentsDir := filepath.Join(homeDir, ".gemini", "config", "agents")
+	if info, lstatErr := os.Lstat(agentsDir); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("agents dir %q must not be a symlink", agentsDir)
+		}
+		if info.IsDir() {
+			if err := os.Chmod(agentsDir, 0o700); err != nil { //nolint:gosec // Owner-only rwx temporarily restored to replace staged profile.
+				return "", fmt.Errorf("unlock agents dir %q: %w", agentsDir, err)
+			}
+		}
+	}
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
 		return "", fmt.Errorf("create agents dir %q: %w", agentsDir, err)
 	}
 	rfs, err := os.OpenRoot(agentsDir)
@@ -174,6 +245,12 @@ func stageAgentProfile(profile *brain.AgentProfile) (string, error) {
 	if err := rfs.Rename(tmpName, fileName); err != nil {
 		_ = rfs.Remove(tmpName)
 		return "", fmt.Errorf("rename agent profile %q: %w", profile.Name, err)
+	}
+	if err := rfs.Chmod(fileName, 0o400); err != nil {
+		return "", fmt.Errorf("lock agent profile %q read-only: %w", profile.Name, err)
+	}
+	if err := os.Chmod(agentsDir, 0o500); err != nil { //nolint:gosec // Read-only directory requires owner traverse bit.
+		return "", fmt.Errorf("lock agents dir %q read-only: %w", agentsDir, err)
 	}
 	return filepath.Join(agentsDir, fileName), nil
 }

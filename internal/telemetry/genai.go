@@ -546,9 +546,9 @@ func (g *GenAI) StartToolCall(ctx context.Context, p ToolCallParams) (context.Co
 	if g == nil {
 		return ctx, func(string, any, error) {}
 	}
-	toolName := strings.TrimSpace(p.ToolName)
-	if toolName == "" {
-		toolName = "unknown_tool"
+	toolName := sanitizeMetricLabel(p.ToolName, "unknown_tool", maxMetricLabelBytes)
+	if !g.captureContent {
+		toolName = "redacted"
 	}
 	toolType := p.ToolType
 	if toolType == "" {
@@ -593,7 +593,7 @@ func (g *GenAI) StartToolCall(ctx context.Context, p ToolCallParams) (context.Co
 			}
 		}
 
-		metricToolName := sanitizeMetricLabel(toolName, "unknown_tool", maxMetricLabelBytes)
+		metricToolName := toolName
 		metricAttrs := []attribute.KeyValue{
 			attribute.String(AttrGenAIOperationName, "execute_tool"),
 			attribute.String(AttrGenAIProviderName, DefaultGenAIProvider),
@@ -639,21 +639,22 @@ func (g *GenAI) StartSandboxExec(ctx context.Context, sessionID, template string
 	if g == nil {
 		return ctx, func(int, bool, error) {}
 	}
-	bin := ""
-	if len(command) > 0 {
-		bin = command[0]
+	spanAttrs := []attribute.KeyValue{
+		attribute.String(AttrGenAIOperationName, "execute_tool"),
+		attribute.String(AttrGenAIToolName, "sandbox_exec"),
+		attribute.String(AttrGenAIToolType, "extension"),
+		attribute.String(AttrGenAIConversationID, sessionID),
+		attribute.String("harness.sandbox.template", template),
+	}
+	if g.captureContent && len(command) > 0 {
+		if bin := sanitizeMetricLabel(command[0], "", maxMetricLabelBytes); bin != "" {
+			spanAttrs = append(spanAttrs, attribute.String("harness.sandbox.command_bin", bin))
+		}
 	}
 	start := time.Now()
 	ctx, span := g.tracer.Start(ctx, "execute_tool sandbox_exec",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(
-			attribute.String(AttrGenAIOperationName, "execute_tool"),
-			attribute.String(AttrGenAIToolName, "sandbox_exec"),
-			attribute.String(AttrGenAIToolType, "extension"),
-			attribute.String(AttrGenAIConversationID, sessionID),
-			attribute.String("harness.sandbox.template", template),
-			attribute.String("harness.sandbox.command_bin", bin),
-		),
+		trace.WithAttributes(spanAttrs...),
 	)
 
 	return ctx, func(exitCode int, timedOut bool, err error) {
@@ -846,7 +847,7 @@ func (g *GenAI) RecordEvaluation(ctx context.Context, p EvalResultParams) {
 	if p.ResponseModel != "" {
 		eventAttrs = append(eventAttrs, attribute.String(AttrGenAIResponseModel, p.ResponseModel))
 	}
-	if p.Explanation != "" && (p.Category != "llm_judge" || g.captureContent) {
+	if p.Explanation != "" && (g.captureContent || (p.Category != "llm_judge" && p.Metric != "tool_loop_free")) {
 		eventAttrs = append(eventAttrs, attribute.String(AttrGenAIEvaluationExplanation, truncate(p.Explanation, 512)))
 	}
 	if len(p.SkillsUsed) > 0 {
