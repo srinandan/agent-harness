@@ -66,11 +66,12 @@ func (b *builtServer) Close(ctx context.Context) {
 }
 
 type providerBundle struct {
-	staticSkills  providers.SkillProvider
-	staticTools   providers.ToolProvider
-	dynamicSkills providers.SkillProvider
-	boundTools    providers.ToolProvider
-	registryMCP   coordinator.RegistryMCPProvider
+	staticSkills   providers.SkillProvider
+	staticTools    providers.ToolProvider
+	dynamicSkills  providers.SkillProvider
+	boundTools     providers.ToolProvider
+	registryMCP    coordinator.RegistryMCPProvider
+	forwardHeaders []string
 }
 
 type callerVerifiers struct {
@@ -273,20 +274,21 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	})
 
 	apiServer := api.NewServer(api.Dependencies{
-		Coordinator:             coord,
-		Logger:                  logger,
-		Telemetry:               tel,
-		A2ATokenVerifier:        verifiers.a2a,
-		IAPTokenVerifier:        verifiers.iap,
-		UserAssertionVerifier:   verifiers.userAssertion,
-		UserAssertionHeader:     cfg.OBOUserAssertionHeader,
-		TrustedAssertionCallers: cfg.OBOTrustedAssertionSubjects,
-		AgentName:               agentName,
-		AgentDescription:        agentDescription,
-		AgentCard:               agentCard,
-		ExtendedAgentCard:       extendedAgentCard,
-		PublicBaseURL:           cfg.PublicBaseURL,
-		AllowedOrigins:          cfg.AllowedOrigins,
+		Coordinator:              coord,
+		Logger:                   logger,
+		Telemetry:                tel,
+		A2ATokenVerifier:         verifiers.a2a,
+		IAPTokenVerifier:         verifiers.iap,
+		UserAssertionVerifier:    verifiers.userAssertion,
+		UserAssertionHeader:      cfg.OBOUserAssertionHeader,
+		TrustedAssertionCallers:  cfg.OBOTrustedAssertionSubjects,
+		ForwardedHeaderAllowlist: provs.forwardHeaders,
+		AgentName:                agentName,
+		AgentDescription:         agentDescription,
+		AgentCard:                agentCard,
+		ExtendedAgentCard:        extendedAgentCard,
+		PublicBaseURL:            cfg.PublicBaseURL,
+		AllowedOrigins:           cfg.AllowedOrigins,
 	})
 
 	return &builtServer{
@@ -417,6 +419,9 @@ func buildSkillAndToolProviders(
 	}
 	staticSkills := providers.NewStaticSkillProvider(cfg.StaticSkillsDir)
 	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
+	if cfg.OBOUserAssertionHeader != "" {
+		staticTools.SetReservedForwardHeaders(cfg.OBOUserAssertionHeader)
+	}
 	if cfg.StaticMCPConfig != "" {
 		if _, err := staticTools.ListMCPServers(ctx); err != nil {
 			return providerBundle{}, fmt.Errorf("validate STATIC_MCP_CONFIG %q: %w", cfg.StaticMCPConfig, err)
@@ -424,8 +429,9 @@ func buildSkillAndToolProviders(
 	}
 
 	out := providerBundle{
-		staticSkills: staticSkills,
-		staticTools:  staticTools,
+		staticSkills:   staticSkills,
+		staticTools:    staticTools,
+		forwardHeaders: staticTools.ForwardHeaderNames(),
 	}
 	if cfg.AgentRegistryEnabled {
 		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
@@ -623,16 +629,21 @@ func buildAndStartMCPProxy(
 		oboProvider = sts
 	}
 
+	var reservedForwardHeaders []string
+	if cfg.OBOUserAssertionHeader != "" {
+		reservedForwardHeaders = []string{cfg.OBOUserAssertionHeader}
+	}
 	mcpProxy, err := mcpproxy.StartProxy(mcpproxy.Options{
-		PlatformTokens:    sharedTokens,
-		OBOProvider:       oboProvider,
-		Guardrail:         toolGuardrail,
-		GuardrailFailOpen: !cfg.ModelArmorFailClosed,
-		QuotaProject:      cfg.GoogleCloudProject,
-		EmptySpecPolicy:   cfg.MCPSchemaEmptySpecPolicy,
-		AuditDrift:        cfg.MCPSchemaAuditDrift,
-		GenAI:             genAI,
-		Logger:            logger,
+		PlatformTokens:         sharedTokens,
+		OBOProvider:            oboProvider,
+		Guardrail:              toolGuardrail,
+		GuardrailFailOpen:      !cfg.ModelArmorFailClosed,
+		QuotaProject:           cfg.GoogleCloudProject,
+		EmptySpecPolicy:        cfg.MCPSchemaEmptySpecPolicy,
+		AuditDrift:             cfg.MCPSchemaAuditDrift,
+		ReservedForwardHeaders: reservedForwardHeaders,
+		GenAI:                  genAI,
+		Logger:                 logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start loopback mcp auth proxy: %w", err)

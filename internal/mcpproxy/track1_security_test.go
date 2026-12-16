@@ -204,6 +204,7 @@ func TestTrack1LazyInitNoLockConvoyAndTimeout(t *testing.T) {
 		hanging.URL,
 		upstreamTarget{Name: "hang", TargetURL: parsed},
 		auth.CallerIdentity{},
+		nil,
 		auth.TokenResult{},
 		false,
 	)

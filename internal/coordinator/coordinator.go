@@ -187,6 +187,7 @@ type TurnOptions struct {
 	RequirePlanApproval bool
 	PlanDecision        *PlanDecision
 	Caller              auth.CallerIdentity
+	ForwardedHeaders    map[string]string `json:"-"`
 }
 
 // RunTurnRequest configures an end-to-end locked turn executed via RunTurn.
@@ -854,6 +855,7 @@ func (c *Coordinator) executeTurnWithBaseline(
 		memories:         memories,
 		refreshSession:   opts.RefreshProviders,
 		caller:           opts.Caller,
+		forwardedHeaders: opts.ForwardedHeaders,
 		bufferTextDeltas: c.deps.Guardrail.Enabled() || c.hasRequiredOutputSchema(),
 		cb:               cb,
 		budget:           budget,
@@ -894,24 +896,25 @@ func (c *Coordinator) executeTurnWithBaseline(
 	}
 
 	outCheck := c.ensureRequiredStructuredOutput(ctx, parentCtx, requiredOutputCheckParams{
-		genAI:          genAI,
-		turnSpan:       turnSpan,
-		recorder:       recorder,
-		sess:           sess,
-		workDir:        workDir,
-		baseline:       baseline,
-		resolvedModel:  resolvedModel,
-		loadedSkills:   loadedSkills,
-		mcpSpecs:       mcpSpecs,
-		memories:       memories,
-		caller:         opts.Caller,
-		cb:             cb,
-		budget:         budget,
-		usage:          phase.result.Usage,
-		finalText:      finalText,
-		bufferedDeltas: phase.deltas,
-		captured:       phase.structuredOutput,
-		validationErrs: phase.outputSchemaErrors,
+		genAI:            genAI,
+		turnSpan:         turnSpan,
+		recorder:         recorder,
+		sess:             sess,
+		workDir:          workDir,
+		baseline:         baseline,
+		resolvedModel:    resolvedModel,
+		loadedSkills:     loadedSkills,
+		mcpSpecs:         mcpSpecs,
+		memories:         memories,
+		caller:           opts.Caller,
+		forwardedHeaders: opts.ForwardedHeaders,
+		cb:               cb,
+		budget:           budget,
+		usage:            phase.result.Usage,
+		finalText:        finalText,
+		bufferedDeltas:   phase.deltas,
+		captured:         phase.structuredOutput,
+		validationErrs:   phase.outputSchemaErrors,
 	})
 	if outCheck.failed {
 		return outCheck.failOutcome

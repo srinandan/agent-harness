@@ -17,10 +17,109 @@ package auth
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 )
+
+// MaxForwardedHeaderValueBytes bounds the length of any per-turn forwarded
+// inbound HTTP header value accepted by the API server and MCP proxy.
+const MaxForwardedHeaderValueBytes = 4096
+
+// ValidateForwardHeader verifies that name is a syntactically valid RFC 9110
+// HTTP header token and is not in the reserved control-plane, hop-by-hop,
+// identity, or trace header denylist. It returns the canonical MIME header key.
+func ValidateForwardHeader(name string) (string, error) {
+	if strings.ContainsAny(name, "\r\n\x00") {
+		return "", fmt.Errorf("invalid HTTP header name %q", name)
+	}
+	h := strings.TrimSpace(name)
+	if err := ValidateCredentialHeaderName(h); err != nil {
+		return "", err
+	}
+	lower := strings.ToLower(h)
+	if strings.HasPrefix(lower, "x-forwarded-") {
+		return "", fmt.Errorf("protected HTTP header %q is not allowed", h)
+	}
+	switch lower {
+	case "authorization",
+		"proxy-authorization",
+		"x-serverless-authorization",
+		"x-user-assertion",
+		"x-goog-iap-jwt-assertion",
+		"x-goog-authenticated-user-email",
+		"x-goog-authenticated-user-id",
+		"x-goog-api-key",
+		"metadata-flavor",
+		"cookie",
+		"set-cookie",
+		"host",
+		"content-length",
+		"transfer-encoding",
+		"connection",
+		"upgrade",
+		"accept-encoding",
+		"x-agent-harness-proxy-token",
+		"x-harness-proxy-token",
+		"mcp-session-id",
+		"traceparent",
+		"tracestate",
+		"forwarded":
+		return "", fmt.Errorf("protected HTTP header %q is not allowed", h)
+	}
+	return http.CanonicalHeaderKey(h), nil
+}
+
+// ValidateForwardHeaderValue verifies that value contains no CR, LF, or NUL
+// bytes and fits within MaxForwardedHeaderValueBytes. Returned errors
+// intentionally omit the header value.
+func ValidateForwardHeaderValue(value string) error {
+	if len(value) > MaxForwardedHeaderValueBytes {
+		return fmt.Errorf("forwarded header value exceeds maximum length of %d bytes", MaxForwardedHeaderValueBytes)
+	}
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return fmt.Errorf("forwarded header value contains invalid control characters")
+	}
+	return nil
+}
+
+// NormalizeForwardHeaders validates, canonicalizes, deduplicates, and sorts a
+// slice of opt-in forwarded header names, rejecting any entry matching
+// extraReserved (case-insensitive).
+func NormalizeForwardHeaders(names []string, extraReserved ...string) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	var extra map[string]struct{}
+	for _, r := range extraReserved {
+		if trimmed := strings.ToLower(strings.TrimSpace(r)); trimmed != "" {
+			if extra == nil {
+				extra = make(map[string]struct{}, len(extraReserved))
+			}
+			extra[trimmed] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{}, len(names))
+	out := make([]string, 0, len(names))
+	for _, raw := range names {
+		canon, err := ValidateForwardHeader(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, blocked := extra[strings.ToLower(canon)]; blocked {
+			return nil, fmt.Errorf("protected HTTP header %q is not allowed", canon)
+		}
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	slices.Sort(out)
+	return out, nil
+}
 
 // APIKeyHeaderMap maps MCP server names and target host patterns (exact hosts
 // or "*.example.com" wildcards) to custom API-key HTTP header names. It is

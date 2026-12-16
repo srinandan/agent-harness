@@ -58,24 +58,25 @@ func (c *Coordinator) OutputSchemaSpec() *outputschema.Spec {
 }
 
 type requiredOutputCheckParams struct {
-	genAI          *telemetry.GenAI
-	turnSpan       *telemetry.AgentTurnSpan
-	recorder       *trajectoryRecorder
-	sess           state.Session
-	workDir        string
-	baseline       hands.WorkspaceSnapshot
-	resolvedModel  string
-	loadedSkills   []string
-	mcpSpecs       []brain.MCPServerSpec
-	memories       []state.Memory
-	caller         auth.CallerIdentity
-	cb             TurnCallbacks
-	budget         *turnBudget
-	usage          brain.TokenUsage
-	finalText      string
-	bufferedDeltas []brain.Event
-	captured       *outputschema.Result
-	validationErrs int
+	genAI            *telemetry.GenAI
+	turnSpan         *telemetry.AgentTurnSpan
+	recorder         *trajectoryRecorder
+	sess             state.Session
+	workDir          string
+	baseline         hands.WorkspaceSnapshot
+	resolvedModel    string
+	loadedSkills     []string
+	mcpSpecs         []brain.MCPServerSpec
+	memories         []state.Memory
+	caller           auth.CallerIdentity
+	forwardedHeaders map[string]string
+	cb               TurnCallbacks
+	budget           *turnBudget
+	usage            brain.TokenUsage
+	finalText        string
+	bufferedDeltas   []brain.Event
+	captured         *outputschema.Result
+	validationErrs   int
 }
 
 type requiredOutputCheckResult struct {
@@ -140,6 +141,7 @@ func (c *Coordinator) ensureRequiredStructuredOutput(
 			memories:         p.memories,
 			refreshSession:   false,
 			caller:           p.caller,
+			forwardedHeaders: p.forwardedHeaders,
 			bufferTextDeltas: true,
 			cb:               p.cb,
 			budget:           p.budget,

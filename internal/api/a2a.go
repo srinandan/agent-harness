@@ -205,9 +205,9 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Method {
 	case "SendMessage":
-		s.handleA2ASend(w, r, req, caller, false)
+		s.handleA2ASend(w, r, req, caller, authenticated, false)
 	case "SendStreamingMessage":
-		s.handleA2ASend(w, r, req, caller, true)
+		s.handleA2ASend(w, r, req, caller, authenticated, true)
 	case "GetTask":
 		s.handleA2AGetTask(w, r, req, caller)
 	case "CancelTask":
@@ -232,7 +232,12 @@ func (s *Server) handleA2AGetExtendedAgentCard(w http.ResponseWriter, r *http.Re
 	writeA2AResult(w, req.ID, s.buildAgentCardWithAuth(r, true, schemeKey, httpScheme, authenticated))
 }
 
-func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, caller auth.CallerIdentity, streaming bool) {
+func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRPCRequest, caller auth.CallerIdentity, authenticated, streaming bool) {
+	forwardedHeaders, fwdErr := s.extractForwardedHeaders(r, caller, authenticated)
+	if fwdErr != nil {
+		writeA2AError(w, req.ID, -32602, fwdErr.Error())
+		return
+	}
 	var params a2aSendMessageParams
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		writeA2AError(w, req.ID, -32602, "invalid message params")
@@ -451,6 +456,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			RequirePlanApproval: requireApproval,
 			PlanDecision:        planDecision,
 			Caller:              caller,
+			ForwardedHeaders:    forwardedHeaders,
 		},
 		BeforeExecute: func(ctx context.Context, sess state.Session, msg string) (context.Context, string, func(), error) {
 			if len(fileParts) > 0 {

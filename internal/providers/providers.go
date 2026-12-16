@@ -51,6 +51,7 @@ type MCPServerConfig struct {
 	Name                    string             `json:"name"`
 	URL                     string             `json:"url"`
 	Headers                 map[string]string  `json:"headers,omitempty"`
+	ForwardHeaders          []string           `json:"forward_headers,omitempty"`
 	AuthMode                string             `json:"auth_mode,omitempty"`
 	AuthProviderID          string             `json:"auth_provider_id,omitempty"`
 	HeaderName              string             `json:"header_name,omitempty"`
