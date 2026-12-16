@@ -76,9 +76,9 @@ IAP_ENABLED="${IAP_ENABLED:-false}"
 IAP_VERIFY_JWT_AUDIENCE="${IAP_VERIFY_JWT_AUDIENCE:-}"
 PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
 ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-}"
-SANDBOX_ALLOW_EGRESS="${SANDBOX_ALLOW_EGRESS:-true}"
+SANDBOX_ALLOW_EGRESS="${SANDBOX_ALLOW_EGRESS:-false}"
 if [[ "${SANDBOX_ALLOW_EGRESS}" == "true" ]]; then
-  echo "WARNING: SANDBOX_ALLOW_EGRESS=true (default for the weather-briefing proving sample). Set SANDBOX_ALLOW_EGRESS=false if your fork does not need outbound sandbox network access (see issue #39 for governed egress)." >&2
+  echo "WARNING: SANDBOX_ALLOW_EGRESS=true enables outbound network access from Cloud Run Sandboxes (see issue #39 for governed egress)." >&2
 fi
 AGENT_REGISTRY_ENABLED="${AGENT_REGISTRY_ENABLED:-true}"
 AGENT_REGISTRY_FETCH_SERVICE_SPECS="${AGENT_REGISTRY_FETCH_SERVICE_SPECS:-true}"

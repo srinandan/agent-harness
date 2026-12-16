@@ -48,14 +48,14 @@ All remote MCP servers (including `agentregistry` and configured data-plane MCP 
 
 Because discovery runs per session without restarting the container, adding or removing a skill in Agent Registry takes effect on subsequent sessions.
 
-### 4. Proving scenario: 10-day weather forecast
+### 4. Proving scenario: weather briefing
 
 To keep the repository focused on the reusable harness rather than application logic, v1 ships one end-to-end sample:
 
-1. In session 1, the caller asks for a 10-day weather forecast for a city (such as Tokyo) and states a preference (Celsius and concise bullet summaries).
-2. The Brain uses the predetermined `skills/weather-briefing/SKILL.md` skill and discovers `open-meteo-forecast` lazily via Agent Registry MCP (or uses a pre-staged local copy offline). Open-Meteo requires no third-party API key.
-3. The Brain calls `stage_skill` if needed, then invokes `sandbox_exec` on the Hands MCP server to run the Python forecast script inside an ephemeral Cloud Run Sandbox mounted to the session's `subPath` workspace.
-4. In session 2, the caller asks for the 10-day forecast for another city without repeating preferences. The Brain recalls the saved unit and formatting preference from `MemoryStore` and applies it automatically.
+1. In session 1, the caller asks for current weather (or a multi-day forecast up to 10 days) for a city such as Tokyo and states a preference (Celsius and concise bullet summaries).
+2. The Brain uses the predetermined `skills/weather-briefing/SKILL.md` skill, calls `lookup_weather` on the bound Google Maps MCP server (`https://mapstools.googleapis.com/mcp`, authenticated via Agent Identity Auth Manager and `internal/mcpproxy` with zero API keys exposed to `agy acp` or Hands), and discovers `weather-forecast-summary` lazily via Agent Registry MCP.
+3. The Brain calls `stage_skill` if needed, writes the returned forecast JSON with `sandbox_write_file`, and invokes `sandbox_exec` on the Hands MCP server to run the offline Python summarizer inside an ephemeral Cloud Run Sandbox mounted to the session's `subPath` workspace (`SANDBOX_ALLOW_EGRESS=false` by default).
+4. In session 2, the caller asks for a multi-day forecast for another city without repeating preferences. The Brain recalls the saved unit and formatting preference from `MemoryStore` and applies it automatically.
 
 ### 5. Agent2Agent (A2A) discovery and invocation
 

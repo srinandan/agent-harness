@@ -13,12 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Packages and registers the dynamic open-meteo-forecast skill in Agent Registry.
+# Packages and registers the dynamic weather-forecast-summary skill in Agent Registry.
 set -euo pipefail
 
 PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
 LOCATION="${2:-${AGENT_REGISTRY_LOCATION:-global}}"
-SKILL_ID="open-meteo-forecast"
+SKILL_ID="weather-forecast-summary"
 SKILL_DIR="skills/${SKILL_ID}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
@@ -38,9 +38,10 @@ python3 - "${SKILL_DIR}" "${TMP_ZIP}" <<'PY'
 import os, sys, zipfile
 src, dst = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for root, _, files in os.walk(src):
+    for root, dirs, files in os.walk(src):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
         for name in sorted(files):
-            if name.startswith("."):
+            if name.startswith(".") or name.endswith(".pyc") or name.startswith("test_") or name.endswith("_test.py"):
                 continue
             full = os.path.join(root, name)
             rel = os.path.relpath(full, src)
@@ -70,8 +71,8 @@ if [[ -n "${EXISTING_ID}" ]]; then
     if gcloud alpha agent-registry skills update "${EXISTING_ID}" \
       --project="${PROJECT_ID}" \
       --location="${LOCATION}" \
-      --display-name="Open-Meteo 10-Day Forecast" \
-      --description="Fetches a 10-day weather forecast and summary stats via Open-Meteo (zero API keys)" \
+      --display-name="Weather Forecast Summary (Offline)" \
+      --description="Summarizes daily weather forecast JSON from Google Maps MCP lookup_weather offline inside the Hands sandbox (zero network access)" \
       --default-revision="projects/${PROJECT_ID}/locations/${LOCATION}/skills/${EXISTING_ID}/revisions/${REV_ID}" \
       --target-state=active 2>/dev/null; then
       break
@@ -82,8 +83,8 @@ else
   gcloud alpha agent-registry skills create "${SKILL_ID}" \
     --project="${PROJECT_ID}" \
     --location="${LOCATION}" \
-    --display-name="Open-Meteo 10-Day Forecast" \
-    --description="Fetches a 10-day weather forecast and summary stats via Open-Meteo (zero API keys)" \
+    --display-name="Weather Forecast Summary (Offline)" \
+    --description="Summarizes daily weather forecast JSON from Google Maps MCP lookup_weather offline inside the Hands sandbox (zero network access)" \
     --type=simple \
     --target-state=active \
     --payload="${TMP_ZIP}"
