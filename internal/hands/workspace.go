@@ -167,7 +167,7 @@ func RemoveSessionDir(root, sessionID string) error {
 // sessionDir.
 func WorkspaceDirSize(sessionDir string) (int64, error) {
 	var total int64
-	err := filepath.WalkDir(sessionDir, func(p string, d os.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(sessionDir, func(p string, d os.DirEntry, walkErr error) error { //nolint:gosec // sessionDir is bounded under the configured workspace root via EnsureSessionDir.
 		if walkErr != nil {
 			if os.IsNotExist(walkErr) {
 				return nil
