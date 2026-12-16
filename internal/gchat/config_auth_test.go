@@ -151,6 +151,11 @@ func TestLoadConfigAndValidate(t *testing.T) {
 			mutate:  func(c *Config) { c.MaxInflightTasks = 0 },
 			wantErr: "GCHAT_MAX_INFLIGHT_TASKS",
 		},
+		{
+			name:    "non-loopback http jwks URL rejected",
+			mutate:  func(c *Config) { c.OIDCJWKSURL = "http://jwks.example.com/certs" },
+			wantErr: "GCHAT_OIDC_JWKS_URL",
+		},
 	}
 
 	for _, tc := range cases {
@@ -162,6 +167,14 @@ func TestLoadConfigAndValidate(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})
+	}
+
+	for _, okJWKS := range []string{"https://jwks.example.com/certs", "http://127.0.0.1:8080/certs", "http://[::1]:8080/certs"} {
+		cfg := validTestConfig()
+		cfg.OIDCJWKSURL = okJWKS
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid OIDCJWKSURL %q, got %v", okJWKS, err)
+		}
 	}
 }
 

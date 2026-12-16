@@ -17,7 +17,9 @@ package gcpauth
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -115,5 +117,34 @@ func ApplyAuthHeaders(req *http.Request, token, quotaProject string) {
 	}
 	if quotaProject != "" {
 		req.Header.Set("x-goog-user-project", quotaProject)
+	}
+}
+
+// IsLoopbackHost reports whether host is localhost or a loopback IP address.
+func IsLoopbackHost(host string) bool {
+	h := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "]"), "[")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ValidateEndpointURL requires an https:// URL or an http:// loopback URL.
+func ValidateEndpointURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("must be a valid https:// URL")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if IsLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("http:// is only allowed for loopback hosts (localhost, 127.0.0.1, ::1)")
+	default:
+		return fmt.Errorf("unsupported scheme %q (must use https://)", u.Scheme)
 	}
 }

@@ -163,6 +163,11 @@ func (c Config) Validate() error {
 	if err := validateTargetURL(c.ChatAPIBaseURL); err != nil {
 		return fmt.Errorf("GCHAT_API_BASE_URL: %w", err)
 	}
+	if c.OIDCJWKSURL != "" {
+		if err := validateTargetURL(c.OIDCJWKSURL); err != nil {
+			return fmt.Errorf("GCHAT_OIDC_JWKS_URL: %w", err)
+		}
+	}
 	if c.MaxInflightTasks <= 0 || c.MaxInflightTasks > 1000 {
 		return fmt.Errorf("GCHAT_MAX_INFLIGHT_TASKS must be between 1 and 1000")
 	}

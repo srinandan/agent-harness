@@ -15,9 +15,12 @@
 package coordinator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -266,5 +269,73 @@ func TestCoordinatorCreateSessionTTLValidationAndForwarding(t *testing.T) {
 	}
 	if loaded.ExpiresAt.Sub(loaded.CreatedAt) != 48*time.Hour {
 		t.Fatalf("session TTL = %s, want 48h", loaded.ExpiresAt.Sub(loaded.CreatedAt))
+	}
+}
+
+type listFailingStore struct {
+	*state.InMemoryStore
+	listErr error
+}
+
+func (s listFailingStore) ListSessions(context.Context, state.ListSessionsOptions) (state.ListSessionsResult, error) {
+	return state.ListSessionsResult{}, s.listErr
+}
+
+func TestCoordinatorMaxSessionsPerOwnerFailsClosedOnLookupError(t *testing.T) {
+	ctx := context.Background()
+	mem := state.NewInMemoryStore()
+	coord := New(Dependencies{
+		Sessions:            listFailingStore{InMemoryStore: mem, listErr: errors.New("state backend unavailable")},
+		Memories:            mem,
+		Hands:               hands.NewLocalExecutor(t.TempDir()),
+		Harness:             brain.StubHarness{},
+		MaxSessionsPerOwner: 10,
+	})
+
+	_, err := coord.CreateSession(ctx, CreateSessionRequest{
+		SessionID:    "sess-quota-fail",
+		Scope:        "default",
+		OwnerSubject: "accounts.google.com:alice",
+	})
+	var coordErr *Error
+	if !errors.As(err, &coordErr) || coordErr.Kind != KindBadGateway || coordErr.Code != "state_error" {
+		t.Fatalf("CreateSession on quota lookup failure = %v, want KindBadGateway state_error", err)
+	}
+	if _, getErr := mem.GetSession(ctx, "sess-quota-fail"); !errors.Is(getErr, state.ErrNotFound) {
+		t.Fatalf("expected session not created on quota lookup failure, got %v", getErr)
+	}
+}
+
+type failingCloserHarness struct {
+	brain.StubHarness
+	closeErr error
+}
+
+func (h failingCloserHarness) CloseSession(context.Context, string) error {
+	return h.closeErr
+}
+
+func TestCoordinatorDeleteSessionLogsCloseSessionError(t *testing.T) {
+	ctx := context.Background()
+	mem := state.NewInMemoryStore()
+	var logBuf bytes.Buffer
+	coord := New(Dependencies{
+		Logger:   slog.New(slog.NewJSONHandler(&logBuf, nil)),
+		Sessions: mem,
+		Memories: mem,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness:  failingCloserHarness{closeErr: errors.New("close boom")},
+	})
+
+	alice := auth.CallerIdentity{Subject: "accounts.google.com:alice"}
+	sess, err := coord.CreateSession(ctx, CreateSessionRequest{OwnerSubject: alice.Subject})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := coord.DeleteSession(ctx, sess.SessionID, alice); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "close harness session failed") || !strings.Contains(logBuf.String(), "close boom") {
+		t.Fatalf("expected DeleteSession to log CloseSession error, got %q", logBuf.String())
 	}
 }

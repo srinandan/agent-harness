@@ -52,6 +52,7 @@ const (
 	defaultMCPProtocolVersion = "2025-03-26"
 	auditDriftTimeout         = 10 * time.Second
 	maxConcurrentDriftAudits  = 8
+	maxDriftAuditPages        = 20
 
 	defaultMaxLazyStates    = 1024
 	defaultLazyStateIdleTTL = 30 * time.Minute
@@ -718,48 +719,144 @@ func (p *Proxy) maybeAuditTier1Drift(
 			p.bgWG.Done()
 		}()
 
-		probeBody, err := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      "harness-drift-audit",
-			"method":  "tools/list",
-			"params":  map[string]any{},
-		})
-		if err != nil {
-			return
-		}
-		req, err := http.NewRequestWithContext(auditCtx, http.MethodPost, upstreamURL, bytes.NewReader(probeBody)) //nolint:gosec // Upstream MCP URL is validated against Agent Registry / SSRF-checked dialer.
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		if protoVer != "" {
-			req.Header.Set("MCP-Protocol-Version", protoVer)
-		}
-		if upstreamSessID != "" {
-			req.Header.Set("Mcp-Session-Id", upstreamSessID)
-		}
-		resp, err := p.roundTrip(auditCtx, req, upstreamURL, probeBody, true, target, nil, authRes)
-		if err != nil {
-			p.logger.WarnContext(auditCtx, "mcp_schema_drift_audit_failed",
-				"session_id", sessionID, "server_name", target.Name, "error", sanitizeErrorMessage(err))
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			return
-		}
-		raw, err := readDecompressedResponseBody(resp)
-		if err != nil {
-			return
-		}
-		liveJSON := extractFirstToolsListJSON(resp.Header.Get("Content-Type"), raw)
-		if len(liveJSON) == 0 {
-			return
-		}
-		p.detectAndRecordDrift(auditCtx, sessionID, target, liveJSON)
+		p.runTier1DriftAudit(auditCtx, sessionID, upstreamURL, target, authRes, upstreamSessID, protoVer)
 	}()
+}
+
+func (p *Proxy) runTier1DriftAudit(
+	ctx context.Context,
+	sessionID string,
+	upstreamURL string,
+	target upstreamTarget,
+	authRes auth.TokenResult,
+	upstreamSessID string,
+	protoVer string,
+) {
+	seenLive := make(map[string]struct{}, len(target.RegistryTools))
+	seenCursors := make(map[string]struct{})
+	cursor := ""
+	complete := false
+	pagesFetched := 0
+	truncationReason := ""
+
+	for page := range maxDriftAuditPages {
+		rawTools, nextCursor, ok := p.fetchTier1DriftAuditPage(
+			ctx, sessionID, upstreamURL, target, authRes, upstreamSessID, protoVer, cursor, page,
+		)
+		if !ok {
+			if pagesFetched > 0 {
+				truncationReason = "page_fetch_failed"
+			}
+			break
+		}
+		pagesFetched++
+		p.detectAndRecordDriftPage(ctx, sessionID, target, rawTools, seenLive)
+		if nextCursor == "" {
+			complete = true
+			break
+		}
+		if _, dup := seenCursors[nextCursor]; dup {
+			truncationReason = "repeated_cursor"
+			break
+		}
+		seenCursors[nextCursor] = struct{}{}
+		cursor = nextCursor
+	}
+	if !complete {
+		if truncationReason == "" && pagesFetched == maxDriftAuditPages {
+			truncationReason = "max_pages_exceeded"
+		}
+		if truncationReason != "" {
+			p.logger.WarnContext(ctx, "mcp_schema_drift_audit_truncated",
+				"session_id", sessionID,
+				"server_name", target.Name,
+				"reason", truncationReason,
+				"pages_fetched", pagesFetched,
+				"max_pages", maxDriftAuditPages,
+			)
+		}
+		return
+	}
+	for _, regTool := range target.RegistryTools {
+		if _, found := seenLive[regTool.Name]; !found {
+			p.recordDrift(ctx, sessionID, target.Name, "missing_tool", regTool.Name)
+		}
+	}
+}
+
+func (p *Proxy) fetchTier1DriftAuditPage(
+	ctx context.Context,
+	sessionID string,
+	upstreamURL string,
+	target upstreamTarget,
+	authRes auth.TokenResult,
+	upstreamSessID string,
+	protoVer string,
+	cursor string,
+	page int,
+) ([]any, string, bool) {
+	reqID := "harness-drift-audit"
+	if page > 0 {
+		reqID = fmt.Sprintf("harness-drift-audit-%d", page+1)
+	}
+	params := map[string]any{}
+	if cursor != "" {
+		params["cursor"] = cursor
+	}
+	probeBody, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"method":  "tools/list",
+		"params":  params,
+	})
+	if err != nil {
+		return nil, "", false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(probeBody)) //nolint:gosec // Upstream MCP URL is validated against Agent Registry / SSRF-checked dialer.
+	if err != nil {
+		return nil, "", false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if protoVer != "" {
+		req.Header.Set("MCP-Protocol-Version", protoVer)
+	}
+	if upstreamSessID != "" {
+		req.Header.Set("Mcp-Session-Id", upstreamSessID)
+	}
+	resp, err := p.roundTrip(ctx, req, upstreamURL, probeBody, true, target, nil, authRes)
+	if err != nil {
+		p.logger.WarnContext(ctx, "mcp_schema_drift_audit_failed",
+			"session_id", sessionID, "server_name", target.Name, "error", sanitizeErrorMessage(err))
+		return nil, "", false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, "", false
+	}
+	raw, err := readDecompressedResponseBody(resp)
+	if err != nil {
+		return nil, "", false
+	}
+	liveJSON := extractFirstToolsListJSON(resp.Header.Get("Content-Type"), raw)
+	if len(liveJSON) == 0 {
+		return nil, "", false
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(liveJSON, &doc); err != nil {
+		return nil, "", false
+	}
+	result, ok := doc["result"].(map[string]any)
+	if !ok {
+		return nil, "", false
+	}
+	rawTools, ok := result["tools"].([]any)
+	if !ok {
+		return nil, "", false
+	}
+	nextCursor, _ := result["nextCursor"].(string)
+	return rawTools, nextCursor, true
 }
 
 func (p *Proxy) cancelSessionAudits(sessionID string) {
@@ -936,20 +1033,7 @@ func (p *Proxy) filterAndPinToolsListJSON(
 	return out, nil
 }
 
-func (p *Proxy) detectAndRecordDrift(ctx context.Context, sessionID string, target upstreamTarget, raw []byte) {
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return
-	}
-	result, ok := doc["result"].(map[string]any)
-	if !ok {
-		return
-	}
-	rawTools, ok := result["tools"].([]any)
-	if !ok {
-		return
-	}
-	seenLive := make(map[string]struct{}, len(rawTools))
+func (p *Proxy) detectAndRecordDriftPage(ctx context.Context, sessionID string, target upstreamTarget, rawTools []any, seenLive map[string]struct{}) {
 	for _, entry := range rawTools {
 		toolMap, ok := entry.(map[string]any)
 		if !ok {
@@ -986,11 +1070,6 @@ func (p *Proxy) detectAndRecordDrift(ctx context.Context, sessionID string, targ
 			if !reflect.DeepEqual(liveSchema, regTool.InputSchema) {
 				p.recordDrift(ctx, sessionID, target.Name, "schema_changed", name)
 			}
-		}
-	}
-	for _, regTool := range target.RegistryTools {
-		if _, found := seenLive[regTool.Name]; !found {
-			p.recordDrift(ctx, sessionID, target.Name, "missing_tool", regTool.Name)
 		}
 	}
 }

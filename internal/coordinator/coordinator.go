@@ -425,8 +425,15 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 	if owner != "" && c.deps.MaxSessionsPerOwner > 0 {
 		count, countErr := c.countOwnerSessions(ctx, owner, c.deps.MaxSessionsPerOwner)
 		if countErr != nil {
-			c.deps.Logger.WarnContext(ctx, "count owner sessions for quota failed", "error", countErr)
-		} else if count >= c.deps.MaxSessionsPerOwner {
+			c.deps.Logger.ErrorContext(ctx, "count owner sessions for quota failed", "error", countErr)
+			return state.Session{}, &Error{
+				Code:    "state_error",
+				Kind:    KindBadGateway,
+				Message: "failed to verify owner session quota",
+				Err:     countErr,
+			}
+		}
+		if count >= c.deps.MaxSessionsPerOwner {
 			return state.Session{}, &Error{
 				Code:    "session_quota_exceeded",
 				Kind:    KindTooManyRequests,
@@ -713,10 +720,16 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 		}
 	}
 
-	if req.Options.PlanDecision != nil {
-		if _, hasPending := PendingPlanFromSession(sess); !hasPending {
-			return sess, TurnOutcome{}, &Error{Code: "no_pending_plan", Kind: KindConflict, Message: "no pending plan awaiting decision on this session"}
+	if pending, hasPending := PendingPlanFromSession(sess); hasPending {
+		if _, rejected, _ := resolvePlanDecisionIntent(true, req.Message, req.Options.PlanDecision); pending.Executing && !rejected {
+			return sess, TurnOutcome{}, &Error{
+				Code:    "plan_already_executing",
+				Kind:    KindConflict,
+				Message: "pending plan is already executing or may have partially run; cancel it before retrying",
+			}
 		}
+	} else if req.Options.PlanDecision != nil {
+		return sess, TurnOutcome{}, &Error{Code: "no_pending_plan", Kind: KindConflict, Message: "no pending plan awaiting decision on this session"}
 	}
 
 	turnCtx := ctx
@@ -788,12 +801,21 @@ func (c *Coordinator) executeTurnWithBaseline(
 		rawMode = strings.TrimSpace(sess.ExecutionMode)
 	}
 	mode, _ := NormalizeExecutionMode(rawMode)
-	_, hasPending := PendingPlanFromSession(sess)
+	pending, hasPending := PendingPlanFromSession(sess)
 	if opts.PlanDecision != nil && !hasPending {
 		return TurnOutcome{
 			SessionID: sess.SessionID,
 			ErrCode:   "no_pending_plan",
 			Err:       errors.New("no pending plan awaiting decision on this session"),
+		}
+	}
+	if hasPending && pending.Executing {
+		if _, rejected, _ := resolvePlanDecisionIntent(true, message, opts.PlanDecision); !rejected {
+			return TurnOutcome{
+				SessionID: sess.SessionID,
+				ErrCode:   "plan_already_executing",
+				Err:       errors.New("pending plan is already executing or may have partially run; cancel it before retrying"),
+			}
 		}
 	}
 	if mode == ExecutionModePlanExecuteReview || hasPending {

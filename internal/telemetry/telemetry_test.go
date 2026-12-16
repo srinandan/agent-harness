@@ -539,6 +539,58 @@ func TestSetupModesAndADCRoundTripper(t *testing.T) {
 	}
 }
 
+type panicRoundTripper struct {
+	called bool
+}
+
+func (p *panicRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	p.called = true
+	return nil, errors.New("unexpected upstream call")
+}
+
+func TestOTLPRejectsNonLoopbackHTTPAndNeverAttachesADCOnHTTP(t *testing.T) {
+	ctx := context.Background()
+	for _, bad := range []string{
+		"http://telemetry.googleapis.com",
+		"HTTP://telemetry.googleapis.com/v1/traces",
+		"http://collector.example:4318",
+		"http://127.0.0.1@evil.example:4318",
+		"ftp://collector.example:4318",
+	} {
+		if _, err := Setup(ctx, Config{Mode: "otlp", OTLPEndpoint: bad}); err == nil {
+			t.Fatalf("Setup(otlp, %q) expected error, got nil", bad)
+		}
+	}
+
+	// Loopback http:// and https:// endpoints are accepted.
+	for _, good := range []string{
+		"http://localhost:4318",
+		"http://127.0.0.1:4318",
+		"http://[::1]:4318",
+		"https://telemetry.googleapis.com",
+	} {
+		prov, err := Setup(ctx, Config{Mode: "otlp", OTLPEndpoint: good, Tokens: fakeTokenProvider{token: "unused"}})
+		if err != nil {
+			t.Fatalf("Setup(otlp, %q) unexpected error: %v", good, err)
+		}
+		_ = prov.Shutdown(ctx)
+	}
+
+	// Defense-in-depth: adcRoundTripper itself refuses non-loopback http:// endpoints.
+	base := &panicRoundTripper{}
+	rt := &adcRoundTripper{base: base, tokens: fakeTokenProvider{token: "secret-adc"}, projectID: "proj-1"}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://telemetry.googleapis.com/v1/traces", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RoundTrip(req); err == nil {
+		t.Fatal("expected adcRoundTripper to reject http://telemetry.googleapis.com")
+	}
+	if base.called {
+		t.Fatal("base transport must not be called for rejected http:// endpoint")
+	}
+}
+
 func assertAttr(t *testing.T, attrs []attribute.KeyValue, key, want string) {
 	t.Helper()
 	for _, a := range attrs {

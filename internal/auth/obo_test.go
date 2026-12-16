@@ -513,6 +513,31 @@ func TestSTSProvider(t *testing.T) {
 	if _, err := NewSTSProvider(STSConfig{TokenEndpoint: "ftp://bad"}); err == nil {
 		t.Fatal("expected error for invalid scheme")
 	}
+	for _, bad := range []string{
+		"http://sts.example/token",
+		"HTTP://sts.example/token",
+		"http://127.0.0.1@evil.example/token",
+		"http://169.254.169.254/token",
+	} {
+		if _, err := NewSTSProvider(STSConfig{TokenEndpoint: bad}); err == nil {
+			t.Fatalf("expected error for non-loopback STS token_endpoint %q", bad)
+		}
+		if _, err := NewAuthManagerProvider(AuthManagerConfig{ProjectID: "p", BaseURL: bad}); err == nil {
+			t.Fatalf("expected error for non-loopback AuthManager base_url %q", bad)
+		}
+	}
+	for _, good := range []string{
+		"https://sts.example/token",
+		"http://localhost:8080/token",
+		"http://[::1]:8080/token",
+	} {
+		if _, err := NewSTSProvider(STSConfig{TokenEndpoint: good}); err != nil {
+			t.Fatalf("expected valid STS token_endpoint %q, got %v", good, err)
+		}
+		if _, err := NewAuthManagerProvider(AuthManagerConfig{ProjectID: "p", BaseURL: good}); err != nil {
+			t.Fatalf("expected valid AuthManager base_url %q, got %v", good, err)
+		}
+	}
 
 	var gotGrant, gotSubjectTok, gotAudience, gotScope, gotBasicUser, gotBasicPass string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

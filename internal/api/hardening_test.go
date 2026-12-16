@@ -575,7 +575,9 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 			t.Fatalf("expected revised feedback to re-plan and pause for approval, got %s", r2.Body.String())
 		}
 
-		// 3. First approval hits transient error -> pendingPlan must NOT be lost!
+		// 3. First approval hits transient error -> pendingPlan must NOT be lost,
+		// and a blind retry approve must fail closed with 409 plan_already_executing
+		// (B-2 / L-08) until the caller explicitly cancels.
 		r3 := httptest.NewRecorder()
 		handler.ServeHTTP(r3, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"approve"}`)))
@@ -586,14 +588,37 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 			t.Fatal("pendingPlan was destructively popped before Phase 2 succeeded")
 		}
 
-		// 4. Retry approval succeeds using resumed.Model and persists original goal (not "approve").
 		r4 := httptest.NewRecorder()
 		handler.ServeHTTP(r4, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
 			strings.NewReader(`{"message":"approve"}`)))
-		if !strings.Contains(r4.Body.String(), "event: done\n") || !strings.Contains(r4.Body.String(), "Final report with charts.") {
-			t.Fatalf("expected completed turn on retry approve, got %s", r4.Body.String())
+		if r4.Code != http.StatusConflict || !strings.Contains(r4.Body.String(), `"plan_already_executing"`) {
+			t.Fatalf("expected 409 plan_already_executing on blind retry approve, got %d %s", r4.Code, r4.Body.String())
 		}
-		if testHasPendingPlan(srv, sess.SessionID) {
+
+		// Explicit cancel clears the executing pending plan so the caller can recover.
+		rCancel := httptest.NewRecorder()
+		handler.ServeHTTP(rCancel, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
+			strings.NewReader(`{"message":"cancel"}`)))
+		if !strings.Contains(rCancel.Body.String(), "Plan canceled") || testHasPendingPlan(srv, sess.SessionID) {
+			t.Fatalf("expected cancel to clear executing pendingPlan, got %d %s", rCancel.Code, rCancel.Body.String())
+		}
+
+		// 4. Clean plan approval honors resumed.Model, persists original goal (not "approve"),
+		// and clears pendingPlan after successful completion.
+		sess2 := testCreateSession(t, srv, "sess_plan_fix_2", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
+		r5 := httptest.NewRecorder()
+		handler.ServeHTTP(r5, newJSONPost("/v1/sessions/"+sess2.SessionID+"/messages",
+			strings.NewReader(`{"message":"Build Q4 report","model":"gemini-custom-plan","require_plan_approval":true}`)))
+		if !strings.Contains(r5.Body.String(), "event: plan_pending_approval\n") {
+			t.Fatalf("expected plan_pending_approval on sess2, got %s", r5.Body.String())
+		}
+		r6 := httptest.NewRecorder()
+		handler.ServeHTTP(r6, newJSONPost("/v1/sessions/"+sess2.SessionID+"/messages",
+			strings.NewReader(`{"message":"approve"}`)))
+		if !strings.Contains(r6.Body.String(), "event: done\n") || !strings.Contains(r6.Body.String(), "Final report with charts.") {
+			t.Fatalf("expected completed turn on approve, got %s", r6.Body.String())
+		}
+		if testHasPendingPlan(srv, sess2.SessionID) {
 			t.Fatal("pendingPlan should be cleared after successful completion")
 		}
 
@@ -604,7 +629,7 @@ func TestPlanModeLifecycleFixes(t *testing.T) {
 			t.Fatalf("resumed execute model = %q, want gemini-custom-plan", lastModel)
 		}
 
-		saved, err := store.GetSession(context.Background(), sess.SessionID)
+		saved, err := store.GetSession(context.Background(), sess2.SessionID)
 		if err != nil {
 			t.Fatal(err)
 		}

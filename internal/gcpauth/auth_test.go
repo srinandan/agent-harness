@@ -101,3 +101,43 @@ func TestADCTokenProvider_UsesBackgroundContextAndScopes(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateEndpointURLAndVerifiersRejectNonLoopbackHTTP(t *testing.T) {
+	for _, good := range []string{
+		"https://www.googleapis.com/oauth2/v3/certs",
+		"http://localhost:8080/certs",
+		"http://127.0.0.1:8080/certs",
+		"http://[::1]:8080/certs",
+	} {
+		if err := ValidateEndpointURL(good); err != nil {
+			t.Fatalf("ValidateEndpointURL(%q) unexpected err: %v", good, err)
+		}
+		if _, err := NewGoogleOIDCVerifier(OIDCVerifierConfig{Audience: "aud", JWKSURL: good}); err != nil {
+			t.Fatalf("NewGoogleOIDCVerifier(%q) unexpected err: %v", good, err)
+		}
+		if _, err := NewIAPVerifier(IAPVerifierConfig{Audience: "aud", JWKSURL: good}); err != nil {
+			t.Fatalf("NewIAPVerifier(%q) unexpected err: %v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"http://jwks.example.com/certs",
+		"HTTP://jwks.example.com/certs",
+		"http://127.0.0.1@evil.example/certs",
+		"http://169.254.169.254/certs",
+		"http:///nohost",
+		"ftp://jwks.example.com/certs",
+	} {
+		if err := ValidateEndpointURL(bad); err == nil {
+			t.Fatalf("ValidateEndpointURL(%q) expected error, got nil", bad)
+		}
+		if bad != "" {
+			if _, err := NewGoogleOIDCVerifier(OIDCVerifierConfig{Audience: "aud", JWKSURL: bad}); err == nil {
+				t.Fatalf("NewGoogleOIDCVerifier(%q) expected error, got nil", bad)
+			}
+			if _, err := NewIAPVerifier(IAPVerifierConfig{Audience: "aud", JWKSURL: bad}); err == nil {
+				t.Fatalf("NewIAPVerifier(%q) expected error, got nil", bad)
+			}
+		}
+	}
+}
