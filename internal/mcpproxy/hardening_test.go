@@ -277,7 +277,10 @@ func TestUpstreamURLValidationAndToolResponseGuardrail(t *testing.T) {
 func TestSchemaInlinerHandlesRecursiveAndDAGBudget(t *testing.T) {
 	// 1. Recursive schema must not leave a dangling $ref after $defs is stripped.
 	recursive := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"tree","inputSchema":{"type":"object","$defs":{"Node":{"type":"object","properties":{"child":{"$ref":"#/$defs/Node","description":"nested"}}}},"properties":{"root":{"$ref":"#/$defs/Node"}}}}]}}`
-	rewritten, modified := inlineToolsListSchemaRefs([]byte(recursive))
+	rewritten, modified, err := inlineToolsListSchemaRefs([]byte(recursive))
+	if err != nil {
+		t.Fatalf("unexpected error on recursive schema: %v", err)
+	}
 	if !modified {
 		t.Fatal("expected recursive schema to be modified")
 	}
@@ -318,7 +321,10 @@ func TestSchemaInlinerHandlesRecursiveAndDAGBudget(t *testing.T) {
 		},
 	}
 	rawDAG, _ := json.Marshal(doc)
-	dagOut, ok := inlineToolsListSchemaRefs(rawDAG)
+	dagOut, ok, err := inlineToolsListSchemaRefs(rawDAG)
+	if err != nil {
+		t.Fatalf("unexpected error on DAG schema: %v", err)
+	}
 	if !ok {
 		t.Fatal("expected DAG schema to be rewritten")
 	}

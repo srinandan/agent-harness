@@ -61,7 +61,9 @@ type harnessPhaseOutcome struct {
 
 func (c *Coordinator) prepareSessionProviders(ctx context.Context, sess state.Session, refreshProviders bool) ([]brain.MCPServerSpec, []string) {
 	if refreshProviders {
-		c.invalidateBindingsCache()
+		if sess.UseRegistry {
+			c.invalidateBindingsCache()
+		}
 		refreshedSkills, mcpSpecs, err := c.resolveAndStageProvidersWithSpecs(ctx, sess.SessionID, nil, sess.UseRegistry)
 		if err == nil {
 			return mcpSpecs, refreshedSkills

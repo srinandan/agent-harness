@@ -35,6 +35,7 @@ type jsonRPCHeader struct {
 var (
 	errStrictJSONSyntax = errors.New("invalid JSON-RPC payload")
 	errStrictJSONKey    = errors.New("duplicate or case-colliding JSON-RPC key")
+	errStrictJSONDepth  = errors.New("JSON nesting depth exceeded")
 )
 
 // parseSingleJSONRPCObject strictly parses a single JSON-RPC object body using
@@ -51,7 +52,7 @@ func parseSingleJSONRPCObject(raw []byte) (jsonRPCHeader, []byte, bool) {
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 
-	val, err := parseStrictJSONValue(dec, 0, false)
+	val, err := parseStrictJSONValue(dec, 0, false, true)
 	if err != nil {
 		return jsonRPCHeader{}, nil, false
 	}
@@ -92,9 +93,25 @@ func parseSingleJSONRPCObject(raw []byte) (jsonRPCHeader, []byte, bool) {
 	return hdr, canonical, true
 }
 
-func parseStrictJSONValue(dec *json.Decoder, depth int, inParams bool) (any, error) {
-	if depth > maxJSONRPCDepth {
+// parseJSONNoDuplicateKeys parses a single JSON value while rejecting exact
+// duplicate object keys at every nesting depth and trailing tokens, without
+// imposing JSON-RPC request control-key casing rules on response payloads.
+func parseJSONNoDuplicateKeys(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	val, err := parseStrictJSONValue(dec, 0, false, false)
+	if err != nil {
+		return nil, err
+	}
+	if _, trailingErr := dec.Token(); !errors.Is(trailingErr, io.EOF) {
 		return nil, errStrictJSONSyntax
+	}
+	return val, nil
+}
+
+func parseStrictJSONValue(dec *json.Decoder, depth int, inParams, strictControlKeys bool) (any, error) {
+	if depth > maxJSONRPCDepth {
+		return nil, errStrictJSONDepth
 	}
 	tok, err := dec.Token()
 	if err != nil {
@@ -110,7 +127,7 @@ func parseStrictJSONValue(dec *json.Decoder, depth int, inParams bool) (any, err
 		obj := make(map[string]any)
 		seenExact := make(map[string]struct{})
 		var seenFold map[string]struct{}
-		checkFold := depth == 0 || inParams
+		checkFold := strictControlKeys && (depth == 0 || inParams)
 		if checkFold {
 			seenFold = make(map[string]struct{})
 		}
@@ -142,8 +159,8 @@ func parseStrictJSONValue(dec *json.Decoder, depth int, inParams bool) (any, err
 				}
 			}
 
-			childInParams := depth == 0 && key == "params"
-			val, err := parseStrictJSONValue(dec, depth+1, childInParams)
+			childInParams := strictControlKeys && depth == 0 && key == "params"
+			val, err := parseStrictJSONValue(dec, depth+1, childInParams, strictControlKeys)
 			if err != nil {
 				return nil, err
 			}
@@ -161,7 +178,7 @@ func parseStrictJSONValue(dec *json.Decoder, depth int, inParams bool) (any, err
 	case '[':
 		arr := make([]any, 0)
 		for dec.More() {
-			elem, err := parseStrictJSONValue(dec, depth+1, false)
+			elem, err := parseStrictJSONValue(dec, depth+1, false, strictControlKeys)
 			if err != nil {
 				return nil, err
 			}
@@ -210,7 +227,7 @@ func extractToolCallName(params json.RawMessage) (string, bool) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-	val, err := parseStrictJSONValue(dec, 1, true)
+	val, err := parseStrictJSONValue(dec, 1, true, true)
 	if err != nil {
 		return "", false
 	}

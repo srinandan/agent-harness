@@ -27,10 +27,15 @@ import (
 	"time"
 )
 
-var (
-	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
-	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
-)
+var disallowedUpstreamPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / future use
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use prefix
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 IPv4-translated addresses
+}
 
 func isCloudRunRuntime() bool {
 	return strings.TrimSpace(os.Getenv("K_SERVICE")) != ""
@@ -47,8 +52,10 @@ func isDisallowedUpstreamIP(addr netip.Addr, allowLoopback bool) bool {
 	if a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsPrivate() {
 		return true
 	}
-	if cgnatPrefix.Contains(a) || benchmarkPrefix.Contains(a) {
-		return true
+	for _, prefix := range disallowedUpstreamPrefixes {
+		if prefix.Contains(a) {
+			return true
+		}
 	}
 	return false
 }
@@ -71,6 +78,11 @@ func newSafeProxyTransport(lookup ipLookupFunc) *http.Transport {
 	} else {
 		tr = &http.Transport{}
 	}
+	tr.Proxy = nil
+	tr.MaxIdleConns = 100
+	tr.MaxIdleConnsPerHost = 32
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ResponseHeaderTimeout = 30 * time.Second
 	dialer := &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -129,6 +141,9 @@ func validateUpstreamURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return nil, errors.New("malformed url")
+	}
+	if u.User != nil {
+		return nil, errors.New("userinfo not allowed in upstream url")
 	}
 	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {

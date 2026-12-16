@@ -624,7 +624,6 @@ func buildAndStartMCPProxy(
 		QuotaProject:      cfg.GoogleCloudProject,
 		EmptySpecPolicy:   cfg.MCPSchemaEmptySpecPolicy,
 		AuditDrift:        cfg.MCPSchemaAuditDrift,
-		Transport:         sharedTransport,
 		GenAI:             genAI,
 		Logger:            logger,
 	})

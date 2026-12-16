@@ -78,7 +78,10 @@ func TestInlineToolsListSchemaRefs(t *testing.T) {
 			}
 		}`)
 
-		out, modified := inlineToolsListSchemaRefs(raw)
+		out, modified, err := inlineToolsListSchemaRefs(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !modified {
 			t.Fatal("expected modified=true")
 		}
@@ -138,7 +141,10 @@ func TestInlineToolsListSchemaRefs(t *testing.T) {
 			}
 		}`)
 
-		out, modified := inlineToolsListSchemaRefs(raw)
+		out, modified, err := inlineToolsListSchemaRefs(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !modified {
 			t.Fatal("expected modified=true")
 		}
@@ -149,9 +155,9 @@ func TestInlineToolsListSchemaRefs(t *testing.T) {
 
 	t.Run("returns unmodified when no $defs or definitions present", func(t *testing.T) {
 		raw := []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"simple","inputSchema":{"type":"object"}}]}}`)
-		out, modified := inlineToolsListSchemaRefs(raw)
-		if modified || !bytes.Equal(out, raw) {
-			t.Fatalf("expected untouched response, modified=%v", modified)
+		out, modified, err := inlineToolsListSchemaRefs(raw)
+		if err != nil || modified || !bytes.Equal(out, raw) {
+			t.Fatalf("expected untouched response, modified=%v err=%v", modified, err)
 		}
 	})
 }

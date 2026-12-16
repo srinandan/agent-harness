@@ -440,6 +440,9 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 		c.deps.Logger.ErrorContext(ctx, "clean pre-existing workspace failed", "session_id", sessionID, "error", err)
 		return state.Session{}, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to clean session workspace", Err: err}
 	}
+	if c.hasMCPProxy() {
+		c.deps.MCPProxy.RemoveSession(sessionID)
+	}
 	if _, err := c.deps.Hands.PrepareWorkspace(ctx, sessionID); err != nil {
 		c.deps.Logger.ErrorContext(ctx, "prepare workspace failed", "session_id", sessionID, "error", err)
 		return state.Session{}, &Error{Code: "workspace_error", Kind: KindInternal, Message: "failed to prepare session workspace", Err: err}

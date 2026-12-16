@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -30,6 +32,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
@@ -43,6 +46,7 @@ const (
 	maxExtractedFileBytes               = 4 << 20    // 4 MiB per file cap
 	maxExtractedTotalBytes              = 16 << 20   // 16 MiB total uncompressed cap
 	maxExtractedFiles                   = 256        // max regular file entries per skill archive
+	maxZipEntries                       = 1024       // max total ZIP entries (including directories)
 	maxToolSpecBytes                    = 150 * 1024 // 150 KiB Agent Registry TOOL_SPEC cap (ADR-0022)
 	defaultMaxCachedRevisions           = 64
 	defaultBindingsCacheTTL             = 60 * time.Second
@@ -109,7 +113,7 @@ var (
 	skillShortIDPattern    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 	skillFullPattern       = regexp.MustCompile(`^projects/([a-zA-Z0-9._-]+)/locations/([a-zA-Z0-9._-]+)/skills/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
 	revisionNamePattern    = regexp.MustCompile(`^projects/([a-zA-Z0-9._-]+)/locations/([a-zA-Z0-9._-]+)/skills/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})/revisions/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
-	serviceResourcePattern = regexp.MustCompile(`^projects/[a-zA-Z0-9._-]+/locations/[a-zA-Z0-9._-]+/services/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	serviceResourcePattern = regexp.MustCompile(`^projects/([a-zA-Z0-9-]+)/locations/([a-zA-Z0-9-]+)/services/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$`)
 )
 
 // AgentRegistryConfig configures the Agent Registry REST and MCP provider.
@@ -150,8 +154,9 @@ type AgentRegistryProvider struct {
 	tokens                      gcpauth.TokenProvider
 	logger                      *slog.Logger
 
-	sourceURNMu sync.RWMutex
-	sourceURN   string
+	sourceURNMu     sync.RWMutex
+	staticSourceURN string
+	sourceURN       string
 
 	bindingsMu       sync.Mutex
 	cachedBindings   []MCPServerConfig
@@ -219,13 +224,15 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 	if logger == nil {
 		logger = slog.Default()
 	}
+	staticSourceURN := strings.TrimSpace(cfg.SourceAgentURN)
 	return &AgentRegistryProvider{
 		projectID:                   cfg.ProjectID,
 		location:                    loc,
 		baseURL:                     baseURL,
 		bindingsBaseURL:             bindingsBaseURL,
 		bindingsLocation:            bindingsLoc,
-		sourceURN:                   strings.TrimSpace(cfg.SourceAgentURN),
+		staticSourceURN:             staticSourceURN,
+		sourceURN:                   staticSourceURN,
 		sourceServiceName:           strings.TrimSpace(cfg.SourceServiceName),
 		mcpURL:                      mcpURL,
 		disableServiceToolSpecFetch: cfg.DisableServiceToolSpecFetch,
@@ -534,6 +541,10 @@ func (p *AgentRegistryProvider) InvalidateBindingsCache() {
 	p.bindingsCachedAt = time.Time{}
 	p.hasBindingsCache = false
 	p.bindingsMu.Unlock()
+
+	p.sourceURNMu.Lock()
+	p.sourceURN = p.staticSourceURN
+	p.sourceURNMu.Unlock()
 }
 
 // ListBoundMCPServers queries Agent Registry `bindings:fetchAvailable` for this
@@ -574,6 +585,9 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 		}
 	}
 	if len(mcpBindings) == 0 {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		p.storeBindingsCache([]MCPServerConfig{})
 		return []MCPServerConfig{}, nil
 	}
@@ -607,6 +621,7 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 	}
 
 	out := make([]MCPServerConfig, len(candidates))
+	var hadTransientErr atomic.Bool
 	if len(candidates) > 0 {
 		workers := min(maxRegistryFetchWorkers, len(candidates))
 		jobs := make(chan int, len(candidates))
@@ -621,8 +636,14 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 			go func() {
 				defer wg.Done()
 				for idx := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
 					c := candidates[idx]
-					tools, specSource, authoritative := p.resolveMCPServerTools(ctx, c.srv)
+					tools, specSource, authoritative, transient := p.resolveMCPServerTools(ctx, c.srv)
+					if transient {
+						hadTransientErr.Store(true)
+					}
 					spec := MCPServerConfig{
 						Name:                    boundMCPServerName(c.srv),
 						URL:                     c.httpURL,
@@ -652,7 +673,12 @@ func (p *AgentRegistryProvider) ListBoundMCPServers(ctx context.Context) ([]MCPS
 		}
 		wg.Wait()
 	}
-	p.storeBindingsCache(out)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !hadTransientErr.Load() {
+		p.storeBindingsCache(out)
+	}
 	return out, nil
 }
 
@@ -729,28 +755,50 @@ func deepCloneValue(v any) any {
 	}
 }
 
-func (p *AgentRegistryProvider) resolveMCPServerTools(ctx context.Context, srv arMCPServer) ([]RegistryToolSpec, string, bool) {
+func (p *AgentRegistryProvider) resolveMCPServerTools(ctx context.Context, srv arMCPServer) ([]RegistryToolSpec, string, bool, bool) {
+	hadTransientErr := false
 	if !p.disableServiceToolSpecFetch {
-		if svcResource, ok := extractServiceResourceName(srv.Attributes); ok {
+		if svcResource, ok := p.extractServiceResourceName(srv.Attributes); ok {
 			tools, authoritative, err := p.fetchServiceToolSpec(ctx, svcResource)
 			if err != nil {
+				if ctx.Err() != nil || isTransientToolSpecError(err) {
+					hadTransientErr = true
+				}
 				p.logger.WarnContext(ctx, "agent registry service TOOL_SPEC lookup failed; falling back to McpServer.tools",
 					"server_name", boundMCPServerName(srv),
 					"service_resource", svcResource,
 					"error", err,
 				)
 			} else if len(tools) > 0 {
-				return tools, "service_tool_spec", authoritative
+				return tools, "service_tool_spec", authoritative, false
 			}
 		}
 	}
 	if tools := normalizeRegistryTools(srv.Tools); len(tools) > 0 {
-		return tools, "mcp_server_tools", allToolsHaveInputSchema(tools)
+		return tools, "mcp_server_tools", allToolsHaveInputSchema(tools), hadTransientErr
 	}
-	return nil, "none", false
+	return nil, "none", false, hadTransientErr
 }
 
-func extractServiceResourceName(attrs map[string]json.RawMessage) (string, bool) {
+func isTransientToolSpecError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var httpErr *httpStatusError
+	if errors.As(err, &httpErr) {
+		return httpErr.status == http.StatusTooManyRequests ||
+			httpErr.status == http.StatusRequestTimeout ||
+			httpErr.status >= http.StatusInternalServerError
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+func (p *AgentRegistryProvider) extractServiceResourceName(attrs map[string]json.RawMessage) (string, bool) {
 	if len(attrs) == 0 {
 		return "", false
 	}
@@ -771,7 +819,18 @@ func extractServiceResourceName(attrs map[string]json.RawMessage) (string, bool)
 		return "", false
 	}
 	rel = strings.TrimLeft(rel, "/")
-	if !serviceResourcePattern.MatchString(rel) {
+	m := serviceResourcePattern.FindStringSubmatch(rel)
+	if m == nil {
+		return "", false
+	}
+	if m[1] != p.projectID {
+		return "", false
+	}
+	loc := m[2]
+	if loc != p.bindingsLocation && loc != p.location && loc != "global" {
+		return "", false
+	}
+	if strings.Contains(m[3], "..") {
 		return "", false
 	}
 	return rel, true
@@ -886,20 +945,28 @@ func (p *AgentRegistryProvider) resolveSourceAgentURN(ctx context.Context) (stri
 	endpoint := fmt.Sprintf("%s/projects/%s/locations/%s/agents", p.bindingsBaseURL, p.projectID, p.bindingsLocation)
 	pageToken := ""
 	svcSuffix := "/services/" + p.sourceServiceName
+	var fallbackURN string
 	for {
 		var page arListAgentsResponse
 		if err := p.getJSON(ctx, endpoint, pageToken, &page); err != nil {
 			return "", fmt.Errorf("agent registry list agents for source URN: %w", err)
 		}
 		for _, ag := range page.Agents {
-			if strings.TrimSpace(ag.AgentID) == "" {
+			agentID := strings.TrimSpace(ag.AgentID)
+			if agentID == "" {
 				continue
 			}
-			if matchesServiceAgent(ag, p.sourceServiceName, svcSuffix) {
+			// Pass 1: prefer an exact Cloud Run RuntimeReference pinned to this
+			// project and configured location(s).
+			if matchesExactServiceAgent(ag, p.projectID, p.sourceServiceName, p.bindingsLocation, p.location) {
 				p.sourceURNMu.Lock()
-				p.sourceURN = strings.TrimSpace(ag.AgentID)
+				p.sourceURN = agentID
 				p.sourceURNMu.Unlock()
-				return strings.TrimSpace(ag.AgentID), nil
+				return agentID, nil
+			}
+			// Pass 2 candidate: retain the first fallback suffix/displayName/ID match.
+			if fallbackURN == "" && matchesServiceAgent(ag, p.sourceServiceName, svcSuffix) {
+				fallbackURN = agentID
 			}
 		}
 		if page.NextPageToken == "" {
@@ -907,7 +974,40 @@ func (p *AgentRegistryProvider) resolveSourceAgentURN(ctx context.Context) (stri
 		}
 		pageToken = page.NextPageToken
 	}
+	if fallbackURN != "" {
+		p.sourceURNMu.Lock()
+		p.sourceURN = fallbackURN
+		p.sourceURNMu.Unlock()
+		return fallbackURN, nil
+	}
 	return "", nil
+}
+
+func matchesExactServiceAgent(ag arAgent, projectID, serviceName string, locations ...string) bool {
+	if projectID == "" || serviceName == "" {
+		return false
+	}
+	rawRef, ok := ag.Attributes["agentregistry.googleapis.com/system/RuntimeReference"]
+	if !ok {
+		return false
+	}
+	var ref struct {
+		URI string `json:"uri"`
+	}
+	if json.Unmarshal(rawRef, &ref) != nil {
+		return false
+	}
+	uri := strings.TrimRight(strings.TrimSpace(ref.URI), "/")
+	for _, loc := range locations {
+		if loc == "" {
+			continue
+		}
+		want := fmt.Sprintf("//run.googleapis.com/projects/%s/locations/%s/services/%s", projectID, loc, serviceName)
+		if uri == want {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesServiceAgent(ag arAgent, serviceName, svcSuffix string) bool {
@@ -1143,17 +1243,27 @@ func extractZipSafely(zipBytes []byte) (map[string][]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open skill zip archive: %w", err)
 	}
+	if len(zr.File) > maxZipEntries {
+		return nil, fmt.Errorf("zip archive exceeds maximum entry count (%d)", maxZipEntries)
+	}
 	rawFiles := make(map[string][]byte)
 	var totalBytes int64
 	for _, f := range zr.File {
+		if strings.ContainsAny(f.Name, "\\\x00") {
+			return nil, fmt.Errorf("zip archive contains unsafe path %q", f.Name)
+		}
+		mode := f.Mode()
+		if mode&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("zip archive contains disallowed symlink %q", f.Name)
+		}
 		if f.FileInfo().IsDir() {
 			continue
 		}
 		if len(rawFiles) >= maxExtractedFiles {
 			return nil, fmt.Errorf("zip archive exceeds maximum file count (%d)", maxExtractedFiles)
 		}
-		if f.Mode()&0o170000 == 0o120000 { // symlink
-			return nil, fmt.Errorf("zip archive contains disallowed symlink %q", f.Name)
+		if !mode.IsRegular() {
+			return nil, fmt.Errorf("zip archive contains disallowed non-regular entry %q", f.Name)
 		}
 		clean := filepath.ToSlash(filepath.Clean(f.Name))
 		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {

@@ -288,6 +288,12 @@ func (c *Coordinator) invalidateBindingsCache() {
 	}
 }
 
+type sessionTargetPruner interface {
+	PruneSessionTargets(sessionID string, keep map[string]struct{})
+}
+
+var _ sessionTargetPruner = (*mcpproxy.Proxy)(nil)
+
 func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string, useRegistry bool) []brain.MCPServerSpec {
 	specs := []brain.MCPServerSpec{}
 	if c.hasHandsMCP() {
@@ -323,6 +329,10 @@ func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string
 	}
 	remoteConfigs = append(remoteConfigs, mergeMCPServerConfigs(c.deps.Logger, staticServers, boundServers)...)
 
+	var keep map[string]struct{}
+	if c.hasMCPProxy() {
+		keep = make(map[string]struct{}, len(remoteConfigs))
+	}
 	for _, cfg := range remoteConfigs {
 		if !c.hasMCPProxy() {
 			specs = append(specs, cfg.ToBrainSpec())
@@ -351,7 +361,13 @@ func (c *Coordinator) buildSessionMCPSpecs(ctx context.Context, sessionID string
 				"session_id", sessionID, "server_name", cfg.Name, "error", proxyErr)
 			continue
 		}
+		keep[rewritten.Name] = struct{}{}
 		specs = append(specs, rewritten)
+	}
+	if c.hasMCPProxy() {
+		if pruner, ok := c.deps.MCPProxy.(sessionTargetPruner); ok {
+			pruner.PruneSessionTargets(sessionID, keep)
+		}
 	}
 	return specs
 }
