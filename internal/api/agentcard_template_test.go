@@ -445,3 +445,25 @@ func TestAgentCardCustomTemplatesServing(t *testing.T) {
 		}
 	})
 }
+
+func TestAgentCardTemplateValidationEdgeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{name: "wrong-case Skills rejected", raw: `{"Skills": []}`, wantErr: "unknown field"},
+		{name: "wrong-case Name rejected", raw: `{"Name": "x"}`, wantErr: "unknown field"},
+		{name: "oidc http rejected", raw: `{"securitySchemes": {"o": {"openIdConnectSecurityScheme": {"openIdConnectUrl": "http://accounts.example.com/.well-known/openid-configuration"}}}}`, wantErr: "must use https"},
+		{name: "httpAuth invalid scheme token", raw: `{"securitySchemes": {"b": {"httpAuthSecurityScheme": {"scheme": "Bad/Scheme"}}}}`, wantErr: "valid HTTP token"},
+		{name: "extension javascript uri rejected", raw: `{"capabilities": {"extensions": [{"uri": "JavaScript:alert(1)"}]}}`, wantErr: "not allowed"},
+		{name: "extension data uri rejected", raw: `{"capabilities": {"extensions": [{"uri": "DATA:text/html,hi"}]}}`, wantErr: "not allowed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseAgentCardTemplate([]byte(tc.raw), "card.json"); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ParseAgentCardTemplate(%s) = %v, want substring %q", tc.raw, err, tc.wantErr)
+			}
+		})
+	}
+}

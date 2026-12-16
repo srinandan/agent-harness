@@ -39,18 +39,18 @@ import (
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
-type h11LogBuffer struct {
+type syncLogBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
 }
 
-func (b *h11LogBuffer) Write(p []byte) (int, error) {
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.Write(p)
 }
 
-func (b *h11LogBuffer) String() string {
+func (b *syncLogBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
@@ -74,7 +74,7 @@ func TestForwardHeadersEndToEndRESTA2AAndSecurityInvariants(t *testing.T) {
 		portfolioCalls []http.Header
 		otherCalls     []http.Header
 		seenBrainReqs  []brain.TurnRequest
-		logBuf         h11LogBuffer
+		logBuf         syncLogBuffer
 		logger         = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	)
 
@@ -154,11 +154,6 @@ func TestForwardHeadersEndToEndRESTA2AAndSecurityInvariants(t *testing.T) {
 
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
-	handsMCP, err := hands.StartMCPServer(exec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = handsMCP.Close(context.Background()) })
 
 	// Include custom UserAssertionHeader in ForwardedHeaderAllowlist to verify NewServer excludes it.
 	allowlist := append(staticTools.ForwardHeaderNames(), "X-Custom-User-Assertion", "Authorization")
@@ -167,7 +162,6 @@ func TestForwardHeadersEndToEndRESTA2AAndSecurityInvariants(t *testing.T) {
 		Sessions:    store,
 		Memories:    store,
 		Hands:       exec,
-		HandsMCP:    handsMCP,
 		MCPProxy:    proxy,
 		Harness:     harness,
 		StaticTools: staticTools,
@@ -359,14 +353,13 @@ func TestForwardHeadersEndToEndRESTA2AAndSecurityInvariants(t *testing.T) {
 		Sessions:                 store,
 		Memories:                 store,
 		Hands:                    exec,
-		HandsMCP:                 handsMCP,
 		MCPProxy:                 proxy,
 		Harness:                  harness,
 		StaticTools:              staticTools,
 		ForwardedHeaderAllowlist: staticTools.ForwardHeaderNames(),
 	})
 	uh := unverifSrv.Handler()
-	unverifSess := testCreateSession(t, unverifSrv, "sess-h11-unverif", "default", "", nil, "auto", false, "")
+	unverifSess := testCreateSession(t, unverifSrv, "sess-fwd-unverif", "default", "", nil, "auto", false, "")
 
 	mu.Lock()
 	before := len(portfolioCalls)
@@ -388,7 +381,7 @@ func TestForwardHeadersEndToEndRESTA2AAndSecurityInvariants(t *testing.T) {
 	mu.Lock()
 	before = len(portfolioCalls)
 	mu.Unlock()
-	uA2A := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":11,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"sess-h11-unverif","parts":[{"text":"hi"}]}}}`))
+	uA2A := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":11,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"sess-fwd-unverif","parts":[{"text":"hi"}]}}}`))
 	uA2A.Header.Set("X-Reviewer-Scope-Token", "unverif-a2a-secret")
 	uA2ARec := httptest.NewRecorder()
 	uh.ServeHTTP(uA2ARec, uA2A)

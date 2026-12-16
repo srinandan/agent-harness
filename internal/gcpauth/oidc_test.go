@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -284,24 +285,47 @@ func TestNewGoogleOIDCVerifierValidation(t *testing.T) {
 	}
 
 	// Concurrent initial verification must coalesce onto a single JWKS fetch.
-	var fetches atomic.Int32
+	const workers = 8
+	var (
+		fetches     atomic.Int32
+		trackWaiter atomic.Bool
+		releaseOnce sync.Once
+	)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	entered := make(chan struct{}, workers)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fetches.Add(1)
-		time.Sleep(25 * time.Millisecond)
+		if fetches.Add(1) == 1 {
+			close(started)
+			<-release
+		}
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"keys": []map[string]any{rsaJWK("k1", &strongKey.PublicKey)},
 		})
 	}))
 	defer srv.Close()
+	defer releaseOnce.Do(func() { close(release) })
 
+	now := time.Now()
 	v, err := NewGoogleOIDCVerifier(OIDCVerifierConfig{
 		Audience:   "https://app.example",
 		JWKSURL:    srv.URL,
 		HTTPClient: srv.Client(),
+		Now:        func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	v.jwks.nowFn = func() time.Time {
+		if trackWaiter.Load() {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+		}
+		return now
 	}
 	tok := signTestJWT(t, strongKey,
 		map[string]any{"alg": "RS256", "kid": "k1"},
@@ -309,12 +333,12 @@ func TestNewGoogleOIDCVerifierValidation(t *testing.T) {
 			"iss": "https://accounts.google.com",
 			"aud": "https://app.example",
 			"sub": "user-1",
-			"exp": time.Now().Add(10 * time.Minute).Unix(),
+			"exp": now.Add(10 * time.Minute).Unix(),
 		},
 	)
 	var wg sync.WaitGroup
-	errs := make(chan error, 8)
-	for range 8 {
+	errs := make(chan error, workers)
+	launch := func() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -323,6 +347,25 @@ func TestNewGoogleOIDCVerifierValidation(t *testing.T) {
 			}
 		}()
 	}
+	launch()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial JWKS fetch")
+	}
+	trackWaiter.Store(true)
+	for range workers - 1 {
+		launch()
+	}
+	for range workers - 1 {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for concurrent verifier to enter cache lookup")
+		}
+	}
+	runtime.Gosched()
+	releaseOnce.Do(func() { close(release) })
 	wg.Wait()
 	close(errs)
 	for e := range errs {

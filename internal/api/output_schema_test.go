@@ -30,17 +30,6 @@ import (
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
-type apiOutputHarness struct {
-	run func(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error)
-}
-
-func (h *apiOutputHarness) Name() string                { return "api-output-test" }
-func (h *apiOutputHarness) Start(context.Context) error { return nil }
-func (h *apiOutputHarness) Close() error                { return nil }
-func (h *apiOutputHarness) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
-	return h.run(ctx, req, emit)
-}
-
 func callHandsOutputToolFromAPI(t *testing.T, req brain.TurnRequest, toolName string, args map[string]any) {
 	t.Helper()
 	var spec *brain.MCPServerSpec
@@ -133,8 +122,8 @@ func TestA2AAndRESTStructuredOutputOptionalAndRequired(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := &apiOutputHarness{
-		run: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+	h := fakeHarness{
+		runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 			if strings.Contains(req.Message, "rebalance") {
 				callHandsOutputToolFromAPI(t, req, specOpt.ToolName, map[string]any{"ticker": "VTI", "qty": 12})
 				return brain.TurnResult{FinalText: "Recommended buying 12 shares of VTI."}, nil
@@ -221,8 +210,8 @@ func TestA2ARequiredStructuredOutputAndViolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := &apiOutputHarness{
-		run: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+	h := fakeHarness{
+		runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 			if strings.Contains(req.Message, "emit") {
 				callHandsOutputToolFromAPI(t, req, specReq.ToolName, map[string]any{"overall_pass": true})
 				return brain.TurnResult{FinalText: ""}, nil

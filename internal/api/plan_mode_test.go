@@ -19,9 +19,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -59,7 +61,7 @@ func TestPlanExecuteReviewReviseThenPassAndSpans(t *testing.T) {
 
 	var calls atomic.Int32
 	var receivedCritique bool
-	harness := &trajectoryTestHarness{
+	harness := fakeHarness{
 		runFn: func(_ context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
 			n := calls.Add(1)
 			switch n {
@@ -168,7 +170,7 @@ func TestPlanExecuteReviewReviseThenPassAndSpans(t *testing.T) {
 
 func TestPlanApprovalPauseResumeAndA2AInputRequired(t *testing.T) {
 	var calls atomic.Int32
-	harness := &trajectoryTestHarness{
+	harness := fakeHarness{
 		runFn: func(_ context.Context, _ brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
 			if calls.Add(1) == 1 {
 				return brain.TurnResult{FinalText: `{"steps":["Step 1: query","Step 2: summarize"],"acceptance_criteria":["Accurate"]}`}, nil
@@ -255,7 +257,7 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 
 	t.Run("caps max_iterations at 3 and preserves guardrail zero-leak", func(t *testing.T) {
 		var execCalls atomic.Int32
-		harness := &trajectoryTestHarness{
+		harness := fakeHarness{
 			runFn: func(_ context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
 				if strings.HasPrefix(req.Message, "PLANNING PHASE") {
 					return brain.TurnResult{FinalText: `{"steps":["Step 1"]}`}, nil
@@ -325,4 +327,256 @@ func TestPlanModeBoundsGuardrailZeroLeakAndValidation(t *testing.T) {
 			t.Fatalf("expected graceful fallback done event when reviewer errors, got %s", okRec.Body.String())
 		}
 	})
+}
+
+func TestPlanDecisionWithoutPendingPlan(t *testing.T) {
+	baseStore := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: baseStore,
+		Memories: baseStore,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice-tok": {Subject: "sub-alice"},
+		},
+	})
+	handler := srv.Handler()
+
+	// Create session as Alice.
+	cReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
+	cReq.Header.Set("Authorization", "Bearer alice-tok")
+	cRec := httptest.NewRecorder()
+	handler.ServeHTTP(cRec, cReq)
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create session = %d %s, want 201", cRec.Code, cRec.Body.String())
+	}
+	var created struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(cRec.Body.Bytes(), &created); err != nil || created.SessionID == "" {
+		t.Fatalf("decode create session: %v (%s)", err, cRec.Body.String())
+	}
+
+	// REST plan_decision with no pending plan returns 409 Conflict.
+	mReq := newJSONPost("/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"plan_decision":{"decision":"approve"}}`))
+	mReq.Header.Set("Authorization", "Bearer alice-tok")
+	mRec := httptest.NewRecorder()
+	handler.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusConflict || !strings.Contains(mRec.Body.String(), `"no_pending_plan"`) {
+		t.Fatalf("REST plan_decision without pending plan = %d %s, want 409 no_pending_plan", mRec.Code, mRec.Body.String())
+	}
+
+	// A2A plan_decision with no pending plan returns JSON-RPC -32602.
+	a2aReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"`+created.SessionID+`","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`))
+	a2aReq.Header.Set("Authorization", "Bearer alice-tok")
+	a2aRec := httptest.NewRecorder()
+	handler.ServeHTTP(a2aRec, a2aReq)
+	if !strings.Contains(a2aRec.Body.String(), `-32602`) || !strings.Contains(a2aRec.Body.String(), "no pending plan") {
+		t.Fatalf("A2A plan_decision without pending plan = %s, want -32602", a2aRec.Body.String())
+	}
+}
+
+func TestSessionRequirePlanApprovalDefault(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness: fakeHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			return brain.TurnResult{FinalText: "Step 1: inspect data"}, nil
+		}},
+	})
+	handler := srv.Handler()
+
+	// require_plan_approval: true at session creation pauses plan turns
+	// without passing require_plan_approval on /messages.
+	cRec := httptest.NewRecorder()
+	handler.ServeHTTP(cRec, newJSONPost("/v1/sessions", strings.NewReader(`{"execution_mode":"plan_execute_review","require_plan_approval":true}`)))
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create session = %d %s", cRec.Code, cRec.Body.String())
+	}
+	var created struct {
+		SessionID           string `json:"session_id"`
+		RequirePlanApproval bool   `json:"require_plan_approval"`
+	}
+	if err := json.Unmarshal(cRec.Body.Bytes(), &created); err != nil || !created.RequirePlanApproval {
+		t.Fatalf("expected require_plan_approval=true in response: %s", cRec.Body.String())
+	}
+
+	mRec := httptest.NewRecorder()
+	handler.ServeHTTP(mRec, newJSONPost("/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"analyze logs"}`)))
+	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), "event: plan_pending_approval") {
+		t.Fatalf("expected plan_pending_approval from session default, got %d:\n%s", mRec.Code, mRec.Body.String())
+	}
+}
+
+func TestPlanModeRevisionErrorPreservationAndApproval(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+
+	var (
+		mu          sync.Mutex
+		seenModels  []string
+		seenPrompts []string
+		failOnce    = true
+	)
+	harness := fakeHarness{
+		runFn: func(_ context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
+			mu.Lock()
+			seenModels = append(seenModels, req.Model)
+			seenPrompts = append(seenPrompts, req.Message)
+			shouldFail := !strings.HasPrefix(req.Message, "PLANNING PHASE") && failOnce
+			if shouldFail {
+				failOnce = false
+			}
+			mu.Unlock()
+
+			if strings.HasPrefix(req.Message, "PLANNING PHASE") {
+				if strings.Contains(req.Message, "include charts") {
+					return brain.TurnResult{FinalText: `{"steps":["Analyze","Add charts"]}`, Model: "gemini-custom-plan"}, nil
+				}
+				return brain.TurnResult{FinalText: `{"steps":["Analyze"]}`, Model: "gemini-custom-plan"}, nil
+			}
+			if shouldFail {
+				return brain.TurnResult{}, io.ErrUnexpectedEOF
+			}
+			emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "Final report with charts."}})
+			return brain.TurnResult{FinalText: "Final report with charts.", Model: req.Model}, nil
+		},
+	}
+
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  harness,
+		Reviewer: &stubReviewer{fn: func(context.Context, eval.ReviewRequest) (eval.ReviewVerdict, error) {
+			return eval.ReviewVerdict{Verdict: "pass", Score: 1.0}, nil
+		}},
+	})
+	handler := srv.Handler()
+	sess := testCreateSession(t, srv, "sess_plan_rev_1", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
+
+	// 1. Initial plan pauses for approval.
+	r1 := httptest.NewRecorder()
+	handler.ServeHTTP(r1, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
+		strings.NewReader(`{"message":"Build Q4 report","model":"gemini-custom-plan","require_plan_approval":true}`)))
+	if !strings.Contains(r1.Body.String(), "event: plan_pending_approval\n") {
+		t.Fatalf("expected plan_pending_approval, got %s", r1.Body.String())
+	}
+
+	// 2. Caller sends revised feedback -> must re-run Phase 1 (Plan) and pause again with updated plan.
+	r2 := httptest.NewRecorder()
+	handler.ServeHTTP(r2, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
+		strings.NewReader(`{"message":"please include charts"}`)))
+	if !strings.Contains(r2.Body.String(), "event: plan_pending_approval\n") || !strings.Contains(r2.Body.String(), "Add charts") {
+		t.Fatalf("expected revised feedback to re-plan and pause for approval, got %s", r2.Body.String())
+	}
+
+	// 3. First approval hits transient error -> pendingPlan must not be lost,
+	// and a blind retry approve must fail closed with 409 plan_already_executing
+	// until the caller explicitly cancels.
+	r3 := httptest.NewRecorder()
+	handler.ServeHTTP(r3, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
+		strings.NewReader(`{"message":"approve"}`)))
+	if !strings.Contains(r3.Body.String(), "event: error\n") {
+		t.Fatalf("expected transient error on first approve, got %s", r3.Body.String())
+	}
+	if !testHasPendingPlan(srv, sess.SessionID) {
+		t.Fatal("pendingPlan was destructively popped before Phase 2 succeeded")
+	}
+
+	r4 := httptest.NewRecorder()
+	handler.ServeHTTP(r4, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
+		strings.NewReader(`{"message":"approve"}`)))
+	if r4.Code != http.StatusConflict || !strings.Contains(r4.Body.String(), `"plan_already_executing"`) {
+		t.Fatalf("expected 409 plan_already_executing on blind retry approve, got %d %s", r4.Code, r4.Body.String())
+	}
+
+	// Explicit cancel clears the executing pending plan so the caller can recover.
+	rCancel := httptest.NewRecorder()
+	handler.ServeHTTP(rCancel, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
+		strings.NewReader(`{"message":"cancel"}`)))
+	if !strings.Contains(rCancel.Body.String(), "Plan canceled") || testHasPendingPlan(srv, sess.SessionID) {
+		t.Fatalf("expected cancel to clear executing pendingPlan, got %d %s", rCancel.Code, rCancel.Body.String())
+	}
+
+	// 4. Clean plan approval honors resumed.Model, persists original goal (not "approve"),
+	// and clears pendingPlan after successful completion.
+	sess2 := testCreateSession(t, srv, "sess_plan_rev_2", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
+	r5 := httptest.NewRecorder()
+	handler.ServeHTTP(r5, newJSONPost("/v1/sessions/"+sess2.SessionID+"/messages",
+		strings.NewReader(`{"message":"Build Q4 report","model":"gemini-custom-plan","require_plan_approval":true}`)))
+	if !strings.Contains(r5.Body.String(), "event: plan_pending_approval\n") {
+		t.Fatalf("expected plan_pending_approval on sess2, got %s", r5.Body.String())
+	}
+	r6 := httptest.NewRecorder()
+	handler.ServeHTTP(r6, newJSONPost("/v1/sessions/"+sess2.SessionID+"/messages",
+		strings.NewReader(`{"message":"approve"}`)))
+	if !strings.Contains(r6.Body.String(), "event: done\n") || !strings.Contains(r6.Body.String(), "Final report with charts.") {
+		t.Fatalf("expected completed turn on approve, got %s", r6.Body.String())
+	}
+	if testHasPendingPlan(srv, sess2.SessionID) {
+		t.Fatal("pendingPlan should be cleared after successful completion")
+	}
+
+	mu.Lock()
+	lastModel := seenModels[len(seenModels)-1]
+	promptCount := len(seenPrompts)
+	mu.Unlock()
+	if promptCount == 0 {
+		t.Fatal("expected at least one prompt recorded")
+	}
+	if lastModel != "gemini-custom-plan" {
+		t.Fatalf("resumed execute model = %q, want gemini-custom-plan", lastModel)
+	}
+
+	saved, err := store.GetSession(context.Background(), sess2.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Events) < 2 || !strings.Contains(saved.Events[0].Text, "Build Q4 report") || saved.Events[0].Text == "approve" {
+		t.Fatalf("persisted user event = %+v, want original goal (not 'approve')", saved.Events)
+	}
+}
+
+func TestPlanModeHeuristicReviewerRecovery(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	var execIter atomic.Int32
+	harness := fakeHarness{
+		runFn: func(_ context.Context, req brain.TurnRequest, emit func(brain.Event)) (brain.TurnResult, error) {
+			if strings.HasPrefix(req.Message, "PLANNING PHASE") {
+				return brain.TurnResult{FinalText: `{"steps":["Run tool"]}`}, nil
+			}
+			n := execIter.Add(1)
+			if n == 1 {
+				emit(brain.Event{Type: brain.EventToolCall, Data: map[string]any{"call_id": "c1", "name": "sandbox_exec"}})
+				emit(brain.Event{Type: brain.EventToolResult, Data: map[string]any{"call_id": "c1", "name": "sandbox_exec", "status": "failed", "output": "syntax error"}})
+				return brain.TurnResult{FinalText: "first attempt failed"}, nil
+			}
+			emit(brain.Event{Type: brain.EventToolCall, Data: map[string]any{"call_id": "c2", "name": "sandbox_exec"}})
+			emit(brain.Event{Type: brain.EventToolResult, Data: map[string]any{"call_id": "c2", "name": "sandbox_exec", "status": "completed", "output": "42"}})
+			emit(brain.Event{Type: brain.EventTextDelta, Data: map[string]any{"delta": "Recovered answer: 42"}})
+			return brain.TurnResult{FinalText: "Recovered answer: 42"}, nil
+		},
+	}
+
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  harness,
+		Reviewer: eval.NewHeuristicReviewer(nil),
+	})
+	sess := testCreateSession(t, srv, "sess_heur_recov", "default", "", nil, "", false, coordinator.ExecutionModePlanExecuteReview)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages",
+		strings.NewReader(`{"message":"compute 42","max_iterations":2}`)))
+	sse := rec.Body.String()
+	if !strings.Contains(sse, `"verdict":"pass"`) || !strings.Contains(sse, `"iterations":2`) {
+		t.Fatalf("expected HeuristicReviewer to pass on iteration 2 after recovery, got:\n%s", sse)
+	}
 }

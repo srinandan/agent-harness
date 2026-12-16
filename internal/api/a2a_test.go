@@ -16,250 +16,28 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/coordinator"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/providers"
 	"github.com/srinandan/agent-harness/internal/state"
 )
-
-func TestAgentCardSchemaCompliance(t *testing.T) {
-	store := state.NewInMemoryStore()
-	exec := hands.NewLocalExecutor(t.TempDir())
-	mcpSrv, err := hands.StartMCPServer(exec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = mcpSrv.Close(context.Background()) })
-
-	t.Run("static skills and forwarded host", func(t *testing.T) {
-		srv := newServerForTest(testServerConfig{
-			Sessions:         store,
-			Memories:         store,
-			Hands:            exec,
-			HandsMCP:         mcpSrv,
-			Harness:          brain.StubHarness{},
-			StaticSkills:     providers.NewStaticSkillProvider("../../skills"),
-			AgentName:        "agent-harness-default",
-			AgentDescription: "Weather briefing agent",
-		})
-
-		req := httptest.NewRequest(http.MethodGet, "http://agent-harness.example.com/.well-known/agent-card.json", nil)
-		req.Header.Set("X-Forwarded-Proto", "https")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d %s, want 200", rec.Code, rec.Body.String())
-		}
-
-		// Verify strict A2A v1.0 Agent Registry schema: required fields present,
-		// deprecated v0.3-only top-level fields omitted.
-		var raw map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
-			t.Fatalf("decode agent card: %v", err)
-		}
-		for _, forbidden := range []string{"protocolVersion", "url", "preferredTransport", "additionalInterfaces", "supportsAuthenticatedExtendedCard", "security"} {
-			if _, present := raw[forbidden]; present {
-				t.Fatalf("v1.0 Agent Card must omit v0.3-only field %q: %s", forbidden, rec.Body.String())
-			}
-		}
-
-		var card a2aAgentCard
-		if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
-			t.Fatalf("decode typed agent card: %v", err)
-		}
-		if card.Name != "agent-harness-default" || card.Description != "Weather briefing agent" {
-			t.Fatalf("unexpected card identity: %+v", card)
-		}
-		if len(card.SupportedInterfaces) != 1 ||
-			card.SupportedInterfaces[0].URL != "https://agent-harness.example.com/a2a" ||
-			card.SupportedInterfaces[0].ProtocolBinding != "JSONRPC" ||
-			card.SupportedInterfaces[0].ProtocolVersion != "1.0" {
-			t.Fatalf("unexpected supportedInterfaces: %+v", card.SupportedInterfaces)
-		}
-		if !card.Capabilities.Streaming {
-			t.Fatalf("expected streaming capability = true")
-		}
-		foundWeather := false
-		for _, sk := range card.Skills {
-			if sk.ID == "weather-briefing" {
-				foundWeather = true
-				if len(sk.Tags) == 0 || sk.Description == "" || strings.HasPrefix(sk.Description, ">") {
-					t.Fatalf("unexpected weather-briefing skill metadata: %+v", sk)
-				}
-			}
-		}
-		if !foundWeather {
-			t.Fatalf("expected weather-briefing skill in %+v", card.Skills)
-		}
-	})
-
-	t.Run("fallback skill and PublicBaseURL override", func(t *testing.T) {
-		srv := newServerForTest(testServerConfig{
-			Sessions:      store,
-			Memories:      store,
-			Hands:         exec,
-			HandsMCP:      mcpSrv,
-			Harness:       brain.StubHarness{},
-			PublicBaseURL: "https://custom.run.app/",
-		})
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil))
-		var card a2aAgentCard
-		if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
-			t.Fatal(err)
-		}
-		if card.SupportedInterfaces[0].URL != "https://custom.run.app/a2a" {
-			t.Fatalf("interface URL = %q, want https://custom.run.app/a2a", card.SupportedInterfaces[0].URL)
-		}
-		if len(card.Skills) != 1 || card.Skills[0].ID != "agent-harness" {
-			t.Fatalf("expected fallback default skill, got %+v", card.Skills)
-		}
-		if card.Capabilities.ExtendedAgentCard || len(card.SecuritySchemes) != 0 || len(card.SecurityRequirements) != 0 {
-			t.Fatalf("unauthenticated card must omit auth metadata, got %+v", card)
-		}
-	})
-
-	t.Run("authenticated card and extended agent card endpoints", func(t *testing.T) {
-		dynSkills := fakeSkillProvider{
-			skills: []providers.Skill{
-				{
-					Name:        "dynamic-registry-skill",
-					DisplayName: "Dynamic Registry Skill",
-					Files: map[string][]byte{
-						"SKILL.md": []byte("---\nname: dynamic-registry-skill\ndescription: Dynamically discovered from Agent Registry.\n---\n"),
-					},
-				},
-			},
-		}
-		const secretToken = "eyJ-super-secret-jwt-token-do-not-leak"
-		srv := newServerForTest(testServerConfig{
-			Sessions:         store,
-			Memories:         store,
-			Hands:            exec,
-			HandsMCP:         mcpSrv,
-			Harness:          brain.StubHarness{},
-			StaticSkills:     providers.NewStaticSkillProvider("../../skills"),
-			DynamicSkills:    dynSkills,
-			AgentName:        "agent-harness-default",
-			A2ATokenVerifier: mapTokenVerifier{secretToken: {Subject: "accounts.google.com:u1"}},
-		})
-		handler := srv.Handler()
-
-		// 1. Authenticated /.well-known/agent-card.json advertises A2A v1.0 securitySchemes & securityRequirements without leaking token.
-		req := httptest.NewRequest(http.MethodGet, "https://agent.run.app/.well-known/agent-card.json", nil)
-		req.Header.Set("Authorization", "Bearer "+secretToken)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("auth agent card status = %d %s", rec.Code, rec.Body.String())
-		}
-		body := rec.Body.String()
-		if strings.Contains(body, secretToken) {
-			t.Fatalf("Agent Card leaked raw Authorization token: %s", body)
-		}
-		var raw map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &raw)
-		if _, hasLegacySecurity := raw["security"]; hasLegacySecurity {
-			t.Fatalf("v1.0 Agent Card must omit v0.3-only 'security' field: %s", body)
-		}
-		var card a2aAgentCard
-		if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
-			t.Fatal(err)
-		}
-		if !card.Capabilities.ExtendedAgentCard {
-			t.Fatalf("expected extendedAgentCard=true when Authorization header present")
-		}
-		bs, ok := card.SecuritySchemes["bearerAuth"]
-		if !ok || bs.HTTPAuthSecurityScheme == nil || bs.HTTPAuthSecurityScheme.Scheme != "Bearer" || bs.HTTPAuthSecurityScheme.BearerFormat != "JWT" {
-			t.Fatalf("unexpected securitySchemes: %+v", card.SecuritySchemes)
-		}
-		if len(card.SecurityRequirements) != 1 {
-			t.Fatalf("unexpected securityRequirements: %+v", card.SecurityRequirements)
-		}
-		if _, ok := card.SecurityRequirements[0].Schemes["bearerAuth"]; !ok {
-			t.Fatalf("securityRequirements missing bearerAuth: %+v", card.SecurityRequirements)
-		}
-
-		// 2. GET /extendedAgentCard rejects unauthenticated callers with 401.
-		unauthRec := httptest.NewRecorder()
-		handler.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "https://agent.run.app/extendedAgentCard", nil))
-		if unauthRec.Code != http.StatusUnauthorized || unauthRec.Header().Get("WWW-Authenticate") == "" {
-			t.Fatalf("unauth /extendedAgentCard = (%d, %q), want 401 + WWW-Authenticate", unauthRec.Code, unauthRec.Header().Get("WWW-Authenticate"))
-		}
-
-		// 3. GET /extendedAgentCard reveals this agent's fuller capabilities and own skills
-		// without dumping external catalog skills from DynamicSkills (Agent Registry).
-		extReq := httptest.NewRequest(http.MethodGet, "https://agent.run.app/extendedAgentCard", nil)
-		extReq.Header.Set("Authorization", "Bearer "+secretToken)
-		extRec := httptest.NewRecorder()
-		handler.ServeHTTP(extRec, extReq)
-		if extRec.Code != http.StatusOK {
-			t.Fatalf("auth /extendedAgentCard = %d %s", extRec.Code, extRec.Body.String())
-		}
-		extBody := extRec.Body.String()
-		if strings.Contains(extBody, secretToken) {
-			t.Fatalf("extended card leaked bearer token: %s", extBody)
-		}
-		if strings.Contains(extBody, "dynamic-registry-skill") {
-			t.Fatalf("extended card must not dump unrelated DynamicSkills catalog items: %s", extBody)
-		}
-		if !strings.Contains(extBody, `"weather-briefing"`) || !strings.Contains(extBody, `"agent-runtime-capabilities"`) || !strings.Contains(extBody, `"inputModes"`) {
-			t.Fatalf("extended card missing enriched self skills/capabilities: %s", extBody)
-		}
-
-		// 4. JSON-RPC GetExtendedAgentCard requires Authorization; deprecated v0.3 alias is rejected (-32601).
-		rpcUnauth := httptest.NewRecorder()
-		handler.ServeHTTP(rpcUnauth, newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e1","method":"GetExtendedAgentCard"}`)))
-		if !strings.Contains(rpcUnauth.Body.String(), `-31001`) {
-			t.Fatalf("unauth GetExtendedAgentCard = %s, want -31001", rpcUnauth.Body.String())
-		}
-
-		rpcAuthReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e2","method":"GetExtendedAgentCard"}`))
-		rpcAuthReq.Header.Set("Authorization", "Bearer "+secretToken)
-		rpcAuth := httptest.NewRecorder()
-		handler.ServeHTTP(rpcAuth, rpcAuthReq)
-		rpcBody := rpcAuth.Body.String()
-		if !strings.Contains(rpcBody, `"bearerAuth"`) || !strings.Contains(rpcBody, `"agent-runtime-capabilities"`) || strings.Contains(rpcBody, "dynamic-registry-skill") {
-			t.Fatalf("auth GetExtendedAgentCard = %s, want bearerAuth + self capabilities without external registry dump", rpcBody)
-		}
-
-		v03Req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"e3","method":"agent/getAuthenticatedExtendedCard"}`))
-		v03Req.Header.Set("Authorization", "Bearer "+secretToken)
-		v03Rec := httptest.NewRecorder()
-		handler.ServeHTTP(v03Rec, v03Req)
-		if !strings.Contains(v03Rec.Body.String(), `-32601`) {
-			t.Fatalf("deprecated v0.3 agent/getAuthenticatedExtendedCard = %s, want -32601", v03Rec.Body.String())
-		}
-	})
-}
-
-type fakeSkillProvider struct {
-	skills []providers.Skill
-}
-
-func (f fakeSkillProvider) ListSkills(context.Context) ([]providers.Skill, error) {
-	return f.skills, nil
-}
-
-func (f fakeSkillProvider) GetSkill(_ context.Context, id string) (providers.Skill, error) {
-	for _, s := range f.skills {
-		if s.Name == id {
-			return s, nil
-		}
-	}
-	return providers.Skill{}, providers.ErrSkillNotFound
-}
 
 func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 	postA2A := func(t *testing.T, handler http.Handler, body string) *httptest.ResponseRecorder {
@@ -471,23 +249,6 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 	})
 }
 
-type stubTokenVerifier struct {
-	wantToken string
-	subject   string
-	email     string
-}
-
-func (v stubTokenVerifier) Verify(_ context.Context, rawToken string) (auth.CallerIdentity, error) {
-	if rawToken != v.wantToken {
-		return auth.CallerIdentity{}, errors.New("invalid token")
-	}
-	sub := v.subject
-	if sub == "" {
-		sub = "user-default"
-	}
-	return auth.CallerIdentity{Subject: sub, Email: v.email}, nil
-}
-
 func TestA2AJWTVerification(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
@@ -498,7 +259,7 @@ func TestA2AJWTVerification(t *testing.T) {
 		Harness:          brain.StubHarness{},
 		StaticSkills:     providers.NewStaticSkillProvider("../../skills"),
 		DynamicSkills:    stubSkillProvider{skills: []providers.Skill{{Name: "dyn-skill", Description: "Dynamic"}}},
-		A2ATokenVerifier: stubTokenVerifier{wantToken: "good.jwt.token"},
+		A2ATokenVerifier: mapTokenVerifier{"good.jwt.token": {Subject: "user-default"}},
 		AgentName:        "agent-harness-default",
 		HandsMode:        "local",
 		StateMode:        "memory",
@@ -604,5 +365,774 @@ func TestRemoveA2ATaskCleansTaskOrderAndUTF8Truncation(t *testing.T) {
 		if !utf8.ValidString(got) {
 			t.Fatalf("truncateUTF8String(%q, %d) produced invalid UTF-8: %q", sample, limit, got)
 		}
+		if limit == len(sample) {
+			if got != sample {
+				t.Fatalf("truncateUTF8String(%q, %d) = %q, want %q", sample, limit, got, sample)
+			}
+			continue
+		}
+		prefix, ok := strings.CutSuffix(got, "...[truncated]")
+		if !ok || len(prefix) > limit || !strings.HasPrefix(sample, prefix) {
+			t.Fatalf("truncateUTF8String(%q, %d) = %q, want prefix <= %d bytes plus ...[truncated]", sample, limit, got, limit)
+		}
+	}
+}
+
+func TestA2Av101SpecCompliance(t *testing.T) {
+	store := &listCountingStore{InMemoryStore: state.NewInMemoryStore()}
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness: fakeHarness{runFn: func(_ context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			return brain.TurnResult{FinalText: "reply:" + req.Message}, nil
+		}},
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice": {Subject: "accounts.google.com:alice"},
+		},
+	})
+	handler := srv.Handler()
+
+	send := func(body string, headers map[string]string) *httptest.ResponseRecorder {
+		req := newJSONPost("/a2a", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer alice")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// SendStreamingMessage emits an initial Task frame before any statusUpdate frame.
+	t.Run("streaming begins with Task frame", func(t *testing.T) {
+		rec := send(`{"jsonrpc":"2.0","id":"s1","method":"SendStreamingMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello stream"}]}}}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
+		}
+		var frames []string
+		for _, line := range strings.Split(rec.Body.String(), "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				frames = append(frames, strings.TrimPrefix(line, "data: "))
+			}
+		}
+		if len(frames) < 2 {
+			t.Fatalf("expected >= 2 SSE frames, got %d:\n%s", len(frames), rec.Body.String())
+		}
+		var first struct {
+			ID     any               `json:"id"`
+			Result a2aStreamResponse `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(frames[0]), &first); err != nil {
+			t.Fatalf("unmarshal first frame: %v (%s)", err, frames[0])
+		}
+		if first.Result.Task == nil || first.Result.Task.Status.State != a2aStateWorking || first.Result.StatusUpdate != nil {
+			t.Fatalf("first SSE frame must be Task (TASK_STATE_WORKING), got: %s", frames[0])
+		}
+	})
+
+	// Unknown taskId returns -32001 TaskNotFoundError with zero ListSessions scans.
+	t.Run("unknown taskId rejected without session scan", func(t *testing.T) {
+		before := store.listCalls.Load()
+		rec := send(`{"jsonrpc":"2.0","id":"u1","method":"SendMessage","params":{"message":{"messageId":"m1","taskId":"caller-invented-id","role":"ROLE_USER","parts":[{"text":"hi"}]}}}`, nil)
+		if !strings.Contains(rec.Body.String(), `"code":-32001`) || !strings.Contains(rec.Body.String(), `"id":"u1"`) {
+			t.Fatalf("unknown taskId = %s, want -32001 with id u1", rec.Body.String())
+		}
+		if after := store.listCalls.Load(); after != before {
+			t.Fatalf("unknown taskId triggered %d ListSessions calls, want 0", after-before)
+		}
+	})
+
+	// Sending a message targeting a terminal task returns -32004.
+	t.Run("terminal task rejects follow-up SendMessage with -32004", func(t *testing.T) {
+		r1 := send(`{"jsonrpc":"2.0","id":"t1","method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"finish me"}]}}}`, nil)
+		var resp1 struct {
+			Result struct {
+				Task a2aTask `json:"task"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(r1.Body.Bytes(), &resp1); err != nil || resp1.Result.Task.ID == "" {
+			t.Fatalf("decode first turn: %v %s", err, r1.Body.String())
+		}
+		r2 := send(`{"jsonrpc":"2.0","id":"t2","method":"SendMessage","params":{"message":{"messageId":"m2","taskId":"`+resp1.Result.Task.ID+`","contextId":"`+resp1.Result.Task.ContextID+`","role":"ROLE_USER","parts":[{"text":"again"}]}}}`, nil)
+		if !strings.Contains(r2.Body.String(), `"code":-32004`) {
+			t.Fatalf("message to completed task = %s, want -32004", r2.Body.String())
+		}
+	})
+
+	// Non-terminal task rejects mismatched contextId (-32602) and infers omitted contextId.
+	t.Run("contextId validation and inference on paused task", func(t *testing.T) {
+		rPlan := send(`{"jsonrpc":"2.0","id":"p1","method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"draft plan"}]},"metadata":{"execution_mode":"plan_execute_review","require_plan_approval":true}}}`, nil)
+		var planResp struct {
+			Result struct {
+				Task a2aTask `json:"task"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rPlan.Body.Bytes(), &planResp); err != nil || planResp.Result.Task.Status.State != a2aStateInputRequired {
+			t.Fatalf("expected paused TASK_STATE_INPUT_REQUIRED, got: %s", rPlan.Body.String())
+		}
+		pausedID := planResp.Result.Task.ID
+		pausedCtx := planResp.Result.Task.ContextID
+
+		rBadCtx := send(`{"jsonrpc":"2.0","id":"p2","method":"SendMessage","params":{"message":{"messageId":"m2","taskId":"`+pausedID+`","contextId":"sess-wrongcontext01","role":"ROLE_USER","parts":[{"text":"approve"}]},"metadata":{"plan_decision":{"decision":"approve"}}}}`, nil)
+		if !strings.Contains(rBadCtx.Body.String(), `"code":-32602`) {
+			t.Fatalf("mismatched contextId = %s, want -32602", rBadCtx.Body.String())
+		}
+
+		rInfer := send(`{"jsonrpc":"2.0","id":"p3","method":"SendMessage","params":{"message":{"messageId":"m3","taskId":"`+pausedID+`","role":"ROLE_USER","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`, nil)
+		var inferResp struct {
+			Result struct {
+				Task a2aTask `json:"task"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rInfer.Body.Bytes(), &inferResp); err != nil {
+			t.Fatalf("decode inferred resume: %v %s", err, rInfer.Body.String())
+		}
+		if inferResp.Result.Task.ContextID != pausedCtx || inferResp.Result.Task.ID != pausedID || inferResp.Result.Task.Status.State != a2aStateCompleted {
+			t.Fatalf("inferred resume mismatch: got %+v, want id=%s ctx=%s completed", inferResp.Result.Task, pausedID, pausedCtx)
+		}
+	})
+
+	t.Run("plan_decision with contextId and no taskId resumes paused task and rejects missing both", func(t *testing.T) {
+		rMissing := send(`{"jsonrpc":"2.0","id":"p-none","method":"SendMessage","params":{"message":{"messageId":"m0","role":"ROLE_USER","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`, nil)
+		if !strings.Contains(rMissing.Body.String(), `"code":-32602`) {
+			t.Fatalf("plan_decision without taskId/contextId = %s, want -32602", rMissing.Body.String())
+		}
+
+		rPlan := send(`{"jsonrpc":"2.0","id":"p-ctx1","method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"draft plan"}]},"metadata":{"execution_mode":"plan_execute_review","require_plan_approval":true}}}`, nil)
+		var planResp struct {
+			Result struct {
+				Task a2aTask `json:"task"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rPlan.Body.Bytes(), &planResp); err != nil || planResp.Result.Task.Status.State != a2aStateInputRequired {
+			t.Fatalf("expected paused TASK_STATE_INPUT_REQUIRED, got: %s", rPlan.Body.String())
+		}
+		pausedID := planResp.Result.Task.ID
+		pausedCtx := planResp.Result.Task.ContextID
+
+		rApprove := send(`{"jsonrpc":"2.0","id":"p-ctx2","method":"SendMessage","params":{"message":{"messageId":"m2","contextId":"`+pausedCtx+`","role":"ROLE_USER","parts":[]},"metadata":{"plan_decision":{"decision":"approve"}}}}`, nil)
+		var approveResp struct {
+			Result struct {
+				Task a2aTask `json:"task"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rApprove.Body.Bytes(), &approveResp); err != nil {
+			t.Fatalf("decode context-only resume: %v %s", err, rApprove.Body.String())
+		}
+		if approveResp.Result.Task.ID != pausedID || approveResp.Result.Task.Status.State != a2aStateCompleted {
+			t.Fatalf("context-only resume = %+v, want reused id=%s completed", approveResp.Result.Task, pausedID)
+		}
+	})
+
+	t.Run("KindTooManyRequests maps to -31029 and IAP auth error text reflects verifier", func(t *testing.T) {
+		if got := a2aErrorCodeForCoordErr(&coordinator.Error{Kind: coordinator.KindTooManyRequests, Message: "quota"}); got != a2aErrRateLimited {
+			t.Fatalf("a2aErrorCodeForCoordErr(KindTooManyRequests) = %d, want %d", got, a2aErrRateLimited)
+		}
+		iapSrv := newServerForTest(testServerConfig{
+			Sessions:         store,
+			Memories:         store,
+			Hands:            exec,
+			Harness:          fakeHarness{},
+			IAPTokenVerifier: mapTokenVerifier{},
+		})
+		if msg := iapSrv.a2aUnauthenticatedMessage(); !strings.Contains(msg, "IAP JWT") || strings.Contains(msg, "Bearer") {
+			t.Fatalf("IAP-only unauthenticated message = %q, want IAP JWT without Bearer", msg)
+		}
+		rec := httptest.NewRecorder()
+		iapSrv.Handler().ServeHTTP(rec, newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{}}`)))
+		if !strings.Contains(rec.Body.String(), "IAP JWT") || strings.Contains(rec.Body.String(), "Bearer") {
+			t.Fatalf("IAP-only /a2a unauthenticated response = %s, want IAP JWT", rec.Body.String())
+		}
+	})
+
+	t.Run("push notification methods return -32003", func(t *testing.T) {
+		for _, method := range []string{
+			"SetTaskPushNotificationConfig",
+			"GetTaskPushNotificationConfig",
+			"ListTaskPushNotificationConfigs",
+			"DeleteTaskPushNotificationConfig",
+		} {
+			rec := send(`{"jsonrpc":"2.0","id":"push-1","method":"`+method+`","params":{}}`, nil)
+			if !strings.Contains(rec.Body.String(), `"code":-32003`) || !strings.Contains(rec.Body.String(), `"id":"push-1"`) {
+				t.Fatalf("%s = %s, want -32003 with id push-1", method, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("error responses always include id and non-reserved auth codes", func(t *testing.T) {
+		verRec := send(`{"jsonrpc":"2.0","id":"ver-42","method":"GetTask","params":{"id":"t"}}`, map[string]string{"A2A-Version": "0.3"})
+		if !strings.Contains(verRec.Body.String(), `"id":"ver-42"`) || !strings.Contains(verRec.Body.String(), `"code":-32009`) {
+			t.Fatalf("version error = %s, want id ver-42 and -32009", verRec.Body.String())
+		}
+
+		parseRec := send(`{not-json`, nil)
+		if !strings.Contains(parseRec.Body.String(), `"id":null`) || !strings.Contains(parseRec.Body.String(), `"code":-32700`) {
+			t.Fatalf("parse error = %s, want id:null and -32700", parseRec.Body.String())
+		}
+
+		unauthReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":"a1","method":"GetTask","params":{"id":"t"}}`))
+		unauthRec := httptest.NewRecorder()
+		handler.ServeHTTP(unauthRec, unauthReq)
+		var unauthBody struct {
+			Error struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(unauthRec.Body.Bytes(), &unauthBody)
+		if !strings.Contains(unauthRec.Body.String(), `"id":null`) {
+			t.Fatalf("unauth error missing id:null: %s", unauthRec.Body.String())
+		}
+		if unauthBody.Error.Code >= -32768 && unauthBody.Error.Code <= -32000 {
+			t.Fatalf("unauth error code %d falls inside reserved JSON-RPC/A2A range -32768..-32000", unauthBody.Error.Code)
+		}
+	})
+}
+
+func TestInFlightA2ATaskIDIsolation(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+
+	aliceStarted := make(chan struct{})
+	bobStarted := make(chan struct{})
+	releaseBob := make(chan struct{})
+	var aliceOnce, bobOnce sync.Once
+
+	harness := fakeHarness{runFn: func(ctx context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+		if strings.Contains(req.Message, "alice-slow") {
+			aliceOnce.Do(func() { close(aliceStarted) })
+			<-ctx.Done()
+			return brain.TurnResult{}, ctx.Err()
+		}
+		bobOnce.Do(func() { close(bobStarted) })
+		select {
+		case <-releaseBob:
+			return brain.TurnResult{FinalText: "bob done"}, nil
+		case <-ctx.Done():
+			return brain.TurnResult{}, ctx.Err()
+		}
+	}}
+
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  harness,
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice-tok": {Subject: "sub-alice"},
+			"bob-tok":   {Subject: "sub-bob"},
+		},
+	})
+	handler := srv.Handler()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	aliceDoneRec := httptest.NewRecorder()
+	bobDoneRec := httptest.NewRecorder()
+	go func() {
+		defer wg.Done()
+		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"alice-slow"}]}}}`))
+		req.Header.Set("Authorization", "Bearer alice-tok")
+		handler.ServeHTTP(aliceDoneRec, req)
+	}()
+	<-aliceStarted
+
+	go func() {
+		defer wg.Done()
+		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"bob-slow"}]}}}`))
+		req.Header.Set("Authorization", "Bearer bob-tok")
+		handler.ServeHTTP(bobDoneRec, req)
+	}()
+	<-bobStarted
+
+	var aliceTaskID string
+	srv.activeTasksMu.Lock()
+	for k := range srv.activeTasks {
+		if k.ownerSubject == "sub-alice" {
+			aliceTaskID = k.taskID
+		}
+	}
+	srv.activeTasksMu.Unlock()
+	if aliceTaskID == "" {
+		t.Fatal("expected active task for sub-alice")
+	}
+
+	bobCancelReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":30,"method":"CancelTask","params":{"id":"`+aliceTaskID+`"}}`))
+	bobCancelReq.Header.Set("Authorization", "Bearer bob-tok")
+	bobCancelRec := httptest.NewRecorder()
+	handler.ServeHTTP(bobCancelRec, bobCancelReq)
+	if !strings.Contains(bobCancelRec.Body.String(), `-31003`) {
+		t.Fatalf("bob cancel alice's in-flight task = %s, want -31003", bobCancelRec.Body.String())
+	}
+
+	cancelReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"CancelTask","params":{"id":"`+aliceTaskID+`"}}`))
+	cancelReq.Header.Set("Authorization", "Bearer alice-tok")
+	cancelRec := httptest.NewRecorder()
+	handler.ServeHTTP(cancelRec, cancelReq)
+	if !strings.Contains(cancelRec.Body.String(), `"state":"TASK_STATE_CANCELED"`) {
+		t.Fatalf("alice cancel %s = %s, want TASK_STATE_CANCELED", aliceTaskID, cancelRec.Body.String())
+	}
+
+	close(releaseBob)
+	wg.Wait()
+	if !strings.Contains(bobDoneRec.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
+		t.Fatalf("bob task was disrupted by alice cancel: %s", bobDoneRec.Body.String())
+	}
+}
+
+type failingListStore struct {
+	*state.InMemoryStore
+}
+
+func (s failingListStore) GetSession(ctx context.Context, sessionID string) (state.Session, error) {
+	if sessionID == "sess-backenderr01" {
+		return state.Session{}, errors.New("geap 503 backend unavailable")
+	}
+	return s.InMemoryStore.GetSession(ctx, sessionID)
+}
+
+func (s failingListStore) GetSessionMetadata(ctx context.Context, sessionID string) (state.Session, error) {
+	if sessionID == "sess-backenderr01" {
+		return state.Session{}, errors.New("geap 503 backend unavailable")
+	}
+	return s.InMemoryStore.GetSessionMetadata(ctx, sessionID)
+}
+
+func (s failingListStore) ListSessions(context.Context, state.ListSessionsOptions) (state.ListSessionsResult, error) {
+	return state.ListSessionsResult{}, errors.New("geap 403 list denied")
+}
+
+func TestA2ATaskLookupErrorPropagation(t *testing.T) {
+	baseStore := state.NewInMemoryStore()
+	srv := newServerForTest(testServerConfig{
+		Sessions: failingListStore{InMemoryStore: baseStore},
+		Memories: baseStore,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness:  brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice-tok": {Subject: "sub-alice"},
+		},
+	})
+
+	// Backend store error on GetTask returns -32603 (not -32001 task not found).
+	getReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"task_sess-backenderr01_deadbeef01234567"}}`))
+	getReq.Header.Set("Authorization", "Bearer alice-tok")
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, getReq)
+	if !strings.Contains(getRec.Body.String(), `-32603`) {
+		t.Fatalf("GetTask backend error = %s, want -32603", getRec.Body.String())
+	}
+}
+
+func TestA2AAuthBeforeBodyRead(t *testing.T) {
+	store := state.NewInMemoryStore()
+	srv := newServerForTest(testServerConfig{
+		Sessions:         store,
+		Memories:         store,
+		Hands:            hands.NewLocalExecutor(t.TempDir()),
+		Harness:          brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{"alice": {Subject: "accounts.google.com:alice"}},
+	})
+
+	cr := &countingReader{data: []byte(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{}}`)}
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, newJSONPost("/a2a", cr))
+	if !strings.Contains(unauthRec.Body.String(), "authentication required") {
+		t.Fatalf("unauthenticated POST /a2a = %d %s, want authentication error", unauthRec.Code, unauthRec.Body.String())
+	}
+	if cr.reads.Load() != 0 {
+		t.Fatalf("unauthenticated POST /a2a read body %d times, want 0", cr.reads.Load())
+	}
+}
+
+func TestA2AUnknownTaskMissCache(t *testing.T) {
+	store := &listCountingStore{InMemoryStore: state.NewInMemoryStore()}
+	srv := newServerForTest(testServerConfig{
+		Sessions:         store,
+		Memories:         store,
+		Hands:            hands.NewLocalExecutor(t.TempDir()),
+		Harness:          brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{"alice": {Subject: "accounts.google.com:alice"}},
+	})
+	handler := srv.Handler()
+
+	getUnknown := func() {
+		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"task-never-existed-99"}}`))
+		req.Header.Set("Authorization", "Bearer alice")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+	}
+	getUnknown()
+	callsAfterFirst := store.listCalls.Load()
+	getUnknown()
+	if callsAfterSecond := store.listCalls.Load(); callsAfterSecond != callsAfterFirst {
+		t.Fatalf("unknown task miss cache bypassed: ListSessions calls went from %d to %d", callsAfterFirst, callsAfterSecond)
+	}
+}
+
+func TestA2ACancelTaskWaitsForSessionTurnLock(t *testing.T) {
+	store := state.NewInMemoryStore()
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness: fakeHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			return brain.TurnResult{FinalText: "plan"}, nil
+		}},
+		A2ATokenVerifier: mapTokenVerifier{"alice": {Subject: "accounts.google.com:alice"}},
+	})
+	handler := srv.Handler()
+
+	sendReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"make plan"}]},"metadata":{"execution_mode":"plan_execute_review","require_plan_approval":true}}}`))
+	sendReq.Header.Set("Authorization", "Bearer alice")
+	sendRec := httptest.NewRecorder()
+	handler.ServeHTTP(sendRec, sendReq)
+	var sendResp struct {
+		Result struct {
+			Task struct {
+				ID        string `json:"id"`
+				ContextID string `json:"contextId"`
+			} `json:"task"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(sendRec.Body.Bytes(), &sendResp); err != nil || sendResp.Result.Task.ID == "" {
+		t.Fatalf("decode SendMessage: %v %s", err, sendRec.Body.String())
+	}
+
+	release, err := srv.coord.AcquireSessionTurn(context.Background(), sendResp.Result.Task.ContextID)
+	if err != nil {
+		t.Fatalf("AcquireSessionTurn: %v", err)
+	}
+	cancelDone := make(chan string, 1)
+	go func() {
+		req := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"CancelTask","params":{"id":"`+sendResp.Result.Task.ID+`"}}`))
+		req.Header.Set("Authorization", "Bearer alice")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		cancelDone <- rec.Body.String()
+	}()
+
+	select {
+	case body := <-cancelDone:
+		t.Fatalf("CancelTask returned while turn lock was held: %s", body)
+	case <-time.After(60 * time.Millisecond):
+	}
+	release()
+	body := <-cancelDone
+	if !strings.Contains(body, `"TASK_STATE_CANCELED"`) {
+		t.Fatalf("CancelTask after lock release = %s, want TASK_STATE_CANCELED", body)
+	}
+}
+
+func TestA2ACrossCallerTaskIDProtection(t *testing.T) {
+	store := state.NewInMemoryStore()
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness:  brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice-tok": {Subject: "sub-alice", Email: "alice@example.com"},
+			"bob-tok":   {Subject: "sub-bob", Email: "bob@example.com"},
+		},
+	})
+	handler := srv.Handler()
+
+	aliceA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"alice-hi"}]}}}`
+	reqA := newJSONPost("/a2a", strings.NewReader(aliceA2A))
+	reqA.Header.Set("Authorization", "Bearer alice-tok")
+	recA := httptest.NewRecorder()
+	handler.ServeHTTP(recA, reqA)
+	if !strings.Contains(recA.Body.String(), `"state":"TASK_STATE_COMPLETED"`) {
+		t.Fatalf("alice task failed: %s", recA.Body.String())
+	}
+	var aliceResp struct {
+		Result struct {
+			Task struct {
+				ID string `json:"id"`
+			} `json:"task"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recA.Body.Bytes(), &aliceResp); err != nil || aliceResp.Result.Task.ID == "" {
+		t.Fatalf("decode alice task: %v %s", err, recA.Body.String())
+	}
+
+	bobA2A := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","taskId":"` + aliceResp.Result.Task.ID + `","parts":[{"text":"bob-hi"}]}}}`
+	reqB := newJSONPost("/a2a", strings.NewReader(bobA2A))
+	reqB.Header.Set("Authorization", "Bearer bob-tok")
+	recB := httptest.NewRecorder()
+	handler.ServeHTTP(recB, reqB)
+	if !strings.Contains(recB.Body.String(), `-31003`) {
+		t.Fatalf("bob reusing alice's taskId = %s, want -31003", recB.Body.String())
+	}
+
+	getA := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"`+aliceResp.Result.Task.ID+`"}}`))
+	getA.Header.Set("Authorization", "Bearer alice-tok")
+	recGetA := httptest.NewRecorder()
+	handler.ServeHTTP(recGetA, getA)
+	if !strings.Contains(recGetA.Body.String(), "alice-hi") || strings.Contains(recGetA.Body.String(), "bob-hi") {
+		t.Fatalf("alice's task was clobbered by bob: %s", recGetA.Body.String())
+	}
+}
+
+type failingUpdateStore struct {
+	*state.InMemoryStore
+	failUpdate atomic.Bool
+}
+
+func (f *failingUpdateStore) UpdateSessionState(ctx context.Context, sessionID string, updates map[string]any) error {
+	if f.failUpdate.Load() {
+		return errors.New("simulated geap patch failure")
+	}
+	return f.InMemoryStore.UpdateSessionState(ctx, sessionID, updates)
+}
+
+func TestCancelTaskPropagatesStoreFailure(t *testing.T) {
+	store := &failingUpdateStore{InMemoryStore: state.NewInMemoryStore()}
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness: fakeHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			return brain.TurnResult{FinalText: "plan body"}, nil
+		}},
+	})
+	handler := srv.Handler()
+
+	sendReq := `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"draft plan"}]},"metadata":{"execution_mode":"plan_execute_review","require_plan_approval":true}}}`
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, newJSONPost("/a2a", strings.NewReader(sendReq)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("SendMessage = %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Result struct {
+			Task struct {
+				ID string `json:"id"`
+			} `json:"task"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Result.Task.ID == "" {
+		t.Fatalf("decode SendMessage: %v %s", err, rec.Body.String())
+	}
+
+	// Failing UpdateSessionState must return JSON-RPC -32603, not TASK_STATE_CANCELED.
+	store.failUpdate.Store(true)
+	cancelReq := `{"jsonrpc":"2.0","id":2,"method":"CancelTask","params":{"id":"` + resp.Result.Task.ID + `"}}`
+	cRec := httptest.NewRecorder()
+	handler.ServeHTTP(cRec, newJSONPost("/a2a", strings.NewReader(cancelReq)))
+	if !strings.Contains(cRec.Body.String(), `"code":-32603`) {
+		t.Fatalf("CancelTask with failing store = %d %s, want JSON-RPC -32603", cRec.Code, cRec.Body.String())
+	}
+}
+
+func TestA2ATaskStorageCapAndArtifactDriftDetection(t *testing.T) {
+	// Huge 340 KiB plan/review metadata must stay <= 64 KiB after sanitization.
+	bigText := strings.Repeat("P", 180*1024)
+	task := a2aTask{
+		ID:        "task-big",
+		ContextID: "sess-big",
+		Status: a2aTaskStatus{
+			State: a2aStateCompleted,
+			Message: &a2aMessage{
+				MessageID: "m-big",
+				Role:      a2aRoleAgent,
+				Parts:     []a2aPart{{Text: strings.Repeat("A", 120*1024)}},
+			},
+		},
+		Artifacts: []a2aArtifact{{
+			ArtifactID: "art-1",
+			Parts:      []a2aPart{{Text: strings.Repeat("B", 120*1024)}},
+		}},
+		Metadata: map[string]any{
+			"plan":   bigText,
+			"review": bigText,
+		},
+	}
+	sanitized := sanitizeA2ATaskForStorage(task)
+	raw, err := json.Marshal(sanitized)
+	if err != nil {
+		t.Fatalf("marshal sanitized: %v", err)
+	}
+	if len(raw) > maxPersistedA2ATaskBytes {
+		t.Fatalf("sanitized task size = %d bytes, want <= %d", len(raw), maxPersistedA2ATaskBytes)
+	}
+
+	// hydrateA2ATaskArtifacts detects both missing and modified workspace files.
+	store := state.NewInMemoryStore()
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness: fakeHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			return brain.TurnResult{}, nil
+		}},
+	})
+	sess, err := srv.coord.CreateSession(context.Background(), coordinator.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	origContent := []byte("original report")
+	origSum := sha256.Sum256(origContent)
+	origHex := hex.EncodeToString(origSum[:])
+
+	modContent := []byte("mutated report")
+	modSum := sha256.Sum256(modContent)
+	modHex := hex.EncodeToString(modSum[:])
+	if _, err := srv.coord.WriteSessionFile(context.Background(), sess.SessionID, "report.txt", modContent, auth.CallerIdentity{}); err != nil {
+		t.Fatalf("WriteSessionFile: %v", err)
+	}
+
+	inTask := a2aTask{
+		ID:        "task-drift",
+		ContextID: sess.SessionID,
+		Artifacts: []a2aArtifact{
+			{
+				ArtifactID: "art-mod",
+				Parts:      []a2aPart{{Filename: "report.txt", MediaType: "text/plain"}},
+				Metadata: map[string]any{
+					"workspace_path": "report.txt",
+					"sha256":         origHex,
+				},
+			},
+			{
+				ArtifactID: "art-miss",
+				Parts:      []a2aPart{{Filename: "missing.txt", MediaType: "text/plain"}},
+				Metadata: map[string]any{
+					"workspace_path": "missing.txt",
+					"sha256":         origHex,
+				},
+			},
+		},
+	}
+	hydrated := srv.hydrateA2ATaskArtifacts(context.Background(), inTask, auth.CallerIdentity{})
+	if hydrated.Artifacts[0].Metadata["workspace_file_status"] != "modified" || hydrated.Artifacts[0].Metadata["actual_sha256"] != modHex {
+		t.Fatalf("modified artifact metadata = %+v, want status=modified actual_sha256=%s", hydrated.Artifacts[0].Metadata, modHex)
+	}
+	if hydrated.Artifacts[1].Metadata["workspace_file_status"] != "missing" {
+		t.Fatalf("missing artifact metadata = %+v, want status=missing", hydrated.Artifacts[1].Metadata)
+	}
+}
+
+func TestA2ABusyNotPersistedAndWarmConsentURLRecovered(t *testing.T) {
+	store := state.NewInMemoryStore()
+	fakeOBO := auth.NewStaticFakeProvider()
+	fakeOBO.SetResolveFunc(func(_ context.Context, _ auth.OBOContext) (auth.TokenResult, error) {
+		return auth.TokenResult{}, &auth.ConsentRequiredError{
+			ServerName:     "gmail",
+			AuthProviderID: "gmail-auth",
+			ConsentURL:     "https://consent.example/auth?state=secret-nonce",
+			ConsentNonce:   "nonce-secret-123",
+			UID:            "uid-alice",
+			Message:        "please sign in",
+		}
+	})
+	proxy, err := mcpproxy.StartProxy(mcpproxy.Options{OBOProvider: fakeOBO})
+	if err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+	defer func() { _ = proxy.Close(context.Background()) }()
+
+	var callNum atomic.Int32
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		MCPProxy: proxy,
+		StaticTools: stubToolProvider{specs: []providers.MCPServerConfig{{
+			Name:           "gmail",
+			URL:            "https://gmail-mcp.example/mcp",
+			AuthMode:       auth.ModeOBO,
+			AuthProviderID: "gmail-auth",
+		}}},
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice": {Subject: "accounts.google.com:alice"},
+		},
+		Harness: fakeHarness{runFn: func(ctx context.Context, req brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
+			if callNum.Add(1) == 1 {
+				return brain.TurnResult{}, brain.ErrHarnessBusy
+			}
+			for _, spec := range req.MCPServers {
+				if spec.Name == "gmail" {
+					httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, spec.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`))
+					for k, v := range spec.Headers {
+						httpReq.Header.Set(k, v)
+					}
+					if resp, _ := http.DefaultClient.Do(httpReq); resp != nil {
+						_ = resp.Body.Close()
+					}
+				}
+			}
+			return brain.TurnResult{FinalText: "need auth"}, nil
+		}},
+	})
+	handler := srv.Handler()
+
+	cReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
+	cReq.Header.Set("Authorization", "Bearer alice")
+	cRec := httptest.NewRecorder()
+	handler.ServeHTTP(cRec, cReq)
+	var created struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(cRec.Body.Bytes(), &created)
+
+	// Transient harness_busy failure must not persist into sessionState["a2a_tasks"].
+	reqBusy := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"messageId":"m2","contextId":"`+created.SessionID+`","role":"ROLE_USER","parts":[{"text":"concurrent"}]}}}`))
+	reqBusy.Header.Set("Authorization", "Bearer alice")
+	recBusy := httptest.NewRecorder()
+	handler.ServeHTTP(recBusy, reqBusy)
+	if !strings.Contains(recBusy.Body.String(), `"harness_busy"`) {
+		t.Fatalf("expected harness_busy response, got %d %s", recBusy.Code, recBusy.Body.String())
+	}
+	var busyResp struct {
+		Result struct {
+			Task struct {
+				ID string `json:"id"`
+			} `json:"task"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(recBusy.Body.Bytes(), &busyResp)
+
+	sess, err := store.GetSession(context.Background(), created.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if tasksRaw, ok := sess.State["a2a_tasks"].(map[string]any); ok {
+		if _, leaked := tasksRaw[busyResp.Result.Task.ID]; leaked {
+			t.Fatalf("harness_busy task %q was persisted into sessionState[a2a_tasks]", busyResp.Result.Task.ID)
+		}
+	}
+
+	// auth-required turn keeps consent_url in warm memory for GetTask
+	// while stripping consent_url from durable sessionState["a2a_tasks"].
+	reqAuth := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"SendMessage","params":{"message":{"messageId":"m3","contextId":"`+created.SessionID+`","role":"ROLE_USER","parts":[{"text":"check mail"}]}}}`))
+	reqAuth.Header.Set("Authorization", "Bearer alice")
+	recAuth := httptest.NewRecorder()
+	handler.ServeHTTP(recAuth, reqAuth)
+	var authResp struct {
+		Result struct {
+			Task struct {
+				ID string `json:"id"`
+			} `json:"task"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recAuth.Body.Bytes(), &authResp); err != nil || authResp.Result.Task.ID == "" {
+		t.Fatalf("decode auth-required response: %v %s", err, recAuth.Body.String())
+	}
+
+	sess, _ = store.GetSession(context.Background(), created.SessionID)
+	rawState, _ := json.Marshal(sess.State)
+	if strings.Contains(string(rawState), "secret-nonce") || strings.Contains(string(rawState), "consent.example") {
+		t.Fatalf("consent_url leaked into durable sessionState: %s", string(rawState))
+	}
+
+	getReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":4,"method":"GetTask","params":{"id":"`+authResp.Result.Task.ID+`"}}`))
+	getReq.Header.Set("Authorization", "Bearer alice")
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if !strings.Contains(getRec.Body.String(), "https://consent.example/auth?state=secret-nonce") {
+		t.Fatalf("warm GetTask lost consent_url: %s", getRec.Body.String())
 	}
 }

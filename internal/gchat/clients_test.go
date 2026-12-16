@@ -203,12 +203,59 @@ func TestRESTChatClient(t *testing.T) {
 	if patchedMask != "text,cardsV2" {
 		t.Fatalf("expected updateMask text,cardsV2, got %q", patchedMask)
 	}
+}
 
-	if _, err := client.CreateMessage(context.Background(), "invalid", OutgoingMessage{}); err == nil {
-		t.Fatalf("expected error on invalid space name")
+func TestRESTChatClientResourceValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"spaces/AAA/messages/t1.m1"}`))
+	}))
+	defer srv.Close()
+
+	client := NewRESTChatClient(srv.URL, srv.Client(), gcpauth.StaticTokenProvider("tok"))
+
+	badSpaces := []string{
+		"",
+		"invalid",
+		"spaces/",
+		"spaces/AAA/messages",
+		"spaces/AAA?x=1",
+		"spaces/AAA#frag",
+		"spaces/AAA%2F..",
+		"spaces/..",
+		"spaces/.",
+		"spaces/AAA BBB",
+		"spaces/AAA\nBBB",
+		"spaces/AAA.BBB",
+		"other/AAA",
 	}
-	if err := client.PatchMessage(context.Background(), "spaces/AAA", OutgoingMessage{}); err == nil {
-		t.Fatalf("expected error on invalid message name")
+	for _, s := range badSpaces {
+		if _, err := client.CreateMessage(context.Background(), s, OutgoingMessage{Text: "hi"}); err == nil {
+			t.Fatalf("CreateMessage(%q) succeeded, want error", s)
+		}
+	}
+
+	badMessages := []string{
+		"",
+		"spaces/AAA",
+		"spaces/AAA/messages/",
+		"spaces/AAA/messages/.",
+		"spaces/AAA/messages/..",
+		"spaces/AAA/messages/m1?x=1",
+		"spaces/AAA/messages/m1#frag",
+		"spaces/AAA/messages/m1%2F..",
+		"spaces/AAA/messages/a/b",
+		"spaces/AAA/messages/m1 m2",
+		"spaces/AAA/messages/m1\nm2",
+		"spaces/../BBB/messages/m1",
+	}
+	for _, m := range badMessages {
+		if err := client.PatchMessage(context.Background(), m, OutgoingMessage{Text: "hi"}); err == nil {
+			t.Fatalf("PatchMessage(%q) succeeded, want error", m)
+		}
+	}
+	if err := client.PatchMessage(context.Background(), "spaces/AAA/messages/thread-1.msg_2", OutgoingMessage{Text: "hi"}); err != nil {
+		t.Fatalf("PatchMessage valid dotted message id failed: %v", err)
 	}
 }
 
@@ -250,7 +297,10 @@ func TestChatBotTokenProviderSurvivesFirstRequestCtxCancel(t *testing.T) {
 	if err != nil || tok1 != "tok-1" {
 		t.Fatalf("first AccessToken: tok=%q err=%v", tok1, err)
 	}
-	if capturedSrcCtx == nil || capturedSrcCtx.Err() != nil {
+	if capturedSrcCtx == nil {
+		t.Fatalf("token source did not receive a context")
+	}
+	if capturedSrcCtx.Err() != nil {
 		t.Fatalf("token source captured canceled request context: err=%v", capturedSrcCtx.Err())
 	}
 
