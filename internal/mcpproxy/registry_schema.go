@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/auth"
@@ -50,9 +51,11 @@ const (
 
 	defaultMCPProtocolVersion = "2025-03-26"
 	auditDriftTimeout         = 10 * time.Second
+	maxConcurrentDriftAudits  = 8
 
 	defaultMaxLazyStates    = 1024
 	defaultLazyStateIdleTTL = 30 * time.Minute
+	defaultLazyInitTimeout  = 30 * time.Second
 )
 
 // RegistryToolSpec captures vetted MCP tool metadata from Agent Registry
@@ -79,7 +82,7 @@ type lazyUpstreamState struct {
 	upstreamInitialized bool
 	upstreamSessionID   string
 	driftAudited        bool
-	lastAccess          time.Time
+	lastAccess          atomic.Int64 // UnixNano; updated without acquiring st.mu to avoid lock convoys under p.lazyMu
 }
 
 func normalizeEmptySpecPolicy(raw string) string {
@@ -230,14 +233,17 @@ func (p *Proxy) getLazyState(sessionID, serverName string) *lazyUpstreamState {
 			p.lazyOrder = p.lazyOrder[1:]
 			delete(p.lazyStates, evict)
 		}
-		st = &lazyUpstreamState{lastAccess: now}
+		st = &lazyUpstreamState{}
+		if !now.IsZero() {
+			st.lastAccess.Store(now.UnixNano())
+		}
 		p.lazyStates[key] = st
 		p.lazyOrder = append(p.lazyOrder, key)
 		return st
 	}
-	st.mu.Lock()
-	st.lastAccess = now
-	st.mu.Unlock()
+	if !now.IsZero() {
+		st.lastAccess.Store(now.UnixNano())
+	}
 	p.touchLazyOrderLocked(key)
 	return st
 }
@@ -266,10 +272,8 @@ func (p *Proxy) evictExpiredLazyStatesLocked(now time.Time) {
 		if !ok {
 			continue
 		}
-		st.mu.Lock()
-		expired := !st.lastAccess.IsZero() && now.Sub(st.lastAccess) > ttl
-		st.mu.Unlock()
-		if expired {
+		last := st.lastAccess.Load()
+		if last != 0 && now.Sub(time.Unix(0, last)) > ttl {
 			delete(p.lazyStates, k)
 			continue
 		}
@@ -495,8 +499,10 @@ func buildAuthoritativeToolsListResponse(id any, tools []RegistryToolSpec) ([]by
 			"tools": items,
 		},
 	}
-	inlineToolsListDocRefs(doc)
-	return json.Marshal(doc)
+	if _, err := inlineToolsListDocRefs(doc); err != nil {
+		return nil, err
+	}
+	return marshalSchemaDocBounded(doc, maxSchemaExpandedBytes)
 }
 
 // ensureTier1UpstreamInitialized lazily performs the upstream MCP initialize +
@@ -529,6 +535,13 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 		return st.upstreamSessionID, authRes, fromCache, protoVer, nil
 	}
 
+	initTimeout := p.lazyInitTimeout
+	if initTimeout <= 0 {
+		initTimeout = defaultLazyInitTimeout
+	}
+	initCtx, initCancel := context.WithTimeout(ctx, initTimeout)
+	defer initCancel()
+
 	initParams := any(map[string]any{
 		"protocolVersion": protoVer,
 		"capabilities":    map[string]any{},
@@ -551,7 +564,7 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 		return "", authRes, fromCache, protoVer, fmt.Errorf("marshal lazy initialize: %w", err)
 	}
 
-	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(initBody)) //nolint:gosec // Upstream MCP URL is validated against Agent Registry / SSRF-checked dialer.
+	initReq, err := http.NewRequestWithContext(initCtx, http.MethodPost, upstreamURL, bytes.NewReader(initBody)) //nolint:gosec // Upstream MCP URL is validated against Agent Registry / SSRF-checked dialer.
 	if err != nil {
 		return "", authRes, fromCache, protoVer, fmt.Errorf("build lazy initialize request: %w", err)
 	}
@@ -562,7 +575,7 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 	}
 
 	resp, updatedAuth, updatedFromCache, err := p.roundTripWithAuthRetry(
-		ctx, initReq, sessionID, upstreamURL, initBody, true, target, caller, authRes, fromCache,
+		initCtx, initReq, sessionID, upstreamURL, initBody, true, target, caller, authRes, fromCache,
 	)
 	if err != nil {
 		return "", updatedAuth, updatedFromCache, protoVer, fmt.Errorf("lazy upstream initialize: %w", err)
@@ -580,7 +593,7 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 		"method":  "notifications/initialized",
 	})
 	if err == nil {
-		notifReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(notifBody)) //nolint:gosec // Upstream MCP URL is validated against Agent Registry / SSRF-checked dialer.
+		notifReq, reqErr := http.NewRequestWithContext(initCtx, http.MethodPost, upstreamURL, bytes.NewReader(notifBody)) //nolint:gosec // Upstream MCP URL is validated against Agent Registry / SSRF-checked dialer.
 		if reqErr == nil {
 			notifReq.Header.Set("Content-Type", "application/json")
 			notifReq.Header.Set("Accept", "application/json, text/event-stream")
@@ -591,7 +604,7 @@ func (p *Proxy) ensureTier1UpstreamInitialized(
 				notifReq.Header.Set("Mcp-Session-Id", upstreamSessID)
 			}
 			if notifResp, notifAuth, notifCached, notifErr := p.roundTripWithAuthRetry(
-				ctx, notifReq, sessionID, upstreamURL, notifBody, true, target, caller, updatedAuth, updatedFromCache,
+				initCtx, notifReq, sessionID, upstreamURL, notifBody, true, target, caller, updatedAuth, updatedFromCache,
 			); notifErr == nil {
 				updatedAuth = notifAuth
 				updatedFromCache = notifCached
@@ -651,23 +664,54 @@ func (p *Proxy) maybeAuditTier1Drift(
 	st.driftAudited = true
 	st.mu.Unlock()
 
+	select {
+	case p.auditSem <- struct{}{}:
+	default:
+		p.logger.DebugContext(parentCtx, "mcp_schema_drift_audit_skipped_busy",
+			"session_id", sessionID, "server_name", target.Name)
+		return
+	}
+
+	spanCtx := trace.SpanContextFromContext(parentCtx)
+	baseCtx := p.proxyCtx
+	if spanCtx.IsValid() {
+		baseCtx = trace.ContextWithSpanContext(baseCtx, spanCtx)
+	}
+	auditCtx, cancel := context.WithTimeout(baseCtx, auditDriftTimeout)
+
 	p.bgMu.Lock()
 	if p.closed {
 		p.bgMu.Unlock()
+		cancel()
+		<-p.auditSem
 		return
 	}
+	p.nextAuditID++
+	auditID := p.nextAuditID
+	if p.sessionAudits == nil {
+		p.sessionAudits = make(map[string]map[uint64]context.CancelFunc)
+	}
+	if p.sessionAudits[sessionID] == nil {
+		p.sessionAudits[sessionID] = make(map[uint64]context.CancelFunc)
+	}
+	p.sessionAudits[sessionID][auditID] = cancel
 	p.bgWG.Add(1)
 	p.bgMu.Unlock()
 
-	spanCtx := trace.SpanContextFromContext(parentCtx)
 	go func() {
-		defer p.bgWG.Done()
-		baseCtx := p.proxyCtx
-		if spanCtx.IsValid() {
-			baseCtx = trace.ContextWithSpanContext(baseCtx, spanCtx)
-		}
-		auditCtx, cancel := context.WithTimeout(baseCtx, auditDriftTimeout)
-		defer cancel()
+		defer func() {
+			cancel()
+			p.bgMu.Lock()
+			if m := p.sessionAudits[sessionID]; m != nil {
+				delete(m, auditID)
+				if len(m) == 0 {
+					delete(p.sessionAudits, sessionID)
+				}
+			}
+			p.bgMu.Unlock()
+			<-p.auditSem
+			p.bgWG.Done()
+		}()
 
 		probeBody, err := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
@@ -711,6 +755,19 @@ func (p *Proxy) maybeAuditTier1Drift(
 		}
 		p.detectAndRecordDrift(auditCtx, sessionID, target, liveJSON)
 	}()
+}
+
+func (p *Proxy) cancelSessionAudits(sessionID string) {
+	if p == nil || sessionID == "" {
+		return
+	}
+	p.bgMu.Lock()
+	cancels := p.sessionAudits[sessionID]
+	delete(p.sessionAudits, sessionID)
+	p.bgMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 // extractFirstToolsListJSON locates the JSON-RPC tools/list payload inside an
@@ -787,7 +844,15 @@ func (p *Proxy) filterAndPinToolsListJSON(
 	// while stripping `"error": null` so hostile servers cannot bypass filtering.
 	if errVal, hasErr := doc["error"]; hasErr {
 		if errVal != nil && doc["result"] == nil {
-			return raw, nil
+			out, err := marshalSchemaDocBounded(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      doc["id"],
+				"error":   errVal,
+			}, maxSchemaExpandedBytes)
+			if err != nil {
+				return nil, fmt.Errorf("marshal tools/list error envelope: %w", err)
+			}
+			return out, nil
 		}
 		if errVal == nil {
 			delete(doc, "error")
@@ -856,8 +921,10 @@ func (p *Proxy) filterAndPinToolsListJSON(
 	}
 
 	result["tools"] = kept
-	inlineToolsListDocRefs(doc)
-	out, err := json.Marshal(doc)
+	if _, err := inlineToolsListDocRefs(doc); err != nil {
+		return nil, fmt.Errorf("inline filtered tools/list schemas: %w", err)
+	}
+	out, err := marshalSchemaDocBounded(doc, maxSchemaExpandedBytes)
 	if err != nil {
 		return nil, fmt.Errorf("marshal filtered tools/list: %w", err)
 	}

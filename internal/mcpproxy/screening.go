@@ -19,14 +19,27 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/telemetry"
+)
+
+const (
+	// Small SSE streams (up to maxSmallSSEEvents non-empty events) retain
+	// per-event plus combined screening; larger streams are coalesced into at
+	// most maxSSEScreenCalls bounded chunks to prevent Model Armor RPC
+	// amplification while screening 100% of extracted text.
+	maxSmallSSEEvents      = 8
+	maxSSEScreenCalls      = 32
+	maxSSEScreenChunkBytes = 16 * 1024
+	sseScreenOverlapBytes  = 256
 )
 
 // normalizeContentEncoding inspects every Content-Encoding header value
@@ -116,30 +129,60 @@ func (p *Proxy) readAndScreenToolCallResponse(ctx context.Context, sessionID, se
 		payloads := extractSSEPayloads(rawResp)
 		var combined []string
 		for _, payload := range payloads {
-			decoded := extractScreenableText(payload)
+			decoded, strictErr := extractScreenableTextStrict(payload)
+			if strictErr != nil {
+				if !p.guardrailFailOpen {
+					return nil, false, fmt.Sprintf("Response from MCP server %q blocked: %s (fail-closed).", serverName, strictJSONBlockReason(strictErr))
+				}
+				decoded = extractScreenableText(payload)
+			}
 			if decoded != "" {
 				combined = append(combined, decoded)
 			}
-			if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, decoded); !ok {
-				return nil, false, blockMsg
-			}
 		}
-		// Screen joined decoded text across events (and normalized full body if
-		// SSE parsing yielded nothing) so split-event or malformed-SSE payloads
-		// cannot bypass screening (G-1).
-		if len(combined) > 1 {
-			if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, strings.Join(combined, "\n")); !ok {
-				return nil, false, blockMsg
+		switch {
+		case len(combined) == 0:
+			if len(bytes.TrimSpace(rawResp)) > 0 {
+				if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, normalizeSSEText(rawResp)); !ok {
+					return nil, false, blockMsg
+				}
 			}
-		} else if len(combined) == 0 && len(bytes.TrimSpace(rawResp)) > 0 {
-			if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, normalizeSSEText(rawResp)); !ok {
-				return nil, false, blockMsg
+		case len(combined) <= maxSmallSSEEvents:
+			for _, decoded := range combined {
+				if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, decoded); !ok {
+					return nil, false, blockMsg
+				}
+			}
+			// Screen joined decoded text across events so split-event payloads
+			// cannot bypass screening (G-1).
+			if len(combined) > 1 {
+				if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, strings.Join(combined, "\n")); !ok {
+					return nil, false, blockMsg
+				}
+			}
+		default:
+			for _, chunk := range coalesceSSEScreenChunks(combined, maxSSEScreenChunkBytes, maxSSEScreenCalls) {
+				if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, chunk); !ok {
+					return nil, false, blockMsg
+				}
 			}
 		}
 		return rawResp, true, ""
 	}
 
-	screenText := extractScreenableText(string(rawResp))
+	var screenText string
+	if strings.HasPrefix(ct, "application/json") {
+		var strictErr error
+		screenText, strictErr = extractScreenableTextStrict(string(rawResp))
+		if strictErr != nil {
+			if !p.guardrailFailOpen {
+				return nil, false, fmt.Sprintf("Response from MCP server %q blocked: %s (fail-closed).", serverName, strictJSONBlockReason(strictErr))
+			}
+			screenText = extractScreenableText(string(rawResp))
+		}
+	} else {
+		screenText = extractScreenableText(string(rawResp))
+	}
 	if ok, blockMsg := p.screenToolResponse(ctx, sessionID, serverName, screenText); !ok {
 		return nil, false, blockMsg
 	}
@@ -181,11 +224,51 @@ func extractSSEPayloads(raw []byte) []string {
 	return payloads
 }
 
+func stripLeadingUTF8BOM(s string) string {
+	trimmed := strings.TrimSpace(s)
+	trimmed = strings.TrimPrefix(trimmed, "\xef\xbb\xbf")
+	return strings.TrimSpace(trimmed)
+}
+
+func strictJSONBlockReason(err error) string {
+	if errors.Is(err, errStrictJSONDepth) {
+		return "JSON response exceeded maximum nesting depth"
+	}
+	return "duplicate JSON key in response payload"
+}
+
+func extractScreenableTextStrict(raw string) (string, error) {
+	trimmed := stripLeadingUTF8BOM(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	var doc any
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		parsed, err := parseJSONNoDuplicateKeys([]byte(trimmed))
+		if err != nil {
+			if errors.Is(err, errStrictJSONKey) || errors.Is(err, errStrictJSONDepth) {
+				return "", err
+			}
+			return trimmed, nil
+		}
+		doc = parsed
+	} else if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return trimmed, nil
+	}
+	var parts []string
+	collectJSONStrings(doc, &parts)
+	if len(parts) == 0 {
+		return trimmed, nil
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
 // extractScreenableText decodes JSON-RPC payloads so JSON \uXXXX escapes and
 // text split across multiple content items are surfaced as plain text for
-// Model Armor screening (G-1).
+// Model Armor screening (G-1). Any leading UTF-8 BOM is stripped first so it
+// cannot prevent JSON decoding.
 func extractScreenableText(raw string) string {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := stripLeadingUTF8BOM(raw)
 	if trimmed == "" {
 		return ""
 	}
@@ -199,6 +282,92 @@ func extractScreenableText(raw string) string {
 		return trimmed
 	}
 	return strings.Join(parts, "\n")
+}
+
+func coalesceSSEScreenChunks(parts []string, maxChunkBytes, maxChunks int) []string {
+	if len(parts) == 0 {
+		return nil
+	}
+	total := len(parts) - 1 // newline separators
+	for _, p := range parts {
+		total += len(p)
+	}
+	if total <= maxChunkBytes || maxChunks <= 1 {
+		return []string{strings.Join(parts, "\n")}
+	}
+
+	var (
+		chunks []string
+		cur    strings.Builder
+	)
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		chunks = append(chunks, cur.String())
+		cur.Reset()
+	}
+	for _, part := range parts {
+		if cur.Len() > 0 && cur.Len()+1+len(part) > maxChunkBytes {
+			prev := cur.String()
+			flush()
+			if len(chunks) > maxChunks {
+				break
+			}
+			if tail := utf8Tail(prev, sseScreenOverlapBytes); tail != "" {
+				cur.WriteString(tail)
+			}
+		}
+		if cur.Len() > 0 {
+			cur.WriteByte('\n')
+		}
+		cur.WriteString(part)
+	}
+	flush()
+	if len(chunks) <= maxChunks {
+		return chunks
+	}
+
+	// Fall back to evenly slicing the joined text into at most maxChunks on
+	// UTF-8 rune boundaries so caller RPC count is strictly bounded.
+	joined := strings.Join(parts, "\n")
+	step := (len(joined) + maxChunks - 1) / maxChunks
+	out := make([]string, 0, maxChunks)
+	start := 0
+	for start < len(joined) {
+		end := start + step
+		if end >= len(joined) || len(out) == maxChunks-1 {
+			end = len(joined)
+		} else {
+			for end < len(joined) && !utf8.RuneStart(joined[end]) {
+				end++
+			}
+		}
+		sliceStart := start
+		if sliceStart > 0 && sseScreenOverlapBytes > 0 {
+			sliceStart = max(0, start-sseScreenOverlapBytes)
+			for sliceStart < start && !utf8.RuneStart(joined[sliceStart]) {
+				sliceStart++
+			}
+		}
+		out = append(out, joined[sliceStart:end])
+		start = end
+	}
+	return out
+}
+
+func utf8Tail(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	idx := len(s) - maxBytes
+	for idx < len(s) && !utf8.RuneStart(s[idx]) {
+		idx++
+	}
+	return s[idx:]
 }
 
 func collectJSONStrings(v any, out *[]string) {

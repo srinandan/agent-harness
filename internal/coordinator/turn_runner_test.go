@@ -410,6 +410,15 @@ func TestCoordinatorRunTurnFilesListAndWorkers(t *testing.T) {
 		})
 	}
 
+	// CreateSession pre-cleans any stale MCPProxy session state (M-12); reset
+	// before verifying DeleteSession notifies MCPProxy RemoveSession.
+	proxyBridge.mu.Lock()
+	if len(proxyBridge.removedSessions) != 1 || proxyBridge.removedSessions[0] != sess.SessionID {
+		t.Fatalf("CreateSession removedSessions = %v, want [%s]", proxyBridge.removedSessions, sess.SessionID)
+	}
+	proxyBridge.removedSessions = nil
+	proxyBridge.mu.Unlock()
+
 	// DeleteSession notifies MCPProxy RemoveSession and cleans up.
 	if err := coord.DeleteSession(ctx, sess.SessionID, alice); err != nil {
 		t.Fatalf("DeleteSession failed: %v", err)

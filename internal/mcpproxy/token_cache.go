@@ -41,9 +41,12 @@ const (
 type tokenCacheKey struct {
 	subject        string
 	serverName     string
+	targetURL      string
 	authMode       string
 	authProviderID string
+	headerName     string
 	audience       string
+	quotaProject   string
 	scopesKey      string
 	assertionHash  string
 }
@@ -424,13 +427,20 @@ func buildTokenCacheKey(target upstreamTarget, caller auth.CallerIdentity) (toke
 		sum := sha256.Sum256([]byte(raw))
 		assertionHash = hex.EncodeToString(sum[:])
 	}
+	var targetURL string
+	if target.TargetURL != nil {
+		targetURL = target.TargetURL.String()
+	}
 	return tokenCacheKey{
 		subject:        subj,
 		serverName:     target.Name,
+		targetURL:      targetURL,
 		authMode:       target.AuthMode,
 		authProviderID: target.AuthProviderID,
+		headerName:     target.HeaderName,
 		audience:       target.Audience,
-		scopesKey:      strings.Join(scopes, " "),
+		quotaProject:   target.QuotaProject,
+		scopesKey:      strings.Join(scopes, "\x00"),
 		assertionHash:  assertionHash,
 	}, true
 }

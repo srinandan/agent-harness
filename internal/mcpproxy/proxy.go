@@ -15,6 +15,7 @@
 package mcpproxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -161,11 +162,14 @@ type Proxy struct {
 	listener net.Listener
 	server   *http.Server
 
-	proxyCtx    context.Context
-	proxyCancel context.CancelFunc
-	bgMu        sync.Mutex
-	closed      bool
-	bgWG        sync.WaitGroup
+	proxyCtx      context.Context
+	proxyCancel   context.CancelFunc
+	auditSem      chan struct{}
+	bgMu          sync.Mutex
+	closed        bool
+	nextAuditID   uint64
+	sessionAudits map[string]map[uint64]context.CancelFunc
+	bgWG          sync.WaitGroup
 
 	maxSessions      int
 	sessionIdleTTL   time.Duration
@@ -174,6 +178,7 @@ type Proxy struct {
 	upstreamOrder    []string                     // LRU order (oldest first)
 	maxLazyStates    int
 	lazyStateIdleTTL time.Duration
+	lazyInitTimeout  time.Duration
 	lazyMu           sync.Mutex
 	lazyStates       map[lazyInitKey]*lazyUpstreamState
 	lazyOrder        []lazyInitKey
@@ -245,11 +250,14 @@ func StartProxy(opts Options) (*Proxy, error) {
 		listener:          ln,
 		proxyCtx:          proxyCtx,
 		proxyCancel:       proxyCancel,
+		auditSem:          make(chan struct{}, maxConcurrentDriftAudits),
+		sessionAudits:     make(map[string]map[uint64]context.CancelFunc),
 		maxSessions:       defaultMaxSessions,
 		sessionIdleTTL:    defaultSessionIdleTTL,
 		upstreams:         make(map[string]*sessionUpstreams),
 		maxLazyStates:     defaultMaxLazyStates,
 		lazyStateIdleTTL:  defaultLazyStateIdleTTL,
+		lazyInitTimeout:   defaultLazyInitTimeout,
 		lazyStates:        make(map[lazyInitKey]*lazyUpstreamState),
 		activeTurns:       make(map[string]activeTurn),
 		cache:             make(map[tokenCacheKey]cachedToken),
@@ -442,6 +450,7 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 
 	for _, evicted := range evictedSessions {
 		p.clearLazyStatesForSession(evicted)
+		p.cancelSessionAudits(evicted)
 	}
 	if targetChanged {
 		p.clearLazyStateForTarget(sessionID, name)
@@ -456,7 +465,8 @@ func (p *Proxy) EndpointForSession(sessionID string, spec UpstreamSpec) (brain.M
 	}, nil
 }
 
-// RemoveSession clears all registered MCP upstream targets for sessionID.
+// RemoveSession clears all registered MCP upstream targets for sessionID and
+// cancels any in-flight background drift audits belonging to that session.
 func (p *Proxy) RemoveSession(sessionID string) {
 	if p == nil || sessionID == "" {
 		return
@@ -466,6 +476,45 @@ func (p *Proxy) RemoveSession(sessionID string) {
 	p.removeUpstreamOrderLocked(sessionID)
 	p.upstreamMu.Unlock()
 	p.clearLazyStatesForSession(sessionID)
+	p.cancelSessionAudits(sessionID)
+}
+
+// PruneSessionTargets removes registered MCP upstream targets (and their lazy
+// initialization state) for sessionID whose names are not present in keep.
+func (p *Proxy) PruneSessionTargets(sessionID string, keep map[string]struct{}) {
+	if p == nil || sessionID == "" {
+		return
+	}
+	if len(keep) == 0 {
+		p.RemoveSession(sessionID)
+		return
+	}
+	var removed []string
+	var sessionEmptied bool
+	p.upstreamMu.Lock()
+	if sess, ok := p.upstreams[sessionID]; ok {
+		for name := range sess.targets {
+			if _, ok := keep[name]; !ok {
+				delete(sess.targets, name)
+				removed = append(removed, name)
+			}
+		}
+		if len(sess.targets) == 0 {
+			delete(p.upstreams, sessionID)
+			p.removeUpstreamOrderLocked(sessionID)
+			sessionEmptied = true
+		}
+	}
+	p.upstreamMu.Unlock()
+
+	if sessionEmptied {
+		p.clearLazyStatesForSession(sessionID)
+		p.cancelSessionAudits(sessionID)
+		return
+	}
+	for _, name := range removed {
+		p.clearLazyStateForTarget(sessionID, name)
+	}
 }
 
 func (p *Proxy) evictExpiredSessionsLocked(now time.Time) []string {
@@ -571,6 +620,7 @@ func (p *Proxy) lookupUpstream(sessionID, name string) (upstreamTarget, bool) {
 		p.removeUpstreamOrderLocked(sessionID)
 		p.upstreamMu.Unlock()
 		p.clearLazyStatesForSession(sessionID)
+		p.cancelSessionAudits(sessionID)
 		return upstreamTarget{}, false
 	}
 	t, exists := sess.targets[name]
@@ -605,6 +655,13 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	switch r.Method {
+	case http.MethodPost, http.MethodGet, http.MethodDelete:
+	default:
+		w.Header().Set("Allow", "POST, GET, DELETE")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if hasTraversalSegment(r.PathValue("rest")) || hasTraversalSegment(r.URL.RawPath) || hasTraversalSegment(r.URL.Path) {
 		http.Error(w, "invalid proxy path", http.StatusBadRequest)
 		return
@@ -636,7 +693,8 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		rpcReq    jsonRPCHeader
 		isJSONRPC bool
 	)
-	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+	switch {
+	case r.Method == http.MethodPost && r.Body != nil:
 		raw, err := io.ReadAll(io.LimitReader(r.Body, maxProxyBodyBytes+1))
 		if err != nil {
 			http.Error(w, "failed to read request body", http.StatusBadRequest)
@@ -646,17 +704,24 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		if r.Method == http.MethodPost {
-			parsed, canonical, ok := parseSingleJSONRPCObject(raw)
-			if !ok {
-				http.Error(w, "MCP proxy requires a single JSON-RPC object body", http.StatusBadRequest)
-				return
-			}
-			rpcReq = parsed
-			isJSONRPC = rpcReq.Method != ""
-			bodyBytes = canonical
-		} else {
-			bodyBytes = raw
+		parsed, canonical, ok := parseSingleJSONRPCObject(raw)
+		if !ok {
+			http.Error(w, "MCP proxy requires a single JSON-RPC object body", http.StatusBadRequest)
+			return
+		}
+		rpcReq = parsed
+		isJSONRPC = rpcReq.Method != ""
+		bodyBytes = canonical
+		buffered = true
+	case r.Method == http.MethodDelete && r.Body != nil:
+		peek, err := io.ReadAll(io.LimitReader(r.Body, 1))
+		if err != nil {
+			http.Error(w, "failed to read request body", http.StatusBadRequest)
+			return
+		}
+		if len(peek) > 0 {
+			http.Error(w, "DELETE request must not include a body", http.StatusBadRequest)
+			return
 		}
 		buffered = true
 	}
@@ -755,7 +820,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, false, rpcReq, http.StatusForbidden, "MCP stream denied: no active turn bound for session")
 		return
 	}
-	if ((target.AuthMode != auth.ModeNone && target.AuthMode != "") || target.CloudRunIAM) && (!hasTurn || turnCanceled) {
+	if ((target.AuthMode != auth.ModeNone && target.AuthMode != "") || target.CloudRunIAM || len(target.StaticHeaders) > 0) && (!hasTurn || turnCanceled) {
 		writeProxyError(w, isJSONRPC, rpcReq, http.StatusForbidden, "authenticated MCP request denied: no active turn bound for session")
 		return
 	}
@@ -884,7 +949,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
-	if schemaTier == schemaTierHybrid && isJSONRPC && rpcReq.Method == "tools/list" && resp.StatusCode == http.StatusOK {
+	if schemaTier == schemaTierHybrid && isJSONRPC && rpcReq.Method == "tools/list" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		rawResp, readErr := readDecompressedResponseBody(resp)
 		if readErr != nil {
 			w.Header().Del("Content-Length")
@@ -894,30 +959,36 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			endSpan(http.StatusBadGateway, false, readErr)
 			return
 		}
-		filtered, outCT, filterErr := p.enforceTier2ToolsList(spanCtx, sessionID, target, ct, rawResp)
-		if filterErr != nil {
-			w.Header().Del("Content-Length")
+		if resp.StatusCode != http.StatusOK && len(bytes.TrimSpace(rawResp)) == 0 {
 			w.Header().Del("Content-Encoding")
-			writeProxyError(w, true, rpcReq, http.StatusBadGateway,
-				fmt.Sprintf("failed to enforce Agent Registry tool filter on %q", target.Name))
-			endSpan(http.StatusBadGateway, false, filterErr)
-			return
-		}
-		if guardrailActive {
-			if ok, blockMsg := p.screenToolResponse(spanCtx, sessionID, target.Name, extractScreenableText(string(filtered))); !ok {
+			w.Header().Del("Content-Length")
+			w.WriteHeader(resp.StatusCode)
+		} else {
+			filtered, outCT, filterErr := p.enforceTier2ToolsList(spanCtx, sessionID, target, ct, rawResp)
+			if filterErr != nil {
 				w.Header().Del("Content-Length")
 				w.Header().Del("Content-Encoding")
-				writeProxyError(w, true, rpcReq, http.StatusForbidden, blockMsg)
-				endSpan(http.StatusForbidden, false, nil)
+				writeProxyError(w, true, rpcReq, http.StatusBadGateway,
+					fmt.Sprintf("failed to enforce Agent Registry tool filter on %q", target.Name))
+				endSpan(http.StatusBadGateway, false, filterErr)
 				return
 			}
+			if guardrailActive {
+				if ok, blockMsg := p.screenToolResponse(spanCtx, sessionID, target.Name, extractScreenableText(string(filtered))); !ok {
+					w.Header().Del("Content-Length")
+					w.Header().Del("Content-Encoding")
+					writeProxyError(w, true, rpcReq, http.StatusForbidden, blockMsg)
+					endSpan(http.StatusForbidden, false, nil)
+					return
+				}
+			}
+			w.Header().Del("Content-Encoding")
+			w.Header().Del("Content-Length")
+			w.Header().Set("Content-Type", outCT)
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(filtered) //nolint:gosec // Loopback MCP proxy forwarding Registry-filtered, pinned, and screened JSON-RPC tools/list response.
+			p.genAI.RecordMCPSchemaDecision(spanCtx, target.Name, schemaTierHybrid, "filtered_pinned")
 		}
-		w.Header().Del("Content-Encoding")
-		w.Header().Del("Content-Length")
-		w.Header().Set("Content-Type", outCT)
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(filtered) //nolint:gosec // Loopback MCP proxy forwarding Registry-filtered, pinned, and screened JSON-RPC tools/list response.
-		p.genAI.RecordMCPSchemaDecision(spanCtx, target.Name, schemaTierHybrid, "filtered_pinned")
 	} else if guardrailActive && resp.StatusCode != http.StatusNoContent {
 		rawResp, ok, blockMsg := p.readAndScreenToolCallResponse(spanCtx, sessionID, target.Name, resp)
 		if !ok {
@@ -932,7 +1003,16 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			w.Header().Del("Content-Length")
 		}
 		if isJSONRPC && rpcReq.Method == "tools/list" && resp.StatusCode == http.StatusOK && strings.HasPrefix(ct, "application/json") {
-			if rewritten, modified := inlineToolsListSchemaRefs(rawResp); modified {
+			rewritten, modified, inlineErr := inlineToolsListSchemaRefs(rawResp)
+			if inlineErr != nil {
+				w.Header().Del("Content-Length")
+				w.Header().Del("Content-Encoding")
+				writeProxyError(w, true, rpcReq, http.StatusBadGateway,
+					fmt.Sprintf("failed to inline tools/list schema for %q", target.Name))
+				endSpan(http.StatusBadGateway, false, inlineErr)
+				return
+			}
+			if modified {
 				w.Header().Del("Content-Length")
 				rawResp = rewritten
 			}
@@ -942,7 +1022,16 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	} else if isJSONRPC && rpcReq.Method == "tools/list" && isJSONResp {
 		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProxyBodyBytes+1))
 		if readErr == nil && len(rawResp) <= maxProxyBodyBytes {
-			if rewritten, modified := inlineToolsListSchemaRefs(rawResp); modified {
+			rewritten, modified, inlineErr := inlineToolsListSchemaRefs(rawResp)
+			if inlineErr != nil {
+				w.Header().Del("Content-Length")
+				w.Header().Del("Content-Encoding")
+				writeProxyError(w, true, rpcReq, http.StatusBadGateway,
+					fmt.Sprintf("failed to inline tools/list schema for %q", target.Name))
+				endSpan(http.StatusBadGateway, false, inlineErr)
+				return
+			}
+			if modified {
 				w.Header().Del("Content-Length")
 				w.WriteHeader(resp.StatusCode)
 				_, _ = w.Write(rewritten)

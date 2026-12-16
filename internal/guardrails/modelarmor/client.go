@@ -32,6 +32,7 @@ import (
 const (
 	maxResponseBytes = 4 << 20 // 4 MiB
 	matchFound       = "MATCH_FOUND"
+	noMatchFound     = "NO_MATCH_FOUND"
 )
 
 // Config configures the Google Cloud Model Armor REST client.
@@ -256,7 +257,7 @@ func evaluateResult(stage guardrails.Stage, template string, sr *sanitizationRes
 	}
 
 	matched := collectMatchedFilters(sr.FilterResults)
-	if sr.FilterMatchState == matchFound {
+	if sr.FilterMatchState == matchFound || len(matched) > 0 {
 		reason := ""
 		if sr.SanitizationMetadata != nil {
 			reason = strings.TrimSpace(sr.SanitizationMetadata.ErrorMessage)
@@ -284,6 +285,13 @@ func evaluateResult(stage guardrails.Stage, template string, sr *sanitizationRes
 		if sr.SanitizationMetadata == nil || !sr.SanitizationMetadata.IgnorePartialInvocationFailures {
 			return guardrails.Decision{}, fmt.Errorf("modelarmor partial invocation failure%s", formatMetaError(sr.SanitizationMetadata))
 		}
+	case "SUCCESS":
+	default:
+		return guardrails.Decision{}, fmt.Errorf("modelarmor unexpected invocationResult %q%s", sr.InvocationResult, formatMetaError(sr.SanitizationMetadata))
+	}
+
+	if sr.FilterMatchState != noMatchFound {
+		return guardrails.Decision{}, fmt.Errorf("modelarmor unexpected filterMatchState %q%s", sr.FilterMatchState, formatMetaError(sr.SanitizationMetadata))
 	}
 
 	return guardrails.Decision{
