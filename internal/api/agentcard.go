@@ -16,10 +16,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/version"
@@ -124,14 +127,23 @@ type a2aCardSkill struct {
 }
 
 func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Vary", "Authorization, X-Goog-IAP-JWT-Assertion, Host, X-Forwarded-Proto")
 	schemeKey, httpScheme, _, authenticated, _ := s.authenticateA2A(r)
+	if authenticated {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	card := s.buildAgentCardWithAuth(r, false, schemeKey, httpScheme, authenticated)
 	writeJSON(w, http.StatusOK, card)
 }
 
 func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	schemeKey, httpScheme, _, authenticated, authErr := s.authenticateA2A(r)
 	if !authenticated {
+		if errors.Is(authErr, errUntrustedAssertionCaller) {
+			writeError(w, http.StatusForbidden, "untrusted_assertion_caller", "caller is not authorized to supply delegated user assertions")
+			return
+		}
 		if authErr != nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness", error="invalid_token"`)
 			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid Authorization bearer token")
@@ -342,14 +354,19 @@ func (s *Server) authenticateA2A(r *http.Request) (string, a2aHTTPAuthSecuritySc
 	if err != nil || !ok {
 		return "", a2aHTTPAuthSecurityScheme{}, auth.CallerIdentity{}, false, err
 	}
+	iapScheme := a2aHTTPAuthSecurityScheme{
+		Scheme:       "Bearer",
+		BearerFormat: "JWT",
+		Description:  "Google Cloud IAP or HTTP Bearer JWT authentication.",
+	}
+	// When authenticateCaller verified an IAP assertion, do not inspect an
+	// unverified Authorization header (e.g. IAP's stripped header or arbitrary bytes).
+	if s.deps.IAPTokenVerifier != nil && strings.TrimSpace(r.Header.Get(iapJWTAssertionHeader)) != "" {
+		return "bearerAuth", iapScheme, caller, true, nil
+	}
 	schemeKey, httpScheme, present := detectAuthScheme(r)
 	if !present {
-		schemeKey = "bearerAuth"
-		httpScheme = a2aHTTPAuthSecurityScheme{
-			Scheme:       "Bearer",
-			BearerFormat: "JWT",
-			Description:  "Google Cloud IAP or HTTP Bearer JWT authentication.",
-		}
+		return "bearerAuth", iapScheme, caller, true, nil
 	}
 	return schemeKey, httpScheme, caller, true, nil
 }
@@ -361,8 +378,14 @@ func detectAuthScheme(r *http.Request) (string, a2aHTTPAuthSecurityScheme, bool)
 	if raw == "" {
 		return "", a2aHTTPAuthSecurityScheme{}, false
 	}
-	scheme, _, _ := strings.Cut(raw, " ")
+	scheme, creds, found := strings.Cut(raw, " ")
+	if !found || strings.TrimSpace(creds) == "" {
+		return "", a2aHTTPAuthSecurityScheme{}, false
+	}
 	scheme = strings.TrimSpace(scheme)
+	if !auth.IsValidHTTPToken(scheme) {
+		return "", a2aHTTPAuthSecurityScheme{}, false
+	}
 	switch {
 	case strings.EqualFold(scheme, "Bearer"):
 		return "bearerAuth", a2aHTTPAuthSecurityScheme{
@@ -375,12 +398,19 @@ func detectAuthScheme(r *http.Request) (string, a2aHTTPAuthSecurityScheme, bool)
 			Scheme:      "Basic",
 			Description: "HTTP Basic authentication.",
 		}, true
-	default:
-		if scheme == "" {
-			scheme = "Bearer"
-		}
+	case strings.EqualFold(scheme, "DPoP"):
 		return "httpAuth", a2aHTTPAuthSecurityScheme{
-			Scheme:      scheme,
+			Scheme:      "DPoP",
+			Description: "HTTP Authorization header authentication.",
+		}, true
+	case strings.EqualFold(scheme, "Digest"):
+		return "httpAuth", a2aHTTPAuthSecurityScheme{
+			Scheme:      "Digest",
+			Description: "HTTP Authorization header authentication.",
+		}, true
+	default:
+		return "httpAuth", a2aHTTPAuthSecurityScheme{
+			Scheme:      "Custom",
 			Description: "HTTP Authorization header authentication.",
 		}, true
 	}
@@ -391,16 +421,33 @@ func (s *Server) resolveA2AEndpointURL(r *http.Request) string {
 		return base + "/a2a"
 	}
 	scheme := "http"
-	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-		scheme = strings.Split(proto, ",")[0]
-	} else if r.TLS != nil {
+	if r.TLS != nil {
 		scheme = "https"
 	}
+	if proto, ok := forwardedProto(r); ok {
+		scheme = proto
+	}
 	host := strings.TrimSpace(r.Host)
-	if host == "" {
+	if !isValidHostHeader(host) {
 		host = "localhost:8080"
 	}
 	return fmt.Sprintf("%s://%s/a2a", scheme, host)
+}
+
+func isValidHostHeader(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.IndexFunc(host, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return false
+	}
+	u, err := url.Parse("http://" + host)
+	if err != nil {
+		return false
+	}
+	return u.User == nil && u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Host == host && u.Hostname() != ""
 }
 
 func (s *Server) buildAgentCardSkills(ctx context.Context, agentName, agentDesc string, extended, includeRuntimeCap bool) []a2aCardSkill {

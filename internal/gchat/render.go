@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"regexp"
 	"strings"
 	"time"
@@ -33,19 +34,67 @@ const (
 	maxCardTextRunes       = 3500
 	maxStructuredJSONRunes = 4000
 	maxFilePreviewBytes    = 2048
+	maxSanitizePasses      = 16
 )
 
 var (
 	chatUserTagRe   = regexp.MustCompile(`(?i)<\s*/?\s*chat-user\b[^>]*>`)
 	legacyMentionRe = regexp.MustCompile(`(?i)<\s*users/[^>]+>`)
+
+	markdownInlineEscaper = strings.NewReplacer(
+		`\`, `\\`,
+		"`", "\\`",
+		"[", `\[`,
+		"]", `\]`,
+		"(", `\(`,
+		")", `\)`,
+		"*", `\*`,
+		"_", `\_`,
+		"~", `\~`,
+		"\r", " ",
+		"\n", " ",
+	)
+	// markdownCodeEscaper sanitizes values interpolated inside single-backtick
+	// inline code spans without escaping '_' so identifiers like error codes
+	// (e.g. output_schema_violation) and session IDs remain intact.
+	markdownCodeEscaper = strings.NewReplacer(
+		`\`, `\\`,
+		"`", "'",
+		"[", `\[`,
+		"]", `\]`,
+		"(", `\(`,
+		")", `\)`,
+		"*", `\*`,
+		"~", `\~`,
+		"\r", " ",
+		"\n", " ",
+	)
 )
 
 // SanitizeMarkdownEcho neutralizes Google Chat mention tags (<chat-user ...>
 // and <users/...>) so echoed user input cannot trigger @all or spoof mentions.
 func SanitizeMarkdownEcho(s string) string {
-	out := chatUserTagRe.ReplaceAllString(s, "")
-	out = legacyMentionRe.ReplaceAllString(out, "")
+	out := s
+	for range maxSanitizePasses {
+		next := chatUserTagRe.ReplaceAllString(out, "")
+		next = legacyMentionRe.ReplaceAllString(next, "")
+		if next == out {
+			break
+		}
+		out = next
+	}
+	if chatUserTagRe.MatchString(out) || legacyMentionRe.MatchString(out) {
+		out = strings.NewReplacer("<", "", ">", "").Replace(out)
+	}
 	return strings.TrimSpace(out)
+}
+
+func escapeMarkdownInline(s string) string {
+	return strings.TrimSpace(markdownInlineEscaper.Replace(SanitizeMarkdownEcho(s)))
+}
+
+func escapeMarkdownCode(s string) string {
+	return strings.TrimSpace(markdownCodeEscaper.Replace(SanitizeMarkdownEcho(s)))
 }
 
 // EscapeCardHTML escapes untrusted values before interpolating into Card v2 widgets.
@@ -105,14 +154,14 @@ func RenderWelcome(card AgentCard, cfg Config, user *User, threadName string) Ou
 
 	greeting := "Hi"
 	if user != nil {
-		if name := SanitizeMarkdownEcho(user.DisplayName); name != "" {
+		if name := escapeMarkdownInline(user.DisplayName); name != "" {
 			greeting = "Hi " + name
 		}
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s! I am **%s**.", greeting, SanitizeMarkdownEcho(title))
-	if desc := strings.TrimSpace(card.Description); desc != "" {
+	if desc := SanitizeMarkdownEcho(card.Description); desc != "" {
 		fmt.Fprintf(&b, "\n\n%s", desc)
 	}
 	b.WriteString("\n\nSend a message to start, or use `/help` to see available commands and skills.")
@@ -131,7 +180,7 @@ func RenderHelp(card AgentCard, cfg Config, threadName string) OutgoingMessage {
 	if card.Version != "" {
 		fmt.Fprintf(&b, " (`%s`)", SanitizeMarkdownEcho(card.Version))
 	}
-	if desc := strings.TrimSpace(card.Description); desc != "" {
+	if desc := SanitizeMarkdownEcho(card.Description); desc != "" {
 		fmt.Fprintf(&b, "\n\n%s", desc)
 	}
 	if len(card.Skills) > 0 {
@@ -141,7 +190,7 @@ func RenderHelp(card AgentCard, cfg Config, threadName string) OutgoingMessage {
 			if name == "" {
 				name = SanitizeMarkdownEcho(sk.ID)
 			}
-			desc := strings.TrimSpace(sk.Description)
+			desc := SanitizeMarkdownEcho(sk.Description)
 			if desc != "" {
 				fmt.Fprintf(&b, "- **%s**: %s\n", name, truncateRunes(desc, 160))
 			} else {
@@ -161,8 +210,8 @@ func RenderHelp(card AgentCard, cfg Config, threadName string) OutgoingMessage {
 func RenderStatus(card AgentCard, cfg Config, contextID string, space *Space, threadName string) OutgoingMessage {
 	title := resolveCardTitle(card, cfg.CardTitle)
 	sessionLabel := "`none (new session on next message)`"
-	if contextID != "" {
-		sessionLabel = "`" + SanitizeMarkdownEcho(contextID) + "`"
+	if id := escapeMarkdownCode(contextID); id != "" {
+		sessionLabel = "`" + id + "`"
 	}
 	historyNote := "enabled"
 	if space != nil && strings.EqualFold(strings.TrimSpace(space.SpaceHistoryState), HistoryStateOff) {
@@ -408,8 +457,8 @@ func renderFailedTask(task A2ATask, threadName string) OutgoingMessage {
 	if msg == "" {
 		msg = "The agent could not complete your request."
 	}
-	if errCode != "" {
-		msg = fmt.Sprintf("%s (`%s`)", msg, SanitizeMarkdownEcho(errCode))
+	if code := escapeMarkdownCode(errCode); code != "" {
+		msg = fmt.Sprintf("%s (`%s`)", msg, code)
 	}
 	return OutgoingMessage{
 		Text:         msg,
@@ -484,17 +533,22 @@ func renderCompletedTask(task A2ATask, cardTitle, localTaskID, threadName string
 }
 
 func renderFilePreview(part A2APart) string {
-	decoded, err := base64.StdEncoding.DecodeString(part.Raw)
-	if err != nil {
-		return fmt.Sprintf("Attachment %s (%s)", part.Filename, part.MediaType)
-	}
+	dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(part.Raw))
 	if strings.HasPrefix(part.MediaType, "text/") || strings.Contains(part.MediaType, "json") {
+		decoded, err := io.ReadAll(io.LimitReader(dec, maxFilePreviewBytes+1))
+		if err != nil {
+			return fmt.Sprintf("Attachment %s (%s)", part.Filename, part.MediaType)
+		}
 		if len(decoded) > maxFilePreviewBytes {
 			return string(decoded[:maxFilePreviewBytes]) + "\n...(truncated)"
 		}
 		return string(decoded)
 	}
-	return fmt.Sprintf("Binary file %s (%s, %d bytes)", part.Filename, part.MediaType, len(decoded))
+	n, err := io.Copy(io.Discard, dec)
+	if err != nil {
+		return fmt.Sprintf("Attachment %s (%s)", part.Filename, part.MediaType)
+	}
+	return fmt.Sprintf("Binary file %s (%s, %d bytes)", part.Filename, part.MediaType, n)
 }
 
 func extractTaskText(task A2ATask) string {

@@ -381,9 +381,9 @@ func (c *HTTPA2AClient) getIDToken(ctx context.Context) (string, error) {
 }
 
 func randomID(prefix string) string {
-	var b [8]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
+		panic(fmt.Errorf("gchat: crypto/rand read failed: %w", err))
 	}
 	return prefix + "_" + hex.EncodeToString(b[:])
 }

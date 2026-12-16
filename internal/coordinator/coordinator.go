@@ -381,6 +381,16 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 	if scope == "" {
 		scope = "default"
 	}
+	owner := strings.TrimSpace(req.OwnerSubject)
+	if len(scope) > 128 {
+		return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "scope exceeds maximum length of 128 bytes"}
+	}
+	if strings.IndexFunc(scope, func(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) }) >= 0 {
+		return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "scope must not contain control characters"}
+	}
+	if owner == "" && strings.HasPrefix(scope, "owner:") {
+		return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "scope must not start with \"owner:\" for unverified callers"}
+	}
 	execMode, err := NormalizeExecutionMode(req.ExecutionMode)
 	if err != nil {
 		return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
@@ -391,7 +401,6 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 		}
 	}
 
-	owner := strings.TrimSpace(req.OwnerSubject)
 	if owner != "" && c.deps.MaxSessionsPerOwner > 0 {
 		count, countErr := c.countOwnerSessions(ctx, owner, c.deps.MaxSessionsPerOwner)
 		if countErr != nil {
@@ -961,6 +970,9 @@ func MemoryScopeForSession(sess state.Session) string {
 	}
 	if owner := strings.TrimSpace(sess.OwnerSubject); owner != "" {
 		return fmt.Sprintf("owner:%s:%s", auth.SubjectHash(owner), scope)
+	}
+	if strings.HasPrefix(scope, "owner:") {
+		return "unverified:" + scope
 	}
 	return scope
 }
