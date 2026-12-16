@@ -461,6 +461,40 @@ func TestLoadFromEnv(t *testing.T) {
 			},
 		},
 		{
+			name:    "agy rejects --no-sandbox without explicit opt-out",
+			env:     map[string]string{"HARNESS_ARGS": "acp --no-sandbox"},
+			wantErr: "HARNESS_ALLOW_UNSANDBOXED=true",
+		},
+		{
+			name:    "agy rejects --sandbox=false without explicit opt-out",
+			env:     map[string]string{"HARNESS_ARGS": "acp --sandbox=false"},
+			wantErr: "HARNESS_ALLOW_UNSANDBOXED=true",
+		},
+		{
+			name: "agy allows --no-sandbox with HARNESS_ALLOW_UNSANDBOXED=true",
+			env: map[string]string{
+				"HARNESS_ARGS":              "acp --no-sandbox",
+				"HARNESS_ALLOW_UNSANDBOXED": "true",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if !cfg.HarnessAllowUnsandboxed {
+					t.Fatal("expected HarnessAllowUnsandboxed=true")
+				}
+			},
+		},
+		{
+			name: "non-agy binary ignores --no-sandbox check",
+			env: map[string]string{
+				"HARNESS_BIN":  "pi-acp",
+				"HARNESS_ARGS": "--no-sandbox",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.HarnessBin != "pi-acp" {
+					t.Fatalf("HarnessBin = %q", cfg.HarnessBin)
+				}
+			},
+		},
+		{
 			name:    "obo sts missing endpoint",
 			env:     map[string]string{"OBO_PROVIDER": "sts"},
 			wantErr: "OBO_STS_TOKEN_ENDPOINT is required",

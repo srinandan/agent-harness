@@ -178,6 +178,9 @@ func (c *Coordinator) writeSessionFileWithSession(ctx context.Context, sess stat
 				return "", &Error{Code: "guardrail_blocked", Kind: KindForbidden, Message: "workspace file blocked by Model Armor guardrail", Err: flushErr}
 			case errors.Is(flushErr, hands.ErrWorkspaceTenantMismatch):
 				return "", &Error{Code: "forbidden", Kind: KindForbidden, Message: "workspace belongs to a different caller", Err: flushErr}
+			case errors.Is(flushErr, hands.ErrWorkspaceConflict):
+				c.reconcileWorkspaceAfterAbort(ctx, sess, workDir, baseline)
+				return "", &Error{Code: "workspace_conflict", Kind: KindConflict, Message: "workspace was modified concurrently; retry the request", Err: flushErr}
 			default:
 				c.deps.Logger.WarnContext(ctx, "workspace persistence flush after write failed", "session_id", sessionID, "path", cleanRel, "error", flushErr)
 			}
@@ -349,6 +352,10 @@ func (c *Coordinator) flushWorkspaceOnTurn(
 				BlockFilters:     []string{},
 				BlockMessage:     "Workspace file persistence blocked by Model Armor guardrail.",
 			}, true
+		}
+		if errors.Is(err, hands.ErrWorkspaceConflict) {
+			c.deps.Logger.WarnContext(flushCtx, "workspace persistence flush conflicted with concurrent writer", "session_id", sess.SessionID, "error", err)
+			return TurnOutcome{}, false
 		}
 		c.deps.Logger.WarnContext(flushCtx, "workspace persistence flush failed", "session_id", sess.SessionID, "error", err)
 		return TurnOutcome{}, false

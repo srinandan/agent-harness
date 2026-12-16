@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ type Config struct {
 	LogLevel                       slog.Level
 	HarnessBin                     string
 	HarnessArgs                    []string
+	HarnessAllowUnsandboxed        bool
 	HarnessAuthMethod              string
 	HarnessModel                   string
 	HarnessAgentFile               string
@@ -431,13 +433,23 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	rawStaticSkillsDir := strings.TrimSpace(getenv("STATIC_SKILLS_DIR"))
+	harnessBin := envOrDefault(getenv, "HARNESS_BIN", "agy")
+	harnessArgs := strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox"))
+	harnessAllowUnsandboxed, err := parseBoolEnv(getenv, "HARNESS_ALLOW_UNSANDBOXED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	if filepath.Base(harnessBin) == "agy" && !harnessAllowUnsandboxed && hasSandboxDisableFlag(harnessArgs) {
+		return Config{}, fmt.Errorf("HARNESS_ARGS disables --sandbox; set HARNESS_ALLOW_UNSANDBOXED=true to opt out explicitly")
+	}
 
 	return Config{
 		ListenAddr:                     listenAddr,
 		Port:                           port,
 		LogLevel:                       level,
-		HarnessBin:                     envOrDefault(getenv, "HARNESS_BIN", "agy"),
-		HarnessArgs:                    strings.Fields(envOrDefault(getenv, "HARNESS_ARGS", "acp --disable-telemetry --sandbox")),
+		HarnessBin:                     harnessBin,
+		HarnessArgs:                    harnessArgs,
+		HarnessAllowUnsandboxed:        harnessAllowUnsandboxed,
 		HarnessAuthMethod:              detectAuthMethod(getenv),
 		HarnessModel:                   envOrDefault(getenv, "HARNESS_MODEL", "auto"),
 		HarnessAgentFile:               agentFile,
@@ -781,4 +793,19 @@ func isLoopbackListenAddr(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func hasSandboxDisableFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--no-sandbox" {
+			return true
+		}
+		if val, ok := strings.CutPrefix(a, "--sandbox="); ok {
+			switch strings.ToLower(strings.TrimSpace(val)) {
+			case "false", "0", "no", "off":
+				return true
+			}
+		}
+	}
+	return false
 }

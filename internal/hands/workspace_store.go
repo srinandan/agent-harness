@@ -53,6 +53,9 @@ var (
 	// ErrWorkspaceContentBlocked indicates a content guardrail blocked
 	// persisting a workspace file.
 	ErrWorkspaceContentBlocked = errors.New("workspace file blocked by content guardrail")
+	// ErrWorkspaceConflict indicates a concurrent writer modified the persisted
+	// workspace between hydration and flush, or aborted the backing transaction.
+	ErrWorkspaceConflict = errors.New("workspace was modified concurrently")
 )
 
 // ContentScreener screens UTF-8 workspace file content before durable persistence.
@@ -76,6 +79,10 @@ type WorkspaceSnapshot struct {
 	OwnerSubject string
 	Hydrated     bool
 	Files        map[string]string
+	// Versions maps opaque backend document identifiers to their last observed
+	// version tokens (such as Firestore updateTime) for optimistic concurrency
+	// preconditions during Flush.
+	Versions map[string]string
 }
 
 // FlushResult summarizes the outcome of flushing a local session workspace to

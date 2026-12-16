@@ -39,7 +39,14 @@ type fakeFirestoreServer struct {
 	docs         map[string]fsDocument // full doc name -> doc
 	listPageSize int
 	requests     []string // "METHOD /path"
-	failNext     int      // optional HTTP status code to return once
+	listTxParams []string
+	failNext     int // optional HTTP status code to return once
+	failCommit   int
+	failCommitSt string
+	txSeq        int
+	versionSeq   int
+	activeTxs    map[string]bool
+	rolledBack   []string
 	server       *httptest.Server
 }
 
@@ -49,10 +56,16 @@ func newFakeFirestoreServer(t *testing.T, listPageSize int) *fakeFirestoreServer
 		t:            t,
 		docs:         make(map[string]fsDocument),
 		listPageSize: listPageSize,
+		activeTxs:    make(map[string]bool),
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.server.Close)
 	return f
+}
+
+func (f *fakeFirestoreServer) nextVersionLocked() string {
+	f.versionSeq++
+	return time.Date(2026, 12, 16, 0, 0, 0, f.versionSeq*1000, time.UTC).Format(time.RFC3339Nano)
 }
 
 func (f *fakeFirestoreServer) handle(w http.ResponseWriter, r *http.Request) {
@@ -92,21 +105,98 @@ func (f *fakeFirestoreServer) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(doc)
 	case http.MethodPost:
+		if strings.HasSuffix(resource, "/documents:beginTransaction") {
+			f.txSeq++
+			txID := fmt.Sprintf("tx-%d", f.txSeq)
+			f.activeTxs[txID] = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(fsBeginTransactionResponse{Transaction: txID})
+			return
+		}
+		if strings.HasSuffix(resource, "/documents:rollback") {
+			var req fsRollbackRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			delete(f.activeTxs, req.Transaction)
+			f.rolledBack = append(f.rolledBack, req.Transaction)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
 		if strings.HasSuffix(resource, "/documents:commit") {
 			var req fsCommitRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
+			if f.failCommit != 0 {
+				code := f.failCommit
+				st := f.failCommitSt
+				f.failCommit = 0
+				f.failCommitSt = ""
+				delete(f.activeTxs, req.Transaction)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				_, _ = fmt.Fprintf(w, `{"error":{"code":%d,"status":%q,"message":"injected"}}`, code, st)
+				return
+			}
+			if req.Transaction != "" {
+				if !f.activeTxs[req.Transaction] {
+					http.Error(w, "unknown transaction", http.StatusBadRequest)
+					return
+				}
+				delete(f.activeTxs, req.Transaction)
+			}
+			// Check preconditions atomically before mutating.
 			for _, wr := range req.Writes {
+				if wr.CurrentDocument == nil {
+					continue
+				}
+				target := wr.Delete
+				if wr.Update != nil {
+					target = wr.Update.Name
+				}
+				existing, exists := f.docs[target]
+				if wr.CurrentDocument.Exists != nil {
+					want := *wr.CurrentDocument.Exists
+					if exists != want {
+						w.Header().Set("Content-Type", "application/json")
+						if !want {
+							w.WriteHeader(http.StatusConflict)
+							_, _ = w.Write([]byte(`{"error":{"code":409,"status":"ALREADY_EXISTS","message":"document already exists"}}`))
+						} else {
+							w.WriteHeader(http.StatusNotFound)
+							_, _ = w.Write([]byte(`{"error":{"code":404,"status":"NOT_FOUND","message":"document not found"}}`))
+						}
+						return
+					}
+				}
+				if wr.CurrentDocument.UpdateTime != "" {
+					if !exists || existing.UpdateTime != wr.CurrentDocument.UpdateTime {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"updateTime mismatch"}}`))
+						return
+					}
+				}
+			}
+			commitTime := f.nextVersionLocked()
+			results := make([]fsWriteResult, len(req.Writes))
+			for i, wr := range req.Writes {
 				if wr.Update != nil && wr.Update.Name != "" {
-					f.docs[wr.Update.Name] = *wr.Update
+					doc := *wr.Update
+					doc.UpdateTime = f.nextVersionLocked()
+					f.docs[doc.Name] = doc
+					results[i] = fsWriteResult{UpdateTime: doc.UpdateTime}
 				} else if wr.Delete != "" {
 					delete(f.docs, wr.Delete)
+					results[i] = fsWriteResult{}
 				}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"writeResults":[]}`))
+			_ = json.NewEncoder(w).Encode(fsCommitResponse{WriteResults: results, CommitTime: commitTime})
 			return
 		}
 		http.Error(w, "not found", http.StatusNotFound)
@@ -155,12 +245,15 @@ func (f *fakeFirestoreServer) handleList(w http.ResponseWriter, r *http.Request,
 	}
 	end := min(start+pageSize, len(names))
 	mask := r.URL.Query().Get("mask.fieldPaths")
+	if tx := r.URL.Query().Get("transaction"); tx != "" {
+		f.listTxParams = append(f.listTxParams, tx)
+	}
 
 	var pageDocs []fsDocument
 	for _, name := range names[start:end] {
 		doc := f.docs[name]
 		if mask == "ownerSubject" {
-			masked := fsDocument{Name: doc.Name, Fields: map[string]fsValue{}}
+			masked := fsDocument{Name: doc.Name, UpdateTime: doc.UpdateTime, Fields: map[string]fsValue{}}
 			if v, ok := doc.Fields["ownerSubject"]; ok {
 				masked.Fields["ownerSubject"] = v
 			}
@@ -194,7 +287,7 @@ func (f *fakeFirestoreServer) seedDoc(project, db, coll, sessionID, docID, relPa
 	if sha != "" {
 		fields["sha256"] = fsValue{StringValue: &sha}
 	}
-	f.docs[name] = fsDocument{Name: name, Fields: fields}
+	f.docs[name] = fsDocument{Name: name, UpdateTime: f.nextVersionLocked(), Fields: fields}
 }
 
 func (f *fakeFirestoreServer) docCount() int {
@@ -695,10 +788,10 @@ func TestFirestoreWorkspaceStoreBatchingHydrateFileAndCleanLeftover(t *testing.T
 	if res.Written != 5 {
 		t.Fatalf("Written = %d, want 5", res.Written)
 	}
-	// Flush must use 1 owner list GET + 1 documents:commit POST (not 5 PATCH RPCs).
+	// Flush must use 1 beginTransaction + 1 owner list GET + 1 documents:commit POST (not 5 PATCH RPCs).
 	reqs := fake.recordedRequests()
-	if len(reqs) != 2 || !strings.HasPrefix(reqs[0], "GET ") || !strings.HasSuffix(reqs[1], "/documents:commit") {
-		t.Fatalf("expected [GET list, POST documents:commit], got %v", reqs)
+	if len(reqs) != 3 || !strings.HasSuffix(reqs[0], "/documents:beginTransaction") || !strings.HasPrefix(reqs[1], "GET ") || !strings.HasSuffix(reqs[2], "/documents:commit") {
+		t.Fatalf("expected [POST beginTransaction, GET list, POST documents:commit], got %v", reqs)
 	}
 
 	// Hydrate onto the same workspace must skip rewriting files with matching SHA-256.

@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -43,12 +44,20 @@ const (
 // AdapterOptions configures the generic ACP Brain adapter for any ACP-compliant
 // stdio harness binary (e.g., agy, pi-acp).
 type AdapterOptions struct {
-	Binary              string
-	Args                []string
-	AuthMethod          string
-	DefaultModel        string
-	SystemPrompt        string // portable system prompt injected on cold-start hydration
-	BeforeStart         func(ctx context.Context) error
+	Binary       string
+	Args         []string
+	AuthMethod   string
+	DefaultModel string
+	SystemPrompt string // portable system prompt injected on cold-start hydration
+	BeforeStart  func(ctx context.Context) error
+	// IsolateSessionHome launches a dedicated ACP subprocess per logical session
+	// with its own mode-0700 HOME and TMPDIR directories (removed on close or
+	// eviction).
+	IsolateSessionHome bool
+	// PrepareSessionHome optionally populates a freshly created per-session HOME
+	// directory before its ACP subprocess starts (for example, staging a
+	// read-only agent profile).
+	PrepareSessionHome  func(ctx context.Context, homeDir string) error
 	ProcessPerSession   bool          // defaults MaxActiveSessions to 2 when true and MaxActiveSessions <= 0
 	MaxActiveSessions   int           // defaults to 2 when ProcessPerSession is enabled
 	SessionMaxAge       time.Duration // defaults to 45m; negative disables automatic TTL refresh
@@ -56,12 +65,15 @@ type AdapterOptions struct {
 	SessionSetupTimeout time.Duration // defaults to 30s; bounds initialize/session_new/set_model (B-6)
 	SessionCWD          string        // optional read-only empty directory for ACP session cwd (never the session workspace)
 	PermissionConfig    PermissionPolicyConfig
+	CaptureContent      bool
 	Now                 func() time.Time
 	Env                 []string
 	Logger              *slog.Logger
 }
 
 type activeSession struct {
+	client          *Client // non-nil only when AdapterOptions.IsolateSessionHome is true
+	homeDir         string  // non-empty only when AdapterOptions.IsolateSessionHome is true
 	acpID           string
 	cwd             string
 	model           string
@@ -109,7 +121,23 @@ func (a *Adapter) Name() string {
 }
 
 // Start launches the ACP subprocess and completes the initialize/auth handshake.
+// When IsolateSessionHome is enabled, Start runs BeforeStart and verifies the
+// harness binary is resolvable without spawning a shared subprocess.
 func (a *Adapter) Start(ctx context.Context) error {
+	if a.opts.IsolateSessionHome {
+		if a.opts.BeforeStart != nil {
+			if err := a.opts.BeforeStart(ctx); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(a.opts.Binary) == "" {
+			return fmt.Errorf("acp adapter: binary is required")
+		}
+		if _, err := exec.LookPath(a.opts.Binary); err != nil {
+			return fmt.Errorf("acp adapter: binary %q not found: %w", a.opts.Binary, err)
+		}
+		return nil
+	}
 	_, err := a.ensureClient(ctx)
 	return err
 }
@@ -132,6 +160,15 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 	dropSession := false
 	defer func() {
 		if dropSession {
+			if a.opts.IsolateSessionHome {
+				if entry != nil && entry.acpID != "" && client != nil && client.Alive() {
+					closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = client.CloseSession(closeCtx, entry.acpID)
+					cancel()
+				}
+				a.dropReservation(req.SessionID, entry)
+				return
+			}
 			if entry != nil && entry.acpID != "" && client != nil && client.Alive() {
 				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				closeErr := client.CloseSession(closeCtx, entry.acpID)
@@ -169,7 +206,9 @@ func (a *Adapter) RunTurn(ctx context.Context, req brain.TurnRequest, emit func(
 
 	promptRes, err := client.PromptWithUsage(ctx, entry.acpID, promptText, emit, req.OnUsageUpdate)
 	if err != nil {
-		if !client.Alive() {
+		if a.opts.IsolateSessionHome {
+			dropSession = true
+		} else if !client.Alive() {
 			a.invalidateClient(client)
 		} else {
 			// Close and evict the warm ACP session after any prompt cancellation,
@@ -215,27 +254,44 @@ func (a *Adapter) CloseSession(ctx context.Context, sessionID string) error {
 	client := a.client
 	entry, ok := a.sessions[sessionID]
 	var (
-		acpID string
-		cwd   string
+		acpID      string
+		cwd        string
+		homeDir    string
+		owned      *Client
+		ownsClient = a.opts.IsolateSessionHome
 	)
 	if ok {
 		acpID = entry.acpID
 		cwd = entry.cwd
+		homeDir = entry.homeDir
+		owned = entry.client
 		entry.cwd = ""
+		entry.homeDir = ""
+		entry.client = nil
 		delete(a.sessions, sessionID)
 		a.removeOrderLocked(sessionID)
 		a.notifyLocked()
 	}
 	a.mu.Unlock()
-	removeIsolatedCWD(cwd)
 
-	if !ok || acpID == "" || client == nil || !client.Alive() {
-		return nil
+	if ownsClient {
+		client = owned
 	}
-	return client.CloseSession(ctx, acpID)
+	var closeErr error
+	if ok && acpID != "" && client != nil && client.Alive() {
+		closeErr = client.CloseSession(ctx, acpID)
+	}
+	if ownsClient && owned != nil {
+		if err := owned.Close(); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
+	removeIsolatedCWD(cwd)
+	removeIsolatedTree(homeDir)
+	return closeErr
 }
 
-// Close terminates the underlying ACP subprocess if running.
+// Close terminates the underlying ACP subprocess(es) if running.
 func (a *Adapter) Close() error {
 	a.startMu.Lock()
 	defer a.startMu.Unlock()
@@ -243,17 +299,26 @@ func (a *Adapter) Close() error {
 	a.mu.Lock()
 	client := a.client
 	a.client = nil
-	cwds := a.collectAndClearSessionsLocked()
+	entries := a.collectAndClearSessionsLocked()
 	a.notifyLocked()
 	a.mu.Unlock()
 
-	for _, dir := range cwds {
-		removeIsolatedCWD(dir)
+	var firstErr error
+	for _, e := range entries {
+		if e.client != nil {
+			if err := e.client.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		removeIsolatedCWD(e.cwd)
+		removeIsolatedTree(e.homeDir)
 	}
 	if client != nil {
-		return client.Close()
+		if err := client.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return firstErr
 }
 
 func (a *Adapter) createIsolatedSessionCWD() (string, error) {
@@ -279,17 +344,104 @@ func removeIsolatedCWD(dir string) {
 	_ = os.RemoveAll(dir)
 }
 
-func (a *Adapter) collectAndClearSessionsLocked() []string {
-	var cwds []string
-	for _, entry := range a.sessions {
-		if entry != nil && entry.cwd != "" {
-			cwds = append(cwds, entry.cwd)
-			entry.cwd = ""
+func removeIsolatedTree(dir string) {
+	if dir == "" {
+		return
+	}
+	// Restore owner permissions before RemoveAll so read-only staged subdirs
+	// (such as .gemini/config/agents at 0500) can be deleted cleanly.
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.Type()&os.ModeSymlink != 0 {
+			return nil
 		}
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o700) //nolint:gosec // Restoring owner rwx strictly inside MkdirTemp session home before RemoveAll.
+		} else {
+			_ = os.Chmod(p, 0o600) //nolint:gosec // Restoring owner rw strictly inside MkdirTemp session home before RemoveAll.
+		}
+		return nil
+	})
+	_ = os.RemoveAll(dir)
+}
+
+func createIsolatedSessionHome() (homeDir, tmpDir string, err error) {
+	homeDir, err = os.MkdirTemp("", "agent-harness-acp-home-")
+	if err != nil {
+		return "", "", fmt.Errorf("create isolated acp home: %w", err)
+	}
+	tmpDir = filepath.Join(homeDir, "tmp")
+	if err = os.Mkdir(tmpDir, 0o700); err != nil {
+		_ = os.RemoveAll(homeDir)
+		return "", "", fmt.Errorf("create isolated acp tmpdir: %w", err)
+	}
+	return homeDir, tmpDir, nil
+}
+
+func withEnvOverrides(base []string, kvPairs ...string) []string {
+	overrides := make(map[string]string, len(kvPairs)/2)
+	for i := 0; i+1 < len(kvPairs); i += 2 {
+		overrides[kvPairs[i]] = kvPairs[i+1]
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if _, replace := overrides[k]; replace {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for i := 0; i+1 < len(kvPairs); i += 2 {
+		out = append(out, kvPairs[i]+"="+kvPairs[i+1])
+	}
+	return out
+}
+
+type evictedSession struct {
+	logicalID string
+	acpID     string
+	cwd       string
+	homeDir   string
+	client    *Client
+}
+
+func (a *Adapter) cleanupEvicted(ctx context.Context, ev evictedSession, sharedClient *Client) {
+	c := sharedClient
+	owns := a.opts.IsolateSessionHome
+	if owns {
+		c = ev.client
+	}
+	if ev.acpID != "" && c != nil && c.Alive() {
+		a.closeSessionBestEffort(ctx, c, ev.acpID, ev.logicalID)
+	}
+	if owns && ev.client != nil {
+		_ = ev.client.Close()
+	}
+	removeIsolatedCWD(ev.cwd)
+	removeIsolatedTree(ev.homeDir)
+}
+
+func (a *Adapter) collectAndClearSessionsLocked() []evictedSession {
+	var out []evictedSession
+	for logical, entry := range a.sessions {
+		if entry == nil {
+			continue
+		}
+		out = append(out, evictedSession{
+			logicalID: logical,
+			acpID:     entry.acpID,
+			cwd:       entry.cwd,
+			homeDir:   entry.homeDir,
+			client:    entry.client,
+		})
+		entry.cwd = ""
+		entry.homeDir = ""
+		entry.client = nil
 	}
 	clear(a.sessions)
 	a.sessionOrder = nil
-	return cwds
+	return out
 }
 
 func (a *Adapter) now() time.Time {
@@ -303,7 +455,7 @@ func (a *Adapter) effectiveMaxSessions() int {
 	if a.opts.MaxActiveSessions > 0 {
 		return a.opts.MaxActiveSessions
 	}
-	if a.opts.ProcessPerSession || slices.Contains(a.opts.Args, "--process-per-session") {
+	if a.opts.IsolateSessionHome || a.opts.ProcessPerSession || slices.Contains(a.opts.Args, "--process-per-session") {
 		return defaultProcessPerSessionLimit
 	}
 	return 0
@@ -337,7 +489,11 @@ func (a *Adapter) releaseSession(sessionID string, entry *activeSession) {
 }
 
 func (a *Adapter) dropReservation(sessionID string, entry *activeSession) {
-	var cwd string
+	var (
+		cwd     string
+		homeDir string
+		owned   *Client
+	)
 	a.mu.Lock()
 	if a.sessions[sessionID] == entry {
 		delete(a.sessions, sessionID)
@@ -348,11 +504,19 @@ func (a *Adapter) dropReservation(sessionID string, entry *activeSession) {
 			entry.inFlight--
 		}
 		cwd = entry.cwd
+		homeDir = entry.homeDir
+		owned = entry.client
 		entry.cwd = ""
+		entry.homeDir = ""
+		entry.client = nil
 	}
 	a.notifyLocked()
 	a.mu.Unlock()
+	if owned != nil {
+		_ = owned.Close()
+	}
 	removeIsolatedCWD(cwd)
+	removeIsolatedTree(homeDir)
 }
 
 func (a *Adapter) effectiveSlotAcquireTimeout() time.Duration {
@@ -374,15 +538,19 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 	defer slotTimer.Stop()
 
 	for {
-		setupCtx, cancelSetup := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
-		client, err := a.ensureClient(setupCtx)
-		cancelSetup()
-		if err != nil {
-			return nil, nil, "", false, err
+		var client *Client
+		if !a.opts.IsolateSessionHome {
+			setupCtx, cancelSetup := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
+			var err error
+			client, err = a.ensureClient(setupCtx)
+			cancelSetup()
+			if err != nil {
+				return nil, nil, "", false, err
+			}
 		}
 
 		a.mu.Lock()
-		if a.client != client || !client.Alive() {
+		if !a.opts.IsolateSessionHome && (a.client != client || !client.Alive()) {
 			a.mu.Unlock()
 			continue
 		}
@@ -403,7 +571,8 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 			maxAge := a.effectiveSessionMaxAge()
 			age := a.now().Sub(entry.createdAt)
 			expired := maxAge > 0 && age >= maxAge
-			if req.RefreshSession || expired {
+			deadIsolated := a.opts.IsolateSessionHome && (entry.client == nil || !entry.client.Alive())
+			if req.RefreshSession || expired || deadIsolated {
 				if expired && !req.RefreshSession {
 					a.logger.InfoContext(ctx, "refreshing expired acp session",
 						"session_id", req.SessionID,
@@ -411,27 +580,35 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 						"age", age.String(),
 					)
 				}
-				oldACPID := entry.acpID
-				oldCWD := entry.cwd
+				ev := evictedSession{
+					logicalID: req.SessionID,
+					acpID:     entry.acpID,
+					cwd:       entry.cwd,
+					homeDir:   entry.homeDir,
+					client:    entry.client,
+				}
 				entry.cwd = ""
+				entry.homeDir = ""
+				entry.client = nil
 				delete(a.sessions, req.SessionID)
 				a.removeOrderLocked(req.SessionID)
 				a.notifyLocked()
 				a.mu.Unlock()
-				removeIsolatedCWD(oldCWD)
-				if oldACPID != "" {
-					a.closeSessionBestEffort(ctx, client, oldACPID, req.SessionID)
-				}
+				a.cleanupEvicted(ctx, ev, client)
 				continue
 			}
 
 			entry.inFlight++
 			a.touchOrderLocked(req.SessionID)
+			if a.opts.IsolateSessionHome {
+				client = entry.client
+			}
 			acpID := entry.acpID
 			activeModel := entry.model
 			a.mu.Unlock()
 
 			modelCtx, cancelModel := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
+			var err error
 			activeModel, err = a.ensureModel(modelCtx, client, entry, acpID, activeModel, req.Model)
 			cancelModel()
 			if err != nil {
@@ -443,7 +620,7 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 
 		limit := a.effectiveMaxSessions()
 		if limit > 0 && len(a.sessions) >= limit {
-			evictLogical, evictACPID, evictCWD, found := a.popOldestIdleLocked()
+			ev, found := a.popOldestIdleLocked()
 			if !found {
 				waitCh := a.stateCh
 				a.mu.Unlock()
@@ -458,10 +635,7 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 			}
 			a.notifyLocked()
 			a.mu.Unlock()
-			removeIsolatedCWD(evictCWD)
-			if evictACPID != "" {
-				a.closeSessionBestEffort(ctx, client, evictACPID, evictLogical)
-			}
+			a.cleanupEvicted(ctx, ev, client)
 			continue
 		}
 
@@ -485,6 +659,47 @@ func (a *Adapter) acquireSession(ctx context.Context, req brain.TurnRequest) (*C
 				return nil, nil, "", false, fmt.Errorf("acp session %q closed during initialization", req.SessionID)
 			}
 			entry.cwd = sessionCWD
+			a.mu.Unlock()
+		}
+
+		if a.opts.IsolateSessionHome {
+			homeDir, tmpDir, homeErr := createIsolatedSessionHome()
+			if homeErr != nil {
+				a.dropReservation(req.SessionID, entry)
+				return nil, nil, "", false, homeErr
+			}
+			a.mu.Lock()
+			if a.sessions[req.SessionID] != entry {
+				a.mu.Unlock()
+				removeIsolatedTree(homeDir)
+				return nil, nil, "", false, fmt.Errorf("acp session %q closed during initialization", req.SessionID)
+			}
+			entry.homeDir = homeDir
+			a.mu.Unlock()
+
+			setupCtx, cancelSetup := context.WithTimeout(ctx, a.effectiveSessionSetupTimeout())
+			if a.opts.PrepareSessionHome != nil {
+				if prepErr := a.opts.PrepareSessionHome(setupCtx, homeDir); prepErr != nil {
+					cancelSetup()
+					a.dropReservation(req.SessionID, entry)
+					return nil, nil, "", false, prepErr
+				}
+			}
+			sessionEnv := withEnvOverrides(a.opts.Env, "HOME", homeDir, "TMPDIR", tmpDir)
+			var startErr error
+			client, startErr = a.startClient(setupCtx, sessionEnv)
+			cancelSetup()
+			if startErr != nil {
+				a.dropReservation(req.SessionID, entry)
+				return nil, nil, "", false, startErr
+			}
+			a.mu.Lock()
+			if a.sessions[req.SessionID] != entry {
+				a.mu.Unlock()
+				_ = client.Close()
+				return nil, nil, "", false, fmt.Errorf("acp session %q closed during initialization", req.SessionID)
+			}
+			entry.client = client
 			a.mu.Unlock()
 		}
 
@@ -546,7 +761,7 @@ func (a *Adapter) ensureModel(ctx context.Context, client *Client, entry *active
 	return activeModel, nil
 }
 
-func (a *Adapter) popOldestIdleLocked() (string, string, string, bool) {
+func (a *Adapter) popOldestIdleLocked() (evictedSession, bool) {
 	for i, logical := range a.sessionOrder {
 		entry, ok := a.sessions[logical]
 		if !ok || entry.inFlight > 0 {
@@ -554,11 +769,19 @@ func (a *Adapter) popOldestIdleLocked() (string, string, string, bool) {
 		}
 		a.sessionOrder = append(a.sessionOrder[:i], a.sessionOrder[i+1:]...)
 		delete(a.sessions, logical)
-		cwd := entry.cwd
+		ev := evictedSession{
+			logicalID: logical,
+			acpID:     entry.acpID,
+			cwd:       entry.cwd,
+			homeDir:   entry.homeDir,
+			client:    entry.client,
+		}
 		entry.cwd = ""
-		return logical, entry.acpID, cwd, true
+		entry.homeDir = ""
+		entry.client = nil
+		return ev, true
 	}
-	return "", "", "", false
+	return evictedSession{}, false
 }
 
 func (a *Adapter) closeSessionBestEffort(ctx context.Context, client *Client, acpSessionID, logicalSessionID string) {
@@ -604,11 +827,12 @@ func (a *Adapter) ensureClient(ctx context.Context) (*Client, error) {
 		a.mu.Unlock()
 		return c, nil
 	}
-	cwds := a.collectAndClearSessionsLocked()
+	entries := a.collectAndClearSessionsLocked()
 	a.notifyLocked()
 	a.mu.Unlock()
-	for _, dir := range cwds {
-		removeIsolatedCWD(dir)
+	for _, e := range entries {
+		removeIsolatedCWD(e.cwd)
+		removeIsolatedTree(e.homeDir)
 	}
 
 	if a.opts.BeforeStart != nil {
@@ -617,11 +841,25 @@ func (a *Adapter) ensureClient(ctx context.Context) (*Client, error) {
 		}
 	}
 
+	client, err := a.startClient(ctx, a.opts.Env)
+	if err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	a.client = client
+	a.notifyLocked()
+	a.mu.Unlock()
+	return client, nil
+}
+
+func (a *Adapter) startClient(ctx context.Context, env []string) (*Client, error) {
 	client, err := Start(ctx, ClientConfig{
 		Binary:           a.opts.Binary,
 		Args:             a.opts.Args,
-		Env:              a.opts.Env,
+		Env:              env,
 		PermissionConfig: a.opts.PermissionConfig,
+		CaptureContent:   a.opts.CaptureContent,
 		Logger:           a.logger,
 	})
 	if err != nil {
@@ -640,11 +878,6 @@ func (a *Adapter) ensureClient(ctx context.Context) (*Client, error) {
 			return nil, err
 		}
 	}
-
-	a.mu.Lock()
-	a.client = client
-	a.notifyLocked()
-	a.mu.Unlock()
 	return client, nil
 }
 
@@ -655,11 +888,12 @@ func (a *Adapter) invalidateClient(failed *Client) {
 		return
 	}
 	a.client = nil
-	cwds := a.collectAndClearSessionsLocked()
+	entries := a.collectAndClearSessionsLocked()
 	a.notifyLocked()
 	a.mu.Unlock()
-	for _, dir := range cwds {
-		removeIsolatedCWD(dir)
+	for _, e := range entries {
+		removeIsolatedCWD(e.cwd)
+		removeIsolatedTree(e.homeDir)
 	}
 }
 

@@ -203,6 +203,14 @@ func TestTrack2M20FirestoreExpireAtDeleteFirstAndErrorTruncation(t *testing.T) {
 			_, _ = w.Write([]byte(strings.Repeat("E", 4096)))
 			return
 		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":beginTransaction") {
+			_, _ = w.Write([]byte(`{"transaction":"tx-m20"}`))
+			return
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":rollback") {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":commit") {
 			var req fsCommitRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)

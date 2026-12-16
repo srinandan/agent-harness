@@ -174,7 +174,7 @@ func (s *FirestoreWorkspaceStore) Hydrate(ctx context.Context, sessionID, ownerS
 	}
 
 	owner := strings.TrimSpace(ownerSubject)
-	docs, err := s.listFileDocuments(ctx, sessionID, false, true)
+	docs, err := s.listFileDocuments(ctx, sessionID, false, true, "")
 	if err != nil {
 		return WorkspaceSnapshot{}, err
 	}
@@ -187,10 +187,16 @@ func (s *FirestoreWorkspaceStore) Hydrate(ctx context.Context, sessionID, ownerS
 	now := s.now()
 	files := make([]validatedFile, 0, len(docs))
 	seenPaths := make(map[string]struct{}, len(docs))
+	versions := make(map[string]string, len(docs))
 	for _, doc := range docs {
 		docOwner, hasOwner := docOwnerFromFields(doc.Fields)
 		if !hasOwner || docOwner != owner {
 			return WorkspaceSnapshot{}, fmt.Errorf("hydrate session %q: %w", sessionID, ErrWorkspaceTenantMismatch)
+		}
+		// Record updateTime before skipping expired docs so a later Flush that
+		// writes the same path before Firestore TTL GC satisfies preconditions.
+		if doc.Name != "" && doc.UpdateTime != "" {
+			versions[doc.Name] = doc.UpdateTime
 		}
 		expired, expErr := isDocumentExpired(doc.Fields, now)
 		if expErr != nil {
@@ -258,6 +264,7 @@ func (s *FirestoreWorkspaceStore) Hydrate(ctx context.Context, sessionID, ownerS
 		OwnerSubject: owner,
 		Hydrated:     true,
 		Files:        snapFiles,
+		Versions:     versions,
 	}, nil
 }
 
@@ -357,8 +364,9 @@ type localWorkspaceScan struct {
 }
 
 // Flush scans sessionDir, screens created/modified UTF-8 text files via
-// screener (with bounded concurrency), verifies tenant ownership, and commits
-// dirty writes and deletions in batched Firestore documents:commit RPCs.
+// screener (with bounded concurrency), and commits dirty deletions and writes
+// inside Firestore read-write transactions that verify tenant ownership, file
+// count caps, and per-document preconditions against baseline.Versions.
 func (s *FirestoreWorkspaceStore) Flush(
 	ctx context.Context,
 	sessionID, ownerSubject, sessionDir string,
@@ -378,11 +386,16 @@ func (s *FirestoreWorkspaceStore) Flush(
 		return FlushResult{}, err
 	}
 
+	nextVersions := make(map[string]string, len(baseline.Versions)+len(scan.toWrite))
+	for k, v := range baseline.Versions {
+		nextVersions[k] = v
+	}
 	res := FlushResult{
 		Snapshot: WorkspaceSnapshot{
 			OwnerSubject: owner,
 			Hydrated:     true,
 			Files:        scan.currentFiles,
+			Versions:     nextVersions,
 		},
 		Unchanged:        scan.unchanged,
 		SkippedBinary:    scan.skippedBinary,
@@ -393,33 +406,143 @@ func (s *FirestoreWorkspaceStore) Flush(
 		return res, nil
 	}
 
-	// Screen every created/modified file before issuing any Firestore writes.
+	// Screen every created/modified file before opening a Firestore transaction.
 	if screener != nil && len(scan.toWrite) > 0 {
 		if err := screenDirtyFiles(ctx, sessionID, scan.toWrite, screener); err != nil {
 			return FlushResult{}, err
 		}
 	}
 
-	// Verify existing Firestore documents belong to owner before mutating.
-	if err := s.verifyRemoteOwnership(ctx, sessionID, owner); err != nil {
-		return FlushResult{}, err
-	}
-
 	now := s.now().UTC()
-	writes := make([]fsWrite, 0, len(scan.toDelete)+len(scan.toWrite))
+	pending := make([]pendingFlushWrite, 0, len(scan.toDelete)+len(scan.toWrite))
 	for _, relPath := range scan.toDelete {
-		writes = append(writes, fsWrite{Delete: s.fileDocResource(sessionID, fileDocID(relPath))})
+		docName := s.fileDocResource(sessionID, fileDocID(relPath))
+		pending = append(pending, pendingFlushWrite{
+			docName: docName,
+			isDel:   true,
+			write: fsWrite{
+				Delete:          docName,
+				CurrentDocument: preconditionForDelete(docName, baseline),
+			},
+		})
 	}
 	for _, item := range scan.toWrite {
 		doc := s.buildFileDocument(sessionID, owner, item, now)
-		writes = append(writes, fsWrite{Update: &doc})
+		pending = append(pending, pendingFlushWrite{
+			docName: doc.Name,
+			write: fsWrite{
+				Update:          &doc,
+				CurrentDocument: preconditionForWrite(doc.Name, item.relPath, baseline),
+			},
+		})
 	}
-	if err := s.commitWrites(ctx, writes); err != nil {
-		return FlushResult{}, fmt.Errorf("flush session %q commit: %w", sessionID, err)
+
+	// Firestore REST v1 documents:commit caps a single transaction at 500 writes.
+	// Deletions are ordered first so normal flushes (<= 500 writes) execute as a
+	// single atomic transaction, and rare 501..1000-write replacements commit
+	// deletions before updates with per-document preconditions on every chunk.
+	for start := 0; start < len(pending); start += firestoreMaxCommitWrites {
+		end := min(start+firestoreMaxCommitWrites, len(pending))
+		if err := s.commitFlushChunk(ctx, sessionID, owner, pending[start:end], nextVersions); err != nil {
+			return FlushResult{}, err
+		}
 	}
 	res.Written = len(scan.toWrite)
 	res.Deleted = len(scan.toDelete)
 	return res, nil
+}
+
+type pendingFlushWrite struct {
+	docName string
+	isDel   bool
+	write   fsWrite
+}
+
+func preconditionForDelete(docName string, baseline WorkspaceSnapshot) *fsPrecondition {
+	if ver := strings.TrimSpace(baseline.Versions[docName]); ver != "" {
+		return &fsPrecondition{UpdateTime: ver}
+	}
+	exists := true
+	return &fsPrecondition{Exists: &exists}
+}
+
+func preconditionForWrite(docName, relPath string, baseline WorkspaceSnapshot) *fsPrecondition {
+	if ver := strings.TrimSpace(baseline.Versions[docName]); ver != "" {
+		return &fsPrecondition{UpdateTime: ver}
+	}
+	if _, existed := baseline.Files[relPath]; existed {
+		exists := true
+		return &fsPrecondition{Exists: &exists}
+	}
+	exists := false
+	return &fsPrecondition{Exists: &exists}
+}
+
+func (s *FirestoreWorkspaceStore) commitFlushChunk(
+	ctx context.Context,
+	sessionID, owner string,
+	chunk []pendingFlushWrite,
+	nextVersions map[string]string,
+) error {
+	tx, err := s.beginTransaction(ctx)
+	if err != nil {
+		return fmt.Errorf("flush session %q begin transaction: %w", sessionID, err)
+	}
+	commitAttempted := false
+	defer func() {
+		if !commitAttempted && tx != "" {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = s.rollbackTransaction(rbCtx, tx)
+		}
+	}()
+
+	remoteDocs, err := s.verifyRemoteOwnershipInTx(ctx, sessionID, owner, tx)
+	if err != nil {
+		return err
+	}
+	projected := make(map[string]struct{}, len(remoteDocs)+len(chunk))
+	for name := range remoteDocs {
+		projected[name] = struct{}{}
+	}
+	writes := make([]fsWrite, len(chunk))
+	for i, pw := range chunk {
+		writes[i] = pw.write
+		if pw.isDel {
+			delete(projected, pw.docName)
+		} else {
+			projected[pw.docName] = struct{}{}
+		}
+	}
+	if len(projected) > s.maxFiles {
+		return fmt.Errorf("flush session %q exceeds %d files: %w", sessionID, s.maxFiles, ErrWorkspaceFileCountExceeded)
+	}
+
+	commitAttempted = true
+	commitResp, err := s.commitTransaction(ctx, tx, writes)
+	if err != nil {
+		if isFirestoreConflict(err) {
+			return fmt.Errorf("flush session %q commit: %w: %v", sessionID, ErrWorkspaceConflict, err)
+		}
+		return fmt.Errorf("flush session %q commit: %w", sessionID, err)
+	}
+	for i, pw := range chunk {
+		if pw.isDel {
+			delete(nextVersions, pw.docName)
+			continue
+		}
+		var ut string
+		if i < len(commitResp.WriteResults) {
+			ut = strings.TrimSpace(commitResp.WriteResults[i].UpdateTime)
+		}
+		if ut == "" {
+			ut = strings.TrimSpace(commitResp.CommitTime)
+		}
+		if ut != "" {
+			nextVersions[pw.docName] = ut
+		}
+	}
+	return nil
 }
 
 // Delete removes all persisted workspace file documents for sessionID after
@@ -429,7 +552,7 @@ func (s *FirestoreWorkspaceStore) Delete(ctx context.Context, sessionID, ownerSu
 		return err
 	}
 	owner := strings.TrimSpace(ownerSubject)
-	docs, err := s.listFileDocuments(ctx, sessionID, true, false)
+	docs, err := s.listFileDocuments(ctx, sessionID, true, false, "")
 	if err != nil {
 		return err
 	}
@@ -462,7 +585,7 @@ func (s *FirestoreWorkspaceStore) CleanLeftover(ctx context.Context, sessionID, 
 		return err
 	}
 	owner := strings.TrimSpace(ownerSubject)
-	docs, err := s.listFileDocuments(ctx, sessionID, true, false)
+	docs, err := s.listFileDocuments(ctx, sessionID, true, false, "")
 	if err != nil {
 		return err
 	}
@@ -644,21 +767,25 @@ func (s *FirestoreWorkspaceStore) readPersistableFile(rfs *os.Root, slashRel str
 	return data, false, nil
 }
 
-func (s *FirestoreWorkspaceStore) verifyRemoteOwnership(ctx context.Context, sessionID, owner string) error {
-	docs, err := s.listFileDocuments(ctx, sessionID, true, false)
+func (s *FirestoreWorkspaceStore) verifyRemoteOwnershipInTx(ctx context.Context, sessionID, owner, tx string) (map[string]fsDocument, error) {
+	docs, err := s.listFileDocuments(ctx, sessionID, true, false, tx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	byName := make(map[string]fsDocument, len(docs))
 	for _, doc := range docs {
 		docOwner, hasOwner := docOwnerFromFields(doc.Fields)
 		if !hasOwner || docOwner != owner {
-			return fmt.Errorf("flush session %q: %w", sessionID, ErrWorkspaceTenantMismatch)
+			return nil, fmt.Errorf("flush session %q: %w", sessionID, ErrWorkspaceTenantMismatch)
+		}
+		if doc.Name != "" {
+			byName[doc.Name] = doc
 		}
 	}
-	return nil
+	return byName, nil
 }
 
-func (s *FirestoreWorkspaceStore) listFileDocuments(ctx context.Context, sessionID string, ownerOnly bool, enforceCap bool) ([]fsDocument, error) {
+func (s *FirestoreWorkspaceStore) listFileDocuments(ctx context.Context, sessionID string, ownerOnly bool, enforceCap bool, tx string) ([]fsDocument, error) {
 	base := s.filesCollectionURL(sessionID)
 	pageSize := firestoreFullListPageSize
 	if ownerOnly {
@@ -672,6 +799,9 @@ func (s *FirestoreWorkspaceStore) listFileDocuments(ctx context.Context, session
 		q.Set("pageSize", strconv.Itoa(pageSize))
 		if ownerOnly {
 			q.Set("mask.fieldPaths", "ownerSubject")
+		}
+		if tx != "" {
+			q.Set("transaction", tx)
 		}
 		if pageToken != "" {
 			q.Set("pageToken", pageToken)
@@ -808,6 +938,80 @@ func localFileMatchesSHA(rfs *os.Root, relPath, expectedSHA string, expectedSize
 	return sha256Hex(data) == expectedSHA
 }
 
+func (s *FirestoreWorkspaceStore) beginTransaction(ctx context.Context) (string, error) {
+	raw, err := s.doJSON(ctx, http.MethodPost, s.beginTransactionURL(), fsBeginTransactionRequest{
+		Options: &fsTransactionOptions{ReadWrite: &fsReadWriteOptions{}},
+	}, firestoreMaxDocResp)
+	if err != nil {
+		return "", err
+	}
+	var resp fsBeginTransactionResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("decode beginTransaction response: %w", err)
+	}
+	if strings.TrimSpace(resp.Transaction) == "" {
+		return "", errors.New("beginTransaction response missing transaction id")
+	}
+	return resp.Transaction, nil
+}
+
+func (s *FirestoreWorkspaceStore) commitTransaction(ctx context.Context, tx string, writes []fsWrite) (fsCommitResponse, error) {
+	raw, err := s.doJSON(ctx, http.MethodPost, s.commitURL(), fsCommitRequest{
+		Writes:      writes,
+		Transaction: tx,
+	}, firestoreMaxDocResp)
+	if err != nil {
+		return fsCommitResponse{}, err
+	}
+	var resp fsCommitResponse
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return fsCommitResponse{}, fmt.Errorf("decode commit response: %w", err)
+		}
+	}
+	return resp, nil
+}
+
+func (s *FirestoreWorkspaceStore) rollbackTransaction(ctx context.Context, tx string) error {
+	_, err := s.doJSON(ctx, http.MethodPost, s.rollbackURL(), fsRollbackRequest{Transaction: tx}, firestoreMaxDocResp)
+	return err
+}
+
+func isFirestoreConflict(err error) bool {
+	var ae *firestoreAPIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	if ae.status == http.StatusConflict {
+		return true
+	}
+	if ae.status != http.StatusBadRequest && ae.status != http.StatusNotFound {
+		return false
+	}
+	var payload struct {
+		Error struct {
+			Status string `json:"status"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(ae.body), &payload) != nil {
+		return false
+	}
+	switch payload.Error.Status {
+	case "ABORTED", "ALREADY_EXISTS", "FAILED_PRECONDITION", "NOT_FOUND":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *FirestoreWorkspaceStore) beginTransactionURL() string {
+	return fmt.Sprintf("%s/projects/%s/databases/%s/documents:beginTransaction", s.baseURL, s.projectID, s.database)
+}
+
+func (s *FirestoreWorkspaceStore) rollbackURL() string {
+	return fmt.Sprintf("%s/projects/%s/databases/%s/documents:rollback", s.baseURL, s.projectID, s.database)
+}
+
 func (s *FirestoreWorkspaceStore) commitURL() string {
 	return fmt.Sprintf("%s/projects/%s/databases/%s/documents:commit", s.baseURL, s.projectID, s.database)
 }
@@ -906,8 +1110,9 @@ type fsValue struct {
 }
 
 type fsDocument struct {
-	Name   string             `json:"name,omitempty"`
-	Fields map[string]fsValue `json:"fields,omitempty"`
+	Name       string             `json:"name,omitempty"`
+	Fields     map[string]fsValue `json:"fields,omitempty"`
+	UpdateTime string             `json:"updateTime,omitempty"`
 }
 
 type fsListDocumentsResponse struct {
@@ -915,13 +1120,47 @@ type fsListDocumentsResponse struct {
 	NextPageToken string       `json:"nextPageToken,omitempty"`
 }
 
+type fsBeginTransactionRequest struct {
+	Options *fsTransactionOptions `json:"options,omitempty"`
+}
+
+type fsTransactionOptions struct {
+	ReadWrite *fsReadWriteOptions `json:"readWrite,omitempty"`
+}
+
+type fsReadWriteOptions struct{}
+
+type fsBeginTransactionResponse struct {
+	Transaction string `json:"transaction"`
+}
+
+type fsRollbackRequest struct {
+	Transaction string `json:"transaction"`
+}
+
+type fsPrecondition struct {
+	Exists     *bool  `json:"exists,omitempty"`
+	UpdateTime string `json:"updateTime,omitempty"`
+}
+
 type fsCommitRequest struct {
-	Writes []fsWrite `json:"writes"`
+	Writes      []fsWrite `json:"writes"`
+	Transaction string    `json:"transaction,omitempty"`
+}
+
+type fsCommitResponse struct {
+	WriteResults []fsWriteResult `json:"writeResults,omitempty"`
+	CommitTime   string          `json:"commitTime,omitempty"`
+}
+
+type fsWriteResult struct {
+	UpdateTime string `json:"updateTime,omitempty"`
 }
 
 type fsWrite struct {
-	Update *fsDocument `json:"update,omitempty"`
-	Delete string      `json:"delete,omitempty"`
+	Update          *fsDocument     `json:"update,omitempty"`
+	Delete          string          `json:"delete,omitempty"`
+	CurrentDocument *fsPrecondition `json:"currentDocument,omitempty"`
 }
 
 func docOwnerFromFields(fields map[string]fsValue) (string, bool) {

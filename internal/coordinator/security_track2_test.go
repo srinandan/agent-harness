@@ -518,6 +518,7 @@ func TestTrack2M22EvalExplanationGatedByCaptureContent(t *testing.T) {
 				Evaluator: "vertex:judge",
 				Results: []eval.Result{
 					{Metric: "groundedness", Score: 0.9, Label: "pass", Category: eval.CategoryLLMJudge, Explanation: "LLM-JUDGE-SECRET-EXP"},
+					{Metric: "tool_loop_free", Score: 0.0, Label: "fail", Category: eval.CategoryDeterministic, Explanation: "tool \"SECRET-TOOL-TITLE\" invoked 3 times"},
 					{Metric: "completeness", Score: 1.0, Label: "pass", Category: eval.CategoryDeterministic, Explanation: "DET-EXP"},
 				},
 			}},
@@ -535,6 +536,10 @@ func TestTrack2M22EvalExplanationGatedByCaptureContent(t *testing.T) {
 		hasLLMExp := strings.Contains(logs, "LLM-JUDGE-SECRET-EXP")
 		if hasLLMExp != capture {
 			t.Fatalf("capture=%v: hasLLMExp=%v, want %v (logs=%s)", capture, hasLLMExp, capture, logs)
+		}
+		hasLoopExp := strings.Contains(logs, "SECRET-TOOL-TITLE")
+		if hasLoopExp != capture {
+			t.Fatalf("capture=%v: hasLoopExp=%v, want %v (logs=%s)", capture, hasLoopExp, capture, logs)
 		}
 	}
 }

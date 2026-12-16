@@ -29,6 +29,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/srinandan/agent-harness/internal/brain"
@@ -36,13 +37,14 @@ import (
 )
 
 const (
-	maxScannerBytes      = 4 << 20 // 4 MiB max single JSON-RPC line
-	maxTurnSinkTextBytes = 4 << 20 // 4 MiB max accumulated turn text
-	maxLateHandlers      = 256     // max pending late-response handlers
-	maxStderrLogLineSize = 4096
-	closeWaitTimeout     = 5 * time.Second
-	cancelAckTimeout     = 1 * time.Second
-	turnSinkBufSize      = 256
+	maxScannerBytes         = 4 << 20 // 4 MiB max single JSON-RPC line
+	maxTurnSinkTextBytes    = 4 << 20 // 4 MiB max accumulated turn text
+	maxLateHandlers         = 256     // max pending late-response handlers
+	maxStderrLogLineSize    = 4096
+	maxLoggedToolTitleBytes = 128
+	closeWaitTimeout        = 5 * time.Second
+	cancelAckTimeout        = 1 * time.Second
+	turnSinkBufSize         = 256
 )
 
 // ClientConfig defines how to launch and talk to an ACP stdio subprocess.
@@ -51,6 +53,7 @@ type ClientConfig struct {
 	Args             []string
 	Env              []string
 	PermissionConfig PermissionPolicyConfig
+	CaptureContent   bool
 	Logger           *slog.Logger
 }
 
@@ -703,13 +706,18 @@ func (c *Client) handleAgentRequest(msg RPCMessage) {
 	} else {
 		decision = policy.Evaluate(params)
 	}
-	c.logger.Info("acp_permission_decision",
+	logArgs := []any{
 		"acp_session_id", params.SessionID,
-		"tool", params.ToolCall.Title,
 		"kind", params.ToolCall.Kind,
 		"allowed", decision.Allowed,
 		"reason", decision.Reason,
-	)
+	}
+	if c.cfg.CaptureContent {
+		if title := sanitizeLogToolTitle(params.ToolCall.Title, maxLoggedToolTitleBytes); title != "" {
+			logArgs = append(logArgs, "tool", title)
+		}
+	}
+	c.logger.Info("acp_permission_decision", logArgs...)
 
 	resBytes, err := json.Marshal(decision.Response)
 	if err != nil {
@@ -720,6 +728,25 @@ func (c *Client) handleAgentRequest(msg RPCMessage) {
 		ID:      msg.ID,
 		Result:  resBytes,
 	})
+}
+
+func sanitizeLogToolTitle(raw string, maxBytes int) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := strings.TrimSpace(b.String())
+	if maxBytes > 0 && len(s) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+	}
+	return s
 }
 
 func (c *Client) handleNotification(msg RPCMessage) {

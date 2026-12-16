@@ -596,6 +596,13 @@ func TestCoordinatorWorkspacePersistenceScreeningAndPauseFlush(t *testing.T) {
 			t.Fatalf("WriteSessionFile tenant mismatch err = %v, want KindForbidden", err)
 		}
 
+		// Concurrent write conflict on WriteSessionFile flush fails closed with KindConflict.
+		wsStore.flushErr = hands.ErrWorkspaceConflict
+		_, err = coord.WriteSessionFile(ctx, sess.SessionID, "a.txt", []byte("data"), alice)
+		if !errors.As(err, &ce) || ce.Kind != KindConflict || ce.Code != "workspace_conflict" {
+			t.Fatalf("WriteSessionFile conflict err = %v, want KindConflict", err)
+		}
+
 		// File-too-large persistence cap error on WriteSessionFile keeps local file usable.
 		wsStore.flushErr = hands.ErrWorkspaceFileTooLarge
 		if _, err := coord.WriteSessionFile(ctx, sess.SessionID, "big.txt", []byte("large-local-file"), alice); err != nil {
