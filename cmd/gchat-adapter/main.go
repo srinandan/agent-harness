@@ -142,6 +142,12 @@ func serve(
 		}
 	}
 
+	if cfg.OIDCVerifyMode == gchat.OIDCVerifyCloudRunIAM {
+		logger.Warn("cloud_run_iam trusts any principal with run.routes.invoke on this service; avoid granting project-level roles/run.invoker to untrusted principals and use GCHAT_OIDC_VERIFY=strict_oidc if cryptographic per-caller enforcement is required",
+			"oidc_verify_mode", cfg.OIDCVerifyMode,
+		)
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("gchat-adapter listening",

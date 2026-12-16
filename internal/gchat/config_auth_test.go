@@ -350,13 +350,19 @@ func TestVerifierStrictAndCloudRunIAM(t *testing.T) {
 		})
 	}
 
-	t.Run("rejects X-Serverless-Authorization with stripped token", func(t *testing.T) {
+	// Cloud Run GFE strips X-Serverless-Authorization before forwarding while
+	// leaving Authorization untouched, so rejecting it in-container is dead code.
+	// cloud_run_iam relies on Cloud Run IAM (roles/run.invoker) as its trust
+	// boundary; strict_oidc still rejects SIGNATURE_REMOVED_BY_GOOGLE tokens.
+	t.Run("cloud_run_iam ignores X-Serverless-Authorization while strict_oidc rejects stripped token", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/", nil)
 		r.Header.Set("Authorization", "Bearer "+makeStrippedToken(validClaims()))
 		r.Header.Set("X-Serverless-Authorization", "Bearer caller-token")
-		_, err := iamVerifier.VerifyRequest(context.Background(), r)
-		if err == nil || !strings.Contains(err.Error(), "unexpected_serverless_auth_header") {
-			t.Fatalf("expected unexpected_serverless_auth_header, got %v", err)
+		if _, err := iamVerifier.VerifyRequest(context.Background(), r); err != nil {
+			t.Fatalf("expected cloud_run_iam to accept stripped token regardless of X-Serverless-Authorization, got %v", err)
+		}
+		if _, err := strictVerifier.VerifyRequest(context.Background(), r); err == nil {
+			t.Fatalf("expected strict_oidc to reject SIGNATURE_REMOVED_BY_GOOGLE token")
 		}
 	})
 }

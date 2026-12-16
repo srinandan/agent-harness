@@ -66,12 +66,16 @@ type VerifierConfig struct {
 //     process or non-Cloud-Run proxy cannot accidentally trust GFE-stripped tokens.
 //   - Cloud Run GFE verifies the Authorization Bearer OIDC token against IAM
 //     (roles/run.invoker) and replaces its signature with SIGNATURE_REMOVED_BY_GOOGLE.
-//   - IMPORTANT: Cloud Run also allows callers holding roles/run.invoker to
-//     authenticate via X-Serverless-Authorization, in which case Cloud Run strips
-//     X-Serverless-Authorization and forwards Authorization untouched. Therefore
-//     cloud_run_iam mode relies on granting roles/run.invoker ONLY to trusted
-//     Google Workspace Add-ons / explicitly approved service accounts. When
-//     broader invoker bindings exist, use strict_oidc mode instead.
+//   - Trust boundary: cloud_run_iam relies on Cloud Run IAM (roles/run.invoker /
+//     run.routes.invoke) as its trust boundary. Callers holding run.routes.invoke
+//     can authenticate via X-Serverless-Authorization, which Cloud Run GFE strips
+//     before forwarding while leaving Authorization untouched. As a result,
+//     GCHAT_ALLOWED_CALLER_EMAILS does not defend against another run.routes.invoke
+//     holder sending X-Serverless-Authorization plus a forged
+//     Authorization: Bearer ...SIGNATURE_REMOVED_BY_GOOGLE token.
+//   - Grant roles/run.invoker strictly to trusted Google Workspace Add-ons and
+//     explicitly approved service accounts. When sharing a project with untrusted
+//     run.routes.invoke principals, use strict_oidc behind invoker-iam-disabled instead.
 type Verifier struct {
 	mode          string
 	audience      string
@@ -144,9 +148,6 @@ func (v *Verifier) VerifyRequest(ctx context.Context, r *http.Request) (gcpauth.
 		err    error
 	)
 	if v.mode == OIDCVerifyCloudRunIAM && hasGFEStrippedSignature(rawToken) {
-		if strings.TrimSpace(r.Header.Get("X-Serverless-Authorization")) != "" {
-			return gcpauth.VerifiedClaims{}, &AuthError{Code: "unexpected_serverless_auth_header"}
-		}
 		claims, err = v.verifyGFEStrippedClaims(rawToken)
 	} else {
 		claims, err = v.oidc.VerifyClaims(ctx, rawToken)
@@ -213,9 +214,18 @@ func (a *strippedAudience) UnmarshalJSON(data []byte) error {
 	return errors.New("invalid aud claim")
 }
 
-// verifyGFEStrippedClaims validates JWT header and claims after Cloud Run GFE
-// has verified the Google OIDC RS256 signature and IAM binding and replaced the
-// signature with SIGNATURE_REMOVED_BY_GOOGLE.
+// verifyGFEStrippedClaims validates JWT header and claims when a token carries
+// the SIGNATURE_REMOVED_BY_GOOGLE suffix in cloud_run_iam mode.
+//
+// In cloud_run_iam mode, Cloud Run IAM (roles/run.invoker) is the trust boundary:
+// Cloud Run GFE validates an Authorization Bearer OIDC token and strips its
+// signature, but it validates and strips X-Serverless-Authorization before
+// forwarding Authorization untouched. Consequently, neither this helper nor
+// GCHAT_ALLOWED_CALLER_EMAILS defends against another run.routes.invoke holder
+// sending X-Serverless-Authorization plus a forged
+// Authorization: Bearer ...SIGNATURE_REMOVED_BY_GOOGLE token. Use
+// strict_oidc behind invoker-iam-disabled when sharing a project with untrusted
+// run.routes.invoke principals.
 func (v *Verifier) verifyGFEStrippedClaims(rawToken string) (gcpauth.VerifiedClaims, error) {
 	parts := strings.Split(strings.TrimSpace(rawToken), ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] != gfeStrippedSignature {
