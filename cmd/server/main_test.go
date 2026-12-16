@@ -985,8 +985,8 @@ func TestBuildCallerVerifiersUserAssertionMode(t *testing.T) {
 			{
 				"kty": "RSA",
 				"kid": "oidc-k1",
-				"n":   base64.RawURLEncoding.EncodeToString(rsaPriv.PublicKey.N.Bytes()),
-				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaPriv.PublicKey.E)).Bytes()),
+				"n":   base64.RawURLEncoding.EncodeToString(rsaPriv.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaPriv.E)).Bytes()),
 			},
 		},
 	})
