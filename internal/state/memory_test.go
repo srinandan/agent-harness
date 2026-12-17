@@ -241,3 +241,89 @@ func TestValidateTTLs(t *testing.T) {
 		t.Fatal("ValidateMemoryBankTTL(-1s) = nil, want error")
 	}
 }
+
+func TestValidateMemoryID(t *testing.T) {
+	valid := []string{"1", "mem_0001", "mem-42", "abc.def_123-XYZ"}
+	for _, id := range valid {
+		if err := ValidateMemoryID(id); err != nil {
+			t.Errorf("ValidateMemoryID(%q) = %v, want nil", id, err)
+		}
+	}
+	invalid := []string{"", ".", "..", "a..b", "a/b", `a\b`, "a b", "mem:1", "mem?x=1", string(make([]byte, 257))}
+	for _, id := range invalid {
+		if err := ValidateMemoryID(id); !errors.Is(err, ErrInvalidMemoryID) {
+			t.Errorf("ValidateMemoryID(%q) = %v, want ErrInvalidMemoryID", id, err)
+		}
+	}
+}
+
+func TestInMemoryStoreListAndDeleteMemories(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	store := NewInMemoryStoreWithOptions(InMemoryStoreOptions{
+		MemoryBankTTL: 2 * time.Hour,
+		Now:           func() time.Time { return now },
+	})
+
+	if err := store.GenerateMemories(ctx, "scope-a", []TurnEvent{{Role: "user", Text: "first fact"}}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if err := store.GenerateMemories(ctx, "scope-a", []TurnEvent{
+		{Role: "user", Text: "second fact"},
+		{Role: "user", Text: "third fact"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.GenerateMemories(ctx, "scope-b", []TurnEvent{{Role: "user", Text: "other scope"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	page1, err := store.ListMemories(ctx, ListMemoriesOptions{Scope: "scope-a", Limit: 2})
+	if err != nil || len(page1.Memories) != 2 || page1.NextPageToken == "" {
+		t.Fatalf("page1 = (%+v, %v)", page1, err)
+	}
+	// Newest-first, then ID ascending on ties.
+	if page1.Memories[0].Fact != "second fact" || page1.Memories[1].Fact != "third fact" {
+		t.Fatalf("page1 order = [%s, %s], want [second fact, third fact]", page1.Memories[0].Fact, page1.Memories[1].Fact)
+	}
+	page2, err := store.ListMemories(ctx, ListMemoriesOptions{Scope: "scope-a", Limit: 2, PageToken: page1.NextPageToken})
+	if err != nil || len(page2.Memories) != 1 || page2.Memories[0].Fact != "first fact" || page2.NextPageToken != "" {
+		t.Fatalf("page2 = (%+v, %v)", page2, err)
+	}
+
+	if _, err := store.ListMemories(ctx, ListMemoriesOptions{Scope: "scope-a", PageToken: "bad-cursor"}); !errors.Is(err, ErrInvalidPageToken) {
+		t.Fatalf("invalid cursor err = %v, want ErrInvalidPageToken", err)
+	}
+
+	// Cross-scope delete returns ErrNotFound and preserves target.
+	if err := store.DeleteMemory(ctx, "scope-b", page1.Memories[0].ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-scope DeleteMemory = %v, want ErrNotFound", err)
+	}
+	if err := store.DeleteMemory(ctx, "scope-a", page1.Memories[0].ID); err != nil {
+		t.Fatalf("DeleteMemory = %v, want nil", err)
+	}
+	if err := store.DeleteMemory(ctx, "scope-a", page1.Memories[0].ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("repeat DeleteMemory = %v, want ErrNotFound", err)
+	}
+
+	// Expire "first fact" (created at t0) while "third fact" (t0+1m) stays live.
+	now = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	if err := store.DeleteMemory(ctx, "scope-a", page2.Memories[0].ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired DeleteMemory = %v, want ErrNotFound", err)
+	}
+
+	deleted, err := store.DeleteMemories(ctx, "scope-a")
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteMemories(scope-a) = (%d, %v), want (1, nil)", deleted, err)
+	}
+	deletedAgain, err := store.DeleteMemories(ctx, "scope-a")
+	if err != nil || deletedAgain != 0 {
+		t.Fatalf("repeat DeleteMemories(scope-a) = (%d, %v), want (0, nil)", deletedAgain, err)
+	}
+
+	other, err := store.ListMemories(ctx, ListMemoriesOptions{Scope: "scope-b"})
+	if err != nil || len(other.Memories) != 1 || other.Memories[0].Fact != "other scope" {
+		t.Fatalf("scope-b after deleting scope-a = (%+v, %v)", other, err)
+	}
+}

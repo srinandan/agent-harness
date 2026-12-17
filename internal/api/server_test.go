@@ -743,6 +743,18 @@ func (m *spyMemoryStore) GenerateMemories(ctx context.Context, scope string, eve
 	return m.base.GenerateMemories(ctx, scope, events)
 }
 
+func (m *spyMemoryStore) ListMemories(ctx context.Context, opts state.ListMemoriesOptions) (state.ListMemoriesResult, error) {
+	return m.base.ListMemories(ctx, opts)
+}
+
+func (m *spyMemoryStore) DeleteMemory(ctx context.Context, scope, memoryID string) error {
+	return m.base.DeleteMemory(ctx, scope, memoryID)
+}
+
+func (m *spyMemoryStore) DeleteMemories(ctx context.Context, scope string) (int, error) {
+	return m.base.DeleteMemories(ctx, scope)
+}
+
 func TestMemoryBankTenantScoping(t *testing.T) {
 	baseStore := state.NewInMemoryStore()
 	spyMem := &spyMemoryStore{base: baseStore}
@@ -967,5 +979,138 @@ func TestSessionCreationEdgeCasesAndUppercaseExecutionMode(t *testing.T) {
 		strings.NewReader(`{"message":"run plan","execution_mode":"PLAN_EXECUTE_REVIEW"}`)))
 	if msgRec.Code != http.StatusOK || !planPromptSeen.Load() {
 		t.Fatalf("uppercase PLAN_EXECUTE_REVIEW did not run planning phase (status=%d, body=%s)", msgRec.Code, msgRec.Body.String())
+	}
+}
+
+func TestMemoryEndpointsRequireVerificationAndIsolateTenants(t *testing.T) {
+	unverifiedStore := state.NewInMemoryStore()
+	unverifiedSrv := newServerForTest(testServerConfig{
+		Sessions: unverifiedStore,
+		Memories: unverifiedStore,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness:  brain.StubHarness{},
+	})
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/v1/memories"},
+		{http.MethodDelete, "/v1/memories"},
+		{http.MethodDelete, "/v1/memories/mem_0001"},
+	} {
+		rec := httptest.NewRecorder()
+		unverifiedSrv.Handler().ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"caller_verification_required"`) {
+			t.Fatalf("unverified %s %s = %d %s, want 403 caller_verification_required", tc.method, tc.target, rec.Code, rec.Body.String())
+		}
+	}
+
+	store := state.NewInMemoryStore()
+	ctx := context.Background()
+	aliceDefault := coordinator.MemoryScopeForSession(state.Session{Scope: "default", OwnerSubject: "sub-alice"})
+	aliceWork := coordinator.MemoryScopeForSession(state.Session{Scope: "work", OwnerSubject: "sub-alice"})
+	bobDefault := coordinator.MemoryScopeForSession(state.Session{Scope: "default", OwnerSubject: "sub-bob"})
+	for _, seed := range []struct {
+		scope string
+		fact  string
+	}{
+		{aliceDefault, "Alice likes Celsius"},
+		{aliceDefault, "Alice lives in Seattle"},
+		{aliceWork, "Alice works on cloud"},
+		{bobDefault, "Bob likes Fahrenheit"},
+	} {
+		if err := store.GenerateMemories(ctx, seed.scope, []state.TurnEvent{{Role: "user", Text: seed.fact}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness:  brain.StubHarness{},
+		A2ATokenVerifier: mapTokenVerifier{
+			"alice-tok": {Subject: "sub-alice", Email: "alice@example.com"},
+			"bob-tok":   {Subject: "sub-bob", Email: "bob@example.com"},
+		},
+	})
+	handler := srv.Handler()
+
+	doReq := func(method, target, tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := doReq(http.MethodGet, "/v1/memories", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token = %d, want 401", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/v1/memories?limit=0", "alice-tok"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("limit=0 = %d, want 400", rec.Code)
+	}
+	if rec := doReq(http.MethodDelete, "/v1/memories/bad..id", "alice-tok"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad memory id = %d, want 400", rec.Code)
+	}
+
+	// Alice lists page 1 (limit=1); returned scope must be logical "default", not "owner:<hash>:default".
+	listRec := doReq(http.MethodGet, "/v1/memories?limit=1", "alice-tok")
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("alice list = %d %s", listRec.Code, listRec.Body.String())
+	}
+	var page1 struct {
+		Memories      []state.Memory `json:"memories"`
+		NextPageToken string         `json:"next_page_token"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &page1); err != nil || len(page1.Memories) != 1 || page1.NextPageToken == "" {
+		t.Fatalf("alice page1 = (%+v, %v)", page1, err)
+	}
+	if page1.Memories[0].Scope != "default" {
+		t.Fatalf("returned scope = %q, want logical \"default\"", page1.Memories[0].Scope)
+	}
+
+	// Deleting a session must not delete long-term memories.
+	sess := testCreateSession(t, srv, "sess_mem_keep_1", "default", "sub-alice", nil, "", false, coordinator.ExecutionModeDirect)
+	if rec := doReq(http.MethodDelete, "/v1/sessions/"+sess.SessionID, "alice-tok"); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete session = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Bob cannot delete Alice's memory by ID.
+	if rec := doReq(http.MethodDelete, "/v1/memories/"+page1.Memories[0].ID, "bob-tok"); rec.Code != http.StatusNotFound {
+		t.Fatalf("bob delete alice memory = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	// Alice cannot delete her default-scope memory by passing scope=work.
+	if rec := doReq(http.MethodDelete, "/v1/memories/"+page1.Memories[0].ID+"?scope=work", "alice-tok"); rec.Code != http.StatusNotFound {
+		t.Fatalf("wrong scope delete = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+
+	// Alice deletes one memory, then bulk-deletes the remaining default-scope memory.
+	if rec := doReq(http.MethodDelete, "/v1/memories/"+page1.Memories[0].ID, "alice-tok"); rec.Code != http.StatusNoContent {
+		t.Fatalf("alice delete one = %d %s, want 204", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodDelete, "/v1/memories/"+page1.Memories[0].ID, "alice-tok"); rec.Code != http.StatusNotFound {
+		t.Fatalf("alice repeat delete = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	bulkRec := doReq(http.MethodDelete, "/v1/memories", "alice-tok")
+	if bulkRec.Code != http.StatusOK || !strings.Contains(bulkRec.Body.String(), `"deleted":1`) {
+		t.Fatalf("alice bulk delete = %d %s, want 200 deleted:1", bulkRec.Code, bulkRec.Body.String())
+	}
+
+	// Alice's work scope and Bob's default scope remain intact.
+	for _, tc := range []struct {
+		target string
+		tok    string
+		want   string
+	}{
+		{"/v1/memories?scope=work", "alice-tok", "Alice works on cloud"},
+		{"/v1/memories", "bob-tok", "Bob likes Fahrenheit"},
+	} {
+		rec := doReq(http.MethodGet, tc.target, tc.tok)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("%s (%s) = %d %s, want %q", tc.target, tc.tok, rec.Code, rec.Body.String(), tc.want)
+		}
 	}
 }

@@ -388,6 +388,23 @@ func (c *Coordinator) Health() HealthStatus {
 	}
 }
 
+func validateAndNormalizeScope(rawScope, owner string) (string, error) {
+	scope := strings.TrimSpace(rawScope)
+	if scope == "" {
+		scope = "default"
+	}
+	if len(scope) > 128 {
+		return "", &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "scope exceeds maximum length of 128 bytes"}
+	}
+	if strings.IndexFunc(scope, func(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) }) >= 0 {
+		return "", &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "scope must not contain control characters"}
+	}
+	if owner == "" && strings.HasPrefix(scope, "owner:") {
+		return "", &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "scope must not start with \"owner:\" for unverified callers"}
+	}
+	return scope, nil
+}
+
 // CreateSession prepares a session workspace, stages initial skills/tools, and
 // persists the new state.Session record.
 func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionRequest) (state.Session, error) {
@@ -395,19 +412,10 @@ func (c *Coordinator) CreateSession(ctx context.Context, req CreateSessionReques
 	if sessionID == "" {
 		sessionID = NewPrefixedID("sess-")
 	}
-	scope := strings.TrimSpace(req.Scope)
-	if scope == "" {
-		scope = "default"
-	}
 	owner := strings.TrimSpace(req.OwnerSubject)
-	if len(scope) > 128 {
-		return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "scope exceeds maximum length of 128 bytes"}
-	}
-	if strings.IndexFunc(scope, func(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) }) >= 0 {
-		return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "scope must not contain control characters"}
-	}
-	if owner == "" && strings.HasPrefix(scope, "owner:") {
-		return state.Session{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: "scope must not start with \"owner:\" for unverified callers"}
+	scope, err := validateAndNormalizeScope(req.Scope, owner)
+	if err != nil {
+		return state.Session{}, err
 	}
 	execMode, err := NormalizeExecutionMode(req.ExecutionMode)
 	if err != nil {
@@ -617,6 +625,75 @@ func (c *Coordinator) ListSessions(ctx context.Context, caller auth.CallerIdenti
 		return state.ListSessionsResult{}, &Error{Code: "state_error", Kind: KindInternal, Message: "failed to list sessions", Err: err}
 	}
 	return res, nil
+}
+
+// ListMemories returns owner-scoped paginated memories for the caller's logical
+// scope, rewriting each returned entry's Scope to the logical scope rather than
+// exposing the internal tenant-namespace key.
+func (c *Coordinator) ListMemories(ctx context.Context, caller auth.CallerIdentity, scope string, limit int, pageToken string) (state.ListMemoriesResult, error) {
+	owner := strings.TrimSpace(caller.Subject)
+	cleanScope, err := validateAndNormalizeScope(scope, owner)
+	if err != nil {
+		return state.ListMemoriesResult{}, err
+	}
+	memScope := MemoryScopeForSession(state.Session{Scope: cleanScope, OwnerSubject: owner})
+	res, err := c.deps.Memories.ListMemories(ctx, state.ListMemoriesOptions{
+		Scope:     memScope,
+		Limit:     limit,
+		PageToken: strings.TrimSpace(pageToken),
+	})
+	if err != nil {
+		if errors.Is(err, state.ErrInvalidPageToken) {
+			return state.ListMemoriesResult{}, &Error{Code: "invalid_request", Kind: KindInvalidRequest, Message: err.Error(), Err: err}
+		}
+		return state.ListMemoriesResult{}, &Error{Code: "state_error", Kind: KindInternal, Message: "failed to list memories", Err: err}
+	}
+	if res.Memories == nil {
+		res.Memories = []state.Memory{}
+	}
+	for i := range res.Memories {
+		res.Memories[i].Scope = cleanScope
+	}
+	return res, nil
+}
+
+// DeleteMemory deletes a single memory inside the caller's namespaced scope.
+func (c *Coordinator) DeleteMemory(ctx context.Context, caller auth.CallerIdentity, scope string, memoryID string) error {
+	owner := strings.TrimSpace(caller.Subject)
+	cleanScope, err := validateAndNormalizeScope(scope, owner)
+	if err != nil {
+		return err
+	}
+	if err := state.ValidateMemoryID(memoryID); err != nil {
+		return &Error{Code: "invalid_memory_id", Kind: KindInvalidRequest, Message: "invalid memory_id format", Err: err}
+	}
+	memScope := MemoryScopeForSession(state.Session{Scope: cleanScope, OwnerSubject: owner})
+	if err := c.deps.Memories.DeleteMemory(ctx, memScope, memoryID); err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			return &Error{Code: "not_found", Kind: KindNotFound, Message: "memory not found", Err: err}
+		}
+		if errors.Is(err, state.ErrInvalidMemoryID) {
+			return &Error{Code: "invalid_memory_id", Kind: KindInvalidRequest, Message: "invalid memory_id format", Err: err}
+		}
+		return &Error{Code: "state_error", Kind: KindInternal, Message: "failed to delete memory", Err: err}
+	}
+	return nil
+}
+
+// DeleteMemories deletes all memories inside the caller's namespaced scope and
+// returns the number removed.
+func (c *Coordinator) DeleteMemories(ctx context.Context, caller auth.CallerIdentity, scope string) (int, error) {
+	owner := strings.TrimSpace(caller.Subject)
+	cleanScope, err := validateAndNormalizeScope(scope, owner)
+	if err != nil {
+		return 0, err
+	}
+	memScope := MemoryScopeForSession(state.Session{Scope: cleanScope, OwnerSubject: owner})
+	deleted, err := c.deps.Memories.DeleteMemories(ctx, memScope)
+	if err != nil {
+		return deleted, &Error{Code: "state_error", Kind: KindInternal, Message: "failed to delete memories", Err: err}
+	}
+	return deleted, nil
 }
 
 // updateSessionState merges control-plane metadata keys into the durable

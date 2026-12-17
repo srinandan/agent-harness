@@ -138,6 +138,44 @@ Closes any active ACP session worker for `session_id`, deletes persisted workspa
 - Returns `204 No Content` on success.
 - Returns `400 Bad Request` on invalid `session_id` format.
 - Returns `404 Not Found` if the session does not exist.
+- Does not delete long-term memories (memories are cross-session by design; use the `/v1/memories` endpoints below to remove them).
+
+### `GET /v1/memories`
+
+Lists long-term memories stored for the authenticated caller within a scope. Requires JWT or IAP caller verification (`403 caller_verification_required` when verification is disabled). Supports optional query parameters: `scope` (default `"default"`), `limit` (default `20`, max `100`), and `page_token`.
+
+Response (`200 OK`):
+```json
+{
+  "memories": [
+    {
+      "id": "mem_0001",
+      "scope": "default",
+      "fact": "User prefers Celsius for weather forecasts.",
+      "created_at": "2026-12-05T18:00:00Z",
+      "expires_at": "2027-02-03T18:00:00Z"
+    }
+  ],
+  "next_page_token": "..."
+}
+```
+
+`scope` in each entry reflects the caller's logical scope (internal tenant-namespace prefixes are omitted). `expires_at` is omitted when memory TTL expiration is disabled (`0`), and `next_page_token` is omitted when no additional pages remain.
+
+### `DELETE /v1/memories/{memory_id}`
+
+Deletes a single long-term memory owned by the authenticated caller in the given scope. Requires JWT or IAP caller verification (`403 caller_verification_required` when verification is disabled). Supports optional query parameter `scope` (default `"default"`).
+
+- Returns `204 No Content` on success.
+- Returns `400 Bad Request` on invalid `memory_id` or `scope`.
+- Returns `404 Not Found` if the memory does not exist or belongs to a different caller or scope.
+
+### `DELETE /v1/memories`
+
+Deletes all long-term memories owned by the authenticated caller in the given scope without affecting other scopes or callers. Requires JWT or IAP caller verification (`403 caller_verification_required` when verification is disabled). Supports optional query parameter `scope` (default `"default"`).
+
+- Returns `200 OK` with `{"deleted": N}` (where `N` is the number of deleted memories; `0` if none exist).
+- Returns `400 Bad Request` on invalid `scope`.
 
 ### `POST /v1/sessions/{session_id}/messages`
 
@@ -386,7 +424,10 @@ type SessionMetadataStore interface {
 
 type MemoryStore interface {
     RetrieveMemories(ctx context.Context, scope string, query string, limit int) ([]Memory, error)
+    ListMemories(ctx context.Context, opts ListMemoriesOptions) (ListMemoriesResult, error)
     GenerateMemories(ctx context.Context, scope string, events []TurnEvent) error
+    DeleteMemory(ctx context.Context, scope string, memoryID string) error
+    DeleteMemories(ctx context.Context, scope string) (int, error)
 }
 
 // internal/gcpauth

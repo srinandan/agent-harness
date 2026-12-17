@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -51,15 +53,30 @@ func ValidateMemoryBankTTL(ttl time.Duration) error {
 	return nil
 }
 
-// ErrNotFound indicates the requested session does not exist.
+// ErrNotFound indicates the requested resource does not exist.
 var ErrNotFound = errors.New("session not found")
 
 // ErrReservedStateKey indicates a caller attempted to modify an immutable
 // session metadata field (such as owner_subject or scope) through UpdateSessionState.
 var ErrReservedStateKey = errors.New("reserved session state key")
 
-// ErrInvalidPageToken indicates a malformed pagination cursor was passed to ListSessions.
+// ErrInvalidPageToken indicates a malformed pagination cursor was passed to a list operation.
 var ErrInvalidPageToken = errors.New("invalid page_token")
+
+// ErrInvalidMemoryID indicates a memory ID failed allowlist validation.
+var ErrInvalidMemoryID = errors.New("invalid memory id")
+
+var memoryIDPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,256}$`)
+
+// ValidateMemoryID ensures memoryID is a single safe URL path segment matching
+// GEAP and in-memory identifier characters (1 to 256 ASCII alphanumerics, dots,
+// underscores, or hyphens, with no ".." traversal sequences).
+func ValidateMemoryID(memoryID string) error {
+	if !memoryIDPattern.MatchString(memoryID) || memoryID == "." || strings.Contains(memoryID, "..") {
+		return fmt.Errorf("%w: %q", ErrInvalidMemoryID, memoryID)
+	}
+	return nil
+}
 
 // IsReservedStateKey reports whether key is owned by the SessionStore metadata
 // layer and must not be overwritten via UpdateSessionState.
@@ -121,6 +138,20 @@ type Memory struct {
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
+// ListMemoriesOptions configures scoped, paginated memory listing.
+type ListMemoriesOptions struct {
+	Scope     string
+	Limit     int
+	PageToken string
+}
+
+// ListMemoriesResult holds one page of memories and an optional continuation
+// token.
+type ListMemoriesResult struct {
+	Memories      []Memory
+	NextPageToken string
+}
+
 // SessionStore persists short-term session metadata and chronological turn logs.
 type SessionStore interface {
 	CreateSession(ctx context.Context, session Session) error
@@ -137,8 +168,11 @@ type SessionMetadataStore interface {
 	GetSessionMetadata(ctx context.Context, sessionID string) (Session, error)
 }
 
-// MemoryStore retrieves and generates long-term cross-session memories.
+// MemoryStore retrieves, lists, generates, and deletes long-term cross-session memories.
 type MemoryStore interface {
 	RetrieveMemories(ctx context.Context, scope string, query string, limit int) ([]Memory, error)
+	ListMemories(ctx context.Context, opts ListMemoriesOptions) (ListMemoriesResult, error)
 	GenerateMemories(ctx context.Context, scope string, events []TurnEvent) error
+	DeleteMemory(ctx context.Context, scope string, memoryID string) error
+	DeleteMemories(ctx context.Context, scope string) (int, error)
 }
