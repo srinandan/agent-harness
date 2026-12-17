@@ -81,6 +81,7 @@ type a2aRPCError struct {
 type trackedA2ATask struct {
 	task         a2aTask
 	ownerSubject string
+	sizeBytes    int
 }
 
 type activeA2ATask struct {
@@ -777,20 +778,44 @@ func (s *Server) recordTaskMiss(key taskCacheKey) {
 }
 
 func (s *Server) cacheA2ATask(task a2aTask, ownerSubject string) {
+	s.cacheA2ATaskBounded(task, ownerSubject, maxTrackedA2ATasks, maxTrackedA2ATaskBytes)
+}
+
+func (s *Server) cacheA2ATaskBounded(task a2aTask, ownerSubject string, maxCount, maxBytes int) {
+	cached, sizeBytes := sanitizeA2ATaskForCache(task)
 	owner := strings.TrimSpace(ownerSubject)
-	key := taskCacheKey{ownerSubject: owner, taskID: task.ID}
+	key := taskCacheKey{ownerSubject: owner, taskID: cached.ID}
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
 	delete(s.taskMisses, key)
-	if _, exists := s.tasks[key]; !exists {
-		if len(s.taskOrder) >= maxTrackedA2ATasks {
-			evict := s.taskOrder[0]
-			s.taskOrder = s.taskOrder[1:]
+	if prev, exists := s.tasks[key]; exists {
+		s.taskBytes -= prev.sizeBytes
+		delete(s.tasks, key)
+		s.taskOrder = removeTaskCacheKey(s.taskOrder, key)
+	}
+	if maxCount <= 0 || sizeBytes > maxBytes {
+		return
+	}
+	for len(s.taskOrder) > 0 && (len(s.taskOrder) >= maxCount || s.taskBytes+sizeBytes > maxBytes) {
+		evict := s.taskOrder[0]
+		s.taskOrder = s.taskOrder[1:]
+		if tracked, ok := s.tasks[evict]; ok {
+			s.taskBytes -= tracked.sizeBytes
 			delete(s.tasks, evict)
 		}
-		s.taskOrder = append(s.taskOrder, key)
 	}
-	s.tasks[key] = trackedA2ATask{task: task, ownerSubject: owner}
+	s.taskOrder = append(s.taskOrder, key)
+	s.tasks[key] = trackedA2ATask{task: cached, ownerSubject: owner, sizeBytes: sizeBytes}
+	s.taskBytes += sizeBytes
+}
+
+func removeTaskCacheKey(order []taskCacheKey, target taskCacheKey) []taskCacheKey {
+	for i, k := range order {
+		if k == target {
+			return append(order[:i], order[i+1:]...)
+		}
+	}
+	return order
 }
 
 func (s *Server) evictSessionTasks(sessionID string) {
@@ -799,6 +824,7 @@ func (s *Server) evictSessionTasks(sessionID string) {
 	kept := s.taskOrder[:0]
 	for _, key := range s.taskOrder {
 		if tracked, ok := s.tasks[key]; ok && tracked.task.ContextID == sessionID {
+			s.taskBytes -= tracked.sizeBytes
 			delete(s.tasks, key)
 			continue
 		}
@@ -829,8 +855,10 @@ func mergeA2ATaskList(existing []a2aTask, stored a2aTask) []a2aTask {
 
 func (s *Server) recordA2ATaskLocked(ctx context.Context, sess state.Session, existing []a2aTask, task a2aTask) []a2aTask {
 	stored := sanitizeA2ATaskForStorage(task)
-	// Keep the owner-scoped in-memory cache with consent_url recovery metadata
-	// (A-9) while persisting strictly the sanitized copy (zero secrets, D-2).
+	// cacheA2ATask applies sanitizeA2ATaskForCache so the warm cache strips
+	// inline file bytes and enforces maxPersistedA2ATaskBytes while retaining
+	// owner-scoped consent_url recovery metadata (A-9) that durable storage
+	// omits (D-2).
 	s.cacheA2ATask(task, sess.OwnerSubject)
 	updated := mergeA2ATaskList(existing, stored)
 	if err := s.coord.PersistA2ATasksLocked(ctx, sess.SessionID, updated); err != nil {
@@ -843,15 +871,13 @@ func (s *Server) removeA2ATask(ctx context.Context, sess state.Session, existing
 	owner := strings.TrimSpace(sess.OwnerSubject)
 	key := taskCacheKey{ownerSubject: owner, taskID: taskID}
 	s.taskMu.Lock()
-	delete(s.tasks, key)
+	if tracked, ok := s.tasks[key]; ok {
+		s.taskBytes -= tracked.sizeBytes
+		delete(s.tasks, key)
+	}
 	// S9: Also remove key from s.taskOrder so transient rejections do not leak
 	// slots out of maxTrackedA2ATasks.
-	for i, k := range s.taskOrder {
-		if k == key {
-			s.taskOrder = append(s.taskOrder[:i], s.taskOrder[i+1:]...)
-			break
-		}
-	}
+	s.taskOrder = removeTaskCacheKey(s.taskOrder, key)
 	s.taskMu.Unlock()
 
 	filtered := make([]a2aTask, 0, len(existing))

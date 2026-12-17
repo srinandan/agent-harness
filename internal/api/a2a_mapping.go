@@ -123,32 +123,29 @@ type a2aTaskArtifactUpdateEvent struct {
 }
 
 // sanitizeA2ATaskForStorage strips raw/base64 file bytes (keeping workspace_path
-// metadata references) and bounds serialized task size so durable sessionState
-// and the in-memory task cache never accumulate multi-megabyte file blobs.
+// metadata references), strips single-use auth_required consent secrets, and
+// bounds serialized task size to maxPersistedA2ATaskBytes for durable storage.
 func sanitizeA2ATaskForStorage(task a2aTask) a2aTask {
+	sanitized, _ := sanitizeA2ATask(task, true)
+	return sanitized
+}
+
+// sanitizeA2ATaskForCache applies the same inline-byte stripping and 64 KiB
+// bound as sanitizeA2ATaskForStorage while retaining auth_required recovery
+// metadata (consent_url, consent_nonce, uid) for warm owner-scoped GetTask
+// lookups. It returns the sanitized task and its serialized JSON byte size.
+func sanitizeA2ATaskForCache(task a2aTask) (a2aTask, int) {
+	return sanitizeA2ATask(task, false)
+}
+
+func sanitizeA2ATask(task a2aTask, stripAuthSecrets bool) (a2aTask, int) {
 	out := task
+	var preservedAuth map[string]any
 	if len(task.Metadata) > 0 {
-		metaCopy := make(map[string]any, len(task.Metadata))
-		for k, v := range task.Metadata {
-			if k == "auth_required" {
-				if ar, ok := v.(map[string]any); ok {
-					arCopy := make(map[string]any, len(ar))
-					for ak, av := range ar {
-						switch ak {
-						case "consent_url", "consent_nonce", "uid":
-							continue
-						default:
-							arCopy[ak] = av
-						}
-					}
-					metaCopy[k] = arCopy
-					continue
-				}
-			}
-			metaCopy[k] = v
-		}
-		out.Metadata = metaCopy
+		out.Metadata, preservedAuth = cloneA2ATaskMetadata(task.Metadata, stripAuthSecrets)
 	}
+	out.Status.Message = stripA2AMessageRaw(task.Status.Message)
+	out.History = stripA2AHistoryRaw(task.History)
 	if len(task.Artifacts) > 0 {
 		out.Artifacts = make([]a2aArtifact, len(task.Artifacts))
 		for i, art := range task.Artifacts {
@@ -156,44 +153,141 @@ func sanitizeA2ATaskForStorage(task a2aTask) a2aTask {
 			if len(art.Parts) > 0 {
 				artCopy.Parts = make([]a2aPart, len(art.Parts))
 				for j, p := range art.Parts {
-					pCopy := p
-					pCopy.Raw = ""
-					artCopy.Parts[j] = pCopy
+					p.Raw = ""
+					artCopy.Parts[j] = p
 				}
 			}
 			out.Artifacts[i] = artCopy
 		}
 	}
-	if encoded, err := json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
-		truncateA2ATaskText(&out, 16*1024)
-		// D-1: Re-check serialized size after text trimming; drop bulky plan
-		// or review metadata and tighten text cap so every stored task strictly
-		// fits within maxPersistedA2ATaskBytes (64 KiB).
-		if encoded, err = json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
-			if out.Metadata != nil {
-				trimmedMeta := map[string]any{}
-				for k, v := range out.Metadata {
-					if k == "plan" || k == "review" {
-						trimmedMeta[k+"_truncated"] = true
+	return out, enforceA2ATaskBudget(&out, preservedAuth)
+}
+
+func cloneA2ATaskMetadata(meta map[string]any, stripAuthSecrets bool) (map[string]any, map[string]any) {
+	metaCopy := make(map[string]any, len(meta))
+	var preservedAuth map[string]any
+	for k, v := range meta {
+		if k == "auth_required" {
+			if ar, ok := v.(map[string]any); ok {
+				arCopy := make(map[string]any, len(ar))
+				for ak, av := range ar {
+					if stripAuthSecrets && (ak == "consent_url" || ak == "consent_nonce" || ak == "uid") {
 						continue
 					}
-					trimmedMeta[k] = v
+					arCopy[ak] = av
 				}
-				out.Metadata = trimmedMeta
-			}
-			if encoded, err = json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
-				truncateA2ATaskText(&out, 4*1024)
-			}
-			if encoded, err = json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
-				out.Metadata = map[string]any{"truncated": true}
-				truncateA2ATaskText(&out, 1024)
-			}
-			if encoded, err = json.Marshal(out); err == nil && len(encoded) > maxPersistedA2ATaskBytes {
-				truncateA2ATaskData(&out)
+				metaCopy[k] = arCopy
+				if !stripAuthSecrets {
+					preservedAuth = arCopy
+				}
+				continue
 			}
 		}
+		metaCopy[k] = v
+	}
+	return metaCopy, preservedAuth
+}
+
+func stripA2AMessageRaw(msg *a2aMessage) *a2aMessage {
+	if msg == nil {
+		return nil
+	}
+	hasRaw := false
+	for _, p := range msg.Parts {
+		if p.Raw != "" {
+			hasRaw = true
+			break
+		}
+	}
+	if !hasRaw {
+		return msg
+	}
+	cp := *msg
+	cp.Parts = make([]a2aPart, len(msg.Parts))
+	for i, p := range msg.Parts {
+		p.Raw = ""
+		cp.Parts[i] = p
+	}
+	return &cp
+}
+
+func stripA2AHistoryRaw(history []a2aMessage) []a2aMessage {
+	if len(history) == 0 {
+		return history
+	}
+	out := make([]a2aMessage, len(history))
+	for i := range history {
+		out[i] = *stripA2AMessageRaw(&history[i])
 	}
 	return out
+}
+
+func exceedsA2ATaskBudget(task a2aTask) (int, bool) {
+	encoded, err := json.Marshal(task)
+	if err != nil {
+		return 0, true
+	}
+	return len(encoded), len(encoded) > maxPersistedA2ATaskBytes
+}
+
+func enforceA2ATaskBudget(out *a2aTask, preservedAuth map[string]any) int {
+	if n, over := exceedsA2ATaskBudget(*out); !over {
+		return n
+	}
+	truncateA2ATaskText(out, 16*1024)
+	if n, over := exceedsA2ATaskBudget(*out); !over {
+		return n
+	}
+	if out.Metadata != nil {
+		trimmedMeta := map[string]any{}
+		for k, v := range out.Metadata {
+			if k == "plan" || k == "review" {
+				trimmedMeta[k+"_truncated"] = true
+				continue
+			}
+			trimmedMeta[k] = v
+		}
+		out.Metadata = trimmedMeta
+		if n, over := exceedsA2ATaskBudget(*out); !over {
+			return n
+		}
+	}
+	truncateA2ATaskText(out, 4*1024)
+	if n, over := exceedsA2ATaskBudget(*out); !over {
+		return n
+	}
+	out.Metadata = map[string]any{"truncated": true}
+	if preservedAuth != nil {
+		out.Metadata["auth_required"] = preservedAuth
+	}
+	truncateA2ATaskText(out, 1024)
+	if n, over := exceedsA2ATaskBudget(*out); !over {
+		return n
+	}
+	truncateA2ATaskData(out)
+	out.History = nil
+	if n, over := exceedsA2ATaskBudget(*out); !over {
+		return n
+	}
+	if preservedAuth != nil {
+		delete(out.Metadata, "auth_required")
+		if n, over := exceedsA2ATaskBudget(*out); !over {
+			return n
+		}
+	}
+	*out = a2aTask{
+		ID:        out.ID,
+		ContextID: out.ContextID,
+		Status: a2aTaskStatus{
+			State:     out.Status.State,
+			Timestamp: out.Status.Timestamp,
+		},
+		Metadata: map[string]any{"truncated": true},
+	}
+	if n, over := exceedsA2ATaskBudget(*out); !over {
+		return n
+	}
+	return maxPersistedA2ATaskBytes + 1
 }
 
 func truncateA2ATaskData(task *a2aTask) {
@@ -680,19 +774,31 @@ func parseA2AOutputFiles(meta map[string]any) []string {
 		return nil
 	}
 	out := make([]string, 0, min(len(slice), maxA2AFileParts))
+	seen := make(map[string]struct{}, min(len(slice), maxA2AFileParts))
 	for _, item := range slice {
 		if len(out) >= maxA2AFileParts {
 			break
 		}
-		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-			out = append(out, strings.TrimSpace(s))
+		s, ok := item.(string)
+		if !ok {
+			continue
 		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
 	}
 	return out
 }
 
 func (s *Server) loadA2AOutputArtifacts(ctx context.Context, sessionID string, paths []string, caller auth.CallerIdentity) []a2aArtifact {
 	var artifacts []a2aArtifact
+	seen := make(map[string]struct{}, len(paths))
 	for _, relPath := range paths {
 		// S5(a): loadA2AOutputArtifacts runs inside RunTurn's AfterExecute hook
 		// while the per-session turn lock is already held.
@@ -700,6 +806,10 @@ func (s *Server) loadA2AOutputArtifacts(ctx context.Context, sessionID string, p
 		if err != nil || len(data) > maxA2AFilePartBytes {
 			continue
 		}
+		if _, dup := seen[cleanRel]; dup {
+			continue
+		}
+		seen[cleanRel] = struct{}{}
 		ct := mime.TypeByExtension(path.Ext(cleanRel))
 		if ct == "" {
 			ct = http.DetectContentType(data)
