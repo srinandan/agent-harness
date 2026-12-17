@@ -52,7 +52,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
-GCHAT_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-gchat:${TAG}"
+resolve_image_digest() {
+  local ref="$1"
+  if [[ "${ref}" == *@sha256:* ]]; then
+    printf '%s\n' "${ref}"
+    return 0
+  fi
+  local repo="${ref%:*}"
+  local digest
+  digest="$(gcloud artifacts docker images describe "${ref}" \
+    --project="${PROJECT_ID}" \
+    --format='value(image_summary.digest)' 2>/dev/null || true)"
+  if [[ -z "${digest}" ]]; then
+    echo "ERROR: Could not resolve immutable digest for ${ref}. Run 'make gchat-build' first or pass a pinned @sha256: image." >&2
+    return 1
+  fi
+  printf '%s@%s\n' "${repo}" "${digest}"
+}
+
+GCHAT_IMAGE="$(resolve_image_digest "${GCHAT_IMAGE:-${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-gchat:${TAG}}")"
 GCHAT_SA_NAME="${GCHAT_SA_NAME:-${GCHAT_SERVICE_NAME}-sa}"
 GCHAT_RUNTIME_SA="${GCHAT_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 

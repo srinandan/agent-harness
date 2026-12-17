@@ -93,8 +93,26 @@ if [[ -z "${PROJECT_ID}" ]]; then
   exit 1
 fi
 
-BRAIN_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-brain:${TAG}"
-HANDS_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-hands:${TAG}"
+resolve_image_digest() {
+  local ref="$1"
+  if [[ "${ref}" == *@sha256:* ]]; then
+    printf '%s\n' "${ref}"
+    return 0
+  fi
+  local repo="${ref%:*}"
+  local digest
+  digest="$(gcloud artifacts docker images describe "${ref}" \
+    --project="${PROJECT_ID}" \
+    --format='value(image_summary.digest)' 2>/dev/null || true)"
+  if [[ -z "${digest}" ]]; then
+    echo "ERROR: Could not resolve immutable digest for ${ref}. Run 'make build' first or pass a pinned @sha256: image." >&2
+    return 1
+  fi
+  printf '%s@%s\n' "${repo}" "${digest}"
+}
+
+BRAIN_IMAGE="$(resolve_image_digest "${BRAIN_IMAGE:-${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-brain:${TAG}}")"
+HANDS_IMAGE="$(resolve_image_digest "${HANDS_IMAGE:-${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-hands:${TAG}}")"
 
 if [[ -z "${GEAP_AGENT_ENGINE_ID:-}" ]]; then
   TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)"

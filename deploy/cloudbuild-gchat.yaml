@@ -17,7 +17,7 @@ substitutions:
   _TAG: "dev"
 
 steps:
-  - name: gcr.io/cloud-builders/docker
+  - name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     id: pull-gchat-cache
     waitFor: ['-']
     entrypoint: bash
@@ -25,7 +25,7 @@ steps:
       - -c
       - docker pull "${_GCHAT_REPO}:latest" || true
 
-  - name: gcr.io/cloud-builders/docker
+  - name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     id: build-gchat
     waitFor: ['pull-gchat-cache']
     env:
