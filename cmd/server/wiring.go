@@ -237,7 +237,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	var contextHints []string
 	if provs.registryMCP != nil {
 		contextHints = append(contextHints,
-			fmt.Sprintf("When using the agentregistry MCP server to search skills, pass parent=%q and prefer search_skills over list_skills (and search_mcp_servers over list_mcp_servers for catalog lookups).", fmt.Sprintf("projects/%s/locations/%s", cfg.GoogleCloudProject, cfg.AgentRegistryLocation)),
+			fmt.Sprintf("When using the agentregistry MCP server to search skills, pass parent=%q and prefer search_skills over list_skills (and keyword-only search_mcp_servers over list_mcp_servers to narrow catalog MCP server lookups).", fmt.Sprintf("projects/%s/locations/%s", cfg.GoogleCloudProject, cfg.AgentRegistryLocation)),
 			"Never run host shell commands. Use `stage_skill` and `sandbox_exec` on the `hands` MCP server.",
 		)
 	}
