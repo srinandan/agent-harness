@@ -131,8 +131,14 @@ func TestForwardHeadersEndToEndRESTA2AAndSecurityInvariants(t *testing.T) {
 				if spec.URL == "" {
 					return brain.TurnResult{}, fmt.Errorf("missing MCP spec %q", name)
 				}
+				rpcBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect"}}`
+				if strings.HasPrefix(req.Message, "PLANNING PHASE") {
+					// Read-only planning denies unvetted static tools/call; use tools/list
+					// to verify header forwarding during the planning phase.
+					rpcBody = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+				}
 				httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, spec.URL,
-					strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect"}}`))
+					strings.NewReader(rpcBody))
 				httpReq.Header.Set("Content-Type", "application/json")
 				for k, v := range spec.Headers {
 					httpReq.Header.Set(k, v)

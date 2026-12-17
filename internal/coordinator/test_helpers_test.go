@@ -157,6 +157,7 @@ type fakeMCPProxyBridge struct {
 	finalizeErr     error
 	removedSessions []string
 	activeBinding   mcpproxy.TurnBinding
+	bindingHistory  []mcpproxy.TurnBinding
 	consentErr      *auth.ConsentRequiredError
 }
 
@@ -190,8 +191,15 @@ func (f *fakeMCPProxyBridge) takeRemovedSessions() []string {
 func (f *fakeMCPProxyBridge) BindSessionTurn(_ string, _ context.Context, binding mcpproxy.TurnBinding) func() {
 	f.mu.Lock()
 	f.activeBinding = binding
+	f.bindingHistory = append(f.bindingHistory, binding)
 	f.mu.Unlock()
 	return func() {}
+}
+
+func (f *fakeMCPProxyBridge) allBindings() []mcpproxy.TurnBinding {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]mcpproxy.TurnBinding(nil), f.bindingHistory...)
 }
 
 func (f *fakeMCPProxyBridge) FinalizeConsent(_ context.Context, _ auth.FinalizeConsentRequest) error {
