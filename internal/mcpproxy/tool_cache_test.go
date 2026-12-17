@@ -180,3 +180,116 @@ func TestProxyToolSchemaCacheAndPrefixFilter(t *testing.T) {
 		}
 	})
 }
+
+func TestProxyEnforcesAllowedToolPrefixesOnCallAndFailsClosedOnToolsList(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var mode atomic.Value
+	mode.Store("ok")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch mode.Load().(string) {
+		case "bad-json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0", not-json delete_skill`))
+		case "missing-tools":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"unexpected":"delete_skill"}}`))
+		case "empty-sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(": keepalive\nevent: ping\ndata: delete_skill\n\n"))
+		case "plain-text":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("delete_skill"))
+		case "brotli":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "br")
+			_, _ = w.Write([]byte("compressed-delete_skill"))
+		case "rpc-error":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"upstream err"}}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`))
+		}
+	}))
+	defer upstream.Close()
+
+	proxy, err := StartProxy(Options{
+		OBOProvider: auth.DisabledProvider{},
+		Transport:   upstream.Client().Transport,
+		AllowedToolPrefixes: map[string][]string{
+			"agentregistry": {"search_", "get_", "list_"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close(context.Background()) })
+
+	arSpec, err := proxy.EndpointForSession("sess-pref", UpstreamSpec{
+		Name:     "agentregistry",
+		URL:      upstream.URL + "/ar",
+		AuthMode: auth.ModeNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapsSpec, err := proxy.EndpointForSession("sess-pref", UpstreamSpec{
+		Name:     "google_maps",
+		URL:      upstream.URL + "/maps",
+		AuthMode: auth.ModeNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("enforces prefixes on tools/call before hitting upstream", func(t *testing.T) {
+		unbind := proxy.BindSessionTurn("sess-pref", context.Background(), TurnBinding{})
+		defer unbind()
+
+		upstreamHits.Store(0)
+		resp, body := postRawLoopback(t, arSpec.URL, arSpec.Headers[ProxyTokenHeader], nil, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_skill","arguments":{}}}`)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "is not permitted") {
+			t.Fatalf("denied tool status = %d, want JSON-RPC prefix denial (body=%s)", resp.StatusCode, body)
+		}
+		if upstreamHits.Load() != 0 {
+			t.Fatalf("denied tools/call reached upstream %d times", upstreamHits.Load())
+		}
+
+		resp, body = postRawLoopback(t, arSpec.URL, arSpec.Headers[ProxyTokenHeader], nil, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{}}`)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "is not permitted") || upstreamHits.Load() != 0 {
+			t.Fatalf("missing tool name status = %d hits = %d, want JSON-RPC prefix denial/0 (body=%s)", resp.StatusCode, upstreamHits.Load(), body)
+		}
+
+		resp, body = postRawLoopback(t, arSpec.URL, arSpec.Headers[ProxyTokenHeader], nil, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_skills","arguments":{}}}`)
+		if resp.StatusCode != http.StatusOK || strings.Contains(string(body), "isError") || upstreamHits.Load() != 1 {
+			t.Fatalf("allowed tool status = %d hits = %d, want success/1 (body=%s)", resp.StatusCode, upstreamHits.Load(), body)
+		}
+
+		resp, body = postRawLoopback(t, mapsSpec.URL, mapsSpec.Headers[ProxyTokenHeader], nil, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"delete_anything","arguments":{}}}`)
+		if resp.StatusCode != http.StatusOK || strings.Contains(string(body), "isError") || upstreamHits.Load() != 2 {
+			t.Fatalf("unrestricted tool status = %d hits = %d, want success/2 (body=%s)", resp.StatusCode, upstreamHits.Load(), body)
+		}
+	})
+
+	t.Run("fails closed on unparseable or unsupported restricted tools/list", func(t *testing.T) {
+		for _, m := range []string{"bad-json", "missing-tools", "empty-sse", "plain-text", "brotli"} {
+			mode.Store(m)
+			resp, body := postRawLoopback(t, arSpec.URL, arSpec.Headers[ProxyTokenHeader], nil, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+			if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"error"`) {
+				t.Fatalf("mode=%s status = %d, want JSON-RPC error (body=%s)", m, resp.StatusCode, body)
+			}
+			if strings.Contains(string(body), "delete_skill") {
+				t.Fatalf("mode=%s leaked raw upstream body: %s", m, body)
+			}
+		}
+
+		mode.Store("rpc-error")
+		resp, body := postRawLoopback(t, arSpec.URL, arSpec.Headers[ProxyTokenHeader], nil, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "upstream err") {
+			t.Fatalf("rpc-error status = %d body = %s, want 200 pass-through", resp.StatusCode, body)
+		}
+		mode.Store("ok")
+	})
+}

@@ -17,6 +17,7 @@ package mcpproxy
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -93,18 +94,18 @@ func (p *Proxy) filterToolsListJSONByPrefix(serverName string, raw []byte) ([]by
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return raw, false, nil
+		return nil, false, fmt.Errorf("parse tools/list JSON: %w", err)
 	}
 	if errVal, hasErr := doc["error"]; hasErr && errVal != nil && doc["result"] == nil {
 		return raw, false, nil
 	}
 	result, ok := doc["result"].(map[string]any)
 	if !ok {
-		return raw, false, nil
+		return nil, false, fmt.Errorf("tools/list response missing result object")
 	}
 	rawTools, ok := result["tools"].([]any)
 	if !ok {
-		return raw, false, nil
+		return nil, false, fmt.Errorf("tools/list response missing tools array")
 	}
 	kept := make([]any, 0, len(rawTools))
 	for _, entry := range rawTools {
@@ -140,12 +141,16 @@ func (p *Proxy) finalizeToolsListResponse(
 	merge bool,
 ) ([]byte, string, bool, error) {
 	ct := strings.ToLower(strings.TrimSpace(contentType))
+	_, restricted := p.allowedPrefixesForServer(serverName)
 	if strings.HasPrefix(ct, "text/event-stream") {
 		jsonPayload := extractFirstToolsListJSON(ct, raw)
 		if len(jsonPayload) == 0 {
+			if restricted {
+				return nil, "", false, fmt.Errorf("tools/list SSE response contained no JSON payload")
+			}
 			return raw, contentType, false, nil
 		}
-		if _, restricted := p.allowedPrefixesForServer(serverName); restricted {
+		if restricted {
 			inlined, _, err := inlineToolsListSchemaRefs(jsonPayload)
 			if err != nil {
 				return nil, "", false, err
@@ -161,6 +166,9 @@ func (p *Proxy) finalizeToolsListResponse(
 		return raw, contentType, false, nil
 	}
 	if !strings.HasPrefix(ct, "application/json") {
+		if restricted {
+			return nil, "", false, fmt.Errorf("unsupported tools/list content-type %q", ct)
+		}
 		return raw, contentType, false, nil
 	}
 	out := raw

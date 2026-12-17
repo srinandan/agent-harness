@@ -71,8 +71,9 @@ type Options struct {
 	AuditDrift             bool
 	ReservedForwardHeaders []string
 	// AllowedToolPrefixes optionally restricts which tools are disclosed in
-	// tools/list and LookupToolSchema for explicitly listed servers (keyed by
-	// server name, e.g. matching acp.PermissionPolicyConfig.ReadOnlyServers).
+	// tools/list and LookupToolSchema, and which tools may be invoked via
+	// tools/call, for explicitly listed servers (keyed by server name, e.g.
+	// matching acp.PermissionPolicyConfig.ReadOnlyServers).
 	AllowedToolPrefixes map[string][]string
 	Transport           http.RoundTripper
 	GenAI               *telemetry.GenAI
@@ -921,6 +922,19 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Enforce AllowedToolPrefixes on tools/call before acquiring credentials
+	// or touching upstream so restricted servers stay bounded even if the ACP
+	// client skips tools/list or upstream IAM is overly broad.
+	if prefixes, restricted := p.allowedPrefixesForServer(target.Name); restricted && isJSONRPC && rpcReq.Method == "tools/call" {
+		toolName, ok := extractToolCallNameFromHeader(rpcReq)
+		if !ok || !hasAllowedToolPrefix(toolName, prefixes) {
+			p.genAI.RecordMCPSchemaDecision(reqCtx, target.Name, schemaTier, "prefix_denied")
+			writeProxyError(w, true, rpcReq, http.StatusForbidden,
+				fmt.Sprintf("MCP tool %q is not permitted for server %q", toolName, target.Name))
+			return
+		}
+	}
+
 	if r.Method == http.MethodGet && (!hasTurn || turnCanceled) {
 		writeProxyError(w, false, rpcReq, http.StatusForbidden, "MCP stream denied: no active turn bound for session")
 		return
@@ -1046,6 +1060,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	isToolsList := isJSONRPC && rpcReq.Method == "tools/list"
 	hasCursor := isToolsList && toolsListHasCursor(rpcReq)
+	_, prefixRestricted := p.allowedPrefixesForServer(target.Name)
 	guardrailActive := p.guardrail != nil && p.guardrail.Enabled()
 	if schemaTier == schemaTierEmptySpec && isToolsList {
 		p.genAI.RecordMCPSchemaDecision(spanCtx, target.Name, schemaTierEmptySpec, "empty_spec_fallback")
@@ -1120,7 +1135,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			w.Header().Del("Content-Encoding")
 			w.Header().Del("Content-Length")
 		}
-		if isToolsList && resp.StatusCode == http.StatusOK {
+		if isToolsList && (resp.StatusCode == http.StatusOK || (prefixRestricted && resp.StatusCode >= 200 && resp.StatusCode < 300 && len(bytes.TrimSpace(rawResp)) > 0)) {
 			rewritten, outCT, modified, inlineErr := p.finalizeToolsListResponse(sessionID, target.Name, ct, rawResp, hasCursor)
 			if inlineErr != nil {
 				w.Header().Del("Content-Length")
@@ -1173,6 +1188,13 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			endSpan(http.StatusBadGateway, false, readErr)
 			return
 		}
+	} else if isToolsList && prefixRestricted && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != http.StatusNoContent {
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("Content-Length")
+		errMsg := fmt.Sprintf("unsupported tools/list response encoding or content-type for %q", target.Name)
+		writeProxyError(w, true, rpcReq, http.StatusBadGateway, errMsg)
+		endSpan(http.StatusBadGateway, false, errors.New(errMsg))
+		return
 	} else {
 		w.WriteHeader(resp.StatusCode)
 		streamResponseBody(w, resp.Body)

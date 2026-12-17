@@ -730,3 +730,45 @@ func TestPermissionPolicyCallMCPTool(t *testing.T) {
 		})
 	}
 }
+
+func TestPermissionPolicyDeniesAllowAlwaysWithoutAllowOnce(t *testing.T) {
+	policy := NewPermissionPolicyWithConfig([]string{"hands", "agentregistry"}, DefaultPermissionPolicyConfig())
+	allowAlwaysOnly := []PermissionOption{
+		{OptionID: "always-1", Name: "Allow always", Kind: "allow_always"},
+		{OptionID: "reject-1", Name: "Reject once", Kind: "reject_once"},
+	}
+
+	cases := []struct {
+		name string
+		tc   PermissionToolCall
+	}{
+		{
+			name: "lazy call_mcp_tool",
+			tc: PermissionToolCall{
+				Name:     "call_mcp_tool",
+				Kind:     "execute",
+				Title:    "MCP Tool search_skills",
+				RawInput: json.RawMessage(`{"ServerName":"agentregistry","ToolName":"search_skills"}`),
+			},
+		},
+		{
+			name: "direct mcp tool",
+			tc:   PermissionToolCall{Title: "mcp_agentregistry_search_skills", Kind: "other"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := policy.Evaluate(PermissionRequestParams{ToolCall: tc.tc, Options: allowAlwaysOnly})
+			if dec.Allowed {
+				t.Fatalf("expected deny when only allow_always is offered, got %+v", dec)
+			}
+			if dec.Response.Outcome.OptionID != "reject-1" {
+				t.Fatalf("OptionID = %q, want reject-1", dec.Response.Outcome.OptionID)
+			}
+			if !strings.Contains(dec.Reason, "no allow option supplied") {
+				t.Fatalf("Reason = %q, want no allow option supplied", dec.Reason)
+			}
+		})
+	}
+}
