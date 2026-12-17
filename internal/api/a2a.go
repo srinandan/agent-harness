@@ -218,7 +218,7 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 	case "SetTaskPushNotificationConfig", "GetTaskPushNotificationConfig", "ListTaskPushNotificationConfigs", "DeleteTaskPushNotificationConfig":
 		writeA2AError(w, req.ID, a2aErrPushNotSupported, "push notifications are not supported")
 	default:
-		writeA2AError(w, req.ID, -32601, "method not found: "+req.Method)
+		writeA2AError(w, req.ID, -32601, "method not found")
 	}
 }
 
@@ -463,10 +463,15 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			if len(fileParts) > 0 {
 				stagedPaths, stageErr := s.stageA2AInputFiles(ctx, sess.SessionID, fileParts, caller)
 				if stageErr != nil {
+					var ce *coordinator.Error
+					if errors.As(stageErr, &ce) {
+						return ctx, msg, nil, ce
+					}
+					s.deps.Logger.WarnContext(ctx, "stage a2a input files failed", "session_id", sess.SessionID, "error", stageErr)
 					return ctx, msg, nil, &coordinator.Error{
 						Code:    "invalid_request",
 						Kind:    coordinator.KindInvalidRequest,
-						Message: stageErr.Error(),
+						Message: "failed to stage input file",
 						Err:     stageErr,
 					}
 				}
@@ -512,7 +517,11 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		},
 	}, callbacks)
 	if err != nil {
-		writeA2AError(w, req.ID, a2aErrorCodeForCoordErr(err), err.Error())
+		code := a2aErrorCodeForCoordErr(err)
+		if code == -32603 {
+			s.deps.Logger.ErrorContext(r.Context(), "a2a send failed", "task_id", taskID, "session_id", sessionID, "error", err)
+		}
+		writeA2AError(w, req.ID, code, safeClientErrorMessage(err, "request failed"))
 		return
 	}
 
@@ -640,7 +649,7 @@ func (s *Server) handleA2ACancelTask(w http.ResponseWriter, r *http.Request, req
 		})
 		if cancelErr != nil {
 			s.deps.Logger.ErrorContext(r.Context(), "a2a cancel task failed", "task_id", taskID, "session_id", sessionID, "error", cancelErr)
-			writeA2AError(w, req.ID, a2aErrorCodeForCoordErr(cancelErr), cancelErr.Error())
+			writeA2AError(w, req.ID, a2aErrorCodeForCoordErr(cancelErr), safeClientErrorMessage(cancelErr, "failed to cancel task"))
 			return
 		}
 		s.cacheA2ATask(task, ownerSubject)

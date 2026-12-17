@@ -131,6 +131,9 @@ func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
 	schemeKey, httpScheme, _, authenticated, _ := s.authenticateA2A(r)
 	if authenticated {
 		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		// Allow caching the unauthenticated public agent card (keyed by Vary above).
+		w.Header().Del("Cache-Control")
 	}
 	card := s.buildAgentCardWithAuth(r, false, schemeKey, httpScheme, authenticated)
 	writeJSON(w, http.StatusOK, card)

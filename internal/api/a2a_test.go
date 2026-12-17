@@ -234,9 +234,9 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 		if rec := postA2A(t, handler, `{bad`); !strings.Contains(rec.Body.String(), `-32700`) {
 			t.Fatalf("malformed json = %s, want -32700", rec.Body.String())
 		}
-		// Unknown method -> -32601.
-		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":1,"method":"unknown"}`); !strings.Contains(rec.Body.String(), `-32601`) {
-			t.Fatalf("unknown method = %s, want -32601", rec.Body.String())
+		// Unknown method -> -32601 without echoing arbitrary caller method.
+		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":1,"method":"unknown-untrusted-method"}`); !strings.Contains(rec.Body.String(), `-32601`) || strings.Contains(rec.Body.String(), "unknown-untrusted-method") {
+			t.Fatalf("unknown method = %s, want -32601 without echoed method", rec.Body.String())
 		}
 		// Empty text parts -> -32602.
 		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"user","parts":[]}}}`); !strings.Contains(rec.Body.String(), `-32602`) {
@@ -246,9 +246,9 @@ func TestA2ASendStreamGetTaskAndGuardrails(t *testing.T) {
 		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":3,"method":"SendMessage","params":{"message":{"role":"user","contextId":"../escape","parts":[{"text":"hi"}]}}}`); !strings.Contains(rec.Body.String(), `-32602`) {
 			t.Fatalf("traversal contextId = %s, want -32602", rec.Body.String())
 		}
-		// Harness failure -> task state TASK_STATE_FAILED.
-		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":4,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]}}}`); !strings.Contains(rec.Body.String(), `"state":"TASK_STATE_FAILED"`) {
-			t.Fatalf("harness error = %s, want TASK_STATE_FAILED", rec.Body.String())
+		// Harness failure -> task state TASK_STATE_FAILED without leaking raw error text.
+		if rec := postA2A(t, handler, `{"jsonrpc":"2.0","id":4,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]}}}`); !strings.Contains(rec.Body.String(), `"state":"TASK_STATE_FAILED"`) || strings.Contains(rec.Body.String(), "acp crashed") {
+			t.Fatalf("harness error = %s, want TASK_STATE_FAILED without raw error", rec.Body.String())
 		}
 	})
 }

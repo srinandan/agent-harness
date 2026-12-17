@@ -567,3 +567,11 @@ func TestClientDeleteMemoriesPaginatesDedupsAndStopsOnRepeatedToken(t *testing.T
 		}
 	})
 }
+
+func TestAPIErrorTruncatesLargeBody(t *testing.T) {
+	ae := &apiError{status: 500, url: "https://example.test/x", body: strings.Repeat("z", 4096)}
+	msg := ae.Error()
+	if !strings.Contains(msg, "...(truncated)") || len(msg) > 1200 {
+		t.Fatalf("expected truncated apiError, got len=%d", len(msg))
+	}
+}

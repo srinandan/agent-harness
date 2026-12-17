@@ -17,6 +17,7 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -114,6 +115,21 @@ type GenAI struct {
 	evaluationScore    metric.Float64Histogram
 	mcpSchemaDecisions metric.Int64Counter
 	mcpSchemaDrift     metric.Int64Counter
+}
+
+const maxSpanErrorBytes = 512
+
+func (g *GenAI) recordSpanError(span trace.Span, err error) {
+	if err == nil {
+		return
+	}
+	if g == nil || !g.captureContent {
+		span.SetStatus(codes.Error, "error")
+		return
+	}
+	msg := truncateString(redactString(err.Error()), maxSpanErrorBytes)
+	span.RecordError(errors.New(msg))
+	span.SetStatus(codes.Error, msg)
 }
 
 // NewGenAI creates GenAI semantic convention metric instruments and recorders.
@@ -421,8 +437,7 @@ func (s *AgentTurnSpan) End(resolvedModel, finalText string, err error) {
 		errType := fmt.Sprintf("%T", err)
 		attrs = append(attrs, attribute.String(AttrErrorType, errType))
 		s.span.SetAttributes(attribute.String(AttrErrorType, errType))
-		s.span.RecordError(err)
-		s.span.SetStatus(codes.Error, err.Error())
+		s.g.recordSpanError(s.span, err)
 	} else {
 		s.span.SetStatus(codes.Ok, "")
 	}
@@ -603,8 +618,7 @@ func (g *GenAI) StartToolCall(ctx context.Context, p ToolCallParams) (context.Co
 		}
 		if err != nil || st == "failed" || st == "error" {
 			if err != nil {
-				span.RecordError(err)
-				span.SetStatus(codes.Error, err.Error())
+				g.recordSpanError(span, err)
 			} else {
 				span.SetStatus(codes.Error, "tool call failed")
 			}
@@ -664,8 +678,7 @@ func (g *GenAI) StartSandboxExec(ctx context.Context, sessionID, template string
 			attribute.Bool("harness.sandbox.timed_out", timedOut),
 		)
 		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			g.recordSpanError(span, err)
 		} else if timedOut {
 			span.SetStatus(codes.Error, "sandbox command timed out")
 		} else if exitCode != 0 {
@@ -734,8 +747,7 @@ func (g *GenAI) StartGuardrailCheck(ctx context.Context, p GuardrailCheckParams)
 		}
 		if err != nil {
 			span.SetAttributes(attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			g.recordSpanError(span, err)
 		} else {
 			span.SetStatus(codes.Ok, "")
 		}
@@ -785,8 +797,7 @@ func (g *GenAI) StartSkillStage(ctx context.Context, sessionID, requestedSkillID
 		}
 		if err != nil {
 			span.SetAttributes(attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			g.recordSpanError(span, err)
 		} else {
 			span.SetStatus(codes.Ok, "")
 			eventAttrs := append([]attribute.KeyValue{
@@ -902,8 +913,7 @@ func (g *GenAI) StartMCPProxyCall(ctx context.Context, p MCPProxyCallParams) (co
 		}
 		if err != nil {
 			span.SetAttributes(attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			g.recordSpanError(span, err)
 		} else {
 			span.SetStatus(codes.Ok, "")
 		}
@@ -937,8 +947,7 @@ func (g *GenAI) StartPlanPhaseSpan(ctx context.Context, sessionID, phase string,
 		}
 		if err != nil {
 			span.SetAttributes(attribute.String(AttrErrorType, fmt.Sprintf("%T", err)))
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			g.recordSpanError(span, err)
 		} else {
 			span.SetStatus(codes.Ok, "")
 		}
