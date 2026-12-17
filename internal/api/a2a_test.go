@@ -15,11 +15,15 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1134,5 +1138,291 @@ func TestA2ABusyNotPersistedAndWarmConsentURLRecovered(t *testing.T) {
 	handler.ServeHTTP(getRec, getReq)
 	if !strings.Contains(getRec.Body.String(), "https://consent.example/auth?state=secret-nonce") {
 		t.Fatalf("warm GetTask lost consent_url: %s", getRec.Body.String())
+	}
+}
+
+func TestA2ATaskCacheStripsInlineBytesAndHydratesOnGetTask(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+	})
+
+	sess := state.Session{SessionID: "sess_cache_raw1", OwnerSubject: "alice"}
+	if err := store.CreateSession(context.Background(), sess); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	payload := bytes.Repeat([]byte("Z"), 256*1024)
+	if err := exec.WriteFile(context.Background(), sess.SessionID, "outputs/blob.bin", payload); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(payload)
+	sum := sha256.Sum256(payload)
+	taskID := "task_" + sess.SessionID + "_0123456789abcdef"
+	task := a2aTask{
+		ID:        taskID,
+		ContextID: sess.SessionID,
+		Status: a2aTaskStatus{
+			State: a2aStateCompleted,
+			Message: &a2aMessage{
+				MessageID: "msg-status",
+				Role:      a2aRoleAgent,
+				Parts:     []a2aPart{{Text: "done"}, {Raw: encoded}},
+			},
+		},
+		History: []a2aMessage{{
+			MessageID: "msg-hist",
+			Role:      "ROLE_USER",
+			Parts:     []a2aPart{{Raw: encoded}},
+		}},
+		Artifacts: []a2aArtifact{{
+			ArtifactID: "art-1",
+			Name:       "blob.bin",
+			Parts:      []a2aPart{{Raw: encoded, Filename: "blob.bin", MediaType: "application/octet-stream"}},
+			Metadata: map[string]any{
+				artifactMetaWorkspacePath: "outputs/blob.bin",
+				artifactMetaSizeBytes:     len(payload),
+				artifactMetaSHA256:        hex.EncodeToString(sum[:]),
+			},
+		}},
+	}
+
+	srv.recordA2ATaskLocked(context.Background(), sess, nil, task)
+
+	// Caller's immediate task value must remain intact for the response.
+	if task.Artifacts[0].Parts[0].Raw != encoded {
+		t.Fatalf("recordA2ATaskLocked mutated caller artifact Raw bytes")
+	}
+
+	key := taskCacheKey{ownerSubject: "alice", taskID: taskID}
+	srv.taskMu.RLock()
+	tracked, ok := srv.tasks[key]
+	srv.taskMu.RUnlock()
+	if !ok {
+		t.Fatalf("expected task %q in warm cache", taskID)
+	}
+	if tracked.task.Artifacts[0].Parts[0].Raw != "" {
+		t.Fatalf("warm cache retained %d bytes of inline artifact Raw data", len(tracked.task.Artifacts[0].Parts[0].Raw))
+	}
+	if tracked.task.Status.Message.Parts[1].Raw != "" {
+		t.Fatalf("warm cache retained inline Raw data on status message")
+	}
+	if len(tracked.task.History) > 0 && tracked.task.History[0].Parts[0].Raw != "" {
+		t.Fatalf("warm cache retained inline Raw data on history message")
+	}
+
+	// Warm GetTask still hydrates the workspace file without mutating the cached entry.
+	hydrated := srv.hydrateA2ATaskArtifacts(context.Background(), tracked.task, auth.CallerIdentity{Subject: "alice"})
+	if hydrated.Artifacts[0].Parts[0].Raw != encoded {
+		t.Fatalf("expected warm GetTask hydration to restore Raw bytes")
+	}
+	srv.taskMu.RLock()
+	stillEmpty := srv.tasks[key].task.Artifacts[0].Parts[0].Raw == ""
+	srv.taskMu.RUnlock()
+	if !stillEmpty {
+		t.Fatalf("hydrateA2ATaskArtifacts mutated cached task in place")
+	}
+}
+
+func TestA2ATaskCachePreservesConsentMetadataAndBoundsSize(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+	})
+
+	sess := state.Session{SessionID: "sess_cache_auth1", OwnerSubject: "alice"}
+	if err := store.CreateSession(context.Background(), sess); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	taskID := "task_" + sess.SessionID + "_abcdef0123456789"
+	authMeta := map[string]any{
+		"server_name":   "gmail",
+		"consent_url":   "https://consent.example/auth?state=tok",
+		"consent_nonce": "nonce-123",
+		"uid":           "uid-456",
+	}
+	task := a2aTask{
+		ID:        taskID,
+		ContextID: sess.SessionID,
+		Status:    a2aTaskStatus{State: a2aStateAuthRequired},
+		Artifacts: []a2aArtifact{{
+			ArtifactID: "art-text",
+			Parts:      []a2aPart{{Text: strings.Repeat("x", maxPersistedA2ATaskBytes*2)}},
+		}},
+		Metadata: map[string]any{
+			"auth_required": authMeta,
+			"bulky":         strings.Repeat("y", maxPersistedA2ATaskBytes*2),
+		},
+	}
+
+	srv.recordA2ATaskLocked(context.Background(), sess, nil, task)
+
+	// Durable storage must omit consent secrets and stay within 64 KiB.
+	savedSess, err := store.GetSession(context.Background(), sess.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	savedBytes, err := json.Marshal(savedSess.State[stateKeyA2ATasks])
+	if err != nil {
+		t.Fatalf("marshal saved tasks: %v", err)
+	}
+	if strings.Contains(string(savedBytes), "consent.example") || strings.Contains(string(savedBytes), "nonce-123") {
+		t.Fatalf("consent secrets leaked into durable storage")
+	}
+
+	// Warm cache must stay within 64 KiB while keeping consent_url recovery metadata.
+	srv.taskMu.RLock()
+	cached := srv.tasks[taskCacheKey{ownerSubject: "alice", taskID: taskID}].task
+	srv.taskMu.RUnlock()
+	cachedBytes, err := json.Marshal(cached)
+	if err != nil {
+		t.Fatalf("marshal cached task: %v", err)
+	}
+	if len(cachedBytes) > maxPersistedA2ATaskBytes {
+		t.Fatalf("cached task size = %d, want <= %d", len(cachedBytes), maxPersistedA2ATaskBytes)
+	}
+	gotAuth, ok := cached.Metadata["auth_required"].(map[string]any)
+	if !ok || gotAuth["consent_url"] != "https://consent.example/auth?state=tok" {
+		t.Fatalf("expected warm cache to preserve auth_required.consent_url, got %#v", cached.Metadata["auth_required"])
+	}
+
+	// Unmarshalable Data must fail closed instead of bypassing truncation.
+	bad := a2aTask{
+		ID:        "task_" + sess.SessionID + "_deadbeefdeadbeef",
+		ContextID: sess.SessionID,
+		Status:    a2aTaskStatus{State: a2aStateCompleted},
+		Artifacts: []a2aArtifact{{ArtifactID: "art-bad", Parts: []a2aPart{{Data: math.NaN()}}}},
+	}
+	sanitized := sanitizeA2ATaskForStorage(bad)
+	if outBytes, mErr := json.Marshal(sanitized); mErr != nil || len(outBytes) > maxPersistedA2ATaskBytes {
+		t.Fatalf("expected sanitized unmarshalable task to marshal within %d bytes, err=%v len=%d", maxPersistedA2ATaskBytes, mErr, len(outBytes))
+	}
+}
+
+func TestParseAndLoadA2AOutputFilesDeduplicatesPaths(t *testing.T) {
+	got := parseA2AOutputFiles(map[string]any{
+		"output_files": []any{
+			" outputs/a.bin ",
+			"outputs/a.bin",
+			"./outputs/a.bin",
+			"",
+			"outputs/b.bin",
+			"outputs/c.bin",
+			"outputs/d.bin",
+			"outputs/e.bin",
+		},
+	})
+	want := []string{"outputs/a.bin", "./outputs/a.bin", "outputs/b.bin", "outputs/c.bin", "outputs/d.bin"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("parseA2AOutputFiles = %v, want %v", got, want)
+	}
+
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+	})
+	sess := state.Session{SessionID: "sess_dedup1", OwnerSubject: "alice"}
+	if err := store.CreateSession(context.Background(), sess); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := exec.WriteFile(context.Background(), sess.SessionID, "outputs/a.bin", []byte("hello")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	arts := srv.loadA2AOutputArtifacts(
+		context.Background(),
+		sess.SessionID,
+		[]string{"outputs/a.bin", "./outputs/a.bin", "outputs/sub/../a.bin"},
+		auth.CallerIdentity{Subject: "alice"},
+	)
+	if len(arts) != 1 {
+		t.Fatalf("loadA2AOutputArtifacts returned %d artifacts for equivalent paths, want 1", len(arts))
+	}
+	if arts[0].Metadata[artifactMetaWorkspacePath] != "outputs/a.bin" {
+		t.Fatalf("artifact workspace_path = %v, want outputs/a.bin", arts[0].Metadata[artifactMetaWorkspacePath])
+	}
+}
+
+func TestA2ATaskCacheEnforcesByteBudgetAndTracksRemovals(t *testing.T) {
+	store := state.NewInMemoryStore()
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness:  brain.StubHarness{},
+	})
+	sess := state.Session{SessionID: "sess_budget1", OwnerSubject: "alice"}
+	if err := store.CreateSession(context.Background(), sess); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	makeTask := func(id, text string) a2aTask {
+		return a2aTask{
+			ID:        id,
+			ContextID: sess.SessionID,
+			Status:    a2aTaskStatus{State: a2aStateCompleted},
+			Artifacts: []a2aArtifact{{ArtifactID: "art-1", Parts: []a2aPart{{Text: text}}}},
+		}
+	}
+
+	t1 := makeTask("task_1", strings.Repeat("a", 800))
+	t2 := makeTask("task_2", strings.Repeat("b", 800))
+	t3 := makeTask("task_3", strings.Repeat("c", 800))
+	srv.cacheA2ATaskBounded(t1, "alice", 10, 2200)
+	srv.cacheA2ATaskBounded(t2, "alice", 10, 2200)
+	srv.cacheA2ATaskBounded(t3, "alice", 10, 2200)
+
+	srv.taskMu.RLock()
+	_, hasT1 := srv.tasks[taskCacheKey{ownerSubject: "alice", taskID: "task_1"}]
+	_, hasT2 := srv.tasks[taskCacheKey{ownerSubject: "alice", taskID: "task_2"}]
+	_, hasT3 := srv.tasks[taskCacheKey{ownerSubject: "alice", taskID: "task_3"}]
+	bytesAfterEvict := srv.taskBytes
+	orderLen := len(srv.taskOrder)
+	srv.taskMu.RUnlock()
+	if hasT1 || !hasT2 || !hasT3 || orderLen != 2 {
+		t.Fatalf("unexpected eviction state: hasT1=%v hasT2=%v hasT3=%v orderLen=%d", hasT1, hasT2, hasT3, orderLen)
+	}
+	if bytesAfterEvict <= 0 || bytesAfterEvict > 2200 {
+		t.Fatalf("taskBytes = %d, want in (0, 2200]", bytesAfterEvict)
+	}
+
+	// Overwriting task_2 shrinks taskBytes accurately.
+	srv.cacheA2ATaskBounded(makeTask("task_2", "ok"), "alice", 10, 2200)
+	srv.taskMu.RLock()
+	bytesAfterOverwrite := srv.taskBytes
+	srv.taskMu.RUnlock()
+	if bytesAfterOverwrite >= bytesAfterEvict {
+		t.Fatalf("expected overwrite to reduce taskBytes: before=%d after=%d", bytesAfterEvict, bytesAfterOverwrite)
+	}
+
+	// Removing task_2 then evicting session resets taskBytes to zero.
+	srv.removeA2ATask(context.Background(), sess, nil, "task_2")
+	srv.evictSessionTasks(sess.SessionID)
+	srv.taskMu.RLock()
+	finalBytes, finalTasks, finalOrder := srv.taskBytes, len(srv.tasks), len(srv.taskOrder)
+	srv.taskMu.RUnlock()
+	if finalBytes != 0 || finalTasks != 0 || finalOrder != 0 {
+		t.Fatalf("expected empty cache after removals, got bytes=%d tasks=%d order=%d", finalBytes, finalTasks, finalOrder)
+	}
+
+	// Single entry larger than maxBytes is not cached and clears any prior entry.
+	srv.cacheA2ATaskBounded(makeTask("task_big", "small"), "alice", 10, 500)
+	srv.cacheA2ATaskBounded(makeTask("task_big", strings.Repeat("z", 1000)), "alice", 10, 500)
+	srv.taskMu.RLock()
+	_, hasBig := srv.tasks[taskCacheKey{ownerSubject: "alice", taskID: "task_big"}]
+	bigBytes := srv.taskBytes
+	srv.taskMu.RUnlock()
+	if hasBig || bigBytes != 0 {
+		t.Fatalf("expected oversized single entry to be rejected, hasBig=%v bytes=%d", hasBig, bigBytes)
 	}
 }

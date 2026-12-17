@@ -40,7 +40,10 @@ import (
 	"github.com/srinandan/agent-harness/internal/telemetry"
 )
 
-const maxTrackedA2ATasks = 256
+const (
+	maxTrackedA2ATasks     = 256
+	maxTrackedA2ATaskBytes = maxTrackedA2ATasks * maxPersistedA2ATaskBytes // 16 MiB total cap across the warm A2A task cache
+)
 
 type turnFlushFlagKey struct{}
 
@@ -94,6 +97,7 @@ type Server struct {
 	taskMu     sync.RWMutex
 	tasks      map[taskCacheKey]trackedA2ATask
 	taskOrder  []taskCacheKey
+	taskBytes  int
 	taskMisses map[taskCacheKey]time.Time
 
 	activeTasksMu sync.Mutex
