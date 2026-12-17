@@ -227,6 +227,12 @@ func TestAgentRegistryProviderPaginationCachingAndZipSafety(t *testing.T) {
 		t.Fatalf("expected Zip Slip rejection, got %v", err)
 	}
 
+	// Duplicate normalized ZIP entry rejection test.
+	dupZip := buildTestZip(t, map[string]string{"SKILL.md": "first", "./SKILL.md": "second"})
+	if _, err := extractZipSafely(dupZip); err == nil || !strings.Contains(err.Error(), "duplicate path") {
+		t.Fatalf("expected duplicate path rejection, got %v", err)
+	}
+
 	// Zip bomb total uncompressed size & entry count rejection tests.
 	manyFiles := make(map[string]string, maxExtractedFiles+5)
 	for i := range maxExtractedFiles + 2 {

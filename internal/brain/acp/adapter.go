@@ -17,6 +17,7 @@ package acp
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
@@ -353,19 +354,23 @@ func removeIsolatedTree(dir string) {
 	if dir == "" {
 		return
 	}
-	// Restore owner permissions before RemoveAll so read-only staged subdirs
-	// (such as .gemini/config/agents at 0500) can be deleted cleanly.
-	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.Type()&os.ModeSymlink != 0 {
+	// Restore owner permissions via os.Root before RemoveAll so read-only staged
+	// subdirs (such as .gemini/config/agents at 0500) can be deleted without
+	// following symlinks outside the MkdirTemp session home.
+	if rfs, err := os.OpenRoot(dir); err == nil {
+		_ = fs.WalkDir(rfs.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+			if err != nil || p == "." || d.Type()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			if d.IsDir() {
+				_ = rfs.Chmod(p, 0o700) //nolint:gosec // Restoring owner rwx strictly inside MkdirTemp session home before RemoveAll.
+			} else {
+				_ = rfs.Chmod(p, 0o600) //nolint:gosec // Restoring owner rw strictly inside MkdirTemp session home before RemoveAll.
+			}
 			return nil
-		}
-		if d.IsDir() {
-			_ = os.Chmod(p, 0o700) //nolint:gosec // Restoring owner rwx strictly inside MkdirTemp session home before RemoveAll.
-		} else {
-			_ = os.Chmod(p, 0o600) //nolint:gosec // Restoring owner rw strictly inside MkdirTemp session home before RemoveAll.
-		}
-		return nil
-	})
+		})
+		_ = rfs.Close()
+	}
 	_ = os.RemoveAll(dir)
 }
 

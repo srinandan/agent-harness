@@ -41,7 +41,11 @@ func EnsureSessionDir(root, sessionID string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve workspace root: %w", err)
 	}
-	if err := os.MkdirAll(absRoot, 0o755); err != nil { //nolint:gosec // Workspace root is configured at startup; 0755 is required for Cloud Run Sandbox subPath container traversal.
+	rootMode := os.FileMode(0o700)
+	if strings.TrimSpace(os.Getenv("K_SERVICE")) != "" {
+		rootMode = 0o755
+	}
+	if err := os.MkdirAll(absRoot, rootMode); err != nil { //nolint:gosec // Workspace root is 0755 on Cloud Run for Sandbox subPath container traversal and 0700 on local hosts.
 		return "", fmt.Errorf("create workspace root: %w", err)
 	}
 	realRoot, err := filepath.EvalSymlinks(absRoot)
@@ -143,11 +147,15 @@ func RemoveSessionDir(root, sessionID string) error {
 		}
 		return fmt.Errorf("eval workspace root symlinks: %w", err)
 	}
-	dir := filepath.Join(realRoot, sessionID)
-	if !isWithin(realRoot, dir) || dir == realRoot {
-		return fmt.Errorf("%w: session dir %q", ErrPathEscape, sessionID)
+	rfs, err := os.OpenRoot(realRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("open workspace root: %w", err)
 	}
-	info, err := os.Lstat(dir)
+	defer func() { _ = rfs.Close() }()
+	info, err := rfs.Lstat(sessionID)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -157,7 +165,7 @@ func RemoveSessionDir(root, sessionID string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: symlink session dir %q", ErrPathEscape, sessionID)
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := rfs.RemoveAll(sessionID); err != nil {
 		return fmt.Errorf("remove session workspace: %w", err)
 	}
 	return nil

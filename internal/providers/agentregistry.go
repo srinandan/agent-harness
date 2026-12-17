@@ -1420,6 +1420,9 @@ func extractZipSafely(zipBytes []byte) (map[string][]byte, error) {
 		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
 			return nil, fmt.Errorf("zip archive contains unsafe path %q", f.Name)
 		}
+		if _, dup := rawFiles[clean]; dup {
+			return nil, fmt.Errorf("zip archive contains duplicate path %q", clean)
+		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, fmt.Errorf("open zip entry %q: %w", f.Name, err)
