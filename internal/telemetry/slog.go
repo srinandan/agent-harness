@@ -20,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/srinandan/agent-harness/internal/version"
@@ -32,9 +33,145 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+const maxLogAttrBytes = 4096
+
+var (
+	bearerTokenPattern = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
+	compactJWTPattern  = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+)
+
+func isSensitiveLogKey(key string) bool {
+	norm := strings.ToLower(strings.TrimSpace(key))
+	if norm == "" {
+		return false
+	}
+	for _, safeSuffix := range []string{"_tokens", "_count", "_required", "_mode", "_provider", "_type", "_endpoint", "_hash"} {
+		if strings.HasSuffix(norm, safeSuffix) {
+			return false
+		}
+	}
+	switch norm {
+	case "tokens", "token_usage":
+		return false
+	}
+	compact := strings.NewReplacer("_", "", "-", "").Replace(norm)
+	for _, needle := range []string{
+		"authorization",
+		"cookie",
+		"password",
+		"passwd",
+		"secret",
+		"privatekey",
+		"apikey",
+		"credential",
+		"assertion",
+		"consenturl",
+		"consentnonce",
+		"token",
+	} {
+		if strings.Contains(compact, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactString(s string) string {
+	s = bearerTokenPattern.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = compactJWTPattern.ReplaceAllString(s, "[REDACTED_JWT]")
+	return s
+}
+
+func truncateString(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes] + "...(truncated)"
+}
+
+func redactAttr(a slog.Attr) slog.Attr {
+	a.Value = a.Value.Resolve()
+	if isSensitiveLogKey(a.Key) {
+		return slog.String(a.Key, "[REDACTED]")
+	}
+	switch a.Value.Kind() {
+	case slog.KindString:
+		v := redactString(a.Value.String())
+		if a.Key == "error" || a.Key == "line" {
+			v = truncateString(v, maxLogAttrBytes)
+		}
+		return slog.String(a.Key, v)
+	case slog.KindGroup:
+		group := a.Value.Group()
+		out := make([]slog.Attr, len(group))
+		for i, ga := range group {
+			out[i] = redactAttr(ga)
+		}
+		return slog.Attr{Key: a.Key, Value: slog.GroupValue(out...)}
+	case slog.KindAny:
+		if err, ok := a.Value.Any().(error); ok && err != nil {
+			return slog.String(a.Key, truncateString(redactString(err.Error()), maxLogAttrBytes))
+		}
+	}
+	return a
+}
+
+type redactHandler struct {
+	next slog.Handler
+}
+
+func (h *redactHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h *redactHandler) Handle(ctx context.Context, r slog.Record) error {
+	clean := slog.NewRecord(r.Time, r.Level, redactString(r.Message), r.PC)
+	r.Attrs(func(a slog.Attr) bool {
+		clean.AddAttrs(redactAttr(a))
+		return true
+	})
+	return h.next.Handle(ctx, clean)
+}
+
+func (h *redactHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	clean := make([]slog.Attr, len(attrs))
+	for i, a := range attrs {
+		clean[i] = redactAttr(a)
+	}
+	return &redactHandler{next: h.next.WithAttrs(clean)}
+}
+
+func (h *redactHandler) WithGroup(name string) slog.Handler {
+	return &redactHandler{next: h.next.WithGroup(name)}
+}
+
+type levelFilterHandler struct {
+	level slog.Level
+	next  slog.Handler
+}
+
+func (h *levelFilterHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= h.level && h.next.Enabled(ctx, level)
+}
+
+func (h *levelFilterHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level < h.level {
+		return nil
+	}
+	return h.next.Handle(ctx, r)
+}
+
+func (h *levelFilterHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &levelFilterHandler{level: h.level, next: h.next.WithAttrs(attrs)}
+}
+
+func (h *levelFilterHandler) WithGroup(name string) slog.Handler {
+	return &levelFilterHandler{level: h.level, next: h.next.WithGroup(name)}
+}
+
 // NewLogger creates a structured JSON slog.Logger that injects Cloud Logging
-// trace correlation fields from ctx and optionally bridges records to an
-// OpenTelemetry LoggerProvider.
+// trace correlation fields from ctx, redacts sensitive keys and token values,
+// and optionally bridges level-filtered records to an OpenTelemetry LoggerProvider.
 func NewLogger(w io.Writer, level slog.Level, projectID string, lp otellog.LoggerProvider) *slog.Logger {
 	jsonHandler := slog.NewJSONHandler(w, &slog.HandlerOptions{
 		Level: level,
@@ -42,7 +179,7 @@ func NewLogger(w io.Writer, level slog.Level, projectID string, lp otellog.Logge
 			if a.Key == slog.LevelKey {
 				return slog.String("severity", a.Value.String())
 			}
-			return a
+			return redactAttr(a)
 		},
 	})
 	correlated := &traceContextHandler{
@@ -50,14 +187,17 @@ func NewLogger(w io.Writer, level slog.Level, projectID string, lp otellog.Logge
 		projectID: projectID,
 	}
 	if lp == nil {
-		return slog.New(correlated)
+		return slog.New(&redactHandler{next: correlated})
 	}
-	otelHandler := otelslog.NewHandler(
-		instrumentationName,
-		otelslog.WithLoggerProvider(lp),
-		otelslog.WithVersion(version.Version),
-	)
-	return slog.New(&fanoutHandler{handlers: []slog.Handler{correlated, otelHandler}})
+	otelHandler := &levelFilterHandler{
+		level: level,
+		next: otelslog.NewHandler(
+			instrumentationName,
+			otelslog.WithLoggerProvider(lp),
+			otelslog.WithVersion(version.Version),
+		),
+	}
+	return slog.New(&redactHandler{next: &fanoutHandler{handlers: []slog.Handler{correlated, otelHandler}}})
 }
 
 // traceContextHandler adds Cloud Logging trace/span correlation attributes when
@@ -152,7 +292,6 @@ func HTTPMiddleware(tracer trace.Tracer, next http.Handler) http.Handler {
 			trace.WithAttributes(
 				attribute.String("http.request.method", r.Method),
 				attribute.String("http.route", route),
-				attribute.String("url.path", r.URL.Path),
 			),
 		)
 		defer span.End()

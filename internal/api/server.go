@@ -173,6 +173,18 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 			reqID = coordinator.NewPrefixedID("req_")
 		}
 		w.Header().Set("X-Request-ID", reqID)
+		// Apply strict default HTTP security headers before routing; individual
+		// handlers (such as SSE streams and the OAuth confirmation page) may
+		// override Cache-Control or Content-Security-Policy when needed.
+		hdr := w.Header()
+		hdr.Set("X-Content-Type-Options", "nosniff")
+		hdr.Set("X-Frame-Options", "DENY")
+		hdr.Set("Referrer-Policy", "no-referrer")
+		hdr.Set("Cache-Control", "no-store")
+		hdr.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		if s.isHTTPSRequest(r) {
+			hdr.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		}
 		// Block cross-origin browser mutation requests in every mode unless
 		// the Origin matches this service's own origin or ALLOWED_ORIGINS.
 		if isMutatingMethod(r.Method) {
@@ -682,7 +694,7 @@ func emitTurnOutcomeSSE(emitSSE func(eventType string, payload any), outcome coo
 		return
 	}
 	if outcome.Err != nil {
-		emitSSE("error", map[string]any{"code": outcome.ErrCode, "message": outcome.Err.Error()})
+		emitSSE("error", map[string]any{"code": outcome.ErrCode, "message": publicTurnErrorMessage(outcome)})
 		return
 	}
 
@@ -1157,7 +1169,11 @@ func (s *Server) writeCoordError(r *http.Request, w http.ResponseWriter, err err
 				"error", underlying,
 			)
 		}
-		writeError(w, status, ce.Code, ce.Message)
+		msg := strings.TrimSpace(ce.Message)
+		if msg == "" {
+			msg = "internal server error"
+		}
+		writeError(w, status, ce.Code, msg)
 		return
 	}
 	s.deps.Logger.ErrorContext(r.Context(), "internal request error",
@@ -1166,7 +1182,37 @@ func (s *Server) writeCoordError(r *http.Request, w http.ResponseWriter, err err
 		"http_status", http.StatusInternalServerError,
 		"error", err,
 	)
-	writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+	writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+}
+
+// safeClientErrorMessage returns a curated coordinator.Error message when
+// present and otherwise returns fallback so raw upstream or runtime errors are
+// never leaked to callers.
+func safeClientErrorMessage(err error, fallback string) string {
+	var ce *coordinator.Error
+	if errors.As(err, &ce) {
+		if msg := strings.TrimSpace(ce.Message); msg != "" {
+			return msg
+		}
+	}
+	return fallback
+}
+
+// publicTurnErrorMessage maps a failed TurnOutcome to a caller-safe message,
+// preserving curated coordinator error text while hiding raw harness/runtime
+// error strings.
+func publicTurnErrorMessage(outcome coordinator.TurnOutcome) string {
+	switch outcome.ErrCode {
+	case "budget_exceeded", "output_schema_violation", "no_pending_plan", "plan_already_executing", "state_error":
+		if outcome.Err != nil {
+			if msg := strings.TrimSpace(outcome.Err.Error()); msg != "" {
+				return msg
+			}
+		}
+	case "harness_busy":
+		return "agent is busy; please retry shortly"
+	}
+	return "agent execution failed"
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

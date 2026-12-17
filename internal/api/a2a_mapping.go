@@ -611,7 +611,7 @@ func buildA2ATask(taskID string, outcome coordinator.TurnOutcome, canceled bool)
 					Role:      a2aRoleAgent,
 					ContextID: outcome.SessionID,
 					TaskID:    taskID,
-					Parts:     []a2aPart{{Text: outcome.Err.Error()}},
+					Parts:     []a2aPart{{Text: publicTurnErrorMessage(outcome)}},
 				},
 			},
 			Metadata: meta,

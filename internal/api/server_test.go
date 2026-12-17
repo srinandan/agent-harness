@@ -200,8 +200,8 @@ func TestAPIErrorPaths(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, newJSONPost("/v1/sessions/"+created.SessionID+"/messages", strings.NewReader(`{"message":"hi"}`)))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "event: error") || !strings.Contains(rec.Body.String(), "acp subprocess crashed") {
-		t.Fatalf("expected SSE error event, got %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "event: error") || !strings.Contains(rec.Body.String(), "agent execution failed") || strings.Contains(rec.Body.String(), "acp subprocess crashed") {
+		t.Fatalf("expected sanitized SSE error event, got %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -1112,5 +1112,64 @@ func TestMemoryEndpointsRequireVerificationAndIsolateTenants(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
 			t.Fatalf("%s (%s) = %d %s, want %q", tc.target, tc.tok, rec.Code, rec.Body.String(), tc.want)
 		}
+	}
+}
+
+func TestSecurityHeadersAndSanitizedErrorResponses(t *testing.T) {
+	store := state.NewInMemoryStore()
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness: fakeHarness{
+			runFn: func(context.Context, brain.TurnRequest, func(brain.Event)) (brain.TurnResult, error) {
+				return brain.TurnResult{}, errors.New("acp internal: secret-stack-trace")
+			},
+		},
+	})
+	h := srv.Handler()
+
+	// JSON endpoint gets global security headers; HSTS only on HTTPS.
+	httpRec := httptest.NewRecorder()
+	h.ServeHTTP(httpRec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	for k, want := range map[string]string{
+		"X-Content-Type-Options":  "nosniff",
+		"X-Frame-Options":         "DENY",
+		"Referrer-Policy":         "no-referrer",
+		"Cache-Control":           "no-store",
+		"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+	} {
+		if got := httpRec.Header().Get(k); got != want {
+			t.Errorf("header %s = %q, want %q", k, got, want)
+		}
+	}
+	if hsts := httpRec.Header().Get("Strict-Transport-Security"); hsts != "" {
+		t.Errorf("expected no HSTS on plain HTTP, got %q", hsts)
+	}
+
+	httpsReq := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	httpsReq.Header.Set("X-Forwarded-Proto", "https")
+	httpsRec := httptest.NewRecorder()
+	h.ServeHTTP(httpsRec, httpsReq)
+	if !strings.Contains(httpsRec.Header().Get("Strict-Transport-Security"), "max-age=") {
+		t.Errorf("expected HSTS on HTTPS request, got %q", httpsRec.Header().Get("Strict-Transport-Security"))
+	}
+
+	// Non-coordinator errors passed to writeCoordError never leak raw err.Error().
+	errRec := httptest.NewRecorder()
+	srv.writeCoordError(httptest.NewRequest(http.MethodGet, "/v1/sessions", nil), errRec, errors.New("raw geap body secret"))
+	if errRec.Code != http.StatusInternalServerError || strings.Contains(errRec.Body.String(), "raw geap body secret") || !strings.Contains(errRec.Body.String(), "internal server error") {
+		t.Fatalf("writeCoordError raw = %d %s, want 500 generic", errRec.Code, errRec.Body.String())
+	}
+
+	// SSE keeps Cache-Control: no-cache and hides raw harness_error details.
+	sess := testCreateSession(t, srv, "sess_err_sanit_1", "default", "", nil, "", false, coordinator.ExecutionModeDirect)
+	sseRec := httptest.NewRecorder()
+	h.ServeHTTP(sseRec, newJSONPost("/v1/sessions/"+sess.SessionID+"/messages", strings.NewReader(`{"message":"boom"}`)))
+	if got := sseRec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Errorf("SSE Cache-Control = %q, want no-cache", got)
+	}
+	if !strings.Contains(sseRec.Body.String(), `"code":"harness_error"`) || !strings.Contains(sseRec.Body.String(), "agent execution failed") || strings.Contains(sseRec.Body.String(), "secret-stack-trace") {
+		t.Fatalf("SSE error body leaked raw error: %s", sseRec.Body.String())
 	}
 }

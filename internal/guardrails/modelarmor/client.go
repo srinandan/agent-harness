@@ -241,7 +241,11 @@ func (c *Client) sanitize(
 		return guardrails.Decision{}, fmt.Errorf("read modelarmor %s response: %w", method, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return guardrails.Decision{}, fmt.Errorf("modelarmor %s returned HTTP %d: %s", method, resp.StatusCode, strings.TrimSpace(string(raw)))
+		body := strings.TrimSpace(string(raw))
+		if len(body) > 1024 {
+			body = body[:1024] + "...(truncated)"
+		}
+		return guardrails.Decision{}, fmt.Errorf("modelarmor %s returned HTTP %d: %s", method, resp.StatusCode, body)
 	}
 
 	var parsed sanitizeResponse

@@ -228,8 +228,14 @@ type apiError struct {
 	body   string
 }
 
+const maxAPIErrorBodyBytes = 1024
+
 func (e *apiError) Error() string {
-	return fmt.Sprintf("GEAP API %s returned HTTP %d: %s", e.url, e.status, e.body)
+	body := e.body
+	if len(body) > maxAPIErrorBodyBytes {
+		body = body[:maxAPIErrorBodyBytes] + "...(truncated)"
+	}
+	return fmt.Sprintf("GEAP API %s returned HTTP %d: %s", e.url, e.status, body)
 }
 
 type lroResponse struct {

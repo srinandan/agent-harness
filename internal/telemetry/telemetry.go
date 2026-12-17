@@ -113,10 +113,8 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 		cfg.OTLPEndpoint = defaultOTLPEndpoint
 	}
 
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{},
-		propagation.Baggage{},
-	))
+	// Extract only W3C TraceContext (do not accept untrusted inbound Baggage).
+	otel.SetTextMapPropagator(propagation.TraceContext{})
 
 	res := buildResource(cfg)
 

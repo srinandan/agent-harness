@@ -439,8 +439,14 @@ type httpStatusError struct {
 	body   string
 }
 
+const maxHTTPErrorBodyBytes = 1024
+
 func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("GET %s returned HTTP %d: %s", e.url, e.status, e.body)
+	body := e.body
+	if len(body) > maxHTTPErrorBodyBytes {
+		body = body[:maxHTTPErrorBodyBytes] + "...(truncated)"
+	}
+	return fmt.Sprintf("GET %s returned HTTP %d: %s", e.url, e.status, body)
 }
 
 type arListMCPServersResponse struct {

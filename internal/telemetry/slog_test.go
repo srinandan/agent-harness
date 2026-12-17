@@ -17,6 +17,7 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,11 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -109,6 +115,102 @@ func TestHTTPMiddlewareRouteNamingAndFlusher(t *testing.T) {
 	}
 	if spans[0].Name != "POST /v1/sessions/{session_id}/messages" {
 		t.Fatalf("span name = %q, want low-cardinality route template", spans[0].Name)
+	}
+	for _, a := range spans[0].Attributes {
+		if a.Key == "url.path" {
+			t.Fatalf("HTTP span must not record raw url.path attribute: %+v", a)
+		}
+	}
+}
+
+func TestLoggerRedactsSecretsFiltersOTelLevelAndIgnoresBaggage(t *testing.T) {
+	var buf bytes.Buffer
+	logProc := &captureLogProcessor{}
+	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(logProc))
+	defer func() { _ = lp.Shutdown(context.Background()) }()
+
+	logger := NewLogger(&buf, slog.LevelInfo, "demo-proj", lp).With("authorization", "Bearer top-secret-with")
+	// DEBUG must be dropped from both JSON output and OTLP log processor.
+	logger.Debug("acp_stderr", "line", "debug-only-secret")
+	jwt := "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue123"
+	logger.Info("Bearer msg-secret happened",
+		"access_token", "tok-123",
+		"consent_url", "https://auth.example/consent?nonce=xyz",
+		"api_key", "key-456",
+		"input_tokens", 42,
+		"consent_required", true,
+		"caller_subject_hash", "abc123",
+		"nested", slog.GroupValue(slog.String("secret", "nested-secret")),
+		"error", errors.New("failed with "+jwt+" "+strings.Repeat("x", 5000)),
+	)
+
+	out := buf.String()
+	for _, forbidden := range []string{"top-secret-with", "debug-only-secret", "msg-secret", "tok-123", "nonce=xyz", "key-456", "nested-secret", jwt} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("JSON log leaked %q: %s", forbidden, out)
+		}
+	}
+	for _, want := range []string{`"input_tokens":42`, `"consent_required":true`, `"caller_subject_hash":"abc123"`, `...(truncated)`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("JSON log missing %q: %s", want, out)
+		}
+	}
+
+	recs := logProc.Records()
+	if len(recs) != 1 {
+		t.Fatalf("OTLP log record count = %d, want 1 (DEBUG must be filtered)", len(recs))
+	}
+	if strings.Contains(recs[0].Body().AsString(), "msg-secret") {
+		t.Errorf("OTLP log body leaked secret: %s", recs[0].Body().AsString())
+	}
+
+	// Setup must not install the W3C Baggage propagator.
+	prov, err := Setup(context.Background(), Config{Mode: "noop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prov.Shutdown(context.Background()) }()
+	hdr := http.Header{"Baggage": []string{"user_id=attacker"}}
+	extracted := otel.GetTextMapPropagator().Extract(context.Background(), propagation.HeaderCarrier(hdr))
+	if bag := baggage.FromContext(extracted); bag.Len() != 0 {
+		t.Fatalf("expected untrusted Baggage ignored, got %v", bag)
+	}
+}
+
+func TestGenAISpanErrorsRespectCaptureContent(t *testing.T) {
+	ctx := context.Background()
+	for _, capture := range []bool{false, true} {
+		spans := tracetest.NewInMemoryExporter()
+		metrics := sdkmetric.NewManualReader()
+		tp, err := NewTestProvider(Config{
+			ServiceName:    "test-svc",
+			CaptureContent: capture,
+		}, spans, metrics, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, end := tp.GenAI.StartMCPProxyCall(ctx, MCPProxyCallParams{SessionID: "sess-1", ServerName: "srv"})
+		end(500, false, errors.New("Bearer leak-tok "+strings.Repeat("a", 800)))
+		if err := tp.ForceFlush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got := spans.GetSpans()
+		_ = tp.Shutdown(ctx)
+		if len(got) != 1 || got[0].Status.Code != codes.Error {
+			t.Fatalf("capture=%v unexpected spans: %+v", capture, got)
+		}
+		if strings.Contains(got[0].Status.Description, "leak-tok") {
+			t.Fatalf("capture=%v leaked bearer token in span description: %s", capture, got[0].Status.Description)
+		}
+		if !capture {
+			if got[0].Status.Description != "error" || len(got[0].Events) != 0 {
+				t.Fatalf("capture=false expected generic status and 0 events, got desc=%q events=%d", got[0].Status.Description, len(got[0].Events))
+			}
+		} else {
+			if !strings.Contains(got[0].Status.Description, "...(truncated)") || len(got[0].Events) != 1 {
+				t.Fatalf("capture=true expected truncated description and 1 exception event, got desc=%q events=%d", got[0].Status.Description, len(got[0].Events))
+			}
+		}
 	}
 }
 

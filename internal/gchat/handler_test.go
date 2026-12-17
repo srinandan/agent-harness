@@ -1932,3 +1932,32 @@ func (lw *lockedWriter) Write(p []byte) (int, error) {
 	defer lw.mu.Unlock()
 	return lw.w.Write(p)
 }
+
+func TestHandlerRoutesSetSecurityHeaders(t *testing.T) {
+	h := withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	for k, want := range map[string]string{
+		"X-Content-Type-Options":  "nosniff",
+		"X-Frame-Options":         "DENY",
+		"Referrer-Policy":         "no-referrer",
+		"Cache-Control":           "no-store",
+		"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+	} {
+		if got := rec.Header().Get(k); got != want {
+			t.Errorf("header %s = %q, want %q", k, got, want)
+		}
+	}
+	if rec.Header().Get("Strict-Transport-Security") != "" {
+		t.Errorf("expected no HSTS on plain HTTP")
+	}
+	httpsReq := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	httpsReq.Header.Set("X-Forwarded-Proto", "https")
+	httpsRec := httptest.NewRecorder()
+	h.ServeHTTP(httpsRec, httpsReq)
+	if !strings.Contains(httpsRec.Header().Get("Strict-Transport-Security"), "max-age=") {
+		t.Errorf("expected HSTS on HTTPS, got %q", httpsRec.Header().Get("Strict-Transport-Security"))
+	}
+}
