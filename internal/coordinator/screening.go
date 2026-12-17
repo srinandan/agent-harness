@@ -16,6 +16,7 @@ package coordinator
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -153,4 +154,60 @@ func (c *Coordinator) workspaceFileScreener(genAI *telemetry.GenAI, sessionID st
 		endCheck("allowed", nil, nil)
 		return nil
 	})
+}
+
+func (c *Coordinator) screenStagedSkill(ctx context.Context, genAI *telemetry.GenAI, sessionID string, res hands.StagedSkillResult) error {
+	if c.deps.Guardrail == nil || !c.deps.Guardrail.Enabled() {
+		return nil
+	}
+	payload, err := json.Marshal(res)
+	if err != nil {
+		if c.deps.GuardrailFailOpen {
+			c.deps.Logger.WarnContext(ctx, "staged skill marshal for guardrail screening failed; allowing (fail-open)",
+				"session_id", sessionID, "skill", res.Name, "error", err)
+			return nil
+		}
+		return fmt.Errorf("marshal staged skill %q for guardrail screening: %w", res.Name, err)
+	}
+	screenInput := string(payload)
+	if strings.TrimSpace(res.SkillMD) != "" {
+		screenInput = res.SkillMD + "\n" + screenInput
+	}
+	if strings.TrimSpace(screenInput) == "" {
+		return nil
+	}
+	checkCtx, endCheck := genAI.StartGuardrailCheck(ctx, telemetry.GuardrailCheckParams{
+		SessionID: sessionID,
+		Stage:     string(guardrails.StageToolOutput),
+	})
+	decision, err := c.deps.Guardrail.ScreenToolOutput(checkCtx, "stage_skill:"+res.Name, screenInput)
+	if err != nil {
+		if c.deps.GuardrailFailOpen {
+			endCheck("fail_open", nil, err)
+			c.deps.Logger.WarnContext(ctx, "staged skill guardrail screening failed; allowing (fail-open)",
+				"session_id", sessionID, "skill", res.Name, "error", err)
+			return nil
+		}
+		endCheck("error", nil, err)
+		c.deps.Logger.ErrorContext(ctx, "staged skill guardrail screening failed; blocking (fail-closed)",
+			"session_id", sessionID, "skill", res.Name, "error", err)
+		return fmt.Errorf("guardrail screening failed for skill %q: %w", res.Name, err)
+	}
+	if !decision.Allowed {
+		matched := decision.MatchedFilters
+		if matched == nil {
+			matched = []string{}
+		}
+		endCheck("blocked", matched, nil)
+		c.deps.Logger.WarnContext(ctx, "guardrail blocked staged skill",
+			"session_id", sessionID,
+			"skill", res.Name,
+			"template", decision.Template,
+			"matched_filters", matched,
+			"reason", decision.Reason,
+		)
+		return fmt.Errorf("skill %q blocked by guardrail: %s", res.Name, decision.Reason)
+	}
+	endCheck("allowed", nil, nil)
+	return nil
 }

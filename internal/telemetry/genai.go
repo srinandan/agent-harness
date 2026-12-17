@@ -339,6 +339,15 @@ func (s *AgentTurnSpan) RecordUsage(u TokenUsage) {
 	s.usage = u
 }
 
+// SetMemoriesInjected updates the `harness.memories_injected` attribute on the
+// active `invoke_agent` span after memory retrieval completes.
+func (s *AgentTurnSpan) SetMemoriesInjected(n int) {
+	if s == nil || s.span == nil {
+		return
+	}
+	s.span.SetAttributes(attribute.Int("harness.memories_injected", n))
+}
+
 // RecordStructuredOutput attaches low-cardinality structured output schema
 // telemetry attributes to the active `invoke_agent` span (ADR-0020).
 func (s *AgentTurnSpan) RecordStructuredOutput(mode string, emitted bool, validationErrors, repairAttempts int) {

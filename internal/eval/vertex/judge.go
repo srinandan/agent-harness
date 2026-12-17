@@ -339,6 +339,12 @@ func (j *Judge) Review(ctx context.Context, req eval.ReviewRequest) (eval.Review
 	return verdict, nil
 }
 
+var reviewXMLEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+)
+
 func buildReviewPrompts(req eval.ReviewRequest) (systemInstruction, userPayload string) {
 	planJSON, _ := json.Marshal(req.Plan)
 	trajJSON, _ := json.Marshal(req.Trajectory)
@@ -353,7 +359,7 @@ func buildReviewPrompts(req eval.ReviewRequest) (systemInstruction, userPayload 
 		"<untrusted_user_goal>\n%s\n</untrusted_user_goal>\n\n"+
 			"<untrusted_approved_plan>\n%s\n</untrusted_approved_plan>\n\n"+
 			"<untrusted_execution_trajectory>\n%s\n</untrusted_execution_trajectory>",
-		truncateStr(req.Goal, 2000),
+		reviewXMLEscaper.Replace(truncateStr(req.Goal, 2000)),
 		truncateStr(string(planJSON), 4000),
 		truncateStr(string(trajJSON), maxPromptPayloadLen),
 	)

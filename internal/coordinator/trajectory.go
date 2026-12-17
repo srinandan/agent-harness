@@ -61,6 +61,12 @@ func newTrajectoryRecorder(
 	}
 }
 
+func (r *trajectoryRecorder) setMemoriesInjected(n int) {
+	r.mu.Lock()
+	r.traj.MemoriesInjected = n
+	r.mu.Unlock()
+}
+
 func (r *trajectoryRecorder) recordSkill(p brain.SkillProvenance) {
 	if p.Name == "" {
 		return

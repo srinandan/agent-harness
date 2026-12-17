@@ -420,6 +420,10 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			OnEvent: func(ev brain.Event) {
 				if ev.Type == brain.EventToolCall {
 					name, _ := ev.Data["name"].(string)
+					statusText := "Executing tool"
+					if name != "" {
+						statusText = "Executing tool: " + name
+					}
 					emitFrame(a2aStreamResponse{
 						StatusUpdate: &a2aTaskStatusUpdateEvent{
 							TaskID:    taskID,
@@ -432,7 +436,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 									Role:      a2aRoleAgent,
 									ContextID: sessionID,
 									TaskID:    taskID,
-									Parts:     []a2aPart{{Text: "Executing tool: " + name}},
+									Parts:     []a2aPart{{Text: statusText}},
 								},
 							},
 						},

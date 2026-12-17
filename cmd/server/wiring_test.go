@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/brain/acp"
 	"github.com/srinandan/agent-harness/internal/config"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 	"github.com/srinandan/agent-harness/internal/guardrails"
@@ -1288,5 +1289,80 @@ func TestBuildAndStartMCPProxyUsesSafeTransport(t *testing.T) {
 	}
 	if sharedDialCalls.Load() != 0 {
 		t.Fatalf("expected MCP proxy to use its own SSRF-safe transport, not sharedTransport (dial calls=%d)", sharedDialCalls.Load())
+	}
+}
+
+func TestBuildAndStartHarnessIsolatesNonAgySessionHome(t *testing.T) {
+	hostHome := t.TempDir()
+	hostTmp := t.TempDir()
+	t.Setenv("HOME", hostHome)
+	t.Setenv("TMPDIR", hostTmp)
+
+	homesFile := filepath.Join(t.TempDir(), "homes.txt")
+	fakeBin := filepath.Join(t.TempDir(), "fake-pi-acp.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s|%%s\n' "$HOME" "$TMPDIR" >> %q
+while IFS= read -r line; do
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"acp-sess"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`, homesFile)
+	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake acp binary: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := baseStubConfig(t)
+	cfg.HarnessBin = fakeBin
+	harness, err := buildAndStartHarness(ctx, cfg, nil, acp.PermissionPolicyConfig{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildAndStartHarness: %v", err)
+	}
+	defer func() { _ = harness.Close() }()
+
+	if _, err := os.Stat(homesFile); !os.IsNotExist(err) {
+		t.Fatalf("expected no shared subprocess spawned on Start, stat err=%v", err)
+	}
+
+	for _, sid := range []string{"sess-iso-1", "sess-iso-2"} {
+		if _, err := harness.RunTurn(ctx, brain.TurnRequest{
+			SessionID: sid,
+			WorkDir:   t.TempDir(),
+			Message:   "hi",
+		}, nil); err != nil {
+			t.Fatalf("RunTurn(%s): %v", sid, err)
+		}
+	}
+
+	raw, err := os.ReadFile(homesFile)
+	if err != nil {
+		t.Fatalf("read homes file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 isolated subprocess spawns, got %d (%q)", len(lines), string(raw))
+	}
+	if lines[0] == lines[1] {
+		t.Fatalf("sessions shared isolated HOME/TMPDIR: %q", lines[0])
+	}
+	for i, line := range lines {
+		home, tmp, ok := strings.Cut(line, "|")
+		if !ok || home == "" || tmp == "" {
+			t.Fatalf("spawn %d missing HOME|TMPDIR: %q", i, line)
+		}
+		if home == hostHome || tmp == hostTmp {
+			t.Fatalf("spawn %d inherited host HOME/TMPDIR: got (%q, %q), host (%q, %q)", i, home, tmp, hostHome, hostTmp)
+		}
 	}
 }

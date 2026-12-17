@@ -567,17 +567,18 @@ func buildAndStartHarness(
 			systemPrompt = agentProfile.Body
 		}
 		harness = acp.NewAdapter(acp.AdapterOptions{
-			Binary:            cfg.HarnessBin,
-			Args:              cfg.HarnessArgs,
-			AuthMethod:        cfg.HarnessAuthMethod,
-			DefaultModel:      cfg.HarnessModel,
-			SystemPrompt:      systemPrompt,
-			MaxActiveSessions: cfg.HarnessMaxActiveSessions,
-			SessionMaxAge:     cfg.HarnessSessionMaxAge,
-			PermissionConfig:  permCfg,
-			CaptureContent:    cfg.OTelCaptureContent,
-			Env:               acp.SanitizedHarnessEnv(os.Environ()),
-			Logger:            logger,
+			Binary:             cfg.HarnessBin,
+			Args:               cfg.HarnessArgs,
+			AuthMethod:         cfg.HarnessAuthMethod,
+			DefaultModel:       cfg.HarnessModel,
+			SystemPrompt:       systemPrompt,
+			IsolateSessionHome: true,
+			MaxActiveSessions:  cfg.HarnessMaxActiveSessions,
+			SessionMaxAge:      cfg.HarnessSessionMaxAge,
+			PermissionConfig:   permCfg,
+			CaptureContent:     cfg.OTelCaptureContent,
+			Env:                acp.SanitizedHarnessEnv(os.Environ()),
+			Logger:             logger,
 		})
 	}
 	if err := harness.Start(ctx); err != nil {

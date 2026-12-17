@@ -189,23 +189,36 @@ func (c *Coordinator) resolveAndStageProvidersWithSpecs(
 		}
 	}
 
-	stagedDetailed, err := providers.StageSkillsDetailed(ctx, c.deps.Hands, sessionID, selected)
-	if err != nil {
-		return nil, nil, err
-	}
 	var genAI *telemetry.GenAI
 	if c.deps.Telemetry != nil {
 		genAI = c.deps.Telemetry.GenAI
 	}
-	stagedNames := make([]string, 0, len(stagedDetailed))
-	provenances := make([]brain.SkillProvenance, 0, len(stagedDetailed))
-	for _, res := range stagedDetailed {
+	stagedNames := make([]string, 0, len(selected))
+	provenances := make([]brain.SkillProvenance, 0, len(selected))
+	for _, sk := range selected {
+		res, err := providers.StageSkill(ctx, c.deps.Hands, sessionID, sk)
+		if err != nil {
+			return nil, nil, err
+		}
+		prov := brainSkillFromStaged(res, "session_init")
+		stageCtx, endStage := genAI.StartSkillStage(ctx, sessionID, res.Name, "session_init")
+		if screenErr := c.screenStagedSkill(stageCtx, genAI, sessionID, res); screenErr != nil {
+			c.deleteStagedSkillDigest(sessionID, res.Name)
+			if dir, dirErr := c.deps.Hands.PrepareWorkspace(ctx, sessionID); dirErr == nil && dir != "" {
+				_ = hands.RemoveStagedSkill(dir, res.Name)
+			}
+			endStage(telemetrySkillFromBrain(prov), screenErr)
+			return nil, nil, &Error{
+				Code:    "guardrail_blocked",
+				Kind:    KindForbidden,
+				Message: "skill blocked by Model Armor guardrail",
+				Err:     screenErr,
+			}
+		}
 		c.recordStagedSkillDigests(sessionID, res.Name, res.FileDigests)
 		stagedNames = append(stagedNames, res.Name)
-		prov := brainSkillFromStaged(res, "session_init")
 		provenances = append(provenances, prov)
 
-		stageCtx, endStage := genAI.StartSkillStage(ctx, sessionID, res.Name, "session_init")
 		endStage(telemetrySkillFromBrain(prov), nil)
 		c.deps.Logger.InfoContext(stageCtx, "skill_staged",
 			"session_id", sessionID,
@@ -315,9 +328,11 @@ func (c *Coordinator) ensureSessionSkillsStaged(ctx context.Context, sess state.
 			continue
 		}
 		if !req.integrityFailure {
-			if expected, digErr := providers.SkillFileDigests(sk); digErr == nil && len(expected) > 0 && hands.VerifyStagedSkill(sessionDir, req.name, expected) == nil {
-				c.recordStagedSkillDigests(sess.SessionID, req.name, expected)
-				continue
+			if c.deps.Guardrail == nil || !c.deps.Guardrail.Enabled() {
+				if expected, digErr := providers.SkillFileDigests(sk); digErr == nil && len(expected) > 0 && hands.VerifyStagedSkill(sessionDir, req.name, expected) == nil {
+					c.recordStagedSkillDigests(sess.SessionID, req.name, expected)
+					continue
+				}
 			}
 			if rmErr := hands.RemoveStagedSkill(sessionDir, req.name); rmErr != nil {
 				c.deps.Logger.WarnContext(ctx, "failed to clean mismatched staged skill before cold-start re-stage",
@@ -347,14 +362,26 @@ func (c *Coordinator) ensureSessionSkillsStaged(ctx context.Context, sess state.
 			}
 			continue
 		}
-		c.recordStagedSkillDigests(sess.SessionID, res.Name, res.FileDigests)
 		trigger := "cold_start_recovery"
 		if req.integrityFailure {
 			trigger = "integrity_recovery"
 		}
 		prov := brainSkillFromStaged(res, trigger)
-		c.appendSessionSkill(sess.SessionID, prov)
 		stageCtx, endStage := genAI.StartSkillStage(ctx, sess.SessionID, res.Name, trigger)
+		if screenErr := c.screenStagedSkill(stageCtx, genAI, sess.SessionID, res); screenErr != nil {
+			c.deleteStagedSkillDigest(sess.SessionID, req.name)
+			_ = hands.RemoveStagedSkill(sessionDir, req.name)
+			if res.Name != "" && res.Name != req.name {
+				c.deleteStagedSkillDigest(sess.SessionID, res.Name)
+				_ = hands.RemoveStagedSkill(sessionDir, res.Name)
+			}
+			endStage(telemetrySkillFromBrain(prov), screenErr)
+			c.deps.Logger.WarnContext(stageCtx, "staged skill blocked by guardrail during recovery; skill left removed",
+				"session_id", sess.SessionID, "skill", res.Name, "stage_trigger", trigger, "error", screenErr)
+			continue
+		}
+		c.recordStagedSkillDigests(sess.SessionID, res.Name, res.FileDigests)
+		c.appendSessionSkill(sess.SessionID, prov)
 		endStage(telemetrySkillFromBrain(prov), nil)
 		c.deps.Logger.InfoContext(stageCtx, "skill_staged",
 			"session_id", sess.SessionID,
