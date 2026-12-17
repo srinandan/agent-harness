@@ -105,11 +105,16 @@ type UpstreamSpec struct {
 }
 
 // TurnBinding associates the active turn's verified CallerIdentity, opt-in
-// forwarded inbound headers, and optional 3LO consent callback with a session
-// while a turn executes.
+// forwarded inbound headers, read-only enforcement flag, and optional 3LO
+// consent callback with a session while a turn executes.
 type TurnBinding struct {
-	Caller            auth.CallerIdentity
-	ForwardedHeaders  map[string]string
+	Caller           auth.CallerIdentity
+	ForwardedHeaders map[string]string
+	// ReadOnly restricts tools/call during read-only phases (such as the
+	// planning phase of plan_execute_review) to servers constrained by
+	// AllowedToolPrefixes and tools explicitly annotated with
+	// readOnlyHint: true in an authoritative Agent Registry spec.
+	ReadOnly          bool
 	BeforeToolCall    func() error
 	OnConsentRequired func(auth.ConsentRequiredError)
 }
@@ -148,6 +153,7 @@ type activeTurn struct {
 	spanCtx          trace.SpanContext
 	caller           auth.CallerIdentity
 	forwardedHeaders map[string]string // immutable after BindSessionTurn
+	readOnly         bool
 	beforeToolCall   func() error
 	onConsent        func(auth.ConsentRequiredError)
 }
@@ -629,6 +635,7 @@ func (p *Proxy) BindSessionTurn(sessionID string, ctx context.Context, binding T
 		spanCtx:          trace.SpanContextFromContext(ctx),
 		caller:           binding.Caller,
 		forwardedHeaders: p.cloneForwardedHeaders(binding.ForwardedHeaders),
+		readOnly:         binding.ReadOnly,
 		beforeToolCall:   binding.BeforeToolCall,
 		onConsent:        binding.OnConsentRequired,
 	}
@@ -888,7 +895,8 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// Refuse tool execution, resource/prompt reads, GET streams, or credential
 	// attachment when no active turn is bound or the active turn is canceled (B-1, G-1).
 	// Remote MCP tool-level read/write authorization is delegated to AI Perimeter
-	// Policy and Agent Gateway rather than name-prefix heuristics in mcpproxy (H-5).
+	// Policy and Agent Gateway rather than name-prefix heuristics in mcpproxy (H-5);
+	// read-only turns (TurnBinding.ReadOnly) additionally restrict tools/call below.
 	turnCanceled := hasTurn && turn.ctx != nil && turn.ctx.Err() != nil
 	if isJSONRPC && (rpcReq.Method == "tools/call" || rpcReq.Method == "resources/read" || rpcReq.Method == "prompts/get") {
 		if !hasTurn || turnCanceled {
@@ -931,6 +939,29 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			p.genAI.RecordMCPSchemaDecision(reqCtx, target.Name, schemaTier, "prefix_denied")
 			writeProxyError(w, true, rpcReq, http.StatusForbidden,
 				fmt.Sprintf("MCP tool %q is not permitted for server %q", toolName, target.Name))
+			return
+		}
+	}
+
+	// During read-only turns (e.g. the planning phase of plan_execute_review),
+	// keep tools/list open for discovery but restrict tools/call to
+	// AllowedToolPrefixes servers and Tier 1 authoritative Agent Registry tools
+	// explicitly annotated with readOnlyHint: true.
+	if hasTurn && turn.readOnly && isJSONRPC && rpcReq.Method == "tools/call" {
+		toolName, ok := extractToolCallNameFromHeader(rpcReq)
+		if !ok || !p.isToolAllowedInReadOnlyTurn(target, schemaTier, toolName) {
+			p.genAI.RecordMCPSchemaDecision(reqCtx, target.Name, schemaTier, "read_only_denied")
+			p.logger.WarnContext(reqCtx, "mcp_tool_read_only_denied",
+				"session_id", sessionID,
+				"server_name", target.Name,
+				"tool_name", toolName,
+				"schema_tier", schemaTier,
+			)
+			msg := fmt.Sprintf("MCP tool %q on server %q is denied during the read-only planning phase", toolName, target.Name)
+			if !ok {
+				msg = fmt.Sprintf("MCP tools/call on server %q is denied during the read-only planning phase: missing tool name", target.Name)
+			}
+			writeProxyError(w, true, rpcReq, http.StatusForbidden, msg)
 			return
 		}
 	}

@@ -261,9 +261,11 @@ func TestPlanModePreservesLastCompletedCandidateOnIter2Timeout(t *testing.T) {
 
 func TestPlanningPhaseBindsHandsReadOnlyAndStopsOnPlanBudgetFailure(t *testing.T) {
 	handsBridge := &fakeHandsBridge{}
+	proxyBridge := &fakeMCPProxyBridge{}
 	var phaseCalls atomic.Int32
 	coord, store, exec := newTestCoordinator(t, func(d *Dependencies) {
 		d.HandsMCP = handsBridge
+		d.MCPProxy = proxyBridge
 		d.Harness = &funcHarness{runFn: func(_ context.Context, _ brain.TurnRequest, _ func(brain.Event)) (brain.TurnResult, error) {
 			if phaseCalls.Add(1) == 1 {
 				return brain.TurnResult{FinalText: "1. Read data\n2. Write report"}, nil
@@ -292,6 +294,16 @@ func TestPlanningPhaseBindsHandsReadOnlyAndStopsOnPlanBudgetFailure(t *testing.T
 	}
 	if bindings[1].ReadOnly {
 		t.Fatal("execute phase bound Hands with ReadOnly=true, want false")
+	}
+	proxyBindings := proxyBridge.allBindings()
+	if len(proxyBindings) < 2 {
+		t.Fatalf("expected >= 2 MCPProxy phase bindings, got %d", len(proxyBindings))
+	}
+	if !proxyBindings[0].ReadOnly {
+		t.Fatal("planning phase bound MCPProxy with ReadOnly=false, want true")
+	}
+	if proxyBindings[1].ReadOnly {
+		t.Fatal("execute phase bound MCPProxy with ReadOnly=true, want false")
 	}
 
 	var planBudgetCalls atomic.Int32

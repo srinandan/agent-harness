@@ -219,6 +219,21 @@ func (t upstreamTarget) effectiveSchemaTier() string {
 	return schemaTierHybrid
 }
 
+func (p *Proxy) isToolAllowedInReadOnlyTurn(target upstreamTarget, schemaTier, toolName string) bool {
+	if prefixes, restricted := p.allowedPrefixesForServer(target.Name); restricted {
+		return hasAllowedToolPrefix(toolName, prefixes)
+	}
+	if schemaTier != schemaTierAuthoritative {
+		return false
+	}
+	spec, ok := target.RegistryToolMap[toolName]
+	if !ok || spec.Annotations == nil {
+		return false
+	}
+	ro, ok := spec.Annotations["readOnlyHint"].(bool)
+	return ok && ro
+}
+
 func (p *Proxy) getLazyState(sessionID, serverName string) *lazyUpstreamState {
 	key := lazyInitKey{sessionID: sessionID, serverName: serverName}
 	now := p.nowFn()

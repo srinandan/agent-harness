@@ -293,3 +293,167 @@ func TestProxyEnforcesAllowedToolPrefixesOnCallAndFailsClosedOnToolsList(t *test
 		mode.Store("ok")
 	})
 }
+
+func TestProxyReadOnlyTurnRestrictsToolCalls(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "up-sess-1")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"test","version":"1"}}}`))
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"live_tool","annotations":{"readOnlyHint":true}}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`))
+		}
+	}))
+	defer upstream.Close()
+
+	proxy, err := StartProxy(Options{
+		OBOProvider: auth.DisabledProvider{},
+		Transport:   upstream.Client().Transport,
+		AllowedToolPrefixes: map[string][]string{
+			"agentregistry": {"search_", "get_", "list_"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close(context.Background()) })
+
+	mustEndpoint := func(spec UpstreamSpec) (string, string) {
+		t.Helper()
+		ep, err := proxy.EndpointForSession("sess-ro-1", spec)
+		if err != nil {
+			t.Fatalf("EndpointForSession(%s): %v", spec.Name, err)
+		}
+		return ep.URL, ep.Headers[ProxyTokenHeader]
+	}
+
+	arURL, arTok := mustEndpoint(UpstreamSpec{
+		Name:     "agentregistry",
+		URL:      upstream.URL + "/ar",
+		AuthMode: auth.ModeNone,
+	})
+	tier1URL, tier1Tok := mustEndpoint(UpstreamSpec{
+		Name:                    "portfolio",
+		URL:                     upstream.URL + "/portfolio",
+		AuthMode:                auth.ModeNone,
+		RegistryManaged:         true,
+		HasAuthoritativeSchemas: true,
+		RegistryTools: []RegistryToolSpec{
+			{Name: "get_portfolio", Annotations: map[string]any{"readOnlyHint": true}},
+			{Name: "submit_trade", Annotations: map[string]any{"readOnlyHint": false}},
+			{Name: "string_hint", Annotations: map[string]any{"readOnlyHint": "true"}},
+			{Name: "unannotated"},
+		},
+	})
+	hybridURL, hybridTok := mustEndpoint(UpstreamSpec{
+		Name:                    "hybrid_srv",
+		URL:                     upstream.URL + "/hybrid",
+		AuthMode:                auth.ModeNone,
+		RegistryManaged:         true,
+		HasAuthoritativeSchemas: false,
+		RegistryTools: []RegistryToolSpec{
+			{Name: "get_item", Annotations: map[string]any{"readOnlyHint": true}},
+		},
+	})
+	emptySpecURL, emptySpecTok := mustEndpoint(UpstreamSpec{
+		Name:            "google_maps",
+		URL:             upstream.URL + "/maps",
+		AuthMode:        auth.ModeNone,
+		RegistryManaged: true,
+	})
+	directURL, directTok := mustEndpoint(UpstreamSpec{
+		Name:     "direct_srv",
+		URL:      upstream.URL + "/direct",
+		AuthMode: auth.ModeNone,
+	})
+
+	callTool := func(u, tok, name string) (int, string) {
+		payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":{}}}`
+		if name == "" {
+			payload = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`
+		}
+		resp, body := postRawLoopback(t, u, tok, nil, payload)
+		return resp.StatusCode, string(body)
+	}
+
+	t.Run("read-only turn enforces allowlist without contacting upstream on denials", func(t *testing.T) {
+		unbind := proxy.BindSessionTurn("sess-ro-1", context.Background(), TurnBinding{ReadOnly: true})
+		defer unbind()
+
+		// Discovery via tools/list stays open on every tier.
+		for _, ep := range [][2]string{{tier1URL, tier1Tok}, {directURL, directTok}} {
+			resp, body := postRawLoopback(t, ep[0], ep[1], nil, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+			if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"error"`) {
+				t.Fatalf("tools/list on %s failed during read-only turn: %d %s", ep[0], resp.StatusCode, body)
+			}
+		}
+
+		denied := []struct {
+			label string
+			u     string
+			tok   string
+			tool  string
+			want  string
+		}{
+			{"ar write", arURL, arTok, "delete_skill", "is not permitted"},
+			{"tier1 mutating", tier1URL, tier1Tok, "submit_trade", "read-only planning phase"},
+			{"tier1 string hint", tier1URL, tier1Tok, "string_hint", "read-only planning phase"},
+			{"tier1 unannotated", tier1URL, tier1Tok, "unannotated", "read-only planning phase"},
+			{"hybrid readOnlyHint", hybridURL, hybridTok, "get_item", "read-only planning phase"},
+			{"empty-spec tool", emptySpecURL, emptySpecTok, "lookup_weather", "read-only planning phase"},
+			{"direct tool", directURL, directTok, "live_tool", "read-only planning phase"},
+			{"missing tool name", directURL, directTok, "", "missing tool name"},
+		}
+		for _, tc := range denied {
+			upstreamHits.Store(0)
+			status, body := callTool(tc.u, tc.tok, tc.tool)
+			if status != http.StatusOK || !strings.Contains(body, tc.want) || !strings.Contains(body, `"isError":true`) {
+				t.Fatalf("%s: status=%d body=%s, want isError with %q", tc.label, status, body, tc.want)
+			}
+			if upstreamHits.Load() != 0 {
+				t.Fatalf("%s: denied call reached upstream %d times", tc.label, upstreamHits.Load())
+			}
+		}
+
+		// AllowedToolPrefixes server and Tier 1 authoritative readOnlyHint:true succeed.
+		upstreamHits.Store(0)
+		if status, body := callTool(arURL, arTok, "search_mcp_servers"); status != http.StatusOK || strings.Contains(body, "isError") || upstreamHits.Load() == 0 {
+			t.Fatalf("ar search_mcp_servers: status=%d hits=%d body=%s", status, upstreamHits.Load(), body)
+		}
+		upstreamHits.Store(0)
+		if status, body := callTool(tier1URL, tier1Tok, "get_portfolio"); status != http.StatusOK || strings.Contains(body, "isError") || upstreamHits.Load() == 0 {
+			t.Fatalf("tier1 get_portfolio: status=%d hits=%d body=%s", status, upstreamHits.Load(), body)
+		}
+	})
+
+	t.Run("execute turn restores full tool access", func(t *testing.T) {
+		unbind := proxy.BindSessionTurn("sess-ro-1", context.Background(), TurnBinding{ReadOnly: false})
+		defer unbind()
+
+		for _, tc := range []struct {
+			u    string
+			tok  string
+			tool string
+		}{
+			{tier1URL, tier1Tok, "submit_trade"},
+			{emptySpecURL, emptySpecTok, "lookup_weather"},
+			{directURL, directTok, "live_tool"},
+		} {
+			if status, body := callTool(tc.u, tc.tok, tc.tool); status != http.StatusOK || strings.Contains(body, "isError") {
+				t.Fatalf("execute %s: status=%d body=%s", tc.tool, status, body)
+			}
+		}
+	})
+}

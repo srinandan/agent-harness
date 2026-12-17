@@ -390,6 +390,11 @@ type MCPProxyBridge interface {
     BindSessionTurn(sessionID string, ctx context.Context, binding mcpproxy.TurnBinding) func()
     FinalizeConsent(ctx context.Context, req auth.FinalizeConsentRequest) error
 }
+// mcpproxy.TurnBinding.ReadOnly mirrors hands.TurnBindingOptions.ReadOnly
+// during the planning phase of plan_execute_review: tools/list remains open
+// for discovery, while tools/call is restricted to servers constrained by
+// AllowedToolPrefixes (such as agentregistry) and tools explicitly annotated
+// with readOnlyHint: true in an authoritative Agent Registry spec (Tier 1).
 
 // internal/providers
 type SkillProvider interface {
