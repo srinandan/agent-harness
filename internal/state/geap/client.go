@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
@@ -655,15 +656,56 @@ func (c *Client) DeleteSession(ctx context.Context, sessionID string) error {
 	return nil
 }
 
+type geapMemoryDTO struct {
+	Name       string            `json:"name"`
+	Fact       string            `json:"fact"`
+	Scope      map[string]string `json:"scope,omitempty"`
+	CreateTime string            `json:"createTime"`
+	ExpireTime string            `json:"expireTime"`
+}
+
 type retrieveMemoriesResponse struct {
 	RetrievedMemories []struct {
-		Memory struct {
-			Name       string `json:"name"`
-			Fact       string `json:"fact"`
-			CreateTime string `json:"createTime"`
-			ExpireTime string `json:"expireTime"`
-		} `json:"memory"`
+		Memory geapMemoryDTO `json:"memory"`
 	} `json:"retrievedMemories"`
+	NextPageToken string `json:"nextPageToken"`
+}
+
+func memoryFromDTO(dto geapMemoryDTO, fallbackScope string) state.Memory {
+	createdAt, _ := time.Parse(time.RFC3339, dto.CreateTime)
+	expiresAt, _ := time.Parse(time.RFC3339, dto.ExpireTime)
+	scope := dto.Scope["scope"]
+	if scope == "" {
+		scope = fallbackScope
+	}
+	id := path.Base(strings.TrimRight(dto.Name, "/"))
+	if id == "." || id == "/" {
+		id = ""
+	}
+	return state.Memory{
+		ID:        id,
+		Scope:     scope,
+		Fact:      dto.Fact,
+		CreatedAt: createdAt,
+		ExpiresAt: expiresAt,
+	}
+}
+
+func memoryScopeMatches(dtoScope map[string]string, want string) bool {
+	return len(dtoScope) == 1 && dtoScope["scope"] == want
+}
+
+func (c *Client) retrieveMemoriesRaw(ctx context.Context, payload map[string]any) (retrieveMemoriesResponse, error) {
+	endpoint := fmt.Sprintf("%s/%s/memories:retrieve", c.baseURL, c.engineParent())
+	raw, err := c.doJSON(ctx, http.MethodPost, endpoint, payload)
+	if err != nil {
+		return retrieveMemoriesResponse{}, err
+	}
+	var resp retrieveMemoriesResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return retrieveMemoriesResponse{}, fmt.Errorf("decode geap retrieved memories: %w", err)
+	}
+	return resp, nil
 }
 
 // RetrieveMemories queries GEAP Memory Bank using semantic similarity search
@@ -676,7 +718,6 @@ func (c *Client) RetrieveMemories(ctx context.Context, scope string, query strin
 		limit = 5
 	}
 
-	endpoint := fmt.Sprintf("%s/%s/memories:retrieve", c.baseURL, c.engineParent())
 	payload := map[string]any{
 		"scope": map[string]string{"scope": scope},
 	}
@@ -691,13 +732,9 @@ func (c *Client) RetrieveMemories(ctx context.Context, scope string, query strin
 		}
 	}
 
-	raw, err := c.doJSON(ctx, http.MethodPost, endpoint, payload)
+	resp, err := c.retrieveMemoriesRaw(ctx, payload)
 	if err != nil {
 		return nil, fmt.Errorf("geap retrieve memories: %w", err)
-	}
-	var resp retrieveMemoriesResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("decode geap retrieved memories: %w", err)
 	}
 
 	out := make([]state.Memory, 0, len(resp.RetrievedMemories))
@@ -705,17 +742,195 @@ func (c *Client) RetrieveMemories(ctx context.Context, scope string, query strin
 		if strings.TrimSpace(item.Memory.Fact) == "" {
 			continue
 		}
-		createdAt, _ := time.Parse(time.RFC3339, item.Memory.CreateTime)
-		expiresAt, _ := time.Parse(time.RFC3339, item.Memory.ExpireTime)
-		out = append(out, state.Memory{
-			ID:        path.Base(strings.TrimRight(item.Memory.Name, "/")),
-			Scope:     scope,
-			Fact:      item.Memory.Fact,
-			CreatedAt: createdAt,
-			ExpiresAt: expiresAt,
-		})
+		out = append(out, memoryFromDTO(item.Memory, scope))
 	}
 	return out, nil
+}
+
+// ListMemories returns a paginated list of memories matching scope exactly via
+// GEAP's memories:retrieve RPC with simpleRetrievalParams (GEAP's GET /memories
+// does not support scope-based filtering).
+func (c *Client) ListMemories(ctx context.Context, opts state.ListMemoriesOptions) (state.ListMemoriesResult, error) {
+	scope := opts.Scope
+	if scope == "" {
+		scope = "default"
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	simpleParams := map[string]any{
+		"pageSize": limit,
+	}
+	pageToken := strings.TrimSpace(opts.PageToken)
+	if pageToken != "" {
+		simpleParams["pageToken"] = pageToken
+	}
+	payload := map[string]any{
+		"scope":                 map[string]string{"scope": scope},
+		"simpleRetrievalParams": simpleParams,
+	}
+
+	resp, err := c.retrieveMemoriesRaw(ctx, payload)
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusBadRequest && pageToken != "" {
+			return state.ListMemoriesResult{}, fmt.Errorf("geap list memories: %w", state.ErrInvalidPageToken)
+		}
+		return state.ListMemoriesResult{}, fmt.Errorf("geap list memories: %w", err)
+	}
+
+	out := make([]state.Memory, 0, len(resp.RetrievedMemories))
+	for _, item := range resp.RetrievedMemories {
+		if len(item.Memory.Scope) > 0 && !memoryScopeMatches(item.Memory.Scope, scope) {
+			continue
+		}
+		mem := memoryFromDTO(item.Memory, scope)
+		if mem.ID == "" {
+			continue
+		}
+		out = append(out, mem)
+	}
+	return state.ListMemoriesResult{
+		Memories:      out,
+		NextPageToken: resp.NextPageToken,
+	}, nil
+}
+
+// DeleteMemory fetches the memory first to verify its exact scope matches scope
+// (returning state.ErrNotFound uniformly on 404 or scope mismatch), then
+// deletes it and waits for any returned LRO.
+func (c *Client) DeleteMemory(ctx context.Context, scope string, memoryID string) error {
+	if scope == "" {
+		scope = "default"
+	}
+	if err := state.ValidateMemoryID(memoryID); err != nil {
+		return fmt.Errorf("geap delete memory %q: %w", memoryID, err)
+	}
+	memURL := fmt.Sprintf("%s/%s/memories/%s", c.baseURL, c.engineParent(), url.PathEscape(memoryID))
+	raw, err := c.doJSON(ctx, http.MethodGet, memURL, nil)
+	if err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("geap delete memory %q: %w", memoryID, state.ErrNotFound)
+		}
+		return fmt.Errorf("geap get memory %q: %w", memoryID, err)
+	}
+	var dto geapMemoryDTO
+	if err := json.Unmarshal(raw, &dto); err != nil {
+		return fmt.Errorf("decode geap memory %q: %w", memoryID, err)
+	}
+	if !memoryScopeMatches(dto.Scope, scope) {
+		return fmt.Errorf("geap delete memory %q: %w", memoryID, state.ErrNotFound)
+	}
+	return c.deleteMemoryByID(ctx, memoryID)
+}
+
+func (c *Client) deleteMemoryByID(ctx context.Context, memoryID string) error {
+	memURL := fmt.Sprintf("%s/%s/memories/%s", c.baseURL, c.engineParent(), url.PathEscape(memoryID))
+	raw, err := c.doJSON(ctx, http.MethodDelete, memURL, nil)
+	if err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("geap delete memory %q: %w", memoryID, state.ErrNotFound)
+		}
+		return fmt.Errorf("geap delete memory %q: %w", memoryID, err)
+	}
+	var op lroResponse
+	if json.Unmarshal(raw, &op) == nil && strings.Contains(op.Name, "/operations/") {
+		if err := c.waitLRO(ctx, op); err != nil {
+			return fmt.Errorf("geap delete memory %q operation: %w", memoryID, err)
+		}
+	}
+	return nil
+}
+
+// DeleteMemories paginates through memories matching scope and deletes them
+// concurrently (up to maxMemoryPatchWorkers). Concurrent 404s are ignored.
+// Stops after maxPages (10,000 memories) and returns an error after deleting
+// the collected batch so callers know to repeat the request.
+func (c *Client) DeleteMemories(ctx context.Context, scope string) (int, error) {
+	if scope == "" {
+		scope = "default"
+	}
+	const (
+		pageSize = 100
+		maxPages = 100
+	)
+	seenTokens := make(map[string]struct{})
+	seenIDs := make(map[string]struct{})
+	var ids []string
+	var extraErrs []error
+	pageToken := ""
+
+	for range maxPages {
+		res, err := c.ListMemories(ctx, state.ListMemoriesOptions{
+			Scope:     scope,
+			Limit:     pageSize,
+			PageToken: pageToken,
+		})
+		if err != nil {
+			return 0, fmt.Errorf("geap delete memories: %w", err)
+		}
+		for _, m := range res.Memories {
+			if err := state.ValidateMemoryID(m.ID); err != nil {
+				extraErrs = append(extraErrs, fmt.Errorf("geap delete memories: %w", err))
+				continue
+			}
+			if _, dup := seenIDs[m.ID]; dup {
+				continue
+			}
+			seenIDs[m.ID] = struct{}{}
+			ids = append(ids, m.ID)
+		}
+		pageToken = strings.TrimSpace(res.NextPageToken)
+		if pageToken == "" {
+			break
+		}
+		if _, dup := seenTokens[pageToken]; dup {
+			extraErrs = append(extraErrs, fmt.Errorf("geap delete memories: repeated next_page_token %q", pageToken))
+			break
+		}
+		seenTokens[pageToken] = struct{}{}
+	}
+	if pageToken != "" && len(seenTokens) >= maxPages {
+		extraErrs = append(extraErrs, fmt.Errorf("geap delete memories: exceeded %d-page limit; repeat request to remove remaining memories", maxPages))
+	}
+	if len(ids) == 0 {
+		return 0, errors.Join(extraErrs...)
+	}
+
+	delErrs := make([]error, len(ids))
+	var deleted atomic.Int64
+	workers := min(maxMemoryPatchWorkers, len(ids))
+	jobs := make(chan int, len(ids))
+	for i := range ids {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if err := c.deleteMemoryByID(ctx, ids[idx]); err != nil {
+					if !errors.Is(err, state.ErrNotFound) {
+						delErrs[idx] = err
+					}
+					continue
+				}
+				deleted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	allErrs := append(delErrs, extraErrs...)
+	return int(deleted.Load()), errors.Join(allErrs...)
 }
 
 // SyncMemoryBankTTL updates the passive ReasoningEngine's Memory Bank default

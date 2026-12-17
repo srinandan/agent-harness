@@ -130,6 +130,9 @@ func NewServer(deps Dependencies) *Server {
 	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("GET /v1/sessions/{session_id}", s.handleGetSession)
 	s.mux.HandleFunc("DELETE /v1/sessions/{session_id}", s.handleDeleteSession)
+	s.mux.HandleFunc("GET /v1/memories", s.handleListMemories)
+	s.mux.HandleFunc("DELETE /v1/memories", s.handleDeleteMemories)
+	s.mux.HandleFunc("DELETE /v1/memories/{memory_id}", s.handleDeleteMemory)
 	s.mux.HandleFunc("POST /v1/sessions/{session_id}/messages", s.handlePostMessage)
 	s.mux.HandleFunc("PUT /v1/sessions/{session_id}/files/{path...}", s.handlePutSessionFile)
 	s.mux.HandleFunc("GET /v1/sessions/{session_id}/files/{path...}", s.handleGetSessionFile)
@@ -277,25 +280,37 @@ type sessionSummaryResponse struct {
 	CreatedAt        string   `json:"created_at"`
 }
 
-func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+func (s *Server) requireVerifiedRESTCaller(w http.ResponseWriter, r *http.Request, action string) (auth.CallerIdentity, bool) {
 	if !s.hasCallerVerifier() {
-		writeError(w, http.StatusForbidden, "caller_verification_required", "listing sessions requires caller JWT or IAP verification")
-		return
+		writeError(w, http.StatusForbidden, "caller_verification_required", action+" requires caller JWT or IAP verification")
+		return auth.CallerIdentity{}, false
 	}
-	caller, ok := s.requireRESTCaller(w, r)
+	return s.requireRESTCaller(w, r)
+}
+
+func parseListLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
+	rawLimit := strings.TrimSpace(r.URL.Query().Get("limit"))
+	if rawLimit == "" {
+		return 20, true
+	}
+	parsed, err := strconv.Atoi(rawLimit)
+	if err != nil || parsed <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
+		return 0, false
+	}
+	return parsed, true
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireVerifiedRESTCaller(w, r, "listing sessions")
 	if !ok {
 		return
 	}
 	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
 	pageToken := strings.TrimSpace(r.URL.Query().Get("page_token"))
-	limit := 20
-	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed <= 0 {
-			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
-			return
-		}
-		limit = parsed
+	limit, ok := parseListLimit(w, r)
+	if !ok {
+		return
 	}
 
 	res, err := s.coord.ListSessions(r.Context(), caller, scope, limit, pageToken)
@@ -361,6 +376,58 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 	s.evictSessionTasks(sessionID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireVerifiedRESTCaller(w, r, "listing memories")
+	if !ok {
+		return
+	}
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	pageToken := strings.TrimSpace(r.URL.Query().Get("page_token"))
+	limit, ok := parseListLimit(w, r)
+	if !ok {
+		return
+	}
+	res, err := s.coord.ListMemories(r.Context(), caller, scope, limit, pageToken)
+	if err != nil {
+		s.writeCoordError(r, w, err)
+		return
+	}
+	resp := map[string]any{
+		"memories": res.Memories,
+	}
+	if res.NextPageToken != "" {
+		resp["next_page_token"] = res.NextPageToken
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireVerifiedRESTCaller(w, r, "deleting memories")
+	if !ok {
+		return
+	}
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	if err := s.coord.DeleteMemory(r.Context(), caller, scope, r.PathValue("memory_id")); err != nil {
+		s.writeCoordError(r, w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleDeleteMemories(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.requireVerifiedRESTCaller(w, r, "deleting memories")
+	if !ok {
+		return
+	}
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	deleted, err := s.coord.DeleteMemories(r.Context(), caller, scope)
+	if err != nil {
+		s.writeCoordError(r, w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }
 
 func (s *Server) handlePutSessionFile(w http.ResponseWriter, r *http.Request) {

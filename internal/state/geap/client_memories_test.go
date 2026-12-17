@@ -17,6 +17,7 @@ package geap
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -352,4 +353,217 @@ func TestGenerateMemoriesParallelPatchTTL(t *testing.T) {
 	if peak < 2 || peak > maxMemoryPatchWorkers {
 		t.Fatalf("max concurrent memory PATCHes = %d, want in [2, %d]", peak, maxMemoryPatchWorkers)
 	}
+}
+
+func TestClientListMemoriesPaginationAndErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost || r.URL.Path != testEngineBase+"/memories:retrieve" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			Scope                 map[string]string `json:"scope"`
+			SimpleRetrievalParams struct {
+				PageSize  int    `json:"pageSize"`
+				PageToken string `json:"pageToken"`
+			} `json:"simpleRetrievalParams"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Scope["scope"] != "owner:alice:default" {
+			http.Error(w, "unexpected scope", http.StatusBadRequest)
+			return
+		}
+		switch body.SimpleRetrievalParams.PageToken {
+		case "":
+			if body.SimpleRetrievalParams.PageSize != 100 {
+				http.Error(w, "expected clamped pageSize 100", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"retrievedMemories": []map[string]any{
+					{"memory": map[string]any{
+						"name":       testEngineBase + "/memories/mem-1",
+						"fact":       "Fact one",
+						"scope":      map[string]string{"scope": "owner:alice:default"},
+						"createTime": "2026-12-16T10:00:00Z",
+					}},
+					{"memory": map[string]any{
+						"name":  testEngineBase + "/memories/mem-leaked",
+						"fact":  "Wrong tenant",
+						"scope": map[string]string{"scope": "owner:bob:default"},
+					}},
+				},
+				"nextPageToken": "tok-2",
+			})
+		case "tok-2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"retrievedMemories": []map[string]any{
+					{"memory": map[string]any{
+						"name": testEngineBase + "/memories/mem-2",
+						"fact": "Fact two",
+					}},
+				},
+			})
+		case "bad-token":
+			http.Error(w, "invalid page_token", http.StatusBadRequest)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv, nil)
+	ctx := context.Background()
+
+	p1, err := client.ListMemories(ctx, state.ListMemoriesOptions{Scope: "owner:alice:default", Limit: 500})
+	if err != nil || len(p1.Memories) != 1 || p1.Memories[0].ID != "mem-1" || p1.NextPageToken != "tok-2" {
+		t.Fatalf("page1 = (%+v, %v)", p1, err)
+	}
+	p2, err := client.ListMemories(ctx, state.ListMemoriesOptions{Scope: "owner:alice:default", PageToken: "tok-2"})
+	if err != nil || len(p2.Memories) != 1 || p2.Memories[0].ID != "mem-2" || p2.NextPageToken != "" {
+		t.Fatalf("page2 = (%+v, %v)", p2, err)
+	}
+	if _, err := client.ListMemories(ctx, state.ListMemoriesOptions{Scope: "owner:alice:default", PageToken: "bad-token"}); !errors.Is(err, state.ErrInvalidPageToken) {
+		t.Fatalf("bad token err = %v, want ErrInvalidPageToken", err)
+	}
+}
+
+func TestClientDeleteMemoryVerifiesScopeAndWaitsLRO(t *testing.T) {
+	var deleteCalls atomic.Int32
+	var opPolls atomic.Int32
+	records := map[string]map[string]any{
+		"mem-ok":    {"name": testEngineBase + "/memories/mem-ok", "scope": map[string]string{"scope": "owner:alice:default"}},
+		"mem-bob":   {"name": testEngineBase + "/memories/mem-bob", "scope": map[string]string{"scope": "owner:bob:default"}},
+		"mem-extra": {"name": testEngineBase + "/memories/mem-extra", "scope": map[string]string{"scope": "owner:alice:default", "tenant": "bob"}},
+		"mem-empty": {"name": testEngineBase + "/memories/mem-empty"},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, testEngineBase+"/memories/"):
+			id := strings.TrimPrefix(r.URL.Path, testEngineBase+"/memories/")
+			rec, ok := records[id]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(rec)
+		case r.Method == http.MethodDelete && r.URL.Path == testEngineBase+"/memories/mem-ok":
+			deleteCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/del-1",
+				"done": false,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == testEngineBase+"/operations/del-1":
+			done := opPolls.Add(1) >= 2
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "projects/demo-proj/locations/us-central1/reasoningEngines/999/operations/del-1",
+				"done": done,
+			})
+		default:
+			http.Error(w, "unexpected request "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv, nil)
+	client.pollInterval = time.Millisecond
+	ctx := context.Background()
+
+	if err := client.DeleteMemory(ctx, "owner:alice:default", "../evil"); !errors.Is(err, state.ErrInvalidMemoryID) {
+		t.Fatalf("invalid id err = %v, want ErrInvalidMemoryID", err)
+	}
+	for _, id := range []string{"mem-missing", "mem-bob", "mem-extra", "mem-empty"} {
+		if err := client.DeleteMemory(ctx, "owner:alice:default", id); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("DeleteMemory(%q) = %v, want ErrNotFound", id, err)
+		}
+	}
+	if deleteCalls.Load() != 0 {
+		t.Fatalf("expected 0 DELETE calls on missing/mismatched memories, got %d", deleteCalls.Load())
+	}
+
+	if err := client.DeleteMemory(ctx, "owner:alice:default", "mem-ok"); err != nil {
+		t.Fatalf("DeleteMemory(mem-ok) = %v, want nil", err)
+	}
+	if deleteCalls.Load() != 1 || opPolls.Load() < 2 {
+		t.Fatalf("deleteCalls=%d opPolls=%d, want 1 and >=2", deleteCalls.Load(), opPolls.Load())
+	}
+}
+
+func TestClientDeleteMemoriesPaginatesDedupsAndStopsOnRepeatedToken(t *testing.T) {
+	t.Run("paginates dedups and ignores concurrent 404", func(t *testing.T) {
+		var mu sync.Mutex
+		deleted := map[string]int{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == testEngineBase+"/memories:retrieve":
+				var body struct {
+					SimpleRetrievalParams struct {
+						PageToken string `json:"pageToken"`
+					} `json:"simpleRetrievalParams"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.SimpleRetrievalParams.PageToken == "" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"retrievedMemories": []map[string]any{
+							{"memory": map[string]any{"name": testEngineBase + "/memories/m1"}},
+							{"memory": map[string]any{"name": testEngineBase + "/memories/m2"}},
+						},
+						"nextPageToken": "p2",
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"retrievedMemories": []map[string]any{
+						{"memory": map[string]any{"name": testEngineBase + "/memories/m2"}},
+						{"memory": map[string]any{"name": testEngineBase + "/memories/m3"}},
+					},
+				})
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, testEngineBase+"/memories/"):
+				id := strings.TrimPrefix(r.URL.Path, testEngineBase+"/memories/")
+				if id == "m3" {
+					http.NotFound(w, r)
+					return
+				}
+				mu.Lock()
+				deleted[id]++
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, srv, nil)
+		count, err := client.DeleteMemories(context.Background(), "owner:alice:default")
+		if err != nil || count != 2 || deleted["m1"] != 1 || deleted["m2"] != 1 {
+			t.Fatalf("DeleteMemories = (%d, %v, deleted=%v), want (2, nil, m1=1 m2=1)", count, err, deleted)
+		}
+	})
+
+	t.Run("stops on repeated next_page_token", func(t *testing.T) {
+		var listCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			listCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"retrievedMemories": []map[string]any{},
+				"nextPageToken":     "stuck",
+			})
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, srv, nil)
+		count, err := client.DeleteMemories(context.Background(), "owner:alice:default")
+		if err == nil || !strings.Contains(err.Error(), "repeated next_page_token") || count != 0 {
+			t.Fatalf("DeleteMemories repeated token = (%d, %v)", count, err)
+		}
+		if listCalls.Load() != 2 {
+			t.Fatalf("listCalls = %d, want 2", listCalls.Load())
+		}
+	})
 }

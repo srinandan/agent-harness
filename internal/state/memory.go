@@ -454,6 +454,132 @@ func (s *InMemoryStore) RetrieveMemories(_ context.Context, scope string, query 
 	return out, nil
 }
 
+func clampListLimit(limit int) int {
+	if limit <= 0 {
+		return 20
+	}
+	if limit > 100 {
+		return 100
+	}
+	return limit
+}
+
+// ListMemories returns paginated non-expired memories for opts.Scope ordered
+// newest-first by (created_at, id) using a keyset cursor.
+func (s *InMemoryStore) ListMemories(ctx context.Context, opts ListMemoriesOptions) (ListMemoriesResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ListMemoriesResult{}, fmt.Errorf("list memories: %w", err)
+	}
+	limit := clampListLimit(opts.Limit)
+	var hasCursor bool
+	var cursorNS int64
+	var cursorID string
+	if tok := strings.TrimSpace(opts.PageToken); tok != "" {
+		ns, id, err := decodeMemCursor(tok)
+		if err != nil {
+			return ListMemoriesResult{}, fmt.Errorf("list memories: %w", err)
+		}
+		hasCursor = true
+		cursorNS = ns
+		cursorID = id
+	}
+
+	now := s.now()
+	s.mu.RLock()
+	raw := s.memories[opts.Scope]
+	items := make([]Memory, 0, len(raw))
+	hadExpired := false
+	for _, m := range raw {
+		if isExpired(m.ExpiresAt, now) {
+			hadExpired = true
+			continue
+		}
+		items = append(items, m)
+	}
+	s.mu.RUnlock()
+
+	if hadExpired {
+		s.mu.Lock()
+		s.pruneExpiredMemoriesLocked(opts.Scope, now)
+		s.mu.Unlock()
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].CreatedAt.After(items[j].CreatedAt)
+		}
+		return items[i].ID < items[j].ID
+	})
+
+	if hasCursor {
+		filtered := items[:0]
+		for _, m := range items {
+			ns := m.CreatedAt.UTC().UnixNano()
+			if ns < cursorNS || (ns == cursorNS && m.ID > cursorID) {
+				filtered = append(filtered, m)
+			}
+		}
+		items = filtered
+	}
+
+	if len(items) == 0 {
+		return ListMemoriesResult{Memories: []Memory{}}, nil
+	}
+	var nextToken string
+	if len(items) > limit {
+		last := items[limit-1]
+		nextToken = encodeMemCursor(last.CreatedAt, last.ID)
+		items = items[:limit]
+	}
+	return ListMemoriesResult{
+		Memories:      items,
+		NextPageToken: nextToken,
+	}, nil
+}
+
+// DeleteMemory removes a single non-expired memory under scope, returning
+// ErrNotFound when it does not exist.
+func (s *InMemoryStore) DeleteMemory(ctx context.Context, scope string, memoryID string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("delete memory %q: %w", memoryID, err)
+	}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.pruneExpiredMemoriesLocked(scope, now)
+	items := s.memories[scope]
+	for i, m := range items {
+		if m.ID != memoryID {
+			continue
+		}
+		kept := append(items[:i], items[i+1:]...)
+		if len(kept) == 0 {
+			delete(s.memories, scope)
+		} else {
+			s.memories[scope] = kept
+		}
+		return nil
+	}
+	return fmt.Errorf("delete memory %q: %w", memoryID, ErrNotFound)
+}
+
+// DeleteMemories removes all non-expired memories under scope and returns the
+// number removed.
+func (s *InMemoryStore) DeleteMemories(ctx context.Context, scope string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("delete memories: %w", err)
+	}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.pruneExpiredMemoriesLocked(scope, now)
+	count := len(s.memories[scope])
+	delete(s.memories, scope)
+	return count, nil
+}
+
 // GenerateMemories records distilled user statements from turn events as
 // deduplicated facts under scope.
 func (s *InMemoryStore) GenerateMemories(_ context.Context, scope string, events []TurnEvent) error {
