@@ -40,11 +40,11 @@ on:
       - '**.md'
 
 permissions:
-  # Required to upload SARIF file to CodeQL. See: https://github.com/github/codeql-action/issues/2117
+  # Upstream google/osv-scanner-action reusable workflows statically declare
+  # actions: read and security-events: write even when upload-sarif is false;
+  # GitHub Actions rejects calling them with narrower caller permissions.
   actions: read
-  # Require writing security events to upload SARIF file to security tab
   security-events: write
-  # Read commit contents
   contents: read
 
 jobs:

@@ -20,7 +20,7 @@ substitutions:
 
 steps:
   # Pull previous cache images in parallel (ignore misses on first build).
-  - name: gcr.io/cloud-builders/docker
+  - name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     id: pull-brain-cache
     waitFor: ['-']
     entrypoint: bash
@@ -32,7 +32,7 @@ steps:
         (docker pull "${_BRAIN_REPO}:latest" || true) &
         wait
 
-  - name: gcr.io/cloud-builders/docker
+  - name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     id: pull-hands-cache
     waitFor: ['-']
     entrypoint: bash
@@ -42,7 +42,7 @@ steps:
 
   # Cache the Brain dependency stage (Go toolchain, agy CLI, go.mod download)
   # separately so Go source edits never re-download agy or modules.
-  - name: gcr.io/cloud-builders/docker
+  - name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     id: build-brain-deps
     waitFor: ['pull-brain-cache']
     env:
@@ -61,7 +61,7 @@ steps:
       - ${_BRAIN_REPO}:builder
       - .
 
-  - name: gcr.io/cloud-builders/docker
+  - name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     id: build-brain-base
     waitFor: ['build-brain-deps']
     env:
@@ -84,7 +84,7 @@ steps:
       - ${_BRAIN_BASE_REPO}:latest
       - .
 
-  - name: gcr.io/cloud-builders/docker
+  - name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     id: build-brain
     waitFor: ['build-brain-base']
     env:
@@ -110,7 +110,7 @@ steps:
       - .
 
   # Build Hands in parallel with Brain using its :latest image as layer cache.
-  - name: gcr.io/cloud-builders/docker
+  - name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     id: build-hands
     waitFor: ['pull-hands-cache']
     env:
