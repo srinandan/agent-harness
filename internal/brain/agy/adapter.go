@@ -227,14 +227,6 @@ func hasAgentFlag(args []string) bool {
 
 var agentNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
-func stageAgentProfile(profile *brain.AgentProfile) (string, error) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve user home dir: %w", err)
-	}
-	return stageAgentProfileInHome(homeDir, profile)
-}
-
 func stageAgentProfileInHome(homeDir string, profile *brain.AgentProfile) (string, error) {
 	if profile == nil || !agentNamePattern.MatchString(profile.Name) {
 		return "", fmt.Errorf("invalid agent profile name")

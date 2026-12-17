@@ -164,6 +164,19 @@ func TestEnsureSessionDirTraversalPermissions(t *testing.T) {
 	if got := info.Mode().Perm(); got&0o005 != 0o005 {
 		t.Fatalf("session dir mode = %o, want world read+traverse bits (0755) for Cloud Run Sandbox subPath mount", got)
 	}
+
+	localRoot := filepath.Join(t.TempDir(), "local-ws")
+	t.Setenv("K_SERVICE", "")
+	if _, err := EnsureSessionDir(localRoot, "sess_local_01"); err != nil {
+		t.Fatalf("EnsureSessionDir local: %v", err)
+	}
+	localInfo, err := os.Stat(localRoot)
+	if err != nil {
+		t.Fatalf("Stat(%q): %v", localRoot, err)
+	}
+	if got := localInfo.Mode().Perm(); got != 0o700 {
+		t.Fatalf("local workspace root mode = %o, want 0700", got)
+	}
 }
 
 func TestEnsureSessionDirPreCreatesAgentsAndRefusesSymlinks(t *testing.T) {

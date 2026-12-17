@@ -59,10 +59,11 @@ var (
 	toolNamePattern     = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 	reservedHandsTools = map[string]struct{}{
-		"sandbox_exec":       {},
-		"sandbox_read_file":  {},
-		"sandbox_write_file": {},
-		"stage_skill":        {},
+		"sandbox_exec":        {},
+		"sandbox_read_file":   {},
+		"sandbox_write_file":  {},
+		"stage_skill":         {},
+		"get_mcp_tool_schema": {},
 	}
 )
 

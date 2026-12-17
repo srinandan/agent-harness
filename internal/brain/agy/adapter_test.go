@@ -237,9 +237,11 @@ func TestAdapterStagesProfileIntoHomeAndRunsFakeAgyBinary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseAgentProfile: %v", err)
 	}
-	ttlPath, err := stageAgentProfile(&parsed)
+	ttlHome := t.TempDir()
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(ttlHome, ".gemini", "config", "agents"), 0o700) })
+	ttlPath, err := stageAgentProfileInHome(ttlHome, &parsed)
 	if err != nil {
-		t.Fatalf("stageAgentProfile: %v", err)
+		t.Fatalf("stageAgentProfileInHome: %v", err)
 	}
 	stagedBytes, err := os.ReadFile(ttlPath)
 	if err != nil {
@@ -252,14 +254,13 @@ func TestAdapterStagesProfileIntoHomeAndRunsFakeAgyBinary(t *testing.T) {
 
 func TestStageAgentProfileValidationAndSymlinkRejection(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(home, ".gemini", "config", "agents"), 0o700) })
 
-	if _, err := stageAgentProfile(nil); err == nil {
+	if _, err := stageAgentProfileInHome(home, nil); err == nil {
 		t.Fatal("expected error for nil profile")
 	}
 	for _, bad := range []string{"", "../evil", "BAD", "a/b", "a\\b"} {
-		if _, err := stageAgentProfile(&brain.AgentProfile{Name: bad, Raw: []byte("x")}); err == nil {
+		if _, err := stageAgentProfileInHome(home, &brain.AgentProfile{Name: bad, Raw: []byte("x")}); err == nil {
 			t.Fatalf("expected error for invalid profile name %q", bad)
 		}
 	}
@@ -275,7 +276,7 @@ func TestStageAgentProfileValidationAndSymlinkRejection(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(agentsDir, "demo.md")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stageAgentProfile(&brain.AgentProfile{Name: "demo", Raw: []byte("overwritten")}); err == nil {
+	if _, err := stageAgentProfileInHome(home, &brain.AgentProfile{Name: "demo", Raw: []byte("overwritten")}); err == nil {
 		t.Fatal("expected error when staging over symlink")
 	}
 	got, err := os.ReadFile(outside)
@@ -283,7 +284,7 @@ func TestStageAgentProfileValidationAndSymlinkRejection(t *testing.T) {
 		t.Fatalf("symlink target was modified: (%q, %v)", string(got), err)
 	}
 
-	dst, err := stageAgentProfile(&brain.AgentProfile{Name: "valid-agent", Raw: []byte("---\nname: valid-agent\n---\nhi\n")})
+	dst, err := stageAgentProfileInHome(home, &brain.AgentProfile{Name: "valid-agent", Raw: []byte("---\nname: valid-agent\n---\nhi\n")})
 	if err != nil {
 		t.Fatalf("valid profile failed: %v", err)
 	}

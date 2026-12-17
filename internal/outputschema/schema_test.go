@@ -192,6 +192,12 @@ func TestParseRejectsUnsafeOrInvalidSchemas(t *testing.T) {
 			wantErr: "conflicts with built-in hands tool",
 		},
 		{
+			name:    "reserved get_mcp_tool_schema tool name",
+			raw:     `{"type":"object"}`,
+			opts:    LoadOptions{ToolName: "get_mcp_tool_schema"},
+			wantErr: "conflicts with built-in hands tool",
+		},
+		{
 			name:    "max bytes too small",
 			raw:     `{"type":"object"}`,
 			opts:    LoadOptions{MaxBytes: 512},
