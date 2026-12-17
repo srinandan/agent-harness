@@ -58,7 +58,7 @@ COPY skills/weather-briefing/ /out/demo-assets/skills/weather-briefing/
 RUN chmod -R u=rwX,go=rX /out/demo-assets
 
 # Stage 3: Clean reusable distroless Brain base container (zero demo assets)
-FROM gcr.io/distroless/base-debian13:nonroot@sha256:b829eafe301110cc1d4e506c54a34d3bec972934911e26c10cbd2900f85ab252 AS base
+FROM gcr.io/distroless/base-debian13:nonroot@sha256:90ec1ffea069bc956aefca8e868eaf22db7126950e25fc63913c07a5c518ec75 AS base
 WORKDIR /app
 
 COPY --from=builder-deps /out/bin/ /usr/local/bin/
