@@ -260,6 +260,12 @@ func (c *Coordinator) executePlanExecuteReviewTurn(
 		return c.cancelPendingPlanTurn(ctx, sess.SessionID, requestedModel, recorder, turnSpan)
 	}
 
+	if memories == nil {
+		memories = c.prepareTurnContext(ctx, sess, message)
+		turnSpan.SetMemoriesInjected(len(memories))
+		recorder.setMemoriesInjected(len(memories))
+	}
+
 	mcpSpecs, loadedSkills := c.prepareSessionProviders(ctx, sess, opts.RefreshProviders)
 	if cb.OnSessionReady != nil {
 		cb.OnSessionReady(requestedModel, loadedSkills, len(memories))

@@ -17,6 +17,7 @@ package coordinator
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -560,6 +561,18 @@ func (c *Coordinator) finishTurn(ctx context.Context, p finishTurnParams) TurnOu
 	}
 }
 
+var safeToolCallNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,63}$`)
+
+func sanitizeToolEventName(data map[string]any) {
+	rawName, exists := data["name"]
+	if !exists {
+		return
+	}
+	if name, ok := rawName.(string); !ok || !safeToolCallNamePattern.MatchString(name) {
+		data["name"] = "tool"
+	}
+}
+
 func sanitizeEventForStream(ev brain.Event, guardrailEnabled bool) (brain.Event, bool) {
 	if !guardrailEnabled {
 		return ev, true
@@ -582,10 +595,12 @@ func sanitizeEventForStream(ev brain.Event, guardrailEnabled bool) (brain.Event,
 	case brain.EventToolCall:
 		data := cloneEventData(ev.Data)
 		delete(data, "args")
+		sanitizeToolEventName(data)
 		return brain.Event{Type: ev.Type, Data: data}, true
 	case brain.EventToolResult:
 		data := cloneEventData(ev.Data)
 		delete(data, "output")
+		sanitizeToolEventName(data)
 		return brain.Event{Type: ev.Type, Data: data}, true
 	default:
 		return ev, true

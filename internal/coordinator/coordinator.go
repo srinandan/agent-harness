@@ -832,15 +832,13 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 		}
 	}
 
-	memories := c.prepareTurnContext(turnCtx, sess, message)
-
 	if req.BeforeStream != nil {
 		if err := req.BeforeStream(sess); err != nil {
 			return sess, TurnOutcome{}, err
 		}
 	}
 
-	outcome := c.executeTurnWithBaseline(turnCtx, sess, workDir, baseline, message, req.Options, memories, cb)
+	outcome := c.executeTurnWithBaseline(turnCtx, sess, workDir, baseline, message, req.Options, nil, cb)
 	if req.AfterExecute != nil {
 		req.AfterExecute(sess, outcome)
 	}
@@ -851,6 +849,9 @@ func (c *Coordinator) RunTurn(ctx context.Context, req RunTurnRequest, cb TurnCa
 // start (P-2) and retrieves tenant-scoped long-term memories.
 func (c *Coordinator) prepareTurnContext(ctx context.Context, sess state.Session, message string) []state.Memory {
 	c.ensureSessionSkillsStaged(ctx, sess)
+	if c.deps.Memories == nil {
+		return nil
+	}
 	memories, memErr := c.deps.Memories.RetrieveMemories(ctx, MemoryScopeForSession(sess), message, 5)
 	if memErr != nil {
 		c.deps.Logger.WarnContext(ctx, "memory retrieval failed", "session_id", sess.SessionID, "error", memErr)
@@ -931,6 +932,12 @@ func (c *Coordinator) executeTurnWithBaseline(
 		block.Model = requestedModel
 		block.Trajectory = recorder.finish("guardrail_blocked", requestedModel, "", brain.TokenUsage{}, nil)
 		return block
+	}
+
+	if memories == nil {
+		memories = c.prepareTurnContext(ctx, sess, message)
+		turnSpan.SetMemoriesInjected(len(memories))
+		recorder.setMemoriesInjected(len(memories))
 	}
 
 	userEvent := state.TurnEvent{Role: "user", Text: message, Timestamp: time.Now().UTC()}
