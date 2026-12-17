@@ -145,7 +145,9 @@ func NewPermissionPolicyWithConfig(mcpServerNames []string, cfg PermissionPolicy
 func (p *PermissionPolicy) Evaluate(req PermissionRequestParams) PermissionDecision {
 	allowed, reason := p.isAllowed(req.ToolCall)
 	if allowed {
-		if optID, ok := selectOption(req.Options, "allow_once", "allow_always"); ok {
+		// Require allow_once strictly; never select allow_always because
+		// multiplexed tools such as call_mcp_tool share one ACP tool name.
+		if optID, ok := selectOption(req.Options, "allow_once"); ok {
 			return PermissionDecision{
 				Allowed: true,
 				Reason:  reason,
@@ -154,7 +156,7 @@ func (p *PermissionPolicy) Evaluate(req PermissionRequestParams) PermissionDecis
 				},
 			}
 		}
-		// Fail closed if the agent supplied no allow option.
+		// Fail closed if the agent supplied no allow_once option.
 		return denyDecision(req.Options, "no allow option supplied")
 	}
 	return denyDecision(req.Options, reason)
