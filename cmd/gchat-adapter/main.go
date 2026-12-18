@@ -29,6 +29,8 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/gchat"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"github.com/srinandan/agent-harness/internal/telemetry"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -36,6 +38,7 @@ const (
 	// HTTP drain + background turn drain inside a single 9s budget.
 	defaultShutdownBudget     = 9 * time.Second
 	defaultHTTPShutdownBudget = 4 * time.Second
+	defaultTelemetryShutdown  = 2 * time.Second
 	metadataSAEmailTimeout    = 5 * time.Second
 )
 
@@ -60,7 +63,21 @@ func run(ctx context.Context) error {
 }
 
 func buildApp(ctx context.Context, cfg gchat.Config) (*http.Server, *gchat.Handler, *slog.Logger, error) {
-	logger := newLogger(cfg.LogLevel)
+	return buildAppWithTelemetry(ctx, cfg, nil)
+}
+
+func buildAppWithTelemetry(ctx context.Context, cfg gchat.Config, tel *telemetry.Provider) (*http.Server, *gchat.Handler, *slog.Logger, error) {
+	var (
+		logger *slog.Logger
+		tracer trace.Tracer
+	)
+	if tel != nil {
+		logger = tel.Logger
+		tracer = tel.Tracer
+	}
+	if logger == nil {
+		logger = newLogger(cfg.LogLevel)
+	}
 	slog.SetDefault(logger)
 
 	verifier, err := gchat.NewVerifier(gchat.VerifierConfig{
@@ -79,6 +96,7 @@ func buildApp(ctx context.Context, cfg gchat.Config) (*http.Server, *gchat.Handl
 		UseCloudRunIAM:      cfg.A2AUseCloudRunIAM,
 		UserAssertionHeader: cfg.UserAssertionHeader,
 		HTTPClient:          gcpauth.NoRedirectClient(nil, cfg.A2ARequestTimeout),
+		Tracer:              tracer,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("init a2a client: %w", err)
@@ -113,7 +131,9 @@ func buildApp(ctx context.Context, cfg gchat.Config) (*http.Server, *gchat.Handl
 
 	var poster gchat.ChatPoster
 	if cfg.AsyncMode == gchat.AsyncModeChatAPI {
-		poster = gchat.NewRESTChatClient(cfg.ChatAPIBaseURL, nil, nil)
+		restPoster := gchat.NewRESTChatClient(cfg.ChatAPIBaseURL, nil, nil)
+		restPoster.SetTracer(tracer)
+		poster = restPoster
 	}
 
 	handler, err := gchat.NewHandler(gchat.HandlerDeps{
@@ -123,6 +143,7 @@ func buildApp(ctx context.Context, cfg gchat.Config) (*http.Server, *gchat.Handl
 		Poster:          poster,
 		AssertionSigner: assertionSigner,
 		Logger:          logger,
+		Telemetry:       tel,
 		BaseContext:     ctx,
 	})
 	if err != nil {
@@ -140,8 +161,45 @@ func buildApp(ctx context.Context, cfg gchat.Config) (*http.Server, *gchat.Handl
 	return srv, handler, logger, nil
 }
 
+func setupTelemetry(ctx context.Context, cfg gchat.Config) (*telemetry.Provider, error) {
+	serviceName := strings.TrimSpace(cfg.OTelServiceName)
+	if serviceName == "" {
+		serviceName = gchat.DefaultOTelServiceName
+	}
+	return telemetry.Setup(ctx, telemetry.Config{
+		Mode:         effectiveOTelMode(cfg.OTelMode),
+		ServiceName:  serviceName,
+		ProjectID:    cfg.GoogleCloudProject,
+		Region:       cfg.GoogleCloudLocation,
+		OTLPEndpoint: cfg.OTelEndpoint,
+		LogLevel:     parseLogLevel(cfg.LogLevel),
+	})
+}
+
+func effectiveOTelMode(raw string) string {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return "noop"
+	}
+	return mode
+}
+
 func runWithConfig(ctx context.Context, cfg gchat.Config, ln net.Listener, shutdownBudget, httpShutdownBudget time.Duration) error {
-	srv, handler, logger, err := buildApp(ctx, cfg)
+	tel, err := setupTelemetry(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("init opentelemetry: %w", err)
+	}
+	defer func() {
+		telTimeout := defaultTelemetryShutdown
+		if shutdownBudget > 0 && shutdownBudget < telTimeout {
+			telTimeout = shutdownBudget
+		}
+		shutCtx, cancel := context.WithTimeout(context.Background(), telTimeout)
+		defer cancel()
+		_ = tel.Shutdown(shutCtx)
+	}()
+
+	srv, handler, logger, err := buildAppWithTelemetry(ctx, cfg, tel)
 	if err != nil {
 		return err
 	}
@@ -196,6 +254,7 @@ func serve(
 			"multiuser_spaces", cfg.MultiuserSpaces,
 			"allow_shared_sa_3lo", cfg.AllowSharedSA3LO,
 			"user_assertion_mode", cfg.UserAssertionMode,
+			"otel_mode", effectiveOTelMode(cfg.OTelMode),
 		)
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
@@ -234,17 +293,19 @@ func serve(
 	}
 }
 
-func newLogger(level string) *slog.Logger {
-	var slogLevel slog.Level
-	switch level {
+func parseLogLevel(level string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "debug":
-		slogLevel = slog.LevelDebug
+		return slog.LevelDebug
 	case "warn", "warning":
-		slogLevel = slog.LevelWarn
+		return slog.LevelWarn
 	case "error":
-		slogLevel = slog.LevelError
+		return slog.LevelError
 	default:
-		slogLevel = slog.LevelInfo
+		return slog.LevelInfo
 	}
-	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slogLevel}))
+}
+
+func newLogger(level string) *slog.Logger {
+	return telemetry.NewLogger(os.Stdout, parseLogLevel(level), "", nil)
 }

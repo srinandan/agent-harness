@@ -58,6 +58,16 @@ spec:
           env:
             - name: LOG_LEVEL
               value: "info"
+            - name: OTEL_MODE
+              value: "otlp"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "https://telemetry.googleapis.com"
+            - name: OTEL_SERVICE_NAME
+              value: "${GCHAT_SERVICE_NAME}"
+            - name: GOOGLE_CLOUD_PROJECT
+              value: "${PROJECT_ID}"
+            - name: GOOGLE_CLOUD_LOCATION
+              value: "${REGION}"
             - name: A2A_TARGET_URL
               value: "${A2A_TARGET_URL}"
             - name: A2A_IAP_AUDIENCE

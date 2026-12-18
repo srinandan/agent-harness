@@ -28,6 +28,12 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type fakeIDTokenProvider struct {
@@ -372,5 +378,134 @@ func TestHTTPA2AClientDoesNotFollowRedirects(t *testing.T) {
 	}
 	if leaked.Load() {
 		t.Fatal("redirect target must not receive forwarded assertion headers")
+	}
+}
+
+func TestClientsInjectTraceparentAndRecordSpans(t *testing.T) {
+	prevProp := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() { otel.SetTextMapPropagator(prevProp) })
+
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	tracer := tp.Tracer("test-gchat")
+
+	var gotA2ATraceparents []string
+	var failNext atomic.Bool
+	brain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotA2ATraceparents = append(gotA2ATraceparents, r.Header.Get("Traceparent"))
+		if failNext.Load() {
+			http.Error(w, "Bearer super-secret-upstream", http.StatusBadGateway)
+			return
+		}
+		if r.URL.Path == "/.well-known/agent-card.json" {
+			_ = json.NewEncoder(w).Encode(AgentCard{Name: "Brain"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "rpc_1",
+			"result": map[string]any{
+				"task": map[string]any{"id": "t1", "contextId": "c1", "status": map[string]any{"state": TaskStateCompleted}},
+			},
+		})
+	}))
+	defer brain.Close()
+
+	var gotChatTraceparents []string
+	chatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotChatTraceparents = append(gotChatTraceparents, r.Header.Get("Traceparent"))
+		_ = json.NewEncoder(w).Encode(map[string]any{"name": "spaces/AAA/messages/m1"})
+	}))
+	defer chatSrv.Close()
+
+	rootCtx, rootSpan := tracer.Start(context.Background(), "root")
+	rootTraceID := rootSpan.SpanContext().TraceID().String()
+
+	a2aClient, err := NewHTTPA2AClient(A2AClientConfig{
+		TargetURL:  brain.URL,
+		HTTPClient: brain.Client(),
+		Tracer:     tracer,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPA2AClient: %v", err)
+	}
+	if _, err := a2aClient.FetchAgentCard(rootCtx); err != nil {
+		t.Fatalf("FetchAgentCard: %v", err)
+	}
+	if _, err := a2aClient.SendMessage(rootCtx, A2ASendRequest{Text: "hi"}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	failNext.Store(true)
+	if _, err := a2aClient.SendMessage(rootCtx, A2ASendRequest{Text: "boom"}); err == nil {
+		t.Fatal("expected SendMessage HTTP 502 error")
+	}
+
+	chatClient := NewRESTChatClient(chatSrv.URL, chatSrv.Client(), gcpauth.StaticTokenProvider("tok"))
+	chatClient.SetTracer(tracer)
+	if _, err := chatClient.CreateMessage(rootCtx, "spaces/AAA", OutgoingMessage{Text: "ack"}); err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	if err := chatClient.PatchMessage(rootCtx, "spaces/AAA/messages/m1", OutgoingMessage{Text: "done"}); err != nil {
+		t.Fatalf("PatchMessage: %v", err)
+	}
+	rootSpan.End()
+
+	if len(gotA2ATraceparents) != 3 {
+		t.Fatalf("expected 3 A2A requests, got %d", len(gotA2ATraceparents))
+	}
+	for i, hdr := range gotA2ATraceparents {
+		if !strings.Contains(hdr, "-"+rootTraceID+"-") {
+			t.Errorf("A2A request %d traceparent = %q, want trace ID %s", i, hdr, rootTraceID)
+		}
+	}
+	if len(gotChatTraceparents) != 2 {
+		t.Fatalf("expected 2 Chat REST requests, got %d", len(gotChatTraceparents))
+	}
+	for i, hdr := range gotChatTraceparents {
+		if !strings.Contains(hdr, "-"+rootTraceID+"-") {
+			t.Errorf("Chat REST request %d traceparent = %q, want trace ID %s", i, hdr, rootTraceID)
+		}
+	}
+
+	spans := exp.GetSpans()
+	if len(spans) == 0 {
+		t.Fatal("expected recorded spans, got 0")
+	}
+	var gotNames []string
+	var sawErrorSpan bool
+	for _, s := range spans {
+		if s.Name == "root" {
+			continue
+		}
+		gotNames = append(gotNames, s.Name)
+		if s.SpanKind != trace.SpanKindClient {
+			t.Errorf("span %q kind = %v, want Client", s.Name, s.SpanKind)
+		}
+		if s.SpanContext.TraceID().String() != rootTraceID {
+			t.Errorf("span %q traceID = %s, want %s", s.Name, s.SpanContext.TraceID(), rootTraceID)
+		}
+		if strings.Contains(s.Status.Description, "super-secret-upstream") {
+			t.Errorf("span %q leaked upstream error body: %q", s.Name, s.Status.Description)
+		}
+		if s.Name == "a2a.SendMessage" && s.Status.Code == codes.Error {
+			sawErrorSpan = true
+		}
+	}
+	if !sawErrorSpan {
+		t.Fatalf("expected at least one error-status a2a.SendMessage span; got %v", gotNames)
+	}
+	for _, want := range []string{"a2a.FetchAgentCard", "a2a.SendMessage", "gchat.chat_api.create_message", "gchat.chat_api.patch_message"} {
+		found := false
+		for _, n := range gotNames {
+			if n == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing expected span %q in %v", want, gotNames)
+		}
 	}
 }

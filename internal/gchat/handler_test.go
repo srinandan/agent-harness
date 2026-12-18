@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type stubVerifier struct {
@@ -2154,7 +2155,7 @@ func TestRunBackgroundAndPostSkipsStaleSpaceEpoch(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		asyncH.runBackgroundAndPost(space, user, user.Name, "", "local-1", "Bot", A2ASendRequest{Text: "hi"}, "spaces/EPOCH1/messages/ack1", epoch)
+		asyncH.runBackgroundAndPost(trace.SpanContext{}, space, user, user.Name, "", "local-1", "Bot", A2ASendRequest{Text: "hi"}, "spaces/EPOCH1/messages/ack1", epoch)
 	}()
 	<-started
 	asyncH.sessions.PurgeSpace(space.Name)
@@ -2176,7 +2177,7 @@ func TestRunBackgroundAndPostSkipsStaleSpaceEpoch(t *testing.T) {
 		asyncH.sessions.PurgeSpace(space.Name)
 		return errors.New("patch failed")
 	}
-	asyncH.runBackgroundAndPost(space, user, user.Name, "", "local-2", "Bot", A2ASendRequest{Text: "hi"}, "spaces/EPOCH1/messages/ack2", epoch2)
+	asyncH.runBackgroundAndPost(trace.SpanContext{}, space, user, user.Name, "", "local-2", "Bot", A2ASendRequest{Text: "hi"}, "spaces/EPOCH1/messages/ack2", epoch2)
 	poster2.mu.Lock()
 	patchCalls, createCalls = poster2.patchCalls, len(poster2.posted)
 	poster2.mu.Unlock()

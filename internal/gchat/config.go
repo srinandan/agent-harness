@@ -51,6 +51,8 @@ const (
 	MaxUserAssertionTTL        = gcpauth.MaxSignJWTTTL
 
 	DefaultChatAPIBaseURL  = "https://chat.googleapis.com/v1"
+	DefaultOTLPEndpoint    = "https://telemetry.googleapis.com"
+	DefaultOTelServiceName = "agent-harness-gchat"
 	DefaultSyncBudget      = 15 * time.Second
 	MaxSyncBudget          = 25 * time.Second
 	DefaultRequestTimeout  = 240 * time.Second
@@ -97,6 +99,13 @@ type Config struct {
 	MaxInflightTasks int
 	TaskTTL          time.Duration
 	MaxBodyBytes     int64
+
+	// OpenTelemetry export settings (shared with internal/telemetry).
+	OTelMode            string
+	OTelEndpoint        string
+	OTelServiceName     string
+	GoogleCloudProject  string
+	GoogleCloudLocation string
 }
 
 // LoadConfig reads and validates adapter configuration from environment variables.
@@ -126,6 +135,11 @@ func LoadConfig() (Config, error) {
 		CardTitle:                 strings.TrimSpace(os.Getenv("GCHAT_CARD_TITLE")),
 		MaxInflightTasks:          envInt("GCHAT_MAX_INFLIGHT_TASKS", DefaultMaxInflight),
 		MaxBodyBytes:              int64(envInt("GCHAT_MAX_BODY_BYTES", int(DefaultMaxBodyBytes))),
+		OTelMode:                  strings.ToLower(envString("OTEL_MODE", "noop")),
+		OTelEndpoint:              envString("OTEL_EXPORTER_OTLP_ENDPOINT", DefaultOTLPEndpoint),
+		OTelServiceName:           envString("OTEL_SERVICE_NAME", envString("K_SERVICE", DefaultOTelServiceName)),
+		GoogleCloudProject:        strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT")),
+		GoogleCloudLocation:       strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_LOCATION")),
 	}
 
 	var err error
@@ -211,6 +225,17 @@ func (c Config) Validate() error {
 	}
 	if err := c.validateUserAssertion(); err != nil {
 		return err
+	}
+	otelMode := strings.ToLower(strings.TrimSpace(c.OTelMode))
+	switch otelMode {
+	case "", "noop", "stdout", "otlp":
+	default:
+		return fmt.Errorf("invalid OTEL_MODE %q: must be \"noop\", \"stdout\", or \"otlp\"", c.OTelMode)
+	}
+	if otelMode == "otlp" && strings.TrimSpace(c.OTelEndpoint) != "" {
+		if err := gcpauth.ValidateEndpointURL(c.OTelEndpoint); err != nil {
+			return fmt.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT: %w", err)
+		}
 	}
 	return nil
 }

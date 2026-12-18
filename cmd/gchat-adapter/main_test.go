@@ -28,6 +28,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -603,4 +604,59 @@ func TestBuildAppSAJWTAndCloudRunIAMWarning(t *testing.T) {
 	if out := logs.String(); !strings.Contains(out, "GCHAT_SIMULATOR_SA") {
 		t.Fatalf("expected cloud_run_iam delegated assertion warning mentioning GCHAT_SIMULATOR_SA, got %q", out)
 	}
+}
+
+func TestRunWithConfigTelemetrySetupAndValidation(t *testing.T) {
+	t.Run("invalid otel mode rejected", func(t *testing.T) {
+		cfg := baseTestConfig()
+		cfg.OTelMode = "invalid"
+		err := runWithConfig(context.Background(), cfg, nil, 200*time.Millisecond, 100*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "init opentelemetry") {
+			t.Fatalf("runWithConfig(invalid otel) = %v, want init opentelemetry error", err)
+		}
+	})
+
+	t.Run("loopback otlp initializes and shuts down cleanly", func(t *testing.T) {
+		var gotTraceExport atomic.Bool
+		collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/traces" {
+				gotTraceExport.Store(true)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer collector.Close()
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		addr := ln.Addr().String()
+		cfg := baseTestConfig()
+		cfg.OTelMode = "otlp"
+		cfg.OTelEndpoint = collector.URL
+		cfg.OTelServiceName = "agent-harness-gchat-test"
+		cfg.GoogleCloudProject = "demo-proj"
+		cfg.GoogleCloudLocation = "us-central1"
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- runWithConfig(ctx, cfg, ln, time.Second, 500*time.Millisecond)
+		}()
+
+		resp, err := http.Post("http://"+addr+"/", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			cancel()
+			t.Fatalf("POST /: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Fatalf("runWithConfig(otlp): %v", err)
+		}
+		if !gotTraceExport.Load() {
+			t.Fatal("expected loopback OTLP collector to receive /v1/traces export")
+		}
+	})
 }

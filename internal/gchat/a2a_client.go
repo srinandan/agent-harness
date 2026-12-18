@@ -30,6 +30,11 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -127,6 +132,7 @@ type A2AClientConfig struct {
 	UserAssertionHeader string
 	HTTPClient          *http.Client
 	IDTokenProvider     gcpauth.IDTokenProvider
+	Tracer              trace.Tracer
 	CardCacheTTL        time.Duration
 	Now                 func() time.Time
 }
@@ -138,6 +144,7 @@ type HTTPA2AClient struct {
 	userAssertionHeader string
 	httpClient          *http.Client
 	idTokenProvider     gcpauth.IDTokenProvider
+	tracer              trace.Tracer
 	cardCacheTTL        time.Duration
 	nowFn               func() time.Time
 
@@ -191,6 +198,7 @@ func NewHTTPA2AClient(cfg A2AClientConfig) (*HTTPA2AClient, error) {
 		userAssertionHeader: assertionHeader,
 		httpClient:          client,
 		idTokenProvider:     idProvider,
+		tracer:              cfg.Tracer,
 		cardCacheTTL:        ttl,
 		nowFn:               nowFn,
 	}, nil
@@ -207,18 +215,28 @@ func (c *HTTPA2AClient) FetchAgentCard(ctx context.Context) (AgentCard, error) {
 	}
 	c.cardMu.RUnlock()
 
+	ctx, span := startHTTPClientSpan(ctx, c.tracer, "a2a.FetchAgentCard", http.MethodGet)
+	var spanStatus int
+	var spanErr error
+	defer func() { finishHTTPClientSpan(span, spanStatus, spanErr) }()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.targetURL+"/.well-known/agent-card.json", nil)
 	if err != nil {
+		spanErr = err
 		return AgentCard{}, fmt.Errorf("a2a agent card: build request: %w", err)
 	}
 	if err := c.applyAuth(ctx, req); err != nil {
+		spanErr = err
 		return AgentCard{}, err
 	}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		spanErr = err
 		return AgentCard{}, fmt.Errorf("a2a agent card: request failed: %w", err)
 	}
+	spanStatus = resp.StatusCode
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
@@ -307,6 +325,14 @@ func (c *HTTPA2AClient) CancelTask(ctx context.Context, taskID, userAssertion st
 }
 
 func (c *HTTPA2AClient) callRPC(ctx context.Context, method string, params any, userAssertion, authContinueURI string) (json.RawMessage, error) {
+	ctx, span := startHTTPClientSpan(ctx, c.tracer, "a2a."+method, http.MethodPost,
+		attribute.String("rpc.system", "jsonrpc"),
+		attribute.String("rpc.method", method),
+	)
+	var spanStatus int
+	var spanErr error
+	defer func() { finishHTTPClientSpan(span, spanStatus, spanErr) }()
+
 	payload, err := json.Marshal(a2aRPCRequest{
 		JSONRPC: "2.0",
 		ID:      randomID("rpc"),
@@ -314,16 +340,19 @@ func (c *HTTPA2AClient) callRPC(ctx context.Context, method string, params any, 
 		Params:  params,
 	})
 	if err != nil {
+		spanErr = err
 		return nil, fmt.Errorf("a2a %s: encode request: %w", method, err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.targetURL+"/a2a", bytes.NewReader(payload))
 	if err != nil {
+		spanErr = err
 		return nil, fmt.Errorf("a2a %s: build request: %w", method, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("A2A-Version", a2aProtocolVersion)
 	if err := c.applyAuth(ctx, req); err != nil {
+		spanErr = err
 		return nil, err
 	}
 	if assertion := strings.TrimSpace(userAssertion); assertion != "" {
@@ -332,11 +361,14 @@ func (c *HTTPA2AClient) callRPC(ctx context.Context, method string, params any, 
 	if contURI := strings.TrimSpace(authContinueURI); contURI != "" {
 		req.Header.Set(auth.AuthContinueURIHeader, contURI)
 	}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		spanErr = err
 		return nil, fmt.Errorf("a2a %s: request failed: %w", method, err)
 	}
+	spanStatus = resp.StatusCode
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxA2AResponseBodyBytes+1))
@@ -355,9 +387,41 @@ func (c *HTTPA2AClient) callRPC(ctx context.Context, method string, params any, 
 		return nil, fmt.Errorf("a2a %s: decode json-rpc: %w", method, err)
 	}
 	if rpcResp.Error != nil {
+		spanErr = fmt.Errorf("json-rpc error %d", rpcResp.Error.Code)
 		return nil, fmt.Errorf("a2a %s: json-rpc error %d: %s", method, rpcResp.Error.Code, rpcResp.Error.Message)
 	}
 	return rpcResp.Result, nil
+}
+
+func startHTTPClientSpan(ctx context.Context, tracer trace.Tracer, name, method string, extra ...attribute.KeyValue) (context.Context, trace.Span) {
+	if tracer == nil {
+		return ctx, nil
+	}
+	attrs := make([]attribute.KeyValue, 0, 1+len(extra))
+	attrs = append(attrs, attribute.String("http.request.method", method))
+	attrs = append(attrs, extra...)
+	return tracer.Start(ctx, name,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attrs...),
+	)
+}
+
+func finishHTTPClientSpan(span trace.Span, statusCode int, err error) {
+	if span == nil {
+		return
+	}
+	if statusCode > 0 {
+		span.SetAttributes(attribute.Int("http.response.status_code", statusCode))
+	}
+	switch {
+	case err != nil:
+		span.SetStatus(codes.Error, "error")
+	case statusCode >= 400:
+		span.SetStatus(codes.Error, http.StatusText(statusCode))
+	default:
+		span.SetStatus(codes.Ok, "")
+	}
+	span.End()
 }
 
 func (c *HTTPA2AClient) applyAuth(ctx context.Context, req *http.Request) error {

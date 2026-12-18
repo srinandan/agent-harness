@@ -31,6 +31,9 @@ import (
 	"golang.org/x/oauth2/google"
 
 	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -110,6 +113,12 @@ type RESTChatClient struct {
 	baseURL       string
 	httpClient    *http.Client
 	tokenProvider gcpauth.TokenProvider
+	tracer        trace.Tracer
+}
+
+// SetTracer configures an optional OpenTelemetry tracer for outbound Chat REST calls.
+func (c *RESTChatClient) SetTracer(tracer trace.Tracer) {
+	c.tracer = tracer
 }
 
 // NewRESTChatClient constructs a Google Chat REST client.
@@ -143,7 +152,7 @@ func (c *RESTChatClient) CreateMessage(ctx context.Context, spaceName string, ms
 		endpoint += "?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
 	}
 
-	body, err := c.doJSON(ctx, http.MethodPost, endpoint, msg)
+	body, err := c.doJSON(ctx, "gchat.chat_api.create_message", http.MethodPost, endpoint, msg)
 	if err != nil {
 		return "", fmt.Errorf("chat rest create: %w", err)
 	}
@@ -167,33 +176,44 @@ func (c *RESTChatClient) PatchMessage(ctx context.Context, messageName string, m
 		updateMask = "text,cardsV2"
 	}
 	endpoint := c.baseURL + "/" + name + "?updateMask=" + url.QueryEscape(updateMask)
-	if _, err := c.doJSON(ctx, http.MethodPatch, endpoint, msg); err != nil {
+	if _, err := c.doJSON(ctx, "gchat.chat_api.patch_message", http.MethodPatch, endpoint, msg); err != nil {
 		return fmt.Errorf("chat rest patch: %w", err)
 	}
 	return nil
 }
 
-func (c *RESTChatClient) doJSON(ctx context.Context, method, endpoint string, payload OutgoingMessage) ([]byte, error) {
+func (c *RESTChatClient) doJSON(ctx context.Context, spanName, method, endpoint string, payload OutgoingMessage) ([]byte, error) {
+	ctx, span := startHTTPClientSpan(ctx, c.tracer, spanName, method)
+	var spanStatus int
+	var spanErr error
+	defer func() { finishHTTPClientSpan(span, spanStatus, spanErr) }()
+
 	raw, err := json.Marshal(payload)
 	if err != nil {
+		spanErr = err
 		return nil, fmt.Errorf("encode message: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(raw))
 	if err != nil {
+		spanErr = err
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	tok, err := c.tokenProvider.AccessToken(ctx)
 	if err != nil {
+		spanErr = err
 		return nil, err
 	}
 	gcpauth.ApplyAuthHeaders(req, tok, "")
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		spanErr = err
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
+	spanStatus = resp.StatusCode
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChatRESTBodyBytes))

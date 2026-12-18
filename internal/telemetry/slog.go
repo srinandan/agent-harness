@@ -310,7 +310,7 @@ func HTTPMiddleware(tracer trace.Tracer, next http.Handler) http.Handler {
 
 func canonicalRoute(method, path string) string {
 	switch path {
-	case "/healthz", "/v1/health", "/.well-known/agent-card.json", "/extendedAgentCard", "/a2a", "/v1/sessions", "/v1/auth/finalize", "/v1/auth/callback":
+	case "/", "/healthz", "/v1/health", "/.well-known/agent-card.json", "/extendedAgentCard", "/a2a", "/v1/sessions", "/v1/auth/finalize", "/v1/auth/callback":
 		return path
 	}
 	const prefix = "/v1/sessions/"
