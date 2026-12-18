@@ -103,6 +103,14 @@ if ! gcloud iam service-accounts describe "${GCHAT_RUNTIME_SA}" --project="${PRO
     --display-name="Agent Harness Google Chat Adapter" \
     --description="Least-privilege runtime identity for the optional Google Chat companion adapter"
 fi
+for role in roles/telemetry.writer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer; do
+  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="serviceAccount:${GCHAT_RUNTIME_SA}" \
+    --role="${role}" \
+    --condition=None \
+    --quiet >/dev/null
+done
+echo "    Granted telemetry export roles (telemetry.writer, logging.logWriter, serviceusage.serviceUsageConsumer) to ${GCHAT_RUNTIME_SA}"
 if [[ "${ASSERTION_MODE_LOWER}" == "sa_jwt" && "${GCHAT_GRANT_SELF_TOKEN_CREATOR}" == "true" ]]; then
   gcloud iam service-accounts add-iam-policy-binding "${GCHAT_RUNTIME_SA}" \
     --project="${PROJECT_ID}" \
@@ -219,7 +227,7 @@ render_and_replace() {
   local rendered
   rendered="$(mktemp -t gchat-service-XXXXXX.yaml)"
   TMP_FILES+=("${rendered}")
-  export GCHAT_SERVICE_NAME GCHAT_RUNTIME_SA GCHAT_IMAGE A2A_TARGET_URL A2A_IAP_AUDIENCE A2A_USE_CLOUD_RUN_IAM A2A_REQUEST_TIMEOUT GCHAT_OIDC_VERIFY GCHAT_HTTP_ENDPOINT GCHAT_ALLOWED_CALLER_EMAILS GCHAT_ASYNC_MODE GCHAT_SYNC_BUDGET GCHAT_MULTIUSER_SPACES GCHAT_ALLOW_SHARED_SA_3LO GCHAT_USER_ASSERTION_MODE GCHAT_USER_ASSERTION_HEADER GCHAT_USER_ASSERTION_AUDIENCE GCHAT_USER_ASSERTION_TTL GCHAT_AUTH_CONTINUE_URI GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM GCHAT_WELCOME_MESSAGE GCHAT_CARD_TITLE
+  export PROJECT_ID REGION GCHAT_SERVICE_NAME GCHAT_RUNTIME_SA GCHAT_IMAGE A2A_TARGET_URL A2A_IAP_AUDIENCE A2A_USE_CLOUD_RUN_IAM A2A_REQUEST_TIMEOUT GCHAT_OIDC_VERIFY GCHAT_HTTP_ENDPOINT GCHAT_ALLOWED_CALLER_EMAILS GCHAT_ASYNC_MODE GCHAT_SYNC_BUDGET GCHAT_MULTIUSER_SPACES GCHAT_ALLOW_SHARED_SA_3LO GCHAT_USER_ASSERTION_MODE GCHAT_USER_ASSERTION_HEADER GCHAT_USER_ASSERTION_AUDIENCE GCHAT_USER_ASSERTION_TTL GCHAT_AUTH_CONTINUE_URI GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM GCHAT_WELCOME_MESSAGE GCHAT_CARD_TITLE
   python3 - <<'PY' > "${rendered}"
 import json, os, re
 
@@ -227,6 +235,8 @@ with open("deploy/gchat-service.yaml.tmpl", "r", encoding="utf-8") as f:
     text = f.read()
 
 keys = {
+    "PROJECT_ID",
+    "REGION",
     "GCHAT_SERVICE_NAME",
     "GCHAT_RUNTIME_SA",
     "GCHAT_IMAGE",

@@ -55,6 +55,7 @@ func TestSlogWithAttrsWithGroupAndCanonicalRoutes(t *testing.T) {
 	cases := []struct {
 		method, path, want string
 	}{
+		{http.MethodPost, "/", "/"},
 		{http.MethodGet, "/healthz", "/healthz"},
 		{http.MethodGet, "/v1/health", "/v1/health"},
 		{http.MethodGet, "/.well-known/agent-card.json", "/.well-known/agent-card.json"},

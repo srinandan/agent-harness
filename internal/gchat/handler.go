@@ -28,6 +28,10 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
+	"github.com/srinandan/agent-harness/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // UserAssertionSigner mints short-lived delegated user assertion JWTs for a
@@ -57,6 +61,7 @@ type Handler struct {
 	sessions        *SessionStore
 	tasks           *TaskTracker
 	logger          *slog.Logger
+	telemetry       *telemetry.Provider
 	baseCtx         context.Context
 	cancelBase      context.CancelFunc
 
@@ -73,6 +78,7 @@ type HandlerDeps struct {
 	Sessions        *SessionStore
 	Tasks           *TaskTracker
 	Logger          *slog.Logger
+	Telemetry       *telemetry.Provider
 	BaseContext     context.Context
 }
 
@@ -125,6 +131,7 @@ func NewHandler(deps HandlerDeps) (*Handler, error) {
 		sessions:        sessions,
 		tasks:           tasks,
 		logger:          logger,
+		telemetry:       deps.Telemetry,
 		baseCtx:         baseCtx,
 		cancelBase:      cancelBase,
 	}, nil
@@ -160,7 +167,34 @@ func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/health", h.handleHealth)
 	mux.HandleFunc("/", h.handleWebhook)
-	return withSecurityHeaders(mux)
+	out := withSecurityHeaders(mux)
+	if h.telemetry != nil && h.telemetry.Tracer != nil {
+		traced := telemetry.HTTPMiddleware(h.telemetry.Tracer, out)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			traced.ServeHTTP(w, r)
+			if r.Method == http.MethodPost {
+				h.flushTelemetry(r.Context())
+			}
+		})
+	}
+	return out
+}
+
+func (h *Handler) flushTelemetry(ctx context.Context) {
+	if h.telemetry == nil {
+		return
+	}
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = h.telemetry.ForceFlush(flushCtx)
+}
+
+func (h *Handler) detachedTraceContext(parentSpanCtx trace.SpanContext, timeout time.Duration) (context.Context, context.CancelFunc) {
+	base := h.baseCtx
+	if parentSpanCtx.IsValid() {
+		base = trace.ContextWithSpanContext(base, parentSpanCtx)
+	}
+	return context.WithTimeout(base, timeout)
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
@@ -205,7 +239,7 @@ func (h *Handler) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &authErr) {
 			code = authErr.Code
 		}
-		h.logger.Warn("rejected unauthorized chat webhook", "reason", code)
+		h.logger.WarnContext(r.Context(), "rejected unauthorized chat webhook", "reason", code)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -224,7 +258,7 @@ func (h *Handler) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	var event Event
 	if err := json.Unmarshal(body, &event); err != nil {
-		h.logger.Warn("failed to decode chat webhook json", "error", err)
+		h.logger.WarnContext(r.Context(), "failed to decode chat webhook json", "error", err)
 		http.Error(w, "invalid json payload", http.StatusBadRequest)
 		return
 	}
@@ -243,11 +277,30 @@ func (h *Handler) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) dispatchChatEvent(ctx context.Context, event Event) (SyncResponse, bool) {
 	chat := event.Chat
+	eventType := ""
+	switch {
+	case chat.AddedToSpacePayload != nil:
+		eventType = "added_to_space"
+	case chat.RemovedFromSpacePayload != nil:
+		eventType = "removed_from_space"
+	case chat.AppCommandPayload != nil:
+		eventType = "app_command"
+	case chat.ButtonClickedPayload != nil:
+		eventType = "button_clicked"
+	case chat.MessagePayload != nil:
+		eventType = "message"
+	}
+	if span := trace.SpanFromContext(ctx); span.IsRecording() && eventType != "" {
+		span.SetAttributes(
+			attribute.String("gchat.event_type", eventType),
+			attribute.String("gchat.async_mode", h.cfg.AsyncMode),
+		)
+	}
 	switch {
 	case chat.AddedToSpacePayload != nil:
 		return h.handleAddedToSpace(ctx, chat.User, chat.AddedToSpacePayload)
 	case chat.RemovedFromSpacePayload != nil:
-		return h.handleRemovedFromSpace(chat.User, chat.RemovedFromSpacePayload)
+		return h.handleRemovedFromSpace(ctx, chat.User, chat.RemovedFromSpacePayload)
 	case chat.AppCommandPayload != nil:
 		return h.handleAppCommand(ctx, chat.User, chat.AppCommandPayload)
 	case chat.ButtonClickedPayload != nil:
@@ -274,11 +327,11 @@ func (h *Handler) handleAddedToSpace(ctx context.Context, user *User, p *AddedTo
 	return BuildSyncCreate(RenderWelcome(card, h.cfg, user, "")), false
 }
 
-func (h *Handler) handleRemovedFromSpace(user *User, p *RemovedFromSpacePayload) (SyncResponse, bool) {
+func (h *Handler) handleRemovedFromSpace(ctx context.Context, user *User, p *RemovedFromSpacePayload) (SyncResponse, bool) {
 	if p.Space != nil && strings.TrimSpace(p.Space.Name) != "" {
 		purgedSessions := h.sessions.PurgeSpace(p.Space.Name)
 		purgedTasks := h.tasks.PurgeSpace(p.Space.Name)
-		h.logger.Info("purged state for removed space", "sessions", purgedSessions, "tasks", purgedTasks)
+		h.logger.InfoContext(ctx, "purged state for removed space", "sessions", purgedSessions, "tasks", purgedTasks)
 	}
 	if h.assertionSigner != nil {
 		if isDirectMessage(p.Space) && user != nil && strings.TrimSpace(user.Name) != "" {
@@ -354,7 +407,7 @@ func (h *Handler) handleMessage(ctx context.Context, authObj *AuthorizationEvent
 	// card-button owner enforcement.
 	if pendingOwner := h.sessions.PendingOwner(p.Space, user, threadName); pendingOwner != "" {
 		if callerName == "" || callerName != pendingOwner {
-			h.logger.Warn("denied non-owner plain-text message while approval pending")
+			h.logger.WarnContext(ctx, "denied non-owner plain-text message while approval pending")
 			return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 				Text:         "A plan or authorization request is pending in this thread. Only the user who started it can approve, reject, or continue it.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
@@ -365,7 +418,7 @@ func (h *Handler) handleMessage(ctx context.Context, authObj *AuthorizationEvent
 
 	userAssertion, err := h.resolveUserAssertion(ctx, user, authObj)
 	if err != nil {
-		return h.userAssertionErrorResponse(p.Space, user, threadName, err), false
+		return h.userAssertionErrorResponse(ctx, p.Space, user, threadName, err), false
 	}
 
 	a2aReq := A2ASendRequest{
@@ -396,7 +449,7 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 	rec, ok := h.tasks.Get(localTaskID)
 	if !ok {
 		if !h.allow3LO() && actionName == actionAuthResume {
-			h.logger.Warn("blocked 3LO auth resume because neither delegated user assertions nor GCHAT_ALLOW_SHARED_SA_3LO is enabled", "task_id", localTaskID)
+			h.logger.WarnContext(ctx, "blocked 3LO auth resume because neither delegated user assertions nor GCHAT_ALLOW_SHARED_SA_3LO is enabled", "task_id", localTaskID)
 			return BuildSyncUpdate(renderAuthDisabledMessage(threadName)), false
 		}
 		return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
@@ -413,7 +466,7 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		spaceName = strings.TrimSpace(p.Space.Name)
 	}
 	if reason := h.buttonClickDenialReason(rec, callerName, spaceName, threadName, p.Space); reason != "" {
-		h.logger.Warn("denied unauthorized button click", "action", actionName, "reason", reason)
+		h.logger.WarnContext(ctx, "denied unauthorized button click", "action", actionName, "reason", reason)
 		return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 			Text:         "Only the user who started this request can act on its card.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
@@ -422,11 +475,11 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 	}
 
 	if !h.allow3LO() && actionName == actionAuthResume {
-		h.logger.Warn("blocked 3LO auth resume because neither delegated user assertions nor GCHAT_ALLOW_SHARED_SA_3LO is enabled", "task_id", localTaskID)
+		h.logger.WarnContext(ctx, "blocked 3LO auth resume because neither delegated user assertions nor GCHAT_ALLOW_SHARED_SA_3LO is enabled", "task_id", localTaskID)
 		return BuildSyncUpdate(renderAuthDisabledMessage(rec.ThreadName)), false
 	}
 	if !h.allow3LO() && rec.A2AState == TaskStateAuthRequired && (actionName == actionRefresh || actionName == actionPlanApprove) {
-		h.logger.Warn("blocked 3LO auth_required task action because neither delegated user assertions nor GCHAT_ALLOW_SHARED_SA_3LO is enabled", "action", actionName, "task_id", localTaskID)
+		h.logger.WarnContext(ctx, "blocked 3LO auth_required task action because neither delegated user assertions nor GCHAT_ALLOW_SHARED_SA_3LO is enabled", "action", actionName, "task_id", localTaskID)
 		return BuildSyncUpdate(renderAuthDisabledMessage(rec.ThreadName)), false
 	}
 
@@ -457,7 +510,7 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		}
 		userAssertion, err := h.resolveUserAssertion(ctx, user, authObj)
 		if err != nil {
-			return h.userAssertionErrorResponse(p.Space, user, rec.ThreadName, err), false
+			return h.userAssertionErrorResponse(ctx, p.Space, user, rec.ThreadName, err), false
 		}
 		claimedRec, found, claimed := h.tasks.ClaimAction(localTaskID, actionPlanApprove)
 		if !found {
@@ -495,7 +548,7 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		}
 		userAssertion, err := h.resolveUserAssertion(ctx, user, authObj)
 		if err != nil {
-			return h.userAssertionErrorResponse(p.Space, user, rec.ThreadName, err), false
+			return h.userAssertionErrorResponse(ctx, p.Space, user, rec.ThreadName, err), false
 		}
 		claimedRec, found, claimed := h.tasks.ClaimAction(localTaskID, actionPlanReject)
 		if !found {
@@ -516,7 +569,7 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		defer cancel()
 		if _, err := h.agent.CancelTask(callCtx, claimedRec.A2ATaskID, userAssertion); err != nil {
 			h.tasks.ReleaseAction(localTaskID)
-			h.logger.Warn("cancel task failed", "error", err)
+			h.logger.WarnContext(callCtx, "cancel task failed", "error", err)
 			return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 				Text:         "Failed to cancel the pending plan. Please try again.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
@@ -540,7 +593,7 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		}
 		userAssertion, err := h.resolveUserAssertion(ctx, user, authObj)
 		if err != nil {
-			return h.userAssertionErrorResponse(p.Space, user, rec.ThreadName, err), false
+			return h.userAssertionErrorResponse(ctx, p.Space, user, rec.ThreadName, err), false
 		}
 		claimedRec, found, claimed := h.tasks.ClaimAction(localTaskID, actionAuthResume)
 		if !found {
@@ -624,6 +677,8 @@ func (h *Handler) executeTurnWithRelease(ctx context.Context, space *Space, user
 	card := h.fetchAgentCardBestEffort(ctx)
 	cardTitle := resolveCardTitle(card, h.cfg.CardTitle)
 
+	parentSpanCtx := trace.SpanContextFromContext(ctx)
+
 	if h.cfg.AsyncMode == AsyncModeChatAPI {
 		ack := h.scopeOutgoingPrivacy(space, ownerName, OutgoingMessage{
 			Text:         "Working on your request...",
@@ -639,7 +694,7 @@ func (h *Handler) executeTurnWithRelease(ctx context.Context, space *Space, user
 			name, err := h.poster.CreateMessage(ackCtx, space.Name, ack)
 			cancel()
 			if err != nil {
-				h.logger.Warn("async chat ack create failed", "task_id", rec.LocalID, "error", err)
+				h.logger.WarnContext(ctx, "async chat ack create failed", "task_id", rec.LocalID, "error", err)
 			} else {
 				ackName = name
 			}
@@ -647,7 +702,7 @@ func (h *Handler) executeTurnWithRelease(ctx context.Context, space *Space, user
 		h.bgWG.Add(1)
 		go func() {
 			defer h.bgWG.Done()
-			h.runBackgroundAndPost(space, user, ownerName, threadName, rec.LocalID, cardTitle, req, ackName, spaceEpoch)
+			h.runBackgroundAndPost(parentSpanCtx, space, user, ownerName, threadName, rec.LocalID, cardTitle, req, ackName, spaceEpoch)
 		}()
 		if ackName != "" {
 			return SyncResponse{}, false
@@ -661,7 +716,7 @@ func (h *Handler) executeTurnWithRelease(ctx context.Context, space *Space, user
 	h.bgWG.Add(1)
 	go func() {
 		defer h.bgWG.Done()
-		h.runBackgroundTurn(space, user, ownerName, threadName, rec.LocalID, cardTitle, req, spaceEpoch)
+		h.runBackgroundTurn(parentSpanCtx, space, user, ownerName, threadName, rec.LocalID, cardTitle, req, spaceEpoch)
 	}()
 
 	timer := time.NewTimer(h.cfg.SyncBudget)
@@ -684,18 +739,52 @@ func (h *Handler) executeTurnWithRelease(ctx context.Context, space *Space, user
 	}
 }
 
-func (h *Handler) runBackgroundTurn(space *Space, user *User, ownerName, threadName, localID, cardTitle string, req A2ASendRequest, spaceEpoch uint64) OutgoingMessage {
-	bgCtx, cancel := context.WithTimeout(h.baseCtx, h.cfg.A2ARequestTimeout)
+func (h *Handler) runBackgroundTurn(parentSpanCtx trace.SpanContext, space *Space, user *User, ownerName, threadName, localID, cardTitle string, req A2ASendRequest, spaceEpoch uint64) OutgoingMessage {
+	bgCtx, cancel := h.detachedTraceContext(parentSpanCtx, h.cfg.A2ARequestTimeout)
 	defer cancel()
+
+	var turnSpan trace.Span
+	if h.telemetry != nil && h.telemetry.Tracer != nil {
+		bgCtx, turnSpan = h.telemetry.Tracer.Start(bgCtx, "gchat.turn",
+			trace.WithSpanKind(trace.SpanKindInternal),
+			trace.WithAttributes(
+				attribute.String("gchat.task_id", localID),
+				attribute.String("gchat.async_mode", h.cfg.AsyncMode),
+			),
+		)
+	}
+	endTurnSpan := func(a2aState, contextID string, failed bool) {
+		if turnSpan == nil {
+			return
+		}
+		if a2aState != "" {
+			turnSpan.SetAttributes(attribute.String("gchat.a2a_state", a2aState))
+		}
+		if contextID != "" {
+			turnSpan.SetAttributes(attribute.String("a2a.context_id", contextID))
+		}
+		if failed {
+			turnSpan.SetStatus(codes.Error, "error")
+		} else {
+			turnSpan.SetStatus(codes.Ok, "")
+		}
+		turnSpan.End()
+		turnSpan = nil
+	}
+	defer func() {
+		endTurnSpan("", "", false)
+		h.flushTelemetry(h.baseCtx)
+	}()
 
 	task, err := h.agent.SendMessage(bgCtx, req)
 	if err != nil {
-		h.logger.Warn("a2a send failed", "task_id", localID, "error", err)
+		h.logger.WarnContext(bgCtx, "a2a send failed", "task_id", localID, "error", err)
 		errMsg := h.scopeOutgoingPrivacy(space, ownerName, OutgoingMessage{
 			Text:         "The agent encountered an error while processing your request. Please try again.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
 		})
+		endTurnSpan("", "", true)
 		h.tasks.Complete(localID, A2ATask{}, errMsg, err.Error())
 		return errMsg
 	}
@@ -705,9 +794,10 @@ func (h *Handler) runBackgroundTurn(space *Space, user *User, ownerName, threadN
 	}
 	if task.Status.State == TaskStateAuthRequired && !h.allow3LO() {
 		h.sessions.ClearPendingOwner(space, user, threadName)
-		h.logger.Warn("blocked 3LO auth_required because neither delegated user assertions nor GCHAT_ALLOW_SHARED_SA_3LO is enabled", "task_id", localID)
+		h.logger.WarnContext(bgCtx, "blocked 3LO auth_required because neither delegated user assertions nor GCHAT_ALLOW_SHARED_SA_3LO is enabled", "task_id", localID)
 		msg := renderAuthDisabledMessage(threadName)
 		// Omit A2A task metadata so TaskTracker retains no resumable auth_required record.
+		endTurnSpan(task.Status.State, task.ContextID, true)
 		h.tasks.Complete(localID, A2ATask{}, msg, "shared_sa_3lo_disabled")
 		return msg
 	}
@@ -718,6 +808,7 @@ func (h *Handler) runBackgroundTurn(space *Space, user *User, ownerName, threadN
 		h.sessions.ClearPendingOwner(space, user, threadName)
 	}
 	msg := h.scopeOutgoingPrivacy(space, ownerName, renderTaskOutcome(task, h.cfg.ActionEndpoint(), cardTitle, localID, threadName, h.allow3LO()))
+	endTurnSpan(task.Status.State, task.ContextID, task.Status.State == TaskStateFailed || task.Status.State == TaskStateRejected)
 	h.tasks.Complete(localID, task, msg, "")
 	return msg
 }
@@ -725,30 +816,31 @@ func (h *Handler) runBackgroundTurn(space *Space, user *User, ownerName, threadN
 // runBackgroundAndPost runs the turn and posts its result. If ackName names a
 // posted acknowledgement, the result replaces it, and a new message is posted
 // only if that update fails.
-func (h *Handler) runBackgroundAndPost(space *Space, user *User, ownerName, threadName, localID, cardTitle string, req A2ASendRequest, ackName string, spaceEpoch uint64) {
-	msg := h.runBackgroundTurn(space, user, ownerName, threadName, localID, cardTitle, req, spaceEpoch)
+func (h *Handler) runBackgroundAndPost(parentSpanCtx trace.SpanContext, space *Space, user *User, ownerName, threadName, localID, cardTitle string, req A2ASendRequest, ackName string, spaceEpoch uint64) {
+	msg := h.runBackgroundTurn(parentSpanCtx, space, user, ownerName, threadName, localID, cardTitle, req, spaceEpoch)
 	if space == nil || strings.TrimSpace(space.Name) == "" || h.baseCtx.Err() != nil {
 		return
 	}
+	postCtx, cancel := h.detachedTraceContext(parentSpanCtx, 20*time.Second)
+	defer cancel()
+	defer h.flushTelemetry(h.baseCtx)
 	if h.sessions.SpaceEpoch(space.Name) != spaceEpoch {
-		h.logger.Info("skipping async chat post after space removal", "task_id", localID)
+		h.logger.InfoContext(postCtx, "skipping async chat post after space removal", "task_id", localID)
 		return
 	}
-	postCtx, cancel := context.WithTimeout(h.baseCtx, 20*time.Second)
-	defer cancel()
 	if ackName != "" {
 		err := h.poster.PatchMessage(postCtx, ackName, msg)
 		if err == nil {
 			return
 		}
-		h.logger.Warn("async chat ack update failed", "task_id", localID, "error", err)
+		h.logger.WarnContext(postCtx, "async chat ack update failed", "task_id", localID, "error", err)
 	}
 	if h.sessions.SpaceEpoch(space.Name) != spaceEpoch {
-		h.logger.Info("skipping async chat post after space removal", "task_id", localID)
+		h.logger.InfoContext(postCtx, "skipping async chat post after space removal", "task_id", localID)
 		return
 	}
 	if _, err := h.poster.CreateMessage(postCtx, space.Name, msg); err != nil {
-		h.logger.Warn("async chat message create failed", "task_id", localID, "error", err)
+		h.logger.WarnContext(postCtx, "async chat message create failed", "task_id", localID, "error", err)
 	}
 }
 
@@ -849,7 +941,7 @@ func (h *Handler) resolveUserAssertion(ctx context.Context, user *User, authObj 
 	}
 }
 
-func (h *Handler) userAssertionErrorResponse(space *Space, user *User, threadName string, err error) SyncResponse {
+func (h *Handler) userAssertionErrorResponse(ctx context.Context, space *Space, user *User, threadName string, err error) SyncResponse {
 	code := "assertion_error"
 	text := "Unable to authenticate your request. Please try again."
 	var ae *assertionError
@@ -861,7 +953,7 @@ func (h *Handler) userAssertionErrorResponse(space *Space, user *User, threadNam
 	if user != nil {
 		ownerName = strings.TrimSpace(user.Name)
 	}
-	h.logger.Warn("failed to resolve delegated user assertion",
+	h.logger.WarnContext(ctx, "failed to resolve delegated user assertion",
 		"mode", h.cfg.UserAssertionMode,
 		"reason", code,
 		"subject_hash", auth.SubjectHash(ownerName),

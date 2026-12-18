@@ -242,6 +242,11 @@ func TestLoadConfigAndValidate(t *testing.T) {
 		{name: "invalid continue URI wildcard", mutate: func(c *Config) { c.AuthContinueURI = "https://*.example.com/cb" }, wantErr: "GCHAT_AUTH_CONTINUE_URI"},
 		{name: "invalid continue URI query", mutate: func(c *Config) { c.AuthContinueURI = "https://brain.example.com/cb?a=1" }, wantErr: "GCHAT_AUTH_CONTINUE_URI"},
 		{name: "invalid continue URI non-loopback http", mutate: func(c *Config) { c.AuthContinueURI = "http://brain.example.com/cb" }, wantErr: "GCHAT_AUTH_CONTINUE_URI"},
+		{name: "invalid otel mode", mutate: func(c *Config) { c.OTelMode = "jaeger" }, wantErr: "OTEL_MODE"},
+		{name: "invalid otel endpoint non-loopback http", mutate: func(c *Config) {
+			c.OTelMode = "otlp"
+			c.OTelEndpoint = "http://collector.example.com:4318"
+		}, wantErr: "OTEL_EXPORTER_OTLP_ENDPOINT"},
 	} {
 		t.Run("assertion_"+tc.name, func(t *testing.T) {
 			cfg := validTestConfig()
@@ -251,6 +256,35 @@ func TestLoadConfigAndValidate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("otel_defaults_and_overrides", func(t *testing.T) {
+		t.Setenv("A2A_TARGET_URL", "https://brain.example.com")
+		t.Setenv("GCHAT_OIDC_VERIFY", OIDCVerifyNone)
+		t.Setenv("OTEL_MODE", "")
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+		t.Setenv("OTEL_SERVICE_NAME", "")
+		t.Setenv("K_SERVICE", "custom-gchat-svc")
+		t.Setenv("GOOGLE_CLOUD_PROJECT", "demo-project")
+		t.Setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig default otel: %v", err)
+		}
+		if cfg.OTelMode != "noop" || cfg.OTelEndpoint != DefaultOTLPEndpoint || cfg.OTelServiceName != "custom-gchat-svc" || cfg.GoogleCloudProject != "demo-project" || cfg.GoogleCloudLocation != "us-central1" {
+			t.Fatalf("unexpected otel defaults: %+v", cfg)
+		}
+
+		t.Setenv("OTEL_MODE", "otlp")
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+		t.Setenv("OTEL_SERVICE_NAME", "explicit-svc")
+		cfgOTLP, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig loopback otlp: %v", err)
+		}
+		if cfgOTLP.OTelMode != "otlp" || cfgOTLP.OTelServiceName != "explicit-svc" {
+			t.Fatalf("unexpected otel overrides: %+v", cfgOTLP)
+		}
+	})
 }
 
 func TestValidateHTTPSURL(t *testing.T) {
