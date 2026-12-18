@@ -25,6 +25,7 @@ import (
 
 const (
 	defaultMetadataProjectBaseURL = "http://metadata.google.internal/computeMetadata/v1/project"
+	defaultMetadataSAEmailURL     = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email"
 	maxMetadataProjectBytes       = 256
 )
 
@@ -86,6 +87,23 @@ func (c *metadataProjectClient) projectNumber(ctx context.Context, expectedProje
 		return "", fmt.Errorf("gcpauth project number: metadata server returned non-numeric value %q", num)
 	}
 	return num, nil
+}
+
+// MetadataServiceAccountEmail queries the GCE/Cloud Run metadata server for the
+// default runtime service account email.
+func MetadataServiceAccountEmail(ctx context.Context) (string, error) {
+	return fetchMetadataServiceAccountEmail(ctx, &http.Client{Timeout: 5 * time.Second}, defaultMetadataSAEmailURL)
+}
+
+func fetchMetadataServiceAccountEmail(ctx context.Context, client *http.Client, reqURL string) (string, error) {
+	email, err := fetchMetadataValue(ctx, client, reqURL, maxMetadataProjectBytes)
+	if err != nil {
+		return "", fmt.Errorf("gcpauth service account email: %w", err)
+	}
+	if !IsServiceAccountEmail(email) {
+		return "", fmt.Errorf("gcpauth service account email: metadata server returned invalid email")
+	}
+	return email, nil
 }
 
 func fetchMetadataValue(ctx context.Context, client *http.Client, reqURL string, maxBytes int64) (string, error) {

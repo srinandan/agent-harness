@@ -40,8 +40,15 @@ const (
 // Event represents the incoming Google Workspace Add-on HTTP payload for Chat.
 // Never log raw Event or AuthorizationEventObject values.
 type Event struct {
-	CommonEventObject *CommonEventObject `json:"commonEventObject,omitempty"`
-	Chat              *ChatEvent         `json:"chat,omitempty"`
+	CommonEventObject        *CommonEventObject        `json:"commonEventObject,omitempty"`
+	AuthorizationEventObject *AuthorizationEventObject `json:"authorizationEventObject,omitempty"`
+	Chat                     *ChatEvent                `json:"chat,omitempty"`
+}
+
+// AuthorizationEventObject carries optional Workspace Add-on OAuth/OIDC tokens.
+// Never log values of this struct.
+type AuthorizationEventObject struct {
+	UserIDToken string `json:"userIdToken,omitempty"`
 }
 
 // CommonEventObject carries Add-on metadata and button action parameters.
@@ -230,12 +237,13 @@ type MessageAction struct {
 // OutgoingMessage is the Google Chat REST Message resource.
 // Used directly for async REST API calls and wrapped inside SyncResponse for sync replies.
 type OutgoingMessage struct {
-	Name         string   `json:"name,omitempty"`
-	Text         string   `json:"text,omitempty"`
-	FallbackText string   `json:"fallbackText,omitempty"`
-	MarkupSyntax string   `json:"markupSyntax,omitempty"`
-	Thread       *Thread  `json:"thread,omitempty"`
-	CardsV2      []CardV2 `json:"cardsV2,omitempty"`
+	Name                 string   `json:"name,omitempty"`
+	Text                 string   `json:"text,omitempty"`
+	FallbackText         string   `json:"fallbackText,omitempty"`
+	MarkupSyntax         string   `json:"markupSyntax,omitempty"`
+	Thread               *Thread  `json:"thread,omitempty"`
+	PrivateMessageViewer *User    `json:"privateMessageViewer,omitempty"`
+	CardsV2              []CardV2 `json:"cardsV2,omitempty"`
 }
 
 // CardV2 represents a Google Chat Card v2 attachment.

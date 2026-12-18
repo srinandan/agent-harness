@@ -23,10 +23,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/srinandan/agent-harness/internal/gchat"
+	"github.com/srinandan/agent-harness/internal/gcpauth"
 )
 
 const (
@@ -34,7 +36,10 @@ const (
 	// HTTP drain + background turn drain inside a single 9s budget.
 	defaultShutdownBudget     = 9 * time.Second
 	defaultHTTPShutdownBudget = 4 * time.Second
+	metadataSAEmailTimeout    = 5 * time.Second
 )
+
+var metadataServiceAccountEmailFn = gcpauth.MetadataServiceAccountEmail
 
 func main() {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -69,13 +74,41 @@ func buildApp(ctx context.Context, cfg gchat.Config) (*http.Server, *gchat.Handl
 	}
 
 	a2aClient, err := gchat.NewHTTPA2AClient(gchat.A2AClientConfig{
-		TargetURL:      cfg.A2ATargetURL,
-		IAPAudience:    cfg.A2AIAPAudience,
-		UseCloudRunIAM: cfg.A2AUseCloudRunIAM,
-		HTTPClient:     &http.Client{Timeout: cfg.A2ARequestTimeout},
+		TargetURL:           cfg.A2ATargetURL,
+		IAPAudience:         cfg.A2AIAPAudience,
+		UseCloudRunIAM:      cfg.A2AUseCloudRunIAM,
+		UserAssertionHeader: cfg.UserAssertionHeader,
+		HTTPClient:          &http.Client{Timeout: cfg.A2ARequestTimeout},
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("init a2a client: %w", err)
+	}
+
+	var assertionSigner gchat.UserAssertionSigner
+	if cfg.UserAssertionMode == gchat.UserAssertionModeSAJWT {
+		saEmail := strings.TrimSpace(cfg.UserAssertionSAEmail)
+		if saEmail == "" && strings.TrimSpace(os.Getenv("K_SERVICE")) != "" {
+			metaCtx, cancel := context.WithTimeout(ctx, metadataSAEmailTimeout)
+			resolved, metaErr := metadataServiceAccountEmailFn(metaCtx)
+			cancel()
+			if metaErr != nil {
+				return nil, nil, nil, fmt.Errorf("resolve runtime service account email: %w", metaErr)
+			}
+			saEmail = resolved
+		}
+		aud := strings.TrimSpace(cfg.UserAssertionAudience)
+		if aud == "" {
+			aud = cfg.A2ATargetURL
+		}
+		signer, signErr := gcpauth.NewServiceAccountJWTSigner(gcpauth.ServiceAccountJWTSignerConfig{
+			ServiceAccountEmail: saEmail,
+			Audience:            aud,
+			TTL:                 cfg.UserAssertionTTL,
+		})
+		if signErr != nil {
+			return nil, nil, nil, fmt.Errorf("init service account jwt signer: %w", signErr)
+		}
+		assertionSigner = signer
 	}
 
 	var poster gchat.ChatPoster
@@ -84,12 +117,13 @@ func buildApp(ctx context.Context, cfg gchat.Config) (*http.Server, *gchat.Handl
 	}
 
 	handler, err := gchat.NewHandler(gchat.HandlerDeps{
-		Config:      cfg,
-		Verifier:    verifier,
-		Agent:       a2aClient,
-		Poster:      poster,
-		Logger:      logger,
-		BaseContext: ctx,
+		Config:          cfg,
+		Verifier:        verifier,
+		Agent:           a2aClient,
+		Poster:          poster,
+		AssertionSigner: assertionSigner,
+		Logger:          logger,
+		BaseContext:     ctx,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("init handler: %w", err)
@@ -146,6 +180,11 @@ func serve(
 		logger.Warn("cloud_run_iam trusts any principal with run.routes.invoke on this service; avoid granting project-level roles/run.invoker to untrusted principals and use GCHAT_OIDC_VERIFY=strict_oidc if cryptographic per-caller enforcement is required",
 			"oidc_verify_mode", cfg.OIDCVerifyMode,
 		)
+		if cfg.UserAssertionMode != "" {
+			logger.Warn("delegated user assertions enabled with cloud_run_iam; keep roles/run.invoker strictly scoped to trusted callers, remove any lingering GCHAT_SIMULATOR_SA in production, or use GCHAT_OIDC_VERIFY=strict_oidc",
+				"user_assertion_mode", cfg.UserAssertionMode,
+			)
+		}
 	}
 
 	errCh := make(chan error, 1)
@@ -156,6 +195,7 @@ func serve(
 			"oidc_verify_mode", cfg.OIDCVerifyMode,
 			"multiuser_spaces", cfg.MultiuserSpaces,
 			"allow_shared_sa_3lo", cfg.AllowSharedSA3LO,
+			"user_assertion_mode", cfg.UserAssertionMode,
 		)
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr

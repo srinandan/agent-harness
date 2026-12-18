@@ -44,11 +44,15 @@ func TestHTTPA2AClient(t *testing.T) {
 	var cardHits atomic.Int32
 	var lastAuth string
 	var lastMethod string
+	var lastAssertion string
+	var lastContinueURI string
+	var cardAssertion string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lastAuth = r.Header.Get("Authorization")
 		if r.URL.Path == "/.well-known/agent-card.json" {
 			cardHits.Add(1)
+			cardAssertion = r.Header.Get("X-User-Assertion")
 			_ = json.NewEncoder(w).Encode(AgentCard{
 				Name:        "Weather Bot",
 				Description: "Forecast assistant",
@@ -58,6 +62,8 @@ func TestHTTPA2AClient(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/a2a" {
+			lastAssertion = r.Header.Get("X-User-Assertion")
+			lastContinueURI = r.Header.Get("X-Auth-Continue-URI")
 			if r.Header.Get("A2A-Version") != "1.0" {
 				t.Errorf("missing A2A-Version header")
 			}
@@ -130,18 +136,28 @@ func TestHTTPA2AClient(t *testing.T) {
 		t.Fatalf("expected IAP Bearer token, got %q", lastAuth)
 	}
 
-	// SendMessage & CancelTask reuse cached ID token.
-	task, err := client.SendMessage(context.Background(), A2ASendRequest{Text: "weather?"})
+	// SendMessage & CancelTask reuse cached ID token and propagate assertion / continue URI.
+	task, err := client.SendMessage(context.Background(), A2ASendRequest{
+		Text:            "weather?",
+		UserAssertion:   "user-jwt-1",
+		AuthContinueURI: "https://brain.example/v1/auth/callback",
+	})
 	if err != nil || task.ID != "task_sess1_abc" || task.ContextID != "sess1" {
 		t.Fatalf("SendMessage: task=%+v err=%v", task, err)
 	}
-	if lastMethod != "SendMessage" {
-		t.Fatalf("unexpected method %q", lastMethod)
+	if lastMethod != "SendMessage" || lastAssertion != "user-jwt-1" || lastContinueURI != "https://brain.example/v1/auth/callback" {
+		t.Fatalf("unexpected SendMessage headers: method=%q assertion=%q continue=%q", lastMethod, lastAssertion, lastContinueURI)
 	}
 
-	canceled, err := client.CancelTask(context.Background(), "task_sess1_abc")
+	canceled, err := client.CancelTask(context.Background(), "task_sess1_abc", "user-jwt-2")
 	if err != nil || canceled.Status.State != TaskStateCanceled {
 		t.Fatalf("CancelTask: task=%+v err=%v", canceled, err)
+	}
+	if lastAssertion != "user-jwt-2" || lastContinueURI != "" {
+		t.Fatalf("unexpected CancelTask headers: assertion=%q continue=%q", lastAssertion, lastContinueURI)
+	}
+	if cardAssertion != "" {
+		t.Fatalf("expected FetchAgentCard to omit X-User-Assertion, got %q", cardAssertion)
 	}
 	if tokProv.calls.Load() != 1 {
 		t.Fatalf("expected 1 cached IDToken call, got %d", tokProv.calls.Load())

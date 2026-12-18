@@ -176,6 +176,67 @@ func TestLoadConfigAndValidate(t *testing.T) {
 			t.Fatalf("expected valid OIDCJWKSURL %q, got %v", okJWKS, err)
 		}
 	}
+
+	t.Run("user assertion config defaults, TTL clamping, and validation", func(t *testing.T) {
+		t.Setenv("A2A_TARGET_URL", "https://brain.example.com/")
+		t.Setenv("GCHAT_OIDC_VERIFY", OIDCVerifyStrict)
+		t.Setenv("GCHAT_HTTP_ENDPOINT", "https://adapter.example.com")
+		t.Setenv("GCHAT_ALLOWED_CALLER_EMAILS", "service-123@gcp-sa-gsuiteaddons.iam.gserviceaccount.com")
+		t.Setenv("GCHAT_USER_ASSERTION_MODE", "sa_jwt")
+		t.Setenv("GCHAT_USER_ASSERTION_TTL", "5s")
+		t.Setenv("GCHAT_AUTH_CONTINUE_URI", "https://brain.example.com/v1/auth/callback")
+		cfgLow, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig sa_jwt low ttl: %v", err)
+		}
+		if cfgLow.UserAssertionTTL != MinUserAssertionTTL {
+			t.Fatalf("TTL = %s, want clamped %s", cfgLow.UserAssertionTTL, MinUserAssertionTTL)
+		}
+		if cfgLow.UserAssertionAudience != "https://brain.example.com" || cfgLow.UserAssertionHeader != DefaultUserAssertionHeader {
+			t.Fatalf("unexpected defaults: aud=%q hdr=%q", cfgLow.UserAssertionAudience, cfgLow.UserAssertionHeader)
+		}
+
+		t.Setenv("GCHAT_USER_ASSERTION_TTL", "20m")
+		cfgHigh, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig sa_jwt high ttl: %v", err)
+		}
+		if cfgHigh.UserAssertionTTL != MaxUserAssertionTTL {
+			t.Fatalf("TTL = %s, want clamped %s", cfgHigh.UserAssertionTTL, MaxUserAssertionTTL)
+		}
+
+		t.Setenv("GCHAT_OIDC_VERIFY", OIDCVerifyNone)
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "GCHAT_OIDC_VERIFY=none") {
+			t.Fatalf("expected failure with GCHAT_OIDC_VERIFY=none, got %v", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{name: "invalid assertion mode", mutate: func(c *Config) { c.UserAssertionMode = "bogus" }, wantErr: "GCHAT_USER_ASSERTION_MODE"},
+		{name: "oidc none with user_id_token", mutate: func(c *Config) { c.OIDCVerifyMode = OIDCVerifyNone; c.UserAssertionMode = UserAssertionModeIDToken }, wantErr: "GCHAT_OIDC_VERIFY=none"},
+		{name: "forbidden Authorization assertion header", mutate: func(c *Config) { c.UserAssertionHeader = "Authorization" }, wantErr: "GCHAT_USER_ASSERTION_HEADER"},
+		{name: "forbidden IAP assertion header", mutate: func(c *Config) { c.UserAssertionHeader = "X-Goog-IAP-JWT-Assertion" }, wantErr: "GCHAT_USER_ASSERTION_HEADER"},
+		{name: "forbidden continue URI assertion header", mutate: func(c *Config) { c.UserAssertionHeader = "X-Auth-Continue-URI" }, wantErr: "GCHAT_USER_ASSERTION_HEADER"},
+		{name: "invalid SA email", mutate: func(c *Config) {
+			c.UserAssertionMode = UserAssertionModeSAJWT
+			c.UserAssertionSAEmail = "alice@example.com"
+		}, wantErr: "GCHAT_USER_ASSERTION_SA_EMAIL"},
+		{name: "invalid continue URI wildcard", mutate: func(c *Config) { c.AuthContinueURI = "https://*.example.com/cb" }, wantErr: "GCHAT_AUTH_CONTINUE_URI"},
+		{name: "invalid continue URI query", mutate: func(c *Config) { c.AuthContinueURI = "https://brain.example.com/cb?a=1" }, wantErr: "GCHAT_AUTH_CONTINUE_URI"},
+		{name: "invalid continue URI non-loopback http", mutate: func(c *Config) { c.AuthContinueURI = "http://brain.example.com/cb" }, wantErr: "GCHAT_AUTH_CONTINUE_URI"},
+	} {
+		t.Run("assertion_"+tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Validate err = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestValidateHTTPSURL(t *testing.T) {

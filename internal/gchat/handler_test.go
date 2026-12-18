@@ -45,12 +45,13 @@ func (s stubVerifier) VerifyRequest(_ context.Context, _ *http.Request) (gcpauth
 }
 
 type stubAgentClient struct {
-	mu       sync.Mutex
-	card     AgentCard
-	sendFn   func(ctx context.Context, req A2ASendRequest) (A2ATask, error)
-	cancelFn func(ctx context.Context, taskID string) (A2ATask, error)
-	sent     []A2ASendRequest
-	canceled []string
+	mu               sync.Mutex
+	card             AgentCard
+	sendFn           func(ctx context.Context, req A2ASendRequest) (A2ATask, error)
+	cancelFn         func(ctx context.Context, taskID, userAssertion string) (A2ATask, error)
+	sent             []A2ASendRequest
+	canceled         []string
+	cancelAssertions []string
 }
 
 func (s *stubAgentClient) FetchAgentCard(_ context.Context) (AgentCard, error) {
@@ -73,13 +74,14 @@ func (s *stubAgentClient) SendMessage(ctx context.Context, req A2ASendRequest) (
 	}, nil
 }
 
-func (s *stubAgentClient) CancelTask(ctx context.Context, taskID string) (A2ATask, error) {
+func (s *stubAgentClient) CancelTask(ctx context.Context, taskID, userAssertion string) (A2ATask, error) {
 	s.mu.Lock()
 	s.canceled = append(s.canceled, taskID)
+	s.cancelAssertions = append(s.cancelAssertions, userAssertion)
 	fn := s.cancelFn
 	s.mu.Unlock()
 	if fn != nil {
-		return fn(ctx, taskID)
+		return fn(ctx, taskID, userAssertion)
 	}
 	return A2ATask{ID: taskID, Status: A2ATaskStatus{State: TaskStateCanceled}}, nil
 }
@@ -1063,7 +1065,7 @@ func TestDuplicateButtonClicksGuarded(t *testing.T) {
 				Status:    A2ATaskStatus{State: TaskStateInputRequired},
 			}, nil
 		},
-		cancelFn: func(_ context.Context, taskID string) (A2ATask, error) {
+		cancelFn: func(_ context.Context, taskID, _ string) (A2ATask, error) {
 			cancelCalls.Add(1)
 			if failFirstCancel.Swap(false) {
 				return A2ATask{}, errors.New("transient cancel error")
@@ -2220,5 +2222,257 @@ func TestHandlerRoutesSetSecurityHeaders(t *testing.T) {
 	h.ServeHTTP(httpsRec, httpsReq)
 	if !strings.Contains(httpsRec.Header().Get("Strict-Transport-Security"), "max-age=") {
 		t.Errorf("expected HSTS on HTTPS, got %q", httpsRec.Header().Get("Strict-Transport-Security"))
+	}
+}
+
+type stubAssertionSigner struct {
+	mu      sync.Mutex
+	signErr error
+	signed  []string
+	evicted []string
+	cleared int
+}
+
+func (s *stubAssertionSigner) SignUserJWT(_ context.Context, cacheKey, subject string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.signErr != nil {
+		return "", s.signErr
+	}
+	s.signed = append(s.signed, cacheKey+":"+subject)
+	return "sa-jwt-for-" + subject, nil
+}
+
+func (s *stubAssertionSigner) Evict(cacheKey string) {
+	s.mu.Lock()
+	s.evicted = append(s.evicted, cacheKey)
+	s.mu.Unlock()
+}
+
+func (s *stubAssertionSigner) Clear() {
+	s.mu.Lock()
+	s.cleared++
+	s.mu.Unlock()
+}
+
+func makeUnverifiedTestJWT(header, claims map[string]any) string {
+	hb, _ := json.Marshal(header)
+	cb, _ := json.Marshal(claims)
+	return base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(cb) + ".sig"
+}
+
+func TestHandlerDelegatedAssertionsSAJWTAndActions(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.OIDCVerifyMode = OIDCVerifyStrict
+	cfg.UserAssertionMode = UserAssertionModeSAJWT
+	cfg.AuthContinueURI = "https://brain.example.com/v1/auth/callback"
+	cfg.AllowSharedSA3LO = false
+	cfg.MultiuserSpaces = true
+
+	// Missing signer fails closed.
+	if _, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: &stubAgentClient{}}); err == nil {
+		t.Fatal("expected error when AssertionSigner is nil in sa_jwt mode")
+	}
+	// OIDCVerifyNone fails closed in NewHandler too.
+	badCfg := cfg
+	badCfg.OIDCVerifyMode = OIDCVerifyNone
+	if _, err := NewHandler(HandlerDeps{Config: badCfg, Verifier: stubVerifier{}, Agent: &stubAgentClient{}, AssertionSigner: &stubAssertionSigner{}}); err == nil {
+		t.Fatal("expected error when OIDCVerifyMode=none with UserAssertionMode set")
+	}
+
+	signer := &stubAssertionSigner{}
+	var turnCount atomic.Int32
+	agent := &stubAgentClient{
+		sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+			switch turnCount.Add(1) {
+			case 1:
+				return A2ATask{
+					ID:        "task_auth_1",
+					ContextID: "ctx_1",
+					Status:    A2ATaskStatus{State: TaskStateAuthRequired},
+					Metadata: map[string]any{
+						"auth_required": map[string]any{
+							"consent_url": "https://consent.example/auth",
+						},
+					},
+				}, nil
+			case 2:
+				return A2ATask{
+					ID:        "task_auth_1",
+					ContextID: "ctx_1",
+					Status:    A2ATaskStatus{State: TaskStateCompleted},
+					Artifacts: []A2AArtifact{{Name: "response", Parts: []A2APart{{Text: "Private balance $42"}}}},
+				}, nil
+			case 3, 5:
+				return A2ATask{
+					ID:        fmt.Sprintf("task_plan_%d", turnCount.Load()),
+					ContextID: "ctx_plan",
+					Status:    A2ATaskStatus{State: TaskStateInputRequired},
+				}, nil
+			default:
+				return A2ATask{
+					ID:        req.TaskID,
+					ContextID: "ctx_plan",
+					Status:    A2ATaskStatus{State: TaskStateCompleted},
+					Artifacts: []A2AArtifact{{Name: "response", Parts: []A2APart{{Text: "Approved"}}}},
+				}, nil
+			}
+		},
+	}
+	var logBuf bytes.Buffer
+	h, err := NewHandler(HandlerDeps{
+		Config:          cfg,
+		Verifier:        stubVerifier{},
+		Agent:           agent,
+		AssertionSigner: signer,
+		Logger:          slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	routes := h.Routes()
+	alice := &User{Name: "users/1001", DisplayName: "Alice"}
+	sharedSpace := &Space{Name: "spaces/TEAM1", SpaceType: "SPACE", SingleUserBotDm: false}
+
+	// Invalid event.chat.user.name is rejected without calling Brain.
+	for _, badName := range []string{"", "users/", "users/alice", "1001", "users/123abc"} {
+		rec := postEvent(t, routes, Event{Chat: &ChatEvent{
+			User:           &User{Name: badName},
+			MessagePayload: &MessagePayload{Space: sharedSpace, Message: &IncomingMessage{Text: "hi"}},
+		}})
+		if rec.Code != http.StatusOK || len(agent.sent) != 0 {
+			t.Fatalf("bad user %q: code=%d sent=%d", badName, rec.Code, len(agent.sent))
+		}
+	}
+
+	// 1. SendMessage in shared space receives auth_required card (allow3LO=true) with privateMessageViewer set.
+	rec1 := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:           alice,
+		MessagePayload: &MessagePayload{Space: sharedSpace, Message: &IncomingMessage{Text: "show portfolio"}},
+	}})
+	msg1 := decodeSync(t, rec1).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	if msg1.PrivateMessageViewer == nil || msg1.PrivateMessageViewer.Name != "users/1001" {
+		t.Fatalf("expected privateMessageViewer=users/1001 in shared space, got %+v", msg1.PrivateMessageViewer)
+	}
+	if len(msg1.CardsV2) != 1 || len(msg1.CardsV2[0].Card.Sections[0].Widgets) < 2 {
+		t.Fatalf("expected auth_required card, got %+v", msg1)
+	}
+	btns := msg1.CardsV2[0].Card.Sections[0].Widgets[1].ButtonList.Buttons
+	if len(btns) != 2 || btns[0].OnClick.OpenLink.URL != "https://consent.example/auth" {
+		t.Fatalf("unexpected auth_required buttons: %+v", btns)
+	}
+	localAuthID := btns[1].OnClick.Action.Parameters[1].Value
+
+	// 2. actionAuthResume propagates assertion + continue URI and marks final reply private.
+	rec2 := postEvent(t, routes, Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionAuthResume, "task_id": localAuthID}},
+		Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: sharedSpace}},
+	})
+	msg2 := decodeSync(t, rec2).HostAppDataAction.ChatDataAction.UpdateMessageAction.Message
+	if msg2.Text != "Private balance $42" || msg2.PrivateMessageViewer == nil || msg2.PrivateMessageViewer.Name != "users/1001" {
+		t.Fatalf("unexpected resume reply: %+v", msg2)
+	}
+
+	// 3. actionPlanApprove propagates assertion.
+	dm := &Space{Name: "spaces/DM1", SingleUserBotDm: true}
+	rec3 := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:           alice,
+		MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "plan"}},
+	}})
+	msg3 := decodeSync(t, rec3).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	if msg3.PrivateMessageViewer != nil {
+		t.Fatalf("expected nil privateMessageViewer in 1:1 DM, got %+v", msg3.PrivateMessageViewer)
+	}
+	localPlanID := msg3.CardsV2[0].Card.Sections[0].Widgets[1].ButtonList.Buttons[0].OnClick.Action.Parameters[1].Value
+	postEvent(t, routes, Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanApprove, "task_id": localPlanID}},
+		Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+	})
+
+	// 4. actionPlanReject propagates assertion to CancelTask.
+	rec4 := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:           alice,
+		MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "plan 2"}},
+	}})
+	msg4 := decodeSync(t, rec4).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	localPlanID2 := msg4.CardsV2[0].Card.Sections[0].Widgets[1].ButtonList.Buttons[0].OnClick.Action.Parameters[1].Value
+	postEvent(t, routes, Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanReject, "task_id": localPlanID2}},
+		Chat:              &ChatEvent{User: alice, ButtonClickedPayload: &ButtonClickedPayload{Space: dm}},
+	})
+
+	if len(agent.sent) != 5 {
+		t.Fatalf("expected 5 SendMessage calls, got %d", len(agent.sent))
+	}
+	for i, s := range agent.sent {
+		if s.UserAssertion != "sa-jwt-for-1001" || s.AuthContinueURI != cfg.AuthContinueURI {
+			t.Fatalf("sent[%d] assertion=%q continue=%q", i, s.UserAssertion, s.AuthContinueURI)
+		}
+	}
+	if len(agent.cancelAssertions) != 1 || agent.cancelAssertions[0] != "sa-jwt-for-1001" {
+		t.Fatalf("cancelAssertions = %v, want [sa-jwt-for-1001]", agent.cancelAssertions)
+	}
+
+	// 5. RemovedFromSpace evicts single user in DM and clears cache in shared space.
+	postEvent(t, routes, Event{Chat: &ChatEvent{User: alice, RemovedFromSpacePayload: &RemovedFromSpacePayload{Space: dm}}})
+	postEvent(t, routes, Event{Chat: &ChatEvent{User: alice, RemovedFromSpacePayload: &RemovedFromSpacePayload{Space: sharedSpace}}})
+	if len(signer.evicted) != 1 || signer.evicted[0] != "users/1001" || signer.cleared != 1 {
+		t.Fatalf("unexpected eviction state: evicted=%v cleared=%d", signer.evicted, signer.cleared)
+	}
+
+	// 6. Logs never contain raw assertions or user names.
+	if logs := logBuf.String(); strings.Contains(logs, "sa-jwt-for-1001") || strings.Contains(logs, "users/1001") {
+		t.Fatalf("logs leaked sensitive assertion/user info: %s", logs)
+	}
+}
+
+func TestHandlerUserIDTokenMode(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.OIDCVerifyMode = OIDCVerifyStrict
+	cfg.UserAssertionMode = UserAssertionModeIDToken
+	agent := &stubAgentClient{}
+	var logBuf bytes.Buffer
+	h, err := NewHandler(HandlerDeps{
+		Config:   cfg,
+		Verifier: stubVerifier{},
+		Agent:    agent,
+		Logger:   slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	routes := h.Routes()
+	alice := &User{Name: "users/1001"}
+	dm := &Space{Name: "spaces/DM1", SingleUserBotDm: true}
+
+	// Missing token rejected.
+	postEvent(t, routes, Event{Chat: &ChatEvent{User: alice, MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "hi"}}}})
+	// Mismatched sub rejected.
+	wrongTok := makeUnverifiedTestJWT(map[string]any{"alg": "RS256"}, map[string]any{"sub": "2002"})
+	postEvent(t, routes, Event{
+		AuthorizationEventObject: &AuthorizationEventObject{UserIDToken: wrongTok},
+		Chat:                     &ChatEvent{User: alice, MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "hi"}}},
+	})
+	// alg=none rejected.
+	noneTok := makeUnverifiedTestJWT(map[string]any{"alg": "none"}, map[string]any{"sub": "1001"})
+	postEvent(t, routes, Event{
+		AuthorizationEventObject: &AuthorizationEventObject{UserIDToken: noneTok},
+		Chat:                     &ChatEvent{User: alice, MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "hi"}}},
+	})
+	if len(agent.sent) != 0 {
+		t.Fatalf("expected 0 Brain calls for invalid/missing/mismatched user_id_token, got %d", len(agent.sent))
+	}
+
+	// Matching sub forwarded intact and never logged.
+	goodTok := makeUnverifiedTestJWT(map[string]any{"alg": "RS256"}, map[string]any{"sub": "1001"})
+	postEvent(t, routes, Event{
+		AuthorizationEventObject: &AuthorizationEventObject{UserIDToken: goodTok},
+		Chat:                     &ChatEvent{User: alice, MessagePayload: &MessagePayload{Space: dm, Message: &IncomingMessage{Text: "hi"}}},
+	})
+	if len(agent.sent) != 1 || agent.sent[0].UserAssertion != goodTok {
+		t.Fatalf("expected matching user_id_token forwarded, got %+v", agent.sent)
+	}
+	if logs := logBuf.String(); strings.Contains(logs, goodTok) || strings.Contains(logs, wrongTok) {
+		t.Fatalf("logs leaked user_id_token: %s", logs)
 	}
 }
