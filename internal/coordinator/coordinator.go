@@ -188,6 +188,7 @@ type TurnOptions struct {
 	PlanDecision        *PlanDecision
 	Caller              auth.CallerIdentity
 	ForwardedHeaders    map[string]string `json:"-"`
+	ContinueURI         string            `json:"-"`
 }
 
 // RunTurnRequest configures an end-to-end locked turn executed via RunTurn.
@@ -962,6 +963,7 @@ func (c *Coordinator) executeTurnWithBaseline(
 		refreshSession:   opts.RefreshProviders,
 		caller:           opts.Caller,
 		forwardedHeaders: opts.ForwardedHeaders,
+		continueURI:      opts.ContinueURI,
 		bufferTextDeltas: c.deps.Guardrail.Enabled() || c.hasRequiredOutputSchema(),
 		cb:               cb,
 		budget:           budget,
@@ -1014,6 +1016,7 @@ func (c *Coordinator) executeTurnWithBaseline(
 		memories:         memories,
 		caller:           opts.Caller,
 		forwardedHeaders: opts.ForwardedHeaders,
+		continueURI:      opts.ContinueURI,
 		cb:               cb,
 		budget:           budget,
 		usage:            phase.result.Usage,

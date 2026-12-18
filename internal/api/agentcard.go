@@ -127,8 +127,13 @@ type a2aCardSkill struct {
 }
 
 func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Vary", "Authorization, X-Goog-IAP-JWT-Assertion, Host, X-Forwarded-Proto")
-	schemeKey, httpScheme, _, authenticated, _ := s.authenticateA2A(r)
+	w.Header().Set("Vary", "Authorization, X-Goog-IAP-JWT-Assertion, "+s.userAssertionHeader()+", Host, X-Forwarded-Proto")
+	schemeKey, httpScheme, caller, authenticated, _ := s.authenticateA2A(r)
+	if authenticated && s.deps.DirectCallerCallbackOnly && !caller.Delegated {
+		authenticated = false
+		schemeKey = ""
+		httpScheme = a2aHTTPAuthSecurityScheme{}
+	}
 	if authenticated {
 		w.Header().Set("Cache-Control", "private, no-store")
 	} else {
@@ -141,10 +146,14 @@ func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	schemeKey, httpScheme, _, authenticated, authErr := s.authenticateA2A(r)
+	schemeKey, httpScheme, caller, authenticated, authErr := s.authenticateA2A(r)
 	if !authenticated {
 		if errors.Is(authErr, errUntrustedAssertionCaller) {
 			writeError(w, http.StatusForbidden, "untrusted_assertion_caller", "caller is not authorized to supply delegated user assertions")
+			return
+		}
+		if errors.Is(authErr, errAmbiguousAssertionCaller) {
+			writeError(w, http.StatusForbidden, "ambiguous_assertion_caller", errAmbiguousAssertionCaller.Error())
 			return
 		}
 		if errors.Is(authErr, errMissingUserAssertion) {
@@ -159,6 +168,10 @@ func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request)
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "Authorization header is required for extended agent card")
+		return
+	}
+	if s.deps.DirectCallerCallbackOnly && !caller.Delegated {
+		writeError(w, http.StatusForbidden, "direct_caller_forbidden", directCallerForbiddenMessage)
 		return
 	}
 	card := s.buildAgentCardWithAuth(r, true, schemeKey, httpScheme, authenticated)

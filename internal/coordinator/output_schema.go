@@ -70,6 +70,7 @@ type requiredOutputCheckParams struct {
 	memories         []state.Memory
 	caller           auth.CallerIdentity
 	forwardedHeaders map[string]string
+	continueURI      string
 	cb               TurnCallbacks
 	budget           *turnBudget
 	usage            brain.TokenUsage
@@ -142,6 +143,7 @@ func (c *Coordinator) ensureRequiredStructuredOutput(
 			refreshSession:   false,
 			caller:           p.caller,
 			forwardedHeaders: p.forwardedHeaders,
+			continueURI:      p.continueURI,
 			bufferTextDeltas: true,
 			cb:               p.cb,
 			budget:           p.budget,

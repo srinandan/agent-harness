@@ -15,7 +15,10 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/url"
@@ -25,11 +28,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/state"
 )
+
+// TrustedAssertionCaller configures per-caller verification rules for delegated
+// X-User-Assertion headers (OBO_TRUSTED_ASSERTION_CALLERS).
+type TrustedAssertionCaller struct {
+	Subject  string
+	Mode     string // "iap", "oidc", or "sa_jwt"
+	Audience string
+	JWKSURL  string
+	MaxTTL   time.Duration
+}
 
 // Config holds validated runtime settings for the control plane.
 type Config struct {
@@ -122,6 +136,9 @@ type Config struct {
 	OBOUserAssertionJWTAudience    string
 	OBOUserAssertionJWKSURL        string
 	OBOTrustedAssertionSubjects    []string
+	OBOTrustedAssertionCallers     []TrustedAssertionCaller
+	OBOAllowedContinueURIs         []string
+	OBODirectCallerCallbackOnly    bool
 	TurnTimeout                    time.Duration
 	MaxToolCallsPerTurn            int
 	MaxTokensPerTurn               int
@@ -372,12 +389,54 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("invalid OBO_USER_ASSERTION_MODE %q: must be \"oidc\" or \"iap\"", userAssertionMode)
 	}
 	userAssertionAud := strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWT_AUDIENCE"))
-	trustedAssertionSubjects := parseCSVEnv(getenv("OBO_TRUSTED_ASSERTION_SUBJECTS"))
+	rawTrustedSubjects := strings.TrimSpace(getenv("OBO_TRUSTED_ASSERTION_SUBJECTS"))
+	trustedAssertionSubjects := parseCSVEnv(rawTrustedSubjects)
+	rawTrustedCallers := strings.TrimSpace(getenv("OBO_TRUSTED_ASSERTION_CALLERS"))
+	if rawTrustedCallers != "" && rawTrustedSubjects != "" {
+		return Config{}, fmt.Errorf("OBO_TRUSTED_ASSERTION_CALLERS and OBO_TRUSTED_ASSERTION_SUBJECTS cannot both be set")
+	}
 	if (len(trustedAssertionSubjects) > 0) != (userAssertionAud != "") {
 		return Config{}, fmt.Errorf("OBO_TRUSTED_ASSERTION_SUBJECTS and OBO_USER_ASSERTION_JWT_AUDIENCE must either both be set or both be empty")
 	}
 	if len(trustedAssertionSubjects) > 0 && callerAud == "" && iapAud == "" {
 		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required when OBO_TRUSTED_ASSERTION_SUBJECTS and OBO_USER_ASSERTION_JWT_AUDIENCE are set")
+	}
+	oboUserAssertionJWKSURL := strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWKS_URL"))
+	trustedAssertionCallers, err := parseTrustedAssertionCallers(rawTrustedCallers)
+	if err != nil {
+		return Config{}, err
+	}
+	if len(trustedAssertionCallers) > 0 && callerAud == "" && iapAud == "" {
+		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required when OBO_TRUSTED_ASSERTION_CALLERS is set")
+	}
+	if oboProvider == "sts" {
+		for i, entry := range trustedAssertionCallers {
+			if entry.Mode == "sa_jwt" {
+				return Config{}, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d]: mode \"sa_jwt\" is not supported when OBO_PROVIDER=sts", i)
+			}
+		}
+	}
+	if rawTrustedCallers == "" && len(trustedAssertionSubjects) > 0 {
+		trustedAssertionCallers = make([]TrustedAssertionCaller, 0, len(trustedAssertionSubjects))
+		for _, subj := range trustedAssertionSubjects {
+			trustedAssertionCallers = append(trustedAssertionCallers, TrustedAssertionCaller{
+				Subject:  subj,
+				Mode:     userAssertionMode,
+				Audience: userAssertionAud,
+				JWKSURL:  oboUserAssertionJWKSURL,
+			})
+		}
+	}
+	oboAllowedContinueURIs, err := parseAllowedContinueURIs(getenv("OBO_ALLOWED_CONTINUE_URIS"), onCloudRun)
+	if err != nil {
+		return Config{}, err
+	}
+	oboDirectCallerCallbackOnly, err := parseBoolEnv(getenv, "OBO_DIRECT_CALLER_CALLBACK_ONLY", false)
+	if err != nil {
+		return Config{}, err
+	}
+	if oboDirectCallerCallbackOnly && len(trustedAssertionCallers) == 0 {
+		return Config{}, fmt.Errorf("OBO_DIRECT_CALLER_CALLBACK_ONLY=true requires at least one trusted assertion caller (OBO_TRUSTED_ASSERTION_CALLERS or OBO_TRUSTED_ASSERTION_SUBJECTS)")
 	}
 
 	allowedOrigins, err := parseAllowedOrigins(getenv("ALLOWED_ORIGINS"))
@@ -460,7 +519,6 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	a2aJWKSURL := strings.TrimSpace(getenv("A2A_JWKS_URL"))
 	iapJWKSURL := strings.TrimSpace(getenv("IAP_JWKS_URL"))
 	oboAuthManagerBaseURL := strings.TrimSpace(getenv("OBO_AUTH_MANAGER_BASE_URL"))
-	oboUserAssertionJWKSURL := strings.TrimSpace(getenv("OBO_USER_ASSERTION_JWKS_URL"))
 	wsFirestoreBaseURL := strings.TrimSpace(getenv("WORKSPACE_FIRESTORE_BASE_URL"))
 
 	for _, ep := range []struct {
@@ -580,6 +638,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OBOUserAssertionJWTAudience:    userAssertionAud,
 		OBOUserAssertionJWKSURL:        oboUserAssertionJWKSURL,
 		OBOTrustedAssertionSubjects:    trustedAssertionSubjects,
+		OBOTrustedAssertionCallers:     trustedAssertionCallers,
+		OBOAllowedContinueURIs:         oboAllowedContinueURIs,
+		OBODirectCallerCallbackOnly:    oboDirectCallerCallbackOnly,
 		TurnTimeout:                    turnTimeout,
 		MaxToolCallsPerTurn:            maxToolCallsPerTurn,
 		MaxTokensPerTurn:               maxTokensPerTurn,
@@ -640,6 +701,119 @@ func resolveRegionalLocation(getenv func(string) string, primaryKey string) stri
 		return loc
 	}
 	return "us-central1"
+}
+
+type rawTrustedAssertionCaller struct {
+	Subject  string `json:"subject"`
+	Mode     string `json:"mode"`
+	Audience string `json:"audience"`
+	JWKSURL  string `json:"jwks_url"`
+	MaxTTL   string `json:"max_ttl"`
+}
+
+func parseTrustedAssertionCallers(raw string) ([]TrustedAssertionCaller, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(trimmed, "[") {
+		return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS: must be a JSON array")
+	}
+	dec := json.NewDecoder(bytes.NewBufferString(trimmed))
+	dec.DisallowUnknownFields()
+	var entries []rawTrustedAssertionCaller
+	if err := dec.Decode(&entries); err != nil {
+		return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS: unexpected trailing data")
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(entries))
+	out := make([]TrustedAssertionCaller, 0, len(entries))
+	for i, entry := range entries {
+		subject := strings.TrimSpace(entry.Subject)
+		if subject == "" {
+			return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d]: subject is required", i)
+		}
+		dedupKey := trustedCallerDedupKey(subject)
+		if _, dup := seen[dedupKey]; dup {
+			return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d]: duplicate subject %q", i, subject)
+		}
+		seen[dedupKey] = struct{}{}
+
+		mode := strings.ToLower(strings.TrimSpace(entry.Mode))
+		if mode != "iap" && mode != "oidc" && mode != "sa_jwt" {
+			return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d]: mode %q must be \"iap\", \"oidc\", or \"sa_jwt\"", i, entry.Mode)
+		}
+		if mode == "sa_jwt" && !gcpauth.IsServiceAccountEmail(subject) {
+			return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d]: sa_jwt mode requires a valid service account email subject", i)
+		}
+		audience := strings.TrimSpace(entry.Audience)
+		if audience == "" {
+			return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d]: audience is required", i)
+		}
+		jwksURL := strings.TrimSpace(entry.JWKSURL)
+		if jwksURL != "" {
+			if err := validateEndpointURL(jwksURL, fmt.Sprintf("OBO_TRUSTED_ASSERTION_CALLERS[%d].jwks_url", i)); err != nil {
+				return nil, err
+			}
+		}
+		var maxTTL time.Duration
+		if rawTTL := strings.TrimSpace(entry.MaxTTL); rawTTL != "" {
+			if mode != "sa_jwt" {
+				return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d]: max_ttl is only supported for mode \"sa_jwt\"", i)
+			}
+			d, err := parsePositiveDuration(rawTTL, fmt.Sprintf("OBO_TRUSTED_ASSERTION_CALLERS[%d].max_ttl", i))
+			if err != nil {
+				return nil, err
+			}
+			if d > gcpauth.MaxAllowedServiceAccountJWTMaxTTL {
+				return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d].max_ttl %s: must not exceed %s", i, d, gcpauth.MaxAllowedServiceAccountJWTMaxTTL)
+			}
+			maxTTL = d
+		}
+		out = append(out, TrustedAssertionCaller{
+			Subject:  subject,
+			Mode:     mode,
+			Audience: audience,
+			JWKSURL:  jwksURL,
+			MaxTTL:   maxTTL,
+		})
+	}
+	return out, nil
+}
+
+func trustedCallerDedupKey(subject string) string {
+	if strings.Contains(subject, "@") {
+		return "email:" + strings.ToLower(subject)
+	}
+	return "sub:" + auth.CanonicalGoogleSubject(subject)
+}
+
+func parseAllowedContinueURIs(raw string, onCloudRun bool) ([]string, error) {
+	items := parseCSVEnv(raw)
+	if len(items) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if err := gcpauth.ValidateContinueURI(item); err != nil {
+			return nil, fmt.Errorf("invalid OBO_ALLOWED_CONTINUE_URIS entry %q: %w", item, err)
+		}
+		if onCloudRun && strings.HasPrefix(strings.ToLower(item), "http://") {
+			return nil, fmt.Errorf("invalid OBO_ALLOWED_CONTINUE_URIS entry %q: http:// is disallowed on Cloud Run (must use https://)", item)
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out, nil
 }
 
 func parseCSVEnv(raw string) []string {

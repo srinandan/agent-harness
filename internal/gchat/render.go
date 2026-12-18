@@ -293,19 +293,20 @@ func RenderWorkingCard(actionURL, cardTitle, localTaskID, threadName string, ela
 
 // RenderTaskOutcome renders an A2A v1.0 Task into a Google Chat OutgoingMessage
 // with Markdown text and optional Card v2 widgets for plans, data, or files.
-// TASK_STATE_AUTH_REQUIRED fails closed unless allowSharedSA3LO is opted in.
+// TASK_STATE_AUTH_REQUIRED fails closed unless 3LO is enabled via
+// GCHAT_ALLOW_SHARED_SA_3LO or delegated user assertions.
 func RenderTaskOutcome(task A2ATask, actionURL, cardTitle, localTaskID, threadName string) OutgoingMessage {
 	return renderTaskOutcome(task, actionURL, cardTitle, localTaskID, threadName, false)
 }
 
-func renderTaskOutcome(task A2ATask, actionURL, cardTitle, localTaskID, threadName string, allowSharedSA3LO bool) OutgoingMessage {
+func renderTaskOutcome(task A2ATask, actionURL, cardTitle, localTaskID, threadName string, allow3LO bool) OutgoingMessage {
 	title := cardTitle
 	if strings.TrimSpace(title) == "" {
 		title = "Agent Harness"
 	}
 	switch task.Status.State {
 	case TaskStateAuthRequired:
-		if !allowSharedSA3LO {
+		if !allow3LO {
 			return renderAuthDisabledMessage(threadName)
 		}
 		return renderAuthRequiredCard(task, actionURL, title, localTaskID, threadName)
@@ -343,7 +344,7 @@ func renderAuthDisabledMessage(threadName string) OutgoingMessage {
 }
 
 // renderAuthRequiredCard renders a Card v2 3LO consent prompt. Callers must
-// ensure AllowSharedSA3LO is enabled before invoking it.
+// ensure 3LO is enabled (delegated user assertions or AllowSharedSA3LO) first.
 func renderAuthRequiredCard(task A2ATask, actionURL, cardTitle, localTaskID, threadName string) OutgoingMessage {
 	consentURL := extractConsentURL(task.Metadata)
 	statusText := extractTaskText(task)

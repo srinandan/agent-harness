@@ -60,25 +60,35 @@ type TokenVerifier interface {
 	Verify(ctx context.Context, rawToken string) (auth.CallerIdentity, error)
 }
 
+// TrustedAssertionCaller binds an allowlisted caller subject or verified email
+// to the exact TokenVerifier used to verify its delegated X-User-Assertion.
+type TrustedAssertionCaller struct {
+	Subject  string
+	Verifier TokenVerifier
+}
+
 // Dependencies configures the thin HTTP/SSE and A2A transport server.
 type Dependencies struct {
 	Coordinator *coordinator.Coordinator
 
 	// HTTP / A2A transport settings
-	Logger                   *slog.Logger
-	Telemetry                *telemetry.Provider
-	A2ATokenVerifier         TokenVerifier
-	IAPTokenVerifier         TokenVerifier
-	UserAssertionVerifier    TokenVerifier
-	TrustedAssertionCallers  []string
-	UserAssertionHeader      string
-	ForwardedHeaderAllowlist []string
-	AgentName                string
-	AgentDescription         string
-	AgentCard                *AgentCardTemplate
-	ExtendedAgentCard        *AgentCardTemplate
-	PublicBaseURL            string
-	AllowedOrigins           []string
+	Logger                    *slog.Logger
+	Telemetry                 *telemetry.Provider
+	A2ATokenVerifier          TokenVerifier
+	IAPTokenVerifier          TokenVerifier
+	UserAssertionVerifier     TokenVerifier
+	TrustedAssertionCallers   []string
+	TrustedAssertionVerifiers []TrustedAssertionCaller
+	UserAssertionHeader       string
+	AllowedContinueURIs       []string
+	DirectCallerCallbackOnly  bool
+	ForwardedHeaderAllowlist  []string
+	AgentName                 string
+	AgentDescription          string
+	AgentCard                 *AgentCardTemplate
+	ExtendedAgentCard         *AgentCardTemplate
+	PublicBaseURL             string
+	AllowedOrigins            []string
 }
 
 type taskCacheKey struct {
@@ -89,10 +99,12 @@ type taskCacheKey struct {
 // Server serves the headless REST + SSE control plane API and A2A endpoint,
 // delegating session and turn orchestration to internal/coordinator.
 type Server struct {
-	deps             Dependencies
-	coord            *coordinator.Coordinator
-	mux              *http.ServeMux
-	forwardedHeaders []string
+	deps                      Dependencies
+	coord                     *coordinator.Coordinator
+	mux                       *http.ServeMux
+	forwardedHeaders          []string
+	trustedAssertionVerifiers []TrustedAssertionCaller
+	allowedContinueURIs       map[string]struct{}
 
 	taskMu     sync.RWMutex
 	tasks      map[taskCacheKey]trackedA2ATask
@@ -120,7 +132,9 @@ func NewServer(deps Dependencies) *Server {
 		taskMisses:  make(map[taskCacheKey]time.Time),
 		activeTasks: make(map[taskCacheKey]*activeA2ATask),
 	}
-	s.forwardedHeaders = filterForwardedHeaderAllowlist(deps.ForwardedHeaderAllowlist, s.userAssertionHeader())
+	s.trustedAssertionVerifiers = normalizeTrustedAssertionVerifiers(deps)
+	s.allowedContinueURIs = normalizeAllowedContinueURIs(deps.AllowedContinueURIs)
+	s.forwardedHeaders = filterForwardedHeaderAllowlist(deps.ForwardedHeaderAllowlist, s.userAssertionHeader(), auth.AuthContinueURIHeader)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
 	s.mux.HandleFunc("GET /.well-known/agent-card.json", s.handleAgentCard)
@@ -215,7 +229,8 @@ func isMutatingMethod(method string) bool {
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if s.hasCallerVerifier() {
-		if _, authenticated, _ := s.authenticateCaller(r); !authenticated {
+		caller, authenticated, _ := s.authenticateCaller(r)
+		if !authenticated || (s.deps.DirectCallerCallbackOnly && !caller.Delegated) {
 			writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 			return
 		}
@@ -541,6 +556,15 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	continueURI, err := s.extractAuthContinueURI(r, caller)
+	if err != nil {
+		if errors.Is(err, errForbiddenContinueURI) {
+			writeError(w, http.StatusForbidden, "forbidden", err.Error())
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	if !requireJSONContentType(w, r, false) {
 		return
 	}
@@ -623,6 +647,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			PlanDecision:        planDecision,
 			Caller:              caller,
 			ForwardedHeaders:    forwardedHeaders,
+			ContinueURI:         continueURI,
 		},
 		BeforeStream: func(_ state.Session) error {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -736,7 +761,7 @@ type authFinalizeRequest struct {
 }
 
 func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
-	caller, ok := s.requireRESTCaller(w, r)
+	caller, ok := s.requireRESTCallerAllowDirect(w, r)
 	if !ok {
 		return
 	}
@@ -831,7 +856,7 @@ const authCallbackSuccessHTML = `<!doctype html>
 </html>`
 
 func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
-	caller, ok := s.requireRESTCaller(w, r)
+	caller, ok := s.requireRESTCallerAllowDirect(w, r)
 	if !ok {
 		return
 	}
@@ -918,11 +943,16 @@ func (s *Server) userAssertionHeader() string {
 	return "X-User-Assertion"
 }
 
-func filterForwardedHeaderAllowlist(allowlist []string, assertionHeader string) []string {
+func filterForwardedHeaderAllowlist(allowlist []string, reservedHeaders ...string) []string {
 	if len(allowlist) == 0 {
 		return nil
 	}
-	reservedAssertion := strings.TrimSpace(assertionHeader)
+	reserved := make([]string, 0, len(reservedHeaders))
+	for _, r := range reservedHeaders {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			reserved = append(reserved, trimmed)
+		}
+	}
 	seen := make(map[string]struct{}, len(allowlist))
 	out := make([]string, 0, len(allowlist))
 	for _, raw := range allowlist {
@@ -930,7 +960,14 @@ func filterForwardedHeaderAllowlist(allowlist []string, assertionHeader string) 
 		if err != nil {
 			continue
 		}
-		if reservedAssertion != "" && strings.EqualFold(canon, reservedAssertion) {
+		blocked := false
+		for _, r := range reserved {
+			if strings.EqualFold(canon, r) {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
 			continue
 		}
 		if _, dup := seen[canon]; dup {
@@ -944,6 +981,49 @@ func filterForwardedHeaderAllowlist(allowlist []string, assertionHeader string) 
 	}
 	slices.Sort(out)
 	return out
+}
+
+func normalizeAllowedContinueURIs(raw []string) map[string]struct{} {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(raw))
+	for _, u := range raw {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			out[trimmed] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (s *Server) extractAuthContinueURI(r *http.Request, caller auth.CallerIdentity) (string, error) {
+	vals := r.Header.Values(auth.AuthContinueURIHeader)
+	if len(vals) == 0 {
+		return "", nil
+	}
+	if len(vals) > 1 {
+		s.deps.Logger.WarnContext(r.Context(), "multiple auth continue URI headers rejected",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return "", errMultipleContinueURI
+	}
+	uri := strings.TrimSpace(vals[0])
+	if uri == "" {
+		return "", nil
+	}
+	if !caller.Delegated {
+		s.deps.Logger.WarnContext(r.Context(), "untrusted caller attempted to supply X-Auth-Continue-URI",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return "", errForbiddenContinueURI
+	}
+	if _, ok := s.allowedContinueURIs[uri]; !ok {
+		s.deps.Logger.WarnContext(r.Context(), "unlisted X-Auth-Continue-URI rejected",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return "", errUnlistedContinueURI
+	}
+	return uri, nil
 }
 
 func (s *Server) extractForwardedHeaders(r *http.Request, caller auth.CallerIdentity, authenticated bool) (map[string]string, error) {
@@ -983,6 +1063,14 @@ func (s *Server) extractForwardedHeaders(r *http.Request, caller auth.CallerIden
 }
 
 func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth.CallerIdentity, bool) {
+	return s.requireRESTCallerWithPolicy(w, r, false)
+}
+
+func (s *Server) requireRESTCallerAllowDirect(w http.ResponseWriter, r *http.Request) (auth.CallerIdentity, bool) {
+	return s.requireRESTCallerWithPolicy(w, r, true)
+}
+
+func (s *Server) requireRESTCallerWithPolicy(w http.ResponseWriter, r *http.Request, allowDirect bool) (auth.CallerIdentity, bool) {
 	caller, authenticated, authErr := s.authenticateCaller(r)
 	if !s.hasCallerVerifier() {
 		return caller, true
@@ -990,6 +1078,10 @@ func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth
 	if !authenticated {
 		if errors.Is(authErr, errUntrustedAssertionCaller) {
 			writeError(w, http.StatusForbidden, "untrusted_assertion_caller", "caller is not authorized to supply delegated user assertions")
+			return auth.CallerIdentity{}, false
+		}
+		if errors.Is(authErr, errAmbiguousAssertionCaller) {
+			writeError(w, http.StatusForbidden, "ambiguous_assertion_caller", errAmbiguousAssertionCaller.Error())
 			return auth.CallerIdentity{}, false
 		}
 		if errors.Is(authErr, errMissingUserAssertion) {
@@ -1004,6 +1096,10 @@ func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "caller authentication token is required")
+		return auth.CallerIdentity{}, false
+	}
+	if !allowDirect && s.deps.DirectCallerCallbackOnly && !caller.Delegated {
+		writeError(w, http.StatusForbidden, "direct_caller_forbidden", directCallerForbiddenMessage)
 		return auth.CallerIdentity{}, false
 	}
 	return caller, true
@@ -1068,23 +1164,36 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 	if len(assertionValues) == 1 {
 		delegatedAssertion = stripBearerScheme(assertionValues[0])
 	}
+	assertionVerifier, trustedCaller, ambiguousCaller := matchTrustedAssertionCaller(caller, s.trustedAssertionVerifiers)
+	if ambiguousCaller {
+		s.deps.Logger.WarnContext(r.Context(), "caller matched multiple trusted assertion verifier entries",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return auth.CallerIdentity{}, false, errAmbiguousAssertionCaller
+	}
 	if delegatedAssertion != "" {
-		if s.deps.UserAssertionVerifier == nil || len(s.deps.TrustedAssertionCallers) == 0 || !isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
+		if !trustedCaller || assertionVerifier == nil {
 			s.deps.Logger.WarnContext(r.Context(), "untrusted caller attempted delegated user assertion",
 				"caller_subject_hash", auth.SubjectHash(caller.Subject),
 			)
 			return auth.CallerIdentity{}, false, errUntrustedAssertionCaller
 		}
-		delegatedCaller, verifyErr := s.deps.UserAssertionVerifier.Verify(r.Context(), delegatedAssertion)
+		delegatedCaller, verifyErr := assertionVerifier.Verify(r.Context(), delegatedAssertion)
 		if verifyErr != nil {
 			s.deps.Logger.WarnContext(r.Context(), "delegated user assertion verification failed", "error", verifyErr)
 			return auth.CallerIdentity{}, false, verifyErr
+		}
+		delegatorSubject := caller.Subject
+		if delegatorSubject == "" {
+			delegatorSubject = caller.Email
 		}
 		caller.Subject = delegatedCaller.Subject
 		caller.Email = delegatedCaller.Email
 		caller.EmailVerified = delegatedCaller.EmailVerified
 		caller.Assertion = delegatedAssertion
-	} else if s.deps.UserAssertionVerifier != nil && len(s.deps.TrustedAssertionCallers) > 0 && isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
+		caller.Delegated = true
+		caller.DelegatorSubject = delegatorSubject
+	} else if trustedCaller && assertionVerifier != nil {
 		s.deps.Logger.WarnContext(r.Context(), "trusted assertion caller omitted delegated user assertion",
 			"caller_subject_hash", auth.SubjectHash(caller.Subject),
 		)
@@ -1096,21 +1205,61 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 	return caller, true, nil
 }
 
-func isTrustedAssertionCaller(caller auth.CallerIdentity, allowlist []string) bool {
-	callerCanonSub := auth.CanonicalGoogleSubject(caller.Subject)
-	for _, entry := range allowlist {
-		e := strings.TrimSpace(entry)
-		if e == "" {
+func normalizeTrustedAssertionVerifiers(deps Dependencies) []TrustedAssertionCaller {
+	if len(deps.TrustedAssertionVerifiers) > 0 {
+		out := make([]TrustedAssertionCaller, 0, len(deps.TrustedAssertionVerifiers))
+		for _, entry := range deps.TrustedAssertionVerifiers {
+			subj := strings.TrimSpace(entry.Subject)
+			if subj == "" || entry.Verifier == nil {
+				continue
+			}
+			out = append(out, TrustedAssertionCaller{Subject: subj, Verifier: entry.Verifier})
+		}
+		return out
+	}
+	if deps.UserAssertionVerifier == nil || len(deps.TrustedAssertionCallers) == 0 {
+		return nil
+	}
+	out := make([]TrustedAssertionCaller, 0, len(deps.TrustedAssertionCallers))
+	for _, raw := range deps.TrustedAssertionCallers {
+		subj := strings.TrimSpace(raw)
+		if subj == "" {
 			continue
 		}
-		if e == caller.Subject || (callerCanonSub != "" && auth.CanonicalGoogleSubject(e) == callerCanonSub) {
-			return true
-		}
-		if caller.EmailVerified && caller.Email != "" && strings.EqualFold(e, caller.Email) {
-			return true
-		}
+		out = append(out, TrustedAssertionCaller{Subject: subj, Verifier: deps.UserAssertionVerifier})
 	}
-	return false
+	return out
+}
+
+func matchTrustedAssertionCaller(caller auth.CallerIdentity, entries []TrustedAssertionCaller) (TokenVerifier, bool, bool) {
+	if len(entries) == 0 {
+		return nil, false, false
+	}
+	callerCanonSub := auth.CanonicalGoogleSubject(caller.Subject)
+	var (
+		matched TokenVerifier
+		count   int
+	)
+	for _, entry := range entries {
+		e := strings.TrimSpace(entry.Subject)
+		if e == "" || entry.Verifier == nil {
+			continue
+		}
+		subMatch := e == caller.Subject || (callerCanonSub != "" && auth.CanonicalGoogleSubject(e) == callerCanonSub)
+		emailMatch := caller.EmailVerified && caller.Email != "" && strings.EqualFold(e, caller.Email)
+		if !subMatch && !emailMatch {
+			continue
+		}
+		count++
+		if count > 1 {
+			return nil, false, true
+		}
+		matched = entry.Verifier
+	}
+	if count == 1 {
+		return matched, true, false
+	}
+	return nil, false, false
 }
 
 func stripBearerScheme(raw string) string {

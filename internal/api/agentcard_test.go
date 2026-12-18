@@ -394,12 +394,26 @@ func TestAgentCardEndpointURLAndCachingHeaders(t *testing.T) {
 	h := srv.Handler()
 	unauthRec := httptest.NewRecorder()
 	h.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil))
-	const wantVary = "Authorization, X-Goog-IAP-JWT-Assertion, Host, X-Forwarded-Proto"
+	const wantVary = "Authorization, X-Goog-IAP-JWT-Assertion, X-User-Assertion, Host, X-Forwarded-Proto"
 	if got := unauthRec.Header().Get("Vary"); got != wantVary {
 		t.Fatalf("unauth Vary = %q, want %q", got, wantVary)
 	}
 	if got := unauthRec.Header().Get("Cache-Control"); got != "" {
 		t.Fatalf("unauth Cache-Control = %q, want empty", got)
+	}
+
+	customHdrSrv := newServerForTest(testServerConfig{
+		Sessions:            store,
+		Memories:            store,
+		Hands:               exec,
+		Harness:             brain.StubHarness{},
+		UserAssertionHeader: "X-Custom-Assertion",
+	})
+	customRec := httptest.NewRecorder()
+	customHdrSrv.Handler().ServeHTTP(customRec, httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil))
+	const wantCustomVary = "Authorization, X-Goog-IAP-JWT-Assertion, X-Custom-Assertion, Host, X-Forwarded-Proto"
+	if got := customRec.Header().Get("Vary"); got != wantCustomVary {
+		t.Fatalf("custom header Vary = %q, want %q", got, wantCustomVary)
 	}
 
 	authReq := httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil)

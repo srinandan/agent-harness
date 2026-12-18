@@ -47,10 +47,12 @@ var (
 // CallerIdentity identifies the verified end user or calling application for
 // the current request/turn.
 type CallerIdentity struct {
-	Subject       string
-	Email         string
-	EmailVerified bool
-	Assertion     string
+	Subject          string
+	Email            string
+	EmailVerified    bool
+	Assertion        string
+	Delegated        bool   // true when verified via X-User-Assertion from a trusted caller
+	DelegatorSubject string // canonical subject/email of the outer trusted caller
 }
 
 const googleSubjectPrefix = "accounts.google.com:"
@@ -145,7 +147,7 @@ func ValidateCredentialHeaderName(name string) error {
 	switch strings.ToLower(h) {
 	case "host", "content-length", "transfer-encoding", "connection", "keep-alive",
 		"proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade",
-		"x-serverless-authorization", "x-user-assertion", "x-goog-iap-jwt-assertion",
+		"x-serverless-authorization", "x-user-assertion", "x-auth-continue-uri", "x-goog-iap-jwt-assertion",
 		"x-goog-authenticated-user-email", "x-goog-authenticated-user-id",
 		"x-harness-proxy-token", "metadata-flavor":
 		return fmt.Errorf("protected HTTP header %q is not allowed", h)

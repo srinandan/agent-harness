@@ -181,11 +181,19 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 				writeA2AError(w, nil, a2aErrForbidden, "caller is not authorized to supply delegated user assertions")
 				return
 			}
+			if errors.Is(authErr, errAmbiguousAssertionCaller) {
+				writeA2AError(w, nil, a2aErrForbidden, errAmbiguousAssertionCaller.Error())
+				return
+			}
 			if errors.Is(authErr, errMissingUserAssertion) {
 				writeA2AError(w, nil, a2aErrUnauthenticated, errMissingUserAssertion.Error())
 				return
 			}
 			writeA2AError(w, nil, a2aErrUnauthenticated, s.a2aUnauthenticatedMessage())
+			return
+		}
+		if s.deps.DirectCallerCallbackOnly && !caller.Delegated {
+			writeA2AError(w, nil, a2aErrForbidden, directCallerForbiddenMessage)
 			return
 		}
 		authenticated = true
@@ -237,6 +245,15 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 	forwardedHeaders, fwdErr := s.extractForwardedHeaders(r, caller, authenticated)
 	if fwdErr != nil {
 		writeA2AError(w, req.ID, -32602, fwdErr.Error())
+		return
+	}
+	continueURI, uriErr := s.extractAuthContinueURI(r, caller)
+	if uriErr != nil {
+		if errors.Is(uriErr, errForbiddenContinueURI) {
+			writeA2AError(w, req.ID, a2aErrForbidden, uriErr.Error())
+			return
+		}
+		writeA2AError(w, req.ID, -32602, uriErr.Error())
 		return
 	}
 	var params a2aSendMessageParams
@@ -462,6 +479,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			PlanDecision:        planDecision,
 			Caller:              caller,
 			ForwardedHeaders:    forwardedHeaders,
+			ContinueURI:         continueURI,
 		},
 		BeforeExecute: func(ctx context.Context, sess state.Session, msg string) (context.Context, string, func(), error) {
 			if len(fileParts) > 0 {

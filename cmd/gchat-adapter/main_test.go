@@ -275,7 +275,7 @@ func (s *stuckAgent) SendMessage(_ context.Context, _ gchat.A2ASendRequest) (gch
 	return gchat.A2ATask{}, errors.New("stuck")
 }
 
-func (s *stuckAgent) CancelTask(_ context.Context, _ string) (gchat.A2ATask, error) {
+func (s *stuckAgent) CancelTask(_ context.Context, _, _ string) (gchat.A2ATask, error) {
 	return gchat.A2ATask{}, nil
 }
 
@@ -558,5 +558,49 @@ func TestServeCloudRunIAMStartupWarning(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBuildAppSAJWTAndCloudRunIAMWarning(t *testing.T) {
+	t.Setenv("K_SERVICE", "agent-harness-gchat")
+	origMeta := metadataServiceAccountEmailFn
+	metadataServiceAccountEmailFn = func(context.Context) (string, error) {
+		return "gchat-sa@demo.iam.gserviceaccount.com", nil
+	}
+	t.Cleanup(func() { metadataServiceAccountEmailFn = origMeta })
+
+	cfg := baseTestConfig()
+	cfg.OIDCVerifyMode = gchat.OIDCVerifyCloudRunIAM
+	cfg.HTTPEndpoint = "https://adapter.example.com"
+	cfg.AllowedCallerEmails = []string{"service-123@gcp-sa-gsuiteaddons.iam.gserviceaccount.com"}
+	cfg.UserAssertionMode = gchat.UserAssertionModeSAJWT
+	cfg.UserAssertionAudience = cfg.A2ATargetURL
+	cfg.UserAssertionTTL = 60 * time.Second
+
+	if _, _, _, err := buildApp(context.Background(), cfg); err == nil {
+		t.Fatal("expected buildApp to reject sa_jwt + cloud_run_iam without AllowSAJWTWithCloudRunIAM")
+	}
+	cfg.AllowSAJWTWithCloudRunIAM = true
+
+	srv, handler, _, err := buildApp(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("buildApp(sa_jwt): %v", err)
+	}
+	defer handler.CancelBackground()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	var logs syncBuffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := serve(ctx, srv, handler, logger, cfg, ln, time.Second, 500*time.Millisecond); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if out := logs.String(); !strings.Contains(out, "GCHAT_SIMULATOR_SA") {
+		t.Fatalf("expected cloud_run_iam delegated assertion warning mentioning GCHAT_SIMULATOR_SA, got %q", out)
 	}
 }

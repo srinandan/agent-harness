@@ -42,21 +42,24 @@ import (
 // testServerConfig wires a coordinator.Coordinator and api.Server through the
 // exact production NewServer(Dependencies{Coordinator: coord, ...}) path.
 type testServerConfig struct {
-	Logger                   *slog.Logger
-	Telemetry                *telemetry.Provider
-	StaticSkills             providers.SkillProvider
-	A2ATokenVerifier         TokenVerifier
-	IAPTokenVerifier         TokenVerifier
-	UserAssertionVerifier    TokenVerifier
-	TrustedAssertionCallers  []string
-	UserAssertionHeader      string
-	ForwardedHeaderAllowlist []string
-	AgentName                string
-	AgentDescription         string
-	AgentCard                *AgentCardTemplate
-	ExtendedAgentCard        *AgentCardTemplate
-	PublicBaseURL            string
-	AllowedOrigins           []string
+	Logger                    *slog.Logger
+	Telemetry                 *telemetry.Provider
+	StaticSkills              providers.SkillProvider
+	A2ATokenVerifier          TokenVerifier
+	IAPTokenVerifier          TokenVerifier
+	UserAssertionVerifier     TokenVerifier
+	TrustedAssertionCallers   []string
+	TrustedAssertionVerifiers []TrustedAssertionCaller
+	UserAssertionHeader       string
+	AllowedContinueURIs       []string
+	DirectCallerCallbackOnly  bool
+	ForwardedHeaderAllowlist  []string
+	AgentName                 string
+	AgentDescription          string
+	AgentCard                 *AgentCardTemplate
+	ExtendedAgentCard         *AgentCardTemplate
+	PublicBaseURL             string
+	AllowedOrigins            []string
 
 	Sessions                    state.SessionStore
 	Memories                    state.MemoryStore
@@ -120,21 +123,24 @@ func newServerForTest(cfg testServerConfig) *Server {
 		MaxSessionsPerOwner:         cfg.MaxSessionsPerOwner,
 	})
 	return NewServer(Dependencies{
-		Coordinator:              coord,
-		Logger:                   cfg.Logger,
-		Telemetry:                cfg.Telemetry,
-		A2ATokenVerifier:         cfg.A2ATokenVerifier,
-		IAPTokenVerifier:         cfg.IAPTokenVerifier,
-		UserAssertionVerifier:    cfg.UserAssertionVerifier,
-		TrustedAssertionCallers:  cfg.TrustedAssertionCallers,
-		UserAssertionHeader:      cfg.UserAssertionHeader,
-		ForwardedHeaderAllowlist: cfg.ForwardedHeaderAllowlist,
-		AgentName:                cfg.AgentName,
-		AgentDescription:         cfg.AgentDescription,
-		AgentCard:                cfg.AgentCard,
-		ExtendedAgentCard:        cfg.ExtendedAgentCard,
-		PublicBaseURL:            cfg.PublicBaseURL,
-		AllowedOrigins:           cfg.AllowedOrigins,
+		Coordinator:               coord,
+		Logger:                    cfg.Logger,
+		Telemetry:                 cfg.Telemetry,
+		A2ATokenVerifier:          cfg.A2ATokenVerifier,
+		IAPTokenVerifier:          cfg.IAPTokenVerifier,
+		UserAssertionVerifier:     cfg.UserAssertionVerifier,
+		TrustedAssertionCallers:   cfg.TrustedAssertionCallers,
+		TrustedAssertionVerifiers: cfg.TrustedAssertionVerifiers,
+		UserAssertionHeader:       cfg.UserAssertionHeader,
+		AllowedContinueURIs:       cfg.AllowedContinueURIs,
+		DirectCallerCallbackOnly:  cfg.DirectCallerCallbackOnly,
+		ForwardedHeaderAllowlist:  cfg.ForwardedHeaderAllowlist,
+		AgentName:                 cfg.AgentName,
+		AgentDescription:          cfg.AgentDescription,
+		AgentCard:                 cfg.AgentCard,
+		ExtendedAgentCard:         cfg.ExtendedAgentCard,
+		PublicBaseURL:             cfg.PublicBaseURL,
+		AllowedOrigins:            cfg.AllowedOrigins,
 	})
 }
 

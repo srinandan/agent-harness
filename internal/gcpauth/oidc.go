@@ -65,10 +65,7 @@ func NewGoogleOIDCVerifier(cfg OIDCVerifierConfig) (*GoogleOIDCVerifier, error) 
 	if err := ValidateEndpointURL(jwksURL); err != nil {
 		return nil, fmt.Errorf("google oidc verifier: invalid jwks_url %q: %w", jwksURL, err)
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
+	client := NoRedirectClient(cfg.HTTPClient, 10*time.Second)
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now

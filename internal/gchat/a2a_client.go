@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 )
 
@@ -61,10 +62,12 @@ type AgentCardSkill struct {
 
 // A2ASendRequest describes a single turn or task resume sent to Brain over A2A v1.0.
 type A2ASendRequest struct {
-	ContextID string
-	TaskID    string
-	Text      string
-	Metadata  map[string]any
+	ContextID       string
+	TaskID          string
+	Text            string
+	Metadata        map[string]any
+	UserAssertion   string
+	AuthContinueURI string
 }
 
 // A2ATask mirrors the A2A v1.0 Task returned by Brain's POST /a2a endpoint.
@@ -113,28 +116,30 @@ type A2APart struct {
 type AgentClient interface {
 	FetchAgentCard(ctx context.Context) (AgentCard, error)
 	SendMessage(ctx context.Context, req A2ASendRequest) (A2ATask, error)
-	CancelTask(ctx context.Context, taskID string) (A2ATask, error)
+	CancelTask(ctx context.Context, taskID, userAssertion string) (A2ATask, error)
 }
 
 // A2AClientConfig configures HTTPA2AClient.
 type A2AClientConfig struct {
-	TargetURL       string
-	IAPAudience     string
-	UseCloudRunIAM  bool
-	HTTPClient      *http.Client
-	IDTokenProvider gcpauth.IDTokenProvider
-	CardCacheTTL    time.Duration
-	Now             func() time.Time
+	TargetURL           string
+	IAPAudience         string
+	UseCloudRunIAM      bool
+	UserAssertionHeader string
+	HTTPClient          *http.Client
+	IDTokenProvider     gcpauth.IDTokenProvider
+	CardCacheTTL        time.Duration
+	Now                 func() time.Time
 }
 
 // HTTPA2AClient calls an agent-harness Brain over A2A v1.0 JSON-RPC.
 type HTTPA2AClient struct {
-	targetURL       string
-	tokenAudience   string
-	httpClient      *http.Client
-	idTokenProvider gcpauth.IDTokenProvider
-	cardCacheTTL    time.Duration
-	nowFn           func() time.Time
+	targetURL           string
+	tokenAudience       string
+	userAssertionHeader string
+	httpClient          *http.Client
+	idTokenProvider     gcpauth.IDTokenProvider
+	cardCacheTTL        time.Duration
+	nowFn               func() time.Time
 
 	tokenMu     sync.Mutex
 	cachedToken string
@@ -151,10 +156,7 @@ func NewHTTPA2AClient(cfg A2AClientConfig) (*HTTPA2AClient, error) {
 	if target == "" {
 		return nil, fmt.Errorf("a2a client: target URL is required")
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: DefaultRequestTimeout}
-	}
+	client := gcpauth.NoRedirectClient(cfg.HTTPClient, DefaultRequestTimeout)
 	ttl := cfg.CardCacheTTL
 	if ttl <= 0 {
 		ttl = DefaultAgentCardMaxAge
@@ -178,13 +180,19 @@ func NewHTTPA2AClient(cfg A2AClientConfig) (*HTTPA2AClient, error) {
 		idProvider = gcpauth.NewMetadataIDTokenProvider()
 	}
 
+	assertionHeader := strings.TrimSpace(cfg.UserAssertionHeader)
+	if assertionHeader == "" {
+		assertionHeader = DefaultUserAssertionHeader
+	}
+
 	return &HTTPA2AClient{
-		targetURL:       target,
-		tokenAudience:   aud,
-		httpClient:      client,
-		idTokenProvider: idProvider,
-		cardCacheTTL:    ttl,
-		nowFn:           nowFn,
+		targetURL:           target,
+		tokenAudience:       aud,
+		userAssertionHeader: assertionHeader,
+		httpClient:          client,
+		idTokenProvider:     idProvider,
+		cardCacheTTL:        ttl,
+		nowFn:               nowFn,
 	}, nil
 }
 
@@ -268,7 +276,7 @@ func (c *HTTPA2AClient) SendMessage(ctx context.Context, req A2ASendRequest) (A2
 		params["metadata"] = req.Metadata
 	}
 
-	rawResult, err := c.callRPC(ctx, "SendMessage", params)
+	rawResult, err := c.callRPC(ctx, "SendMessage", params, req.UserAssertion, req.AuthContinueURI)
 	if err != nil {
 		return A2ATask{}, err
 	}
@@ -286,8 +294,8 @@ func (c *HTTPA2AClient) SendMessage(ctx context.Context, req A2ASendRequest) (A2
 }
 
 // CancelTask invokes Brain's A2A v1.0 CancelTask JSON-RPC method.
-func (c *HTTPA2AClient) CancelTask(ctx context.Context, taskID string) (A2ATask, error) {
-	rawResult, err := c.callRPC(ctx, "CancelTask", map[string]any{"id": taskID})
+func (c *HTTPA2AClient) CancelTask(ctx context.Context, taskID, userAssertion string) (A2ATask, error) {
+	rawResult, err := c.callRPC(ctx, "CancelTask", map[string]any{"id": taskID}, userAssertion, "")
 	if err != nil {
 		return A2ATask{}, err
 	}
@@ -298,7 +306,7 @@ func (c *HTTPA2AClient) CancelTask(ctx context.Context, taskID string) (A2ATask,
 	return task, nil
 }
 
-func (c *HTTPA2AClient) callRPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
+func (c *HTTPA2AClient) callRPC(ctx context.Context, method string, params any, userAssertion, authContinueURI string) (json.RawMessage, error) {
 	payload, err := json.Marshal(a2aRPCRequest{
 		JSONRPC: "2.0",
 		ID:      randomID("rpc"),
@@ -317,6 +325,12 @@ func (c *HTTPA2AClient) callRPC(ctx context.Context, method string, params any) 
 	req.Header.Set("A2A-Version", a2aProtocolVersion)
 	if err := c.applyAuth(ctx, req); err != nil {
 		return nil, err
+	}
+	if assertion := strings.TrimSpace(userAssertion); assertion != "" {
+		req.Header.Set(c.userAssertionHeader, assertion)
+	}
+	if contURI := strings.TrimSpace(authContinueURI); contURI != "" {
+		req.Header.Set(auth.AuthContinueURIHeader, contURI)
 	}
 
 	resp, err := c.httpClient.Do(req)

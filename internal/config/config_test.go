@@ -1136,3 +1136,233 @@ func TestEndpointURLSchemeValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestTrustedAssertionCallersAndCallbackOnlyConfig(t *testing.T) {
+	const iapAud = "/projects/123/locations/us-central1/services/brain"
+
+	// Valid multi-caller JSON configuration (IAP BFF + sa_jwt gchat-adapter + OIDC gateway).
+	validJSON := `[
+		{"subject":"bff-sa@demo.iam.gserviceaccount.com","mode":"iap","audience":"/projects/123/locations/us-central1/services/bff"},
+		{"subject":"gchat-sa@demo.iam.gserviceaccount.com","mode":"sa_jwt","audience":"https://brain.example","max_ttl":"3m","jwks_url":"https://jwks.example/gchat"},
+		{"subject":"998877","mode":"oidc","audience":"https://gw.example"}
+	]`
+	runLoadFromEnvCases(t, []loadEnvCase{
+		{
+			name: "valid multi-caller json",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":         iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS":   validJSON,
+				"OBO_DIRECT_CALLER_CALLBACK_ONLY": "true",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if len(cfg.OBOTrustedAssertionCallers) != 3 {
+					t.Fatalf("len(OBOTrustedAssertionCallers) = %d, want 3", len(cfg.OBOTrustedAssertionCallers))
+				}
+				if cfg.OBOTrustedAssertionCallers[1].MaxTTL != 3*time.Minute || cfg.OBOTrustedAssertionCallers[1].Mode != "sa_jwt" {
+					t.Fatalf("unexpected sa_jwt entry: %+v", cfg.OBOTrustedAssertionCallers[1])
+				}
+				if !cfg.OBODirectCallerCallbackOnly {
+					t.Fatal("expected OBODirectCallerCallbackOnly=true")
+				}
+			},
+		},
+		{
+			name: "legacy env vars synthesize trusted callers",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":         iapAud,
+				"OBO_TRUSTED_ASSERTION_SUBJECTS":  "bff@demo.iam.gserviceaccount.com, 12345",
+				"OBO_USER_ASSERTION_MODE":         "iap",
+				"OBO_USER_ASSERTION_JWT_AUDIENCE": "/projects/123/locations/us-central1/services/bff",
+				"OBO_USER_ASSERTION_JWKS_URL":     "https://jwks.example/iap",
+				"OBO_DIRECT_CALLER_CALLBACK_ONLY": "true",
+			},
+			check: func(t *testing.T, legacyCfg Config) {
+				if len(legacyCfg.OBOTrustedAssertionCallers) != 2 {
+					t.Fatalf("synthesized len = %d, want 2", len(legacyCfg.OBOTrustedAssertionCallers))
+				}
+				if legacyCfg.OBOTrustedAssertionCallers[0].Mode != "iap" || legacyCfg.OBOTrustedAssertionCallers[0].JWKSURL != "https://jwks.example/iap" {
+					t.Fatalf("unexpected synthesized entry: %+v", legacyCfg.OBOTrustedAssertionCallers[0])
+				}
+			},
+		},
+		{
+			name: "both callers json and legacy subjects rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":         iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS":   validJSON,
+				"OBO_TRUSTED_ASSERTION_SUBJECTS":  "bff@demo.iam.gserviceaccount.com",
+				"OBO_USER_ASSERTION_JWT_AUDIENCE": "https://bff.example",
+			},
+			wantErr: "cannot both be set",
+		},
+		{
+			name: "non-array json rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `{"subject":"a"}`,
+			},
+			wantErr: "must be a JSON array",
+		},
+		{
+			name: "unknown json field rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"gchat@demo.iam.gserviceaccount.com","mode":"sa_jwt","audience":"https://b.example","extra":"x"}]`,
+			},
+			wantErr: "unknown field",
+		},
+		{
+			name: "duplicate email subject case-insensitive rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"bff@demo.iam.gserviceaccount.com","mode":"iap","audience":"a"},{"subject":"BFF@DEMO.IAM.GSERVICEACCOUNT.COM","mode":"oidc","audience":"b"}]`,
+			},
+			wantErr: "duplicate subject",
+		},
+		{
+			name: "duplicate canonical google subject rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"12345","mode":"oidc","audience":"a"},{"subject":"accounts.google.com:12345","mode":"oidc","audience":"b"}]`,
+			},
+			wantErr: "duplicate subject",
+		},
+		{
+			name: "sa_jwt requires valid service account email",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"alice@example.com","mode":"sa_jwt","audience":"https://b.example"}]`,
+			},
+			wantErr: "valid service account email",
+		},
+		{
+			name: "empty audience rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"bff@demo.iam.gserviceaccount.com","mode":"iap","audience":""}]`,
+			},
+			wantErr: "audience is required",
+		},
+		{
+			name: "invalid mode rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"bff@demo.iam.gserviceaccount.com","mode":"bogus","audience":"a"}]`,
+			},
+			wantErr: "must be \"iap\", \"oidc\", or \"sa_jwt\"",
+		},
+		{
+			name: "invalid jwks_url rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"bff@demo.iam.gserviceaccount.com","mode":"iap","audience":"a","jwks_url":"http://evil.example/jwks"}]`,
+			},
+			wantErr: "jwks_url",
+		},
+		{
+			name: "max_ttl rejected for non-sa_jwt mode",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"bff@demo.iam.gserviceaccount.com","mode":"iap","audience":"a","max_ttl":"2m"}]`,
+			},
+			wantErr: "only supported for mode \"sa_jwt\"",
+		},
+		{
+			name: "non-positive max_ttl rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"gchat@demo.iam.gserviceaccount.com","mode":"sa_jwt","audience":"a","max_ttl":"0s"}]`,
+			},
+			wantErr: "positive duration",
+		},
+		{
+			name: "missing primary caller verifier rejected",
+			env: map[string]string{
+				"OBO_TRUSTED_ASSERTION_CALLERS": validJSON,
+			},
+			wantErr: "CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required",
+		},
+		{
+			name: "direct caller callback only without trusted callers rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":         iapAud,
+				"OBO_DIRECT_CALLER_CALLBACK_ONLY": "true",
+			},
+			wantErr: "requires at least one trusted assertion caller",
+		},
+		{
+			name: "allowed continue URIs valid and deduplicated",
+			env: map[string]string{
+				"OBO_ALLOWED_CONTINUE_URIS": "https://brain.example/v1/auth/callback, https://web.example/cb, https://brain.example/v1/auth/callback, http://127.0.0.1:8080/v1/auth/callback",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if len(cfg.OBOAllowedContinueURIs) != 3 {
+					t.Fatalf("len(OBOAllowedContinueURIs) = %d, want 3 (%v)", len(cfg.OBOAllowedContinueURIs), cfg.OBOAllowedContinueURIs)
+				}
+			},
+		},
+		{
+			name:    "continue URI wildcard rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "https://*.example/cb"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI query rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "https://brain.example/cb?next=1"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI fragment rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "https://brain.example/cb#frag"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI userinfo rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "https://user:pass@brain.example/cb"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI non-loopback http rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "http://brain.example/cb"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI backslash rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": `https://brain.example/cb\x`},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI dot-dot segment rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "https://brain.example/v1/../cb"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name: "continue URI loopback http rejected on Cloud Run",
+			env: map[string]string{
+				"K_SERVICE":                 "agent-harness",
+				"HANDS_MODE":                "cloudrun",
+				"HANDS_URL":                 "https://hands.example",
+				"OBO_ALLOWED_CONTINUE_URIS": "http://127.0.0.1:8080/v1/auth/callback",
+			},
+			wantErr: "http:// is disallowed on Cloud Run",
+		},
+		{
+			name: "sa_jwt max_ttl above cap rejected",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"gchat@demo.iam.gserviceaccount.com","mode":"sa_jwt","audience":"https://b.example","max_ttl":"2h"}]`,
+			},
+			wantErr: "must not exceed",
+		},
+		{
+			name: "sa_jwt rejected with sts obo provider",
+			env: map[string]string{
+				"IAP_VERIFY_JWT_AUDIENCE":       iapAud,
+				"OBO_PROVIDER":                  "sts",
+				"OBO_STS_TOKEN_ENDPOINT":        "https://sts.example/v1/token",
+				"OBO_TRUSTED_ASSERTION_CALLERS": `[{"subject":"gchat@demo.iam.gserviceaccount.com","mode":"sa_jwt","audience":"https://b.example"}]`,
+			},
+			wantErr: `mode "sa_jwt" is not supported when OBO_PROVIDER=sts`,
+		},
+	})
+}
