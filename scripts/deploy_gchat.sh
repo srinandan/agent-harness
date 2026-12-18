@@ -83,7 +83,8 @@ resolve_image_digest() {
   local digest
   digest="$(gcloud artifacts docker images describe "${ref}" \
     --project="${PROJECT_ID}" \
-    --format='value(image_summary.digest)' 2>/dev/null || true)"
+    --format='value(image_summary.digest)' \
+    --quiet 2>/dev/null || true)"
   if [[ -z "${digest}" ]]; then
     echo "ERROR: Could not resolve immutable digest for ${ref}. Run 'make gchat-build' first or pass a pinned @sha256: image." >&2
     return 1
@@ -96,7 +97,7 @@ GCHAT_SA_NAME="${GCHAT_SA_NAME:-${GCHAT_SERVICE_NAME}-sa}"
 GCHAT_RUNTIME_SA="${GCHAT_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 
 echo "==> [1/5] Ensuring dedicated least-privilege runtime SA ${GCHAT_RUNTIME_SA}"
-if ! gcloud iam service-accounts describe "${GCHAT_RUNTIME_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+if ! gcloud iam service-accounts describe "${GCHAT_RUNTIME_SA}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
   gcloud iam service-accounts create "${GCHAT_SA_NAME}" \
     --project="${PROJECT_ID}" \
     --display-name="Agent Harness Google Chat Adapter" \
@@ -126,7 +127,8 @@ echo "==> [2/5] Granting adapter access to Brain (${A2A_TARGET_URL})"
 BRAIN_IAP="$(gcloud run services describe "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
-  --format='value(metadata.annotations["run.googleapis.com/iap-enabled"])' 2>/dev/null || true)"
+  --format='value(metadata.annotations["run.googleapis.com/iap-enabled"])' \
+  --quiet 2>/dev/null || true)"
 
 if [[ "${IAP_ENABLED}" == "true" || "${BRAIN_IAP}" == "true" ]]; then
   ADAPTER_CLIENT_ID="$(gcloud iam service-accounts describe "${GCHAT_RUNTIME_SA}" \
@@ -185,7 +187,8 @@ fi
 echo "==> [3/5] Resolving Workspace Add-on service agent for ${GCHAT_CHAT_PROJECT_ID}"
 ADDON_SA="$(gcloud workspace-add-ons get-authorization \
   --project="${GCHAT_CHAT_PROJECT_ID}" \
-  --format='value(serviceAccountEmail)' 2>/dev/null || true)"
+  --format='value(serviceAccountEmail)' \
+  --quiet 2>/dev/null || true)"
 if [[ -z "${ADDON_SA}" ]]; then
   CHAT_PROJECT_NUMBER="$(gcloud projects describe "${GCHAT_CHAT_PROJECT_ID}" --format='value(projectNumber)')"
   ADDON_SA="service-${CHAT_PROJECT_NUMBER}@gcp-sa-gsuiteaddons.iam.gserviceaccount.com"
@@ -208,7 +211,8 @@ GCHAT_ALLOWED_CALLER_EMAILS="${CALLERS}"
 EXISTING_URL="$(gcloud run services describe "${GCHAT_SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
-  --format='value(status.url)' 2>/dev/null || true)"
+  --format='value(status.url)' \
+  --quiet 2>/dev/null || true)"
 GCHAT_HTTP_ENDPOINT="${EXISTING_URL:-https://pending.invalid}"
 
 render_and_replace() {
