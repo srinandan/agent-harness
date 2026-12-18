@@ -260,7 +260,7 @@ func assertNoSensitiveSpanAttrs(t *testing.T, spanName string, attrs []attribute
 		if a.Key == "url.path" {
 			t.Errorf("span %q must not record url.path", spanName)
 		}
-		v := a.Value.Emit()
+		v := a.Value.String()
 		for _, needle := range forbidden {
 			if strings.Contains(v, needle) {
 				t.Errorf("span %q attr %s leaked %q", spanName, a.Key, needle)
