@@ -357,7 +357,8 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		}), false
 	}
 
-	// Authorize the clicking user server-side against the task owner and space.
+	// Authorize the clicking user server-side against the task owner, space,
+	// and (for threaded chat_api replies) thread.
 	callerName := ""
 	if user != nil {
 		callerName = strings.TrimSpace(user.Name)
@@ -366,8 +367,8 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 	if p.Space != nil {
 		spaceName = strings.TrimSpace(p.Space.Name)
 	}
-	if rec.OwnerUserName == "" || callerName != rec.OwnerUserName || rec.SpaceName == "" || spaceName != rec.SpaceName || (rec.ThreadName != "" && threadName != rec.ThreadName) {
-		h.logger.Warn("denied unauthorized button click", "action", actionName)
+	if reason := h.buttonClickDenialReason(rec, callerName, spaceName, threadName, p.Space); reason != "" {
+		h.logger.Warn("denied unauthorized button click", "action", actionName, "reason", reason)
 		return BuildSyncCreate(OutgoingMessage{
 			Text:         "Only the user who started this request can act on its card.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
@@ -698,6 +699,30 @@ func (h *Handler) fetchAgentCardBestEffort(ctx context.Context) AgentCard {
 		return AgentCard{}
 	}
 	return card
+}
+
+func isUnthreadedSpace(space *Space) bool {
+	if space == nil {
+		return false
+	}
+	return space.SingleUserBotDm || strings.EqualFold(strings.TrimSpace(space.SpaceThreadingState), ThreadingUnthreaded)
+}
+
+func (h *Handler) buttonClickDenialReason(rec TaskRecord, callerName, spaceName, threadName string, space *Space) string {
+	if rec.OwnerUserName == "" || callerName != rec.OwnerUserName {
+		return "owner"
+	}
+	if rec.SpaceName == "" || spaceName != rec.SpaceName {
+		return "space"
+	}
+	// In card_refresh mode, Google Chat posts synchronous createMessageAction
+	// replies to top-level messages (and 1:1 DMs) as new messages with a fresh
+	// thread.name, while the 128-bit localTaskID plus owner and space checks
+	// still bind the card to the originating user and space.
+	if rec.ThreadName != "" && h.cfg.AsyncMode == AsyncModeChatAPI && !isUnthreadedSpace(space) && threadName != rec.ThreadName {
+		return "thread"
+	}
+	return ""
 }
 
 func (h *Handler) spaceAllowed(space *Space) bool {

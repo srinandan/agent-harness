@@ -34,6 +34,7 @@ const (
 	MarkupSyntaxMarkdown = "MARKUP_SYNTAX_MARKDOWN"
 	HistoryStateOff      = "HISTORY_OFF"
 	ThreadingThreaded    = "THREADED_MESSAGES"
+	ThreadingUnthreaded  = "UNTHREADED_MESSAGES"
 )
 
 // Event represents the incoming Google Workspace Add-on HTTP payload for Chat.
