@@ -30,6 +30,10 @@ func TestGoogleOIDCCallerVerifierNilError(t *testing.T) {
 	if _, err := iapV.Verify(context.Background(), "tok"); err == nil {
 		t.Fatal("expected error for nil underlying IAP verifier")
 	}
+	saV := NewServiceAccountJWTCallerVerifier(nil)
+	if _, err := saV.Verify(context.Background(), "tok"); err == nil {
+		t.Fatal("expected error for nil underlying service account JWT verifier")
+	}
 }
 
 type stubClaimsVerifier struct {
@@ -73,5 +77,16 @@ func TestGoogleSubjectCanonicalizationAndEmailVerified(t *testing.T) {
 	}
 	if got := CanonicalGoogleSubject(""); got != "" {
 		t.Fatalf("CanonicalGoogleSubject empty = %q", got)
+	}
+	saRaw, err := gcpauth.NewServiceAccountJWTVerifier(gcpauth.ServiceAccountJWTVerifierConfig{
+		ServiceAccountEmail: "gchat@demo.iam.gserviceaccount.com",
+		Audience:            "https://brain.example",
+	})
+	if err != nil {
+		t.Fatalf("NewServiceAccountJWTVerifier: %v", err)
+	}
+	saWrapped := NewServiceAccountJWTCallerVerifier(saRaw)
+	if !saWrapped.canonicalizeGoogleSub || saWrapped.verifier == nil {
+		t.Fatalf("expected NewServiceAccountJWTCallerVerifier to wrap verifier and enable canonicalization")
 	}
 }

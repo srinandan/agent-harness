@@ -32,6 +32,8 @@ var (
 	errMissingUserAssertion     = errors.New("delegated user assertion header is required for trusted assertion callers")
 )
 
+const directCallerForbiddenMessage = "direct callers are restricted to auth callback endpoints"
+
 type authCallbackConfirmData struct {
 	TargetLabel           string
 	CSRFToken             string

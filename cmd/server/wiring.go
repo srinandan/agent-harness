@@ -76,9 +76,9 @@ type providerBundle struct {
 }
 
 type callerVerifiers struct {
-	a2a           api.TokenVerifier
-	iap           api.TokenVerifier
-	userAssertion api.TokenVerifier
+	a2a              api.TokenVerifier
+	iap              api.TokenVerifier
+	trustedAssertion []api.TrustedAssertionCaller
 }
 
 func newSharedGCPTransport() *http.Transport {
@@ -281,21 +281,21 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 	})
 
 	apiServer := api.NewServer(api.Dependencies{
-		Coordinator:              coord,
-		Logger:                   logger,
-		Telemetry:                tel,
-		A2ATokenVerifier:         verifiers.a2a,
-		IAPTokenVerifier:         verifiers.iap,
-		UserAssertionVerifier:    verifiers.userAssertion,
-		UserAssertionHeader:      cfg.OBOUserAssertionHeader,
-		TrustedAssertionCallers:  cfg.OBOTrustedAssertionSubjects,
-		ForwardedHeaderAllowlist: provs.forwardHeaders,
-		AgentName:                agentName,
-		AgentDescription:         agentDescription,
-		AgentCard:                agentCard,
-		ExtendedAgentCard:        extendedAgentCard,
-		PublicBaseURL:            cfg.PublicBaseURL,
-		AllowedOrigins:           cfg.AllowedOrigins,
+		Coordinator:               coord,
+		Logger:                    logger,
+		Telemetry:                 tel,
+		A2ATokenVerifier:          verifiers.a2a,
+		IAPTokenVerifier:          verifiers.iap,
+		TrustedAssertionVerifiers: verifiers.trustedAssertion,
+		UserAssertionHeader:       cfg.OBOUserAssertionHeader,
+		DirectCallerCallbackOnly:  cfg.OBODirectCallerCallbackOnly,
+		ForwardedHeaderAllowlist:  provs.forwardHeaders,
+		AgentName:                 agentName,
+		AgentDescription:          agentDescription,
+		AgentCard:                 agentCard,
+		ExtendedAgentCard:         extendedAgentCard,
+		PublicBaseURL:             cfg.PublicBaseURL,
+		AllowedOrigins:            cfg.AllowedOrigins,
 	})
 
 	return &builtServer{
@@ -707,33 +707,73 @@ func buildCallerVerifiers(cfg config.Config, sharedTransport *http.Transport) (c
 		}
 		out.iap = auth.NewIAPCallerVerifier(verifier)
 	}
-	if cfg.OBOUserAssertionJWTAudience != "" {
-		switch cfg.OBOUserAssertionMode {
-		case "iap":
-			verifier, err := gcpauth.NewIAPVerifier(gcpauth.IAPVerifierConfig{
-				Audience:   cfg.OBOUserAssertionJWTAudience,
-				JWKSURL:    cfg.OBOUserAssertionJWKSURL,
-				HTTPClient: jwksClient,
-			})
+	if len(cfg.OBOTrustedAssertionCallers) > 0 {
+		out.trustedAssertion = make([]api.TrustedAssertionCaller, 0, len(cfg.OBOTrustedAssertionCallers))
+		for _, entry := range cfg.OBOTrustedAssertionCallers {
+			v, err := buildUserAssertionVerifier(entry.Mode, entry.Subject, entry.Audience, entry.JWKSURL, entry.MaxTTL, jwksClient)
 			if err != nil {
-				return callerVerifiers{}, fmt.Errorf("init user assertion iap verifier: %w", err)
+				return callerVerifiers{}, err
 			}
-			out.userAssertion = auth.NewIAPCallerVerifier(verifier)
-		case "", "oidc":
-			verifier, err := gcpauth.NewGoogleOIDCVerifier(gcpauth.OIDCVerifierConfig{
-				Audience:   cfg.OBOUserAssertionJWTAudience,
-				JWKSURL:    cfg.OBOUserAssertionJWKSURL,
-				HTTPClient: jwksClient,
+			out.trustedAssertion = append(out.trustedAssertion, api.TrustedAssertionCaller{
+				Subject:  entry.Subject,
+				Verifier: v,
 			})
-			if err != nil {
-				return callerVerifiers{}, fmt.Errorf("init user assertion oidc verifier: %w", err)
+		}
+	} else if cfg.OBOUserAssertionJWTAudience != "" {
+		v, err := buildUserAssertionVerifier(cfg.OBOUserAssertionMode, "", cfg.OBOUserAssertionJWTAudience, cfg.OBOUserAssertionJWKSURL, 0, jwksClient)
+		if err != nil {
+			return callerVerifiers{}, err
+		}
+		if len(cfg.OBOTrustedAssertionSubjects) > 0 {
+			out.trustedAssertion = make([]api.TrustedAssertionCaller, 0, len(cfg.OBOTrustedAssertionSubjects))
+			for _, subj := range cfg.OBOTrustedAssertionSubjects {
+				out.trustedAssertion = append(out.trustedAssertion, api.TrustedAssertionCaller{
+					Subject:  subj,
+					Verifier: v,
+				})
 			}
-			out.userAssertion = auth.NewGoogleOIDCCallerVerifier(verifier)
-		default:
-			return callerVerifiers{}, fmt.Errorf("invalid OBO user assertion mode %q: must be \"oidc\" or \"iap\"", cfg.OBOUserAssertionMode)
 		}
 	}
 	return out, nil
+}
+
+func buildUserAssertionVerifier(mode, subject, audience, jwksURL string, maxTTL time.Duration, jwksClient *http.Client) (api.TokenVerifier, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "iap":
+		verifier, err := gcpauth.NewIAPVerifier(gcpauth.IAPVerifierConfig{
+			Audience:   audience,
+			JWKSURL:    jwksURL,
+			HTTPClient: jwksClient,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init user assertion iap verifier: %w", err)
+		}
+		return auth.NewIAPCallerVerifier(verifier), nil
+	case "", "oidc":
+		verifier, err := gcpauth.NewGoogleOIDCVerifier(gcpauth.OIDCVerifierConfig{
+			Audience:   audience,
+			JWKSURL:    jwksURL,
+			HTTPClient: jwksClient,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init user assertion oidc verifier: %w", err)
+		}
+		return auth.NewGoogleOIDCCallerVerifier(verifier), nil
+	case "sa_jwt":
+		verifier, err := gcpauth.NewServiceAccountJWTVerifier(gcpauth.ServiceAccountJWTVerifierConfig{
+			ServiceAccountEmail: subject,
+			Audience:            audience,
+			JWKSURL:             jwksURL,
+			MaxTTL:              maxTTL,
+			HTTPClient:          jwksClient,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init user assertion sa_jwt verifier: %w", err)
+		}
+		return auth.NewServiceAccountJWTCallerVerifier(verifier), nil
+	default:
+		return nil, fmt.Errorf("invalid OBO user assertion mode %q: must be \"oidc\", \"iap\", or \"sa_jwt\"", mode)
+	}
 }
 
 func buildEvaluators(

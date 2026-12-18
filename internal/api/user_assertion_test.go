@@ -16,6 +16,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -26,7 +27,9 @@ import (
 
 	"github.com/srinandan/agent-harness/internal/auth"
 	"github.com/srinandan/agent-harness/internal/brain"
+	"github.com/srinandan/agent-harness/internal/coordinator"
 	"github.com/srinandan/agent-harness/internal/hands"
+	"github.com/srinandan/agent-harness/internal/mcpproxy"
 	"github.com/srinandan/agent-harness/internal/state"
 )
 
@@ -466,5 +469,237 @@ func TestDuplicateUserAssertionHeaderRejected(t *testing.T) {
 	dupEmptyReq.Header.Add("X-User-Assertion", "alice-jwt")
 	if _, ok, err := srv.authenticateCaller(dupEmptyReq); ok || err == nil {
 		t.Fatalf("duplicate X-User-Assertion with empty first header = (ok=%v, err=%v), want error", ok, err)
+	}
+}
+
+func TestPerCallerVerifiersAndDelegatedProvenance(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+		IAPTokenVerifier: mapTokenVerifier{
+			"bff-outer":   {Subject: "accounts.google.com:bff-sub", Email: "bff-sa@demo.iam.gserviceaccount.com", EmailVerified: true},
+			"gchat-outer": {Subject: "accounts.google.com:gchat-sub", Email: "gchat-sa@demo.iam.gserviceaccount.com", EmailVerified: true},
+			"alice-outer": {Subject: "accounts.google.com:1001", Email: "alice@example.com", EmailVerified: true},
+		},
+		TrustedAssertionVerifiers: []TrustedAssertionCaller{
+			{
+				Subject: "bff-sa@demo.iam.gserviceaccount.com",
+				Verifier: mapTokenVerifier{
+					"alice-iap-inner": {Subject: "accounts.google.com:1001", Email: "alice@example.com", EmailVerified: true},
+				},
+			},
+			{
+				Subject: "gchat-sa@demo.iam.gserviceaccount.com",
+				Verifier: mapTokenVerifier{
+					"alice-sajwt-inner": {Subject: "accounts.google.com:1001"},
+				},
+			},
+		},
+	})
+
+	// BFF succeeds with its IAP verifier and sets Delegated + DelegatorSubject.
+	reqBFF := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	reqBFF.Header.Set("X-Goog-IAP-JWT-Assertion", "bff-outer")
+	reqBFF.Header.Set("X-User-Assertion", "alice-iap-inner")
+	cBFF, ok, err := srv.authenticateCaller(reqBFF)
+	if !ok || err != nil {
+		t.Fatalf("bff authenticateCaller = (%+v, %v, %v)", cBFF, ok, err)
+	}
+	if !cBFF.Delegated || cBFF.DelegatorSubject != "accounts.google.com:bff-sub" || cBFF.Subject != "accounts.google.com:1001" {
+		t.Fatalf("unexpected delegated bff caller: %+v", cBFF)
+	}
+
+	// gchat succeeds with its sa_jwt verifier and resolves to the same canonical user subject.
+	reqChat := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	reqChat.Header.Set("X-Goog-IAP-JWT-Assertion", "gchat-outer")
+	reqChat.Header.Set("X-User-Assertion", "alice-sajwt-inner")
+	cChat, ok, err := srv.authenticateCaller(reqChat)
+	if !ok || err != nil {
+		t.Fatalf("gchat authenticateCaller = (%+v, %v, %v)", cChat, ok, err)
+	}
+	if !cChat.Delegated || cChat.DelegatorSubject != "accounts.google.com:gchat-sub" || cChat.Subject != "accounts.google.com:1001" {
+		t.Fatalf("unexpected delegated gchat caller: %+v", cChat)
+	}
+
+	// Cross-caller mode mismatch: gchat cannot submit BFF's token, and vice versa.
+	reqCross1 := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	reqCross1.Header.Set("X-Goog-IAP-JWT-Assertion", "gchat-outer")
+	reqCross1.Header.Set("X-User-Assertion", "alice-iap-inner")
+	if _, ok, err := srv.authenticateCaller(reqCross1); ok || err == nil {
+		t.Fatalf("expected cross-caller assertion (gchat sending bff token) rejected, got ok=%v err=%v", ok, err)
+	}
+	reqCross2 := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	reqCross2.Header.Set("X-Goog-IAP-JWT-Assertion", "bff-outer")
+	reqCross2.Header.Set("X-User-Assertion", "alice-sajwt-inner")
+	if _, ok, err := srv.authenticateCaller(reqCross2); ok || err == nil {
+		t.Fatalf("expected cross-caller assertion (bff sending gchat token) rejected, got ok=%v err=%v", ok, err)
+	}
+
+	// Direct caller has Delegated=false and empty DelegatorSubject.
+	reqDirect := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	reqDirect.Header.Set("X-Goog-IAP-JWT-Assertion", "alice-outer")
+	cDirect, ok, err := srv.authenticateCaller(reqDirect)
+	if !ok || err != nil {
+		t.Fatalf("direct authenticateCaller = (%+v, %v, %v)", cDirect, ok, err)
+	}
+	if cDirect.Delegated || cDirect.DelegatorSubject != "" {
+		t.Fatalf("expected non-delegated direct caller, got %+v", cDirect)
+	}
+}
+
+func TestDirectCallerCallbackOnlyGuard(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	fakeOBO := auth.NewStaticFakeProvider()
+	proxy, err := mcpproxy.StartProxy(mcpproxy.Options{OBOProvider: fakeOBO})
+	if err != nil {
+		t.Fatalf("start mcp proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = proxy.Close(context.Background()) })
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		MCPProxy: proxy,
+		Harness:  brain.StubHarness{},
+		IAPTokenVerifier: mapTokenVerifier{
+			"alice-direct": {Subject: "accounts.google.com:1001", Email: "alice@example.com", EmailVerified: true},
+			"bob-direct":   {Subject: "accounts.google.com:2002", Email: "bob@example.com", EmailVerified: true},
+			"bff-outer":    {Subject: "accounts.google.com:bff", Email: "bff-sa@demo.iam.gserviceaccount.com", EmailVerified: true},
+		},
+		TrustedAssertionVerifiers: []TrustedAssertionCaller{
+			{
+				Subject: "bff-sa@demo.iam.gserviceaccount.com",
+				Verifier: mapTokenVerifier{
+					"alice-inner": {Subject: "accounts.google.com:1001", Email: "alice@example.com", EmailVerified: true},
+				},
+			},
+		},
+		DirectCallerCallbackOnly: true,
+	})
+	h := srv.Handler()
+
+	// Seed a session via delegated BFF so we can test /v1/sessions/{id} and pending consent.
+	seedReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
+	seedReq.Header.Set("X-Goog-IAP-JWT-Assertion", "bff-outer")
+	seedReq.Header.Set("X-User-Assertion", "alice-inner")
+	seedRec := httptest.NewRecorder()
+	h.ServeHTTP(seedRec, seedReq)
+	if seedRec.Code != http.StatusCreated {
+		t.Fatalf("delegated seed session = %d %s, want 201", seedRec.Code, seedRec.Body.String())
+	}
+	var seeded struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(seedRec.Body.Bytes(), &seeded); err != nil {
+		t.Fatalf("decode seeded session: %v", err)
+	}
+
+	// Direct caller receives 403 direct_caller_forbidden on protected REST routes.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/extendedAgentCard"},
+		{http.MethodGet, "/v1/sessions"},
+		{http.MethodPost, "/v1/sessions"},
+		{http.MethodGet, "/v1/sessions/" + seeded.SessionID},
+		{http.MethodDelete, "/v1/sessions/" + seeded.SessionID},
+		{http.MethodPost, "/v1/sessions/" + seeded.SessionID + "/messages"},
+		{http.MethodGet, "/v1/memories"},
+		{http.MethodDelete, "/v1/memories"},
+		{http.MethodDelete, "/v1/memories/mem-1"},
+	} {
+		t.Run("direct_denied_"+tc.method+"_"+tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Goog-IAP-JWT-Assertion", "alice-direct")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "direct_caller_forbidden") {
+				t.Fatalf("%s %s = (%d, %s), want 403 direct_caller_forbidden", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Direct caller receives JSON-RPC -31003 on POST /a2a.
+	a2aReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":[{"text":"hi"}]}}}`))
+	a2aReq.Header.Set("X-Goog-IAP-JWT-Assertion", "alice-direct")
+	a2aRec := httptest.NewRecorder()
+	h.ServeHTTP(a2aRec, a2aReq)
+	if a2aRec.Code != http.StatusOK || !strings.Contains(a2aRec.Body.String(), "-31003") {
+		t.Fatalf("POST /a2a direct caller = (%d, %s), want JSON-RPC -31003", a2aRec.Code, a2aRec.Body.String())
+	}
+
+	// Direct caller still gets public /v1/health (minimal) and plain public agent card.
+	healthReq := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	healthReq.Header.Set("X-Goog-IAP-JWT-Assertion", "alice-direct")
+	healthRec := httptest.NewRecorder()
+	h.ServeHTTP(healthRec, healthReq)
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/health = %d %s", healthRec.Code, healthRec.Body.String())
+	}
+	var healthBody map[string]any
+	if err := json.Unmarshal(healthRec.Body.Bytes(), &healthBody); err != nil || len(healthBody) != 1 || healthBody["status"] != "ok" {
+		t.Fatalf("expected minimal health body for direct caller, got %s", healthRec.Body.String())
+	}
+
+	cardReq := httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil)
+	cardReq.Header.Set("X-Goog-IAP-JWT-Assertion", "alice-direct")
+	cardRec := httptest.NewRecorder()
+	h.ServeHTTP(cardRec, cardReq)
+	if cardRec.Code != http.StatusOK {
+		t.Fatalf("GET agent-card = %d %s", cardRec.Code, cardRec.Body.String())
+	}
+	if cc := cardRec.Header().Get("Cache-Control"); cc == "private, no-store" {
+		t.Fatalf("expected plain public agent card (not authenticated private Cache-Control) for direct caller")
+	}
+
+	// Direct caller is allowed to reach GET /v1/auth/callback and POST /v1/auth/finalize,
+	// while cross-user login CSRF (Bob resolving Alice's pending consent) is rejected.
+	if err := store.UpdateSessionState(context.Background(), seeded.SessionID, map[string]any{
+		"pending_consent": coordinator.PendingConsent{
+			ServerName:     "portfolio",
+			AuthProviderID: "projects/demo-proj/locations/us-central1/authProviders/portfolio-auth",
+			ConsentNonce:   "nonce-alice-1",
+			UID:            "uid-alice-1",
+		},
+	}); err != nil {
+		t.Fatalf("seed pending_consent: %v", err)
+	}
+	bobCB := httptest.NewRequest(http.MethodGet, "/v1/auth/callback?user_id_validation_state=st-1&uuid=uid-alice-1&session_id="+seeded.SessionID, nil)
+	bobCB.Header.Set("X-Goog-IAP-JWT-Assertion", "bob-direct")
+	bobCBRec := httptest.NewRecorder()
+	h.ServeHTTP(bobCBRec, bobCB)
+	if bobCBRec.Code != http.StatusForbidden || strings.Contains(bobCBRec.Body.String(), "direct_caller_forbidden") {
+		t.Fatalf("cross-user GET /v1/auth/callback by Bob = (%d, %s), want 403 ownership rejection", bobCBRec.Code, bobCBRec.Body.String())
+	}
+
+	aliceCB := httptest.NewRequest(http.MethodGet, "/v1/auth/callback?user_id_validation_state=st-1&uuid=uid-alice-1&session_id="+seeded.SessionID, nil)
+	aliceCB.Header.Set("X-Goog-IAP-JWT-Assertion", "alice-direct")
+	aliceCBRec := httptest.NewRecorder()
+	h.ServeHTTP(aliceCBRec, aliceCB)
+	if aliceCBRec.Code != http.StatusOK || !strings.Contains(aliceCBRec.Body.String(), "Confirm authorization") {
+		t.Fatalf("GET /v1/auth/callback by Alice = (%d, %s), want 200 confirm HTML", aliceCBRec.Code, aliceCBRec.Body.String())
+	}
+	csrfCookie := findCookie(t, aliceCBRec.Result().Cookies(), authConsentCSRFCookie)
+	if !csrfCookie.HttpOnly || csrfCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("unexpected CSRF cookie flags: %+v", csrfCookie)
+	}
+
+	// Alice completes POST /v1/auth/finalize with the CSRF cookie as a direct IAP caller.
+	finReq := httptest.NewRequest(http.MethodPost, "/v1/auth/finalize",
+		strings.NewReader("csrf_token="+csrfCookie.Value+"&session_id="+seeded.SessionID+"&user_id_validation_state=st-1&consent_nonce=nonce-alice-1&auth_provider_id=portfolio-auth"))
+	finReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	finReq.Header.Set("X-Goog-IAP-JWT-Assertion", "alice-direct")
+	finReq.AddCookie(csrfCookie)
+	finRec := httptest.NewRecorder()
+	h.ServeHTTP(finRec, finReq)
+	if finRec.Code != http.StatusOK || !strings.Contains(finRec.Body.String(), "Authorization complete") {
+		t.Fatalf("POST /v1/auth/finalize by Alice = (%d, %s), want 200 Authorization complete", finRec.Code, finRec.Body.String())
 	}
 }

@@ -47,10 +47,12 @@ var (
 // CallerIdentity identifies the verified end user or calling application for
 // the current request/turn.
 type CallerIdentity struct {
-	Subject       string
-	Email         string
-	EmailVerified bool
-	Assertion     string
+	Subject          string
+	Email            string
+	EmailVerified    bool
+	Assertion        string
+	Delegated        bool   // true when verified via X-User-Assertion from a trusted caller
+	DelegatorSubject string // canonical subject/email of the outer trusted caller
 }
 
 const googleSubjectPrefix = "accounts.google.com:"

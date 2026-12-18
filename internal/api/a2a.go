@@ -188,6 +188,10 @@ func (s *Server) handleA2A(w http.ResponseWriter, r *http.Request) {
 			writeA2AError(w, nil, a2aErrUnauthenticated, s.a2aUnauthenticatedMessage())
 			return
 		}
+		if s.deps.DirectCallerCallbackOnly && !caller.Delegated {
+			writeA2AError(w, nil, a2aErrForbidden, directCallerForbiddenMessage)
+			return
+		}
 		authenticated = true
 	} else {
 		caller, _, _ = s.authenticateCaller(r)

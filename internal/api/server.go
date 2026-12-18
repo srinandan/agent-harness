@@ -60,25 +60,34 @@ type TokenVerifier interface {
 	Verify(ctx context.Context, rawToken string) (auth.CallerIdentity, error)
 }
 
+// TrustedAssertionCaller binds an allowlisted caller subject or verified email
+// to the exact TokenVerifier used to verify its delegated X-User-Assertion.
+type TrustedAssertionCaller struct {
+	Subject  string
+	Verifier TokenVerifier
+}
+
 // Dependencies configures the thin HTTP/SSE and A2A transport server.
 type Dependencies struct {
 	Coordinator *coordinator.Coordinator
 
 	// HTTP / A2A transport settings
-	Logger                   *slog.Logger
-	Telemetry                *telemetry.Provider
-	A2ATokenVerifier         TokenVerifier
-	IAPTokenVerifier         TokenVerifier
-	UserAssertionVerifier    TokenVerifier
-	TrustedAssertionCallers  []string
-	UserAssertionHeader      string
-	ForwardedHeaderAllowlist []string
-	AgentName                string
-	AgentDescription         string
-	AgentCard                *AgentCardTemplate
-	ExtendedAgentCard        *AgentCardTemplate
-	PublicBaseURL            string
-	AllowedOrigins           []string
+	Logger                    *slog.Logger
+	Telemetry                 *telemetry.Provider
+	A2ATokenVerifier          TokenVerifier
+	IAPTokenVerifier          TokenVerifier
+	UserAssertionVerifier     TokenVerifier
+	TrustedAssertionCallers   []string
+	TrustedAssertionVerifiers []TrustedAssertionCaller
+	UserAssertionHeader       string
+	DirectCallerCallbackOnly  bool
+	ForwardedHeaderAllowlist  []string
+	AgentName                 string
+	AgentDescription          string
+	AgentCard                 *AgentCardTemplate
+	ExtendedAgentCard         *AgentCardTemplate
+	PublicBaseURL             string
+	AllowedOrigins            []string
 }
 
 type taskCacheKey struct {
@@ -89,10 +98,11 @@ type taskCacheKey struct {
 // Server serves the headless REST + SSE control plane API and A2A endpoint,
 // delegating session and turn orchestration to internal/coordinator.
 type Server struct {
-	deps             Dependencies
-	coord            *coordinator.Coordinator
-	mux              *http.ServeMux
-	forwardedHeaders []string
+	deps                      Dependencies
+	coord                     *coordinator.Coordinator
+	mux                       *http.ServeMux
+	forwardedHeaders          []string
+	trustedAssertionVerifiers []TrustedAssertionCaller
 
 	taskMu     sync.RWMutex
 	tasks      map[taskCacheKey]trackedA2ATask
@@ -120,6 +130,7 @@ func NewServer(deps Dependencies) *Server {
 		taskMisses:  make(map[taskCacheKey]time.Time),
 		activeTasks: make(map[taskCacheKey]*activeA2ATask),
 	}
+	s.trustedAssertionVerifiers = normalizeTrustedAssertionVerifiers(deps)
 	s.forwardedHeaders = filterForwardedHeaderAllowlist(deps.ForwardedHeaderAllowlist, s.userAssertionHeader())
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
@@ -215,7 +226,8 @@ func isMutatingMethod(method string) bool {
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if s.hasCallerVerifier() {
-		if _, authenticated, _ := s.authenticateCaller(r); !authenticated {
+		caller, authenticated, _ := s.authenticateCaller(r)
+		if !authenticated || (s.deps.DirectCallerCallbackOnly && !caller.Delegated) {
 			writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 			return
 		}
@@ -736,7 +748,7 @@ type authFinalizeRequest struct {
 }
 
 func (s *Server) handleAuthFinalize(w http.ResponseWriter, r *http.Request) {
-	caller, ok := s.requireRESTCaller(w, r)
+	caller, ok := s.requireRESTCallerAllowDirect(w, r)
 	if !ok {
 		return
 	}
@@ -831,7 +843,7 @@ const authCallbackSuccessHTML = `<!doctype html>
 </html>`
 
 func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
-	caller, ok := s.requireRESTCaller(w, r)
+	caller, ok := s.requireRESTCallerAllowDirect(w, r)
 	if !ok {
 		return
 	}
@@ -983,6 +995,14 @@ func (s *Server) extractForwardedHeaders(r *http.Request, caller auth.CallerIden
 }
 
 func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth.CallerIdentity, bool) {
+	return s.requireRESTCallerWithPolicy(w, r, false)
+}
+
+func (s *Server) requireRESTCallerAllowDirect(w http.ResponseWriter, r *http.Request) (auth.CallerIdentity, bool) {
+	return s.requireRESTCallerWithPolicy(w, r, true)
+}
+
+func (s *Server) requireRESTCallerWithPolicy(w http.ResponseWriter, r *http.Request, allowDirect bool) (auth.CallerIdentity, bool) {
 	caller, authenticated, authErr := s.authenticateCaller(r)
 	if !s.hasCallerVerifier() {
 		return caller, true
@@ -1004,6 +1024,10 @@ func (s *Server) requireRESTCaller(w http.ResponseWriter, r *http.Request) (auth
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "caller authentication token is required")
+		return auth.CallerIdentity{}, false
+	}
+	if !allowDirect && s.deps.DirectCallerCallbackOnly && !caller.Delegated {
+		writeError(w, http.StatusForbidden, "direct_caller_forbidden", directCallerForbiddenMessage)
 		return auth.CallerIdentity{}, false
 	}
 	return caller, true
@@ -1068,23 +1092,30 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 	if len(assertionValues) == 1 {
 		delegatedAssertion = stripBearerScheme(assertionValues[0])
 	}
+	assertionVerifier, trustedCaller := matchTrustedAssertionCaller(caller, s.trustedAssertionVerifiers)
 	if delegatedAssertion != "" {
-		if s.deps.UserAssertionVerifier == nil || len(s.deps.TrustedAssertionCallers) == 0 || !isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
+		if !trustedCaller || assertionVerifier == nil {
 			s.deps.Logger.WarnContext(r.Context(), "untrusted caller attempted delegated user assertion",
 				"caller_subject_hash", auth.SubjectHash(caller.Subject),
 			)
 			return auth.CallerIdentity{}, false, errUntrustedAssertionCaller
 		}
-		delegatedCaller, verifyErr := s.deps.UserAssertionVerifier.Verify(r.Context(), delegatedAssertion)
+		delegatedCaller, verifyErr := assertionVerifier.Verify(r.Context(), delegatedAssertion)
 		if verifyErr != nil {
 			s.deps.Logger.WarnContext(r.Context(), "delegated user assertion verification failed", "error", verifyErr)
 			return auth.CallerIdentity{}, false, verifyErr
+		}
+		delegatorSubject := caller.Subject
+		if delegatorSubject == "" {
+			delegatorSubject = caller.Email
 		}
 		caller.Subject = delegatedCaller.Subject
 		caller.Email = delegatedCaller.Email
 		caller.EmailVerified = delegatedCaller.EmailVerified
 		caller.Assertion = delegatedAssertion
-	} else if s.deps.UserAssertionVerifier != nil && len(s.deps.TrustedAssertionCallers) > 0 && isTrustedAssertionCaller(caller, s.deps.TrustedAssertionCallers) {
+		caller.Delegated = true
+		caller.DelegatorSubject = delegatorSubject
+	} else if trustedCaller && assertionVerifier != nil {
 		s.deps.Logger.WarnContext(r.Context(), "trusted assertion caller omitted delegated user assertion",
 			"caller_subject_hash", auth.SubjectHash(caller.Subject),
 		)
@@ -1096,21 +1127,50 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 	return caller, true, nil
 }
 
-func isTrustedAssertionCaller(caller auth.CallerIdentity, allowlist []string) bool {
+func normalizeTrustedAssertionVerifiers(deps Dependencies) []TrustedAssertionCaller {
+	if len(deps.TrustedAssertionVerifiers) > 0 {
+		out := make([]TrustedAssertionCaller, 0, len(deps.TrustedAssertionVerifiers))
+		for _, entry := range deps.TrustedAssertionVerifiers {
+			subj := strings.TrimSpace(entry.Subject)
+			if subj == "" || entry.Verifier == nil {
+				continue
+			}
+			out = append(out, TrustedAssertionCaller{Subject: subj, Verifier: entry.Verifier})
+		}
+		return out
+	}
+	if deps.UserAssertionVerifier == nil || len(deps.TrustedAssertionCallers) == 0 {
+		return nil
+	}
+	out := make([]TrustedAssertionCaller, 0, len(deps.TrustedAssertionCallers))
+	for _, raw := range deps.TrustedAssertionCallers {
+		subj := strings.TrimSpace(raw)
+		if subj == "" {
+			continue
+		}
+		out = append(out, TrustedAssertionCaller{Subject: subj, Verifier: deps.UserAssertionVerifier})
+	}
+	return out
+}
+
+func matchTrustedAssertionCaller(caller auth.CallerIdentity, entries []TrustedAssertionCaller) (TokenVerifier, bool) {
+	if len(entries) == 0 {
+		return nil, false
+	}
 	callerCanonSub := auth.CanonicalGoogleSubject(caller.Subject)
-	for _, entry := range allowlist {
-		e := strings.TrimSpace(entry)
-		if e == "" {
+	for _, entry := range entries {
+		e := strings.TrimSpace(entry.Subject)
+		if e == "" || entry.Verifier == nil {
 			continue
 		}
 		if e == caller.Subject || (callerCanonSub != "" && auth.CanonicalGoogleSubject(e) == callerCanonSub) {
-			return true
+			return entry.Verifier, true
 		}
 		if caller.EmailVerified && caller.Email != "" && strings.EqualFold(e, caller.Email) {
-			return true
+			return entry.Verifier, true
 		}
 	}
-	return false
+	return nil, false
 }
 
 func stripBearerScheme(raw string) string {

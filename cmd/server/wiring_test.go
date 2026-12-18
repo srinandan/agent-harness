@@ -1052,6 +1052,7 @@ func TestBuildCallerVerifiersUserAssertionMode(t *testing.T) {
 
 	// 1. iap mode accepts ES256 IAP JWT and rejects RS256 Google OIDC JWT.
 	iapVerifiers, err := buildCallerVerifiers(config.Config{
+		OBOTrustedAssertionSubjects: []string{"bff@example.com"},
 		OBOUserAssertionMode:        "iap",
 		OBOUserAssertionJWTAudience: iapAud,
 		OBOUserAssertionJWKSURL:     jwksSrv.URL,
@@ -1059,14 +1060,14 @@ func TestBuildCallerVerifiersUserAssertionMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildCallerVerifiers(iap) failed: %v", err)
 	}
-	id, err := iapVerifiers.userAssertion.Verify(ctx, iapJWT)
+	id, err := iapVerifiers.trustedAssertion[0].Verifier.Verify(ctx, iapJWT)
 	if err != nil {
 		t.Fatalf("iap user assertion verify failed: %v", err)
 	}
 	if id.Subject != "accounts.google.com:1001" || id.Email != "alice@example.com" || !id.EmailVerified {
 		t.Fatalf("unexpected iap identity: %+v", id)
 	}
-	if _, err := iapVerifiers.userAssertion.Verify(ctx, oidcJWTWithIAPAud); err == nil {
+	if _, err := iapVerifiers.trustedAssertion[0].Verifier.Verify(ctx, oidcJWTWithIAPAud); err == nil {
 		t.Fatal("expected RS256 OIDC JWT to be rejected in iap mode")
 	}
 
@@ -1078,6 +1079,7 @@ func TestBuildCallerVerifiersUserAssertionMode(t *testing.T) {
 		}
 		t.Run("mode_"+name, func(t *testing.T) {
 			v, err := buildCallerVerifiers(config.Config{
+				OBOTrustedAssertionSubjects: []string{"bff@example.com"},
 				OBOUserAssertionMode:        mode,
 				OBOUserAssertionJWTAudience: oidcAud,
 				OBOUserAssertionJWKSURL:     jwksSrv.URL,
@@ -1085,14 +1087,14 @@ func TestBuildCallerVerifiersUserAssertionMode(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildCallerVerifiers(%q) failed: %v", mode, err)
 			}
-			got, err := v.userAssertion.Verify(ctx, oidcJWT)
+			got, err := v.trustedAssertion[0].Verifier.Verify(ctx, oidcJWT)
 			if err != nil {
 				t.Fatalf("oidc user assertion verify failed: %v", err)
 			}
 			if got.Subject != "accounts.google.com:2002" || got.Email != "bob@example.com" || !got.EmailVerified {
 				t.Fatalf("unexpected oidc identity: %+v", got)
 			}
-			if _, err := v.userAssertion.Verify(ctx, iapJWTWithOIDCAud); err == nil {
+			if _, err := v.trustedAssertion[0].Verifier.Verify(ctx, iapJWTWithOIDCAud); err == nil {
 				t.Fatalf("expected ES256 IAP JWT to be rejected in mode %q", mode)
 			}
 		})
@@ -1161,6 +1163,80 @@ func TestBuildCallerVerifiersUserAssertionMode(t *testing.T) {
 	h.ServeHTTP(missingRec, missingReq)
 	if missingRec.Code != http.StatusUnauthorized || !strings.Contains(missingRec.Body.String(), "missing_user_assertion") {
 		t.Fatalf("POST /v1/sessions omitting X-User-Assertion = %d %s, want 401 missing_user_assertion", missingRec.Code, missingRec.Body.String())
+	}
+
+	// 5. Simultaneous multi-caller coexistence: BFF (iap) + gchat-adapter (sa_jwt).
+	const gchatSA = "gchat-sa@demo.iam.gserviceaccount.com"
+	gchatCallerJWT := signTestRS256JWT(t, rsaPriv, "oidc-k1", map[string]any{
+		"iss":            "https://accounts.google.com",
+		"aud":            callerAud,
+		"sub":            "9010",
+		"email":          gchatSA,
+		"email_verified": true,
+		"iat":            now - 10,
+		"exp":            now + 300,
+	})
+	gchatSAJWT := signTestRS256JWT(t, rsaPriv, "oidc-k1", map[string]any{
+		"iss": gchatSA,
+		"aud": callerAud,
+		"sub": "1001",
+		"iat": now - 5,
+		"exp": now + 55,
+	})
+	wrongIssSAJWT := signTestRS256JWT(t, rsaPriv, "oidc-k1", map[string]any{
+		"iss": "other-sa@demo.iam.gserviceaccount.com",
+		"aud": callerAud,
+		"sub": "1001",
+		"iat": now - 5,
+		"exp": now + 55,
+	})
+	multiCfg := baseStubConfig(t)
+	multiCfg.CallerVerifyJWTAudience = callerAud
+	multiCfg.A2AJWKSURL = jwksSrv.URL
+	multiCfg.OBOTrustedAssertionCallers = []config.TrustedAssertionCaller{
+		{Subject: "bff@example.com", Mode: "iap", Audience: iapAud, JWKSURL: jwksSrv.URL},
+		{Subject: gchatSA, Mode: "sa_jwt", Audience: callerAud, JWKSURL: jwksSrv.URL, MaxTTL: 2 * time.Minute},
+	}
+	multiBuilt, err := buildServer(ctx, multiCfg)
+	if err != nil {
+		t.Fatalf("buildServer(multi) failed: %v", err)
+	}
+	defer func() {
+		_ = multiBuilt.apiServer.Close(ctx)
+		multiBuilt.Close(ctx)
+	}()
+	mh := multiBuilt.apiServer.Handler()
+
+	chatOK := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	chatOK.Header.Set("Content-Type", "application/json")
+	chatOK.Header.Set("Authorization", "Bearer "+gchatCallerJWT)
+	chatOK.Header.Set("X-User-Assertion", gchatSAJWT)
+	chatOKRec := httptest.NewRecorder()
+	mh.ServeHTTP(chatOKRec, chatOK)
+	if chatOKRec.Code != http.StatusCreated || !strings.Contains(chatOKRec.Body.String(), `"accounts.google.com:1001"`) {
+		t.Fatalf("gchat sa_jwt session = %d %s, want 201 for accounts.google.com:1001", chatOKRec.Code, chatOKRec.Body.String())
+	}
+
+	// gchat submitting an IAP JWT (mode mismatch) is rejected.
+	chatMismatch := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	chatMismatch.Header.Set("Content-Type", "application/json")
+	chatMismatch.Header.Set("Authorization", "Bearer "+gchatCallerJWT)
+	chatMismatch.Header.Set("X-User-Assertion", iapJWT)
+	chatMismatchRec := httptest.NewRecorder()
+	mh.ServeHTTP(chatMismatchRec, chatMismatch)
+	if chatMismatchRec.Code != http.StatusUnauthorized {
+		t.Fatalf("gchat sending IAP JWT = %d %s, want 401", chatMismatchRec.Code, chatMismatchRec.Body.String())
+	}
+
+	// gchat submitting a sa_jwt with iss != caller email is rejected.
+	chatWrongIss := httptest.NewRequest(http.MethodPost, "/v1/sessions", strings.NewReader(`{}`))
+	chatWrongIss.Header.Set("Content-Type", "application/json")
+	chatWrongIss.Header.Set("Authorization", "Bearer "+gchatCallerJWT)
+	chatWrongIss.Header.Set("X-User-Assertion", wrongIssSAJWT)
+	chatWrongIssRec := httptest.NewRecorder()
+	mh.ServeHTTP(chatWrongIssRec, chatWrongIss)
+	if chatWrongIssRec.Code != http.StatusUnauthorized {
+		t.Fatalf("gchat sending wrong-iss sa_jwt = %d %s, want 401", chatWrongIssRec.Code, chatWrongIssRec.Body.String())
 	}
 }
 

@@ -51,6 +51,7 @@ type jwtClaims struct {
 	Sub           string      `json:"sub"`
 	Email         string      `json:"email"`
 	EmailVerified *bool       `json:"email_verified"`
+	Iat           *int64      `json:"iat"`
 	Exp           *int64      `json:"exp"`
 	Nbf           *int64      `json:"nbf"`
 }

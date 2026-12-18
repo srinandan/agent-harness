@@ -51,6 +51,16 @@ func NewIAPCallerVerifier(v *gcpauth.IAPVerifier) *GoogleOIDCCallerVerifier {
 	return &GoogleOIDCCallerVerifier{verifier: v}
 }
 
+// NewServiceAccountJWTCallerVerifier wraps a ServiceAccountJWTVerifier for
+// delegated service-account-signed user assertions and canonicalizes bare
+// subjects to "accounts.google.com:<sub>" to match Cloud IAP subjects.
+func NewServiceAccountJWTCallerVerifier(v *gcpauth.ServiceAccountJWTVerifier) *GoogleOIDCCallerVerifier {
+	if v == nil {
+		return &GoogleOIDCCallerVerifier{}
+	}
+	return &GoogleOIDCCallerVerifier{verifier: v, canonicalizeGoogleSub: true}
+}
+
 // Verify validates rawToken and returns the verified CallerIdentity.
 func (v *GoogleOIDCCallerVerifier) Verify(ctx context.Context, rawToken string) (CallerIdentity, error) {
 	if v == nil || v.verifier == nil {
