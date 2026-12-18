@@ -2,6 +2,19 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.9.10] - 2026-12-18
+
+### Added
+- **Multi-user per-caller 3LO OBO in standalone `gchat-adapter` (#208, #209):** Added `GCHAT_USER_ASSERTION_MODE` (`sa_jwt` via IAM Credentials `signJwt` with a bounded LRU cache and self-granted resource-level `roles/iam.serviceAccountTokenCreator`, or `user_id_token`), per-caller `OBO_TRUSTED_ASSERTION_CALLERS` (`iap`, `oidc`, `sa_jwt`) on Brain for BFF and Chat coexistence, allowlisted per-turn `X-Auth-Continue-URI` (`OBO_ALLOWED_CONTINUE_URIS` / `GCHAT_AUTH_CONTINUE_URI`), `OBO_DIRECT_CALLER_CALLBACK_ONLY` to restrict direct IAP users to `/v1/auth/callback` and `/v1/auth/finalize`, `gcpauth.NoRedirectClient`, per-user `SessionStore` keying and `privateMessageViewer` scoping in shared Spaces, fail-closed `sa_jwt` + `cloud_run_iam` and simulator deploy guards (`GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM`, `GCHAT_ALLOW_SIMULATOR_WITH_SA_JWT`), and `internal/auth/` copying in `deploy/Dockerfile.gchat`.
+- **OpenTelemetry tracing and propagation in `gchat-adapter` (#213):** Reused `internal/telemetry` inside `cmd/gchat-adapter` with zero new Go dependencies (default `OTEL_MODE=noop` locally; `OTEL_MODE=otlp` to `https://telemetry.googleapis.com` in `deploy/gchat-service.yaml.tmpl`). Added `"/"` to `canonicalRoute`, OTel config/validation (`OTEL_MODE`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`), `tel.Logger` (secret redaction, `otelslog` bridge, and trace-correlated `*Context` handler logs), `telemetry.HTTPMiddleware` with post-`POST` flushing (skipping `GET /v1/health`), detached `SpanContext` propagation into async `gchat.turn` and Chat REST contexts, `SpanKindClient` spans and W3C `traceparent` injection on `HTTPA2AClient` and `RESTChatClient`, `internal/telemetry/` and `internal/version/` copying in `deploy/Dockerfile.gchat`, and telemetry IAM bindings (`roles/telemetry.writer`, `roles/logging.logWriter`, `roles/serviceusage.serviceUsageConsumer`) in `scripts/deploy_gchat.sh`.
+
+### Changed
+- Bumped `internal/version.Version` and `docs/spec/03-contracts.md` example version to `0.9.10`.
+
+### Fixed
+- **Non-interactive `gcloud` probes in `scripts/deploy_gchat.sh` (#211):** Passed `--quiet` to stderr-suppressed `gcloud` probes so deploys do not hang on interactive prompts (for example, when `gsuiteaddons.googleapis.com` is disabled on `GCHAT_CHAT_PROJECT_ID`).
+- **OAuth callback `Referrer-Policy` header blocking Chrome form submission (#210, #212):** Overrode the global `Referrer-Policy: no-referrer` header strictly to `same-origin` on the `200 OK` HTML confirmation page rendered by `GET /v1/auth/callback` so browsers send the real same-origin `Origin` header instead of `Origin: null` on `POST /v1/auth/finalize`. Kept `no-referrer` on all other routes and callback error responses, kept `normalizeOrigin` rejecting `Origin: null` with `403 cross_origin_denied`, added `TestAuthCallbackReferrerPolicyAndFinalizeOrigin`, updated `docs/spec/03-contracts.md`, and documented `PUBLIC_BASE_URL` and cross-org custom IAP OAuth client setup in `docs/forking.md`.
+
 ## [v0.9.9] - 2026-12-18
 
 ### Changed
