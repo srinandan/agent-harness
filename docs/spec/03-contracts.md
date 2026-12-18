@@ -238,7 +238,7 @@ Request (`application/json`):
 
 ### `GET /v1/auth/callback`
 
-Read-only browser redirect target for IAP-fronted deployments (`IAP_ENABLED=true`) where `continue_uri` points directly to the harness. Accepts Auth Manager's redirect query parameters (`user_id_validation_state`, `auth_provider_name`, `uuid`, plus camelCase aliases and optional `session_id` / `consent_nonce`), authenticates the signed-in caller via IAP/JWT, validates session ownership and pending consent metadata without mutating state, sets an `HttpOnly` `SameSite=Lax` CSRF cookie scoped to `/v1/auth/finalize`, and renders a one-click HTML confirmation page (`Cache-Control: no-store`, `X-Frame-Options: DENY`) that submits `POST /v1/auth/finalize`.
+Read-only browser redirect target for IAP-fronted deployments (`IAP_ENABLED=true`) where `continue_uri` points directly to the harness. Accepts Auth Manager's redirect query parameters (`user_id_validation_state`, `auth_provider_name`, `uuid`, plus camelCase aliases and optional `session_id` / `consent_nonce`), authenticates the signed-in caller via IAP/JWT, validates session ownership and pending consent metadata without mutating state, sets an `HttpOnly` `SameSite=Lax` CSRF cookie scoped to `/v1/auth/finalize`, and renders a one-click HTML confirmation page (`Cache-Control: no-store`, `Referrer-Policy: same-origin`, `X-Frame-Options: DENY`) that submits `POST /v1/auth/finalize`. Overriding the global `Referrer-Policy: no-referrer` header strictly on this confirmation page lets browsers send a same-origin `Origin` header instead of `Origin: null` while keeping cross-origin requests stripped of referrer and origin.
 
 ### `GET /.well-known/agent-card.json`
 
