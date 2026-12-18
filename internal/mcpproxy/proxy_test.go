@@ -148,6 +148,7 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 	spoofHeaders := map[string]string{
 		"Authorization":                   "Bearer RAW_CLOUD_RUN_ID_TOKEN_MUST_NOT_LEAK",
 		"X-User-Assertion":                "RAW_ASSERTION_MUST_NOT_LEAK",
+		"X-Auth-Continue-URI":             "https://brain.example/v1/auth/callback",
 		"X-Goog-IAP-JWT-Assertion":        "RAW_IAP_JWT_MUST_NOT_LEAK",
 		"X-Goog-Authenticated-User-Email": "accounts.google.com:alice@example.com",
 		"X-Goog-Authenticated-User-Id":    "accounts.google.com:12345",
@@ -169,6 +170,7 @@ func TestDualIdentityRoutingIsolationAndRedaction(t *testing.T) {
 		gotPlatHeaders.Get("x-goog-user-project") != "demo-proj" ||
 		gotPlatHeaders.Get(ProxyTokenHeader) != "" ||
 		gotPlatHeaders.Get("X-User-Assertion") != "" ||
+		gotPlatHeaders.Get("X-Auth-Continue-URI") != "" ||
 		gotPlatHeaders.Get("X-Goog-IAP-JWT-Assertion") != "" ||
 		gotPlatHeaders.Get("X-Goog-Authenticated-User-Email") != "" ||
 		gotPlatHeaders.Get("X-Goog-Authenticated-User-Id") != "" {

@@ -37,6 +37,11 @@ const (
 	// self-signed service account user assertions when MaxTTL is unset.
 	DefaultServiceAccountJWTMaxTTL = 5 * time.Minute
 
+	// MaxAllowedServiceAccountJWTMaxTTL is the hard upper bound for configured
+	// MaxTTL values (matching IAM Credentials signJwt's 1-hour maximum and
+	// preventing duration overflow when adding clock skew).
+	MaxAllowedServiceAccountJWTMaxTTL = time.Hour
+
 	serviceAccountEmailSuffix = ".gserviceaccount.com"
 )
 
@@ -123,10 +128,10 @@ func NewServiceAccountJWTVerifier(cfg ServiceAccountJWTVerifierConfig) (*Service
 	if maxTTL == 0 {
 		maxTTL = DefaultServiceAccountJWTMaxTTL
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+	if maxTTL > MaxAllowedServiceAccountJWTMaxTTL {
+		return nil, fmt.Errorf("service account jwt verifier: max_ttl must not exceed %s, got %s", MaxAllowedServiceAccountJWTMaxTTL, maxTTL)
 	}
+	client := NoRedirectClient(cfg.HTTPClient, 10*time.Second)
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now

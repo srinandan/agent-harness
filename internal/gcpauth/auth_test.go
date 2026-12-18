@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
 	"golang.org/x/oauth2"
 )
@@ -142,5 +143,86 @@ func TestValidateEndpointURLAndVerifiersRejectNonLoopbackHTTP(t *testing.T) {
 				t.Fatalf("NewIAPVerifier(%q) expected error, got nil", bad)
 			}
 		}
+	}
+}
+
+func TestNoRedirectClientBlocksRedirectsAndPreservesBase(t *testing.T) {
+	var targetHit bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer origin.Close()
+
+	base := &http.Client{Timeout: 2 * time.Second}
+	client := NoRedirectClient(base, 5*time.Second)
+	if base.CheckRedirect != nil {
+		t.Fatal("expected NoRedirectClient not to mutate caller base client")
+	}
+	if client.Timeout != 2*time.Second {
+		t.Fatalf("Timeout = %s, want 2s", client.Timeout)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, origin.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("unexpected error on 302 with ErrUseLastResponse: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp.StatusCode)
+	}
+	if targetHit {
+		t.Fatal("redirect target must not be contacted")
+	}
+
+	def := NoRedirectClient(nil, 7*time.Second)
+	if def.Timeout != 7*time.Second || def.CheckRedirect == nil {
+		t.Fatalf("unexpected default client: %+v", def)
+	}
+}
+
+func TestValidateContinueURI(t *testing.T) {
+	t.Setenv("K_SERVICE", "")
+	for _, good := range []string{
+		"https://brain.example.com/v1/auth/callback",
+		"http://127.0.0.1:8080/v1/auth/callback",
+		"http://localhost:8080/v1/auth/callback",
+	} {
+		if err := ValidateContinueURI(good); err != nil {
+			t.Fatalf("ValidateContinueURI(%q) unexpected err: %v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"https://*.example.com/cb",
+		"https://brain.example.com/cb\\evil",
+		"https://brain.example.com/v1/../admin",
+		"https://brain.example.com/v1/%2e%2e/admin",
+		"https://brain.example.com/cb\u202eevil",
+		"https://brain.example.com/cb\u00a0evil",
+		"https://brain.example.com/cb\x1fevil",
+		"https://brain.example.com/cb?a=1",
+		"https://brain.example.com/cb#frag",
+		"https://user:pass@brain.example.com/cb",
+		"http://brain.example.com/cb",
+	} {
+		if err := ValidateContinueURI(bad); err == nil {
+			t.Fatalf("ValidateContinueURI(%q) expected error", bad)
+		}
+	}
+
+	t.Setenv("K_SERVICE", "agent-harness")
+	if err := ValidateContinueURI("http://127.0.0.1:8080/v1/auth/callback"); err == nil {
+		t.Fatal("expected loopback http:// continue URI rejected when K_SERVICE is set")
+	}
+	if err := ValidateContinueURI("https://brain.example.com/v1/auth/callback"); err != nil {
+		t.Fatalf("expected https:// continue URI accepted when K_SERVICE is set, got %v", err)
 	}
 }

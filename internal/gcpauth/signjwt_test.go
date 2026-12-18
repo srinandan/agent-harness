@@ -197,10 +197,19 @@ func TestServiceAccountJWTSignerSignCacheAndEviction(t *testing.T) {
 }
 
 func TestServiceAccountJWTSignerErrorsAndMetadataEmail(t *testing.T) {
+	var redirectTargetHit bool
+	redirTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirTarget.Close()
+
 	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/status":
 			http.Error(w, "permission denied", http.StatusForbidden)
+		case "/redirect":
+			http.Redirect(w, r, redirTarget.URL, http.StatusFound)
 		case "/empty":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"signedJwt":""}`))
@@ -218,6 +227,7 @@ func TestServiceAccountJWTSignerErrorsAndMetadataEmail(t *testing.T) {
 		wantErr string
 	}{
 		{"http 403", "/status", "HTTP 403"},
+		{"http 302 redirect blocked", "/redirect", "HTTP 302"},
 		{"empty signedJwt", "/empty", "empty token"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -235,6 +245,10 @@ func TestServiceAccountJWTSignerErrorsAndMetadataEmail(t *testing.T) {
 				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
 			}
 		})
+	}
+
+	if redirectTargetHit {
+		t.Fatal("signJwt client must not follow 302 redirects")
 	}
 
 	sFailEmail, _ := NewServiceAccountJWTSigner(ServiceAccountJWTSignerConfig{

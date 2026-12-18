@@ -50,7 +50,7 @@ type MetadataIDTokenProvider struct {
 func NewMetadataIDTokenProvider() *MetadataIDTokenProvider {
 	return &MetadataIDTokenProvider{
 		endpoint:   defaultMetadataIdentityURL,
-		httpClient: &http.Client{Timeout: 5 * time.Second},
+		httpClient: NoRedirectClient(nil, 5*time.Second),
 		nowFn:      time.Now,
 	}
 }
@@ -66,10 +66,7 @@ func (p *MetadataIDTokenProvider) IDToken(ctx context.Context, audience string) 
 	if endpoint == "" {
 		endpoint = defaultMetadataIdentityURL
 	}
-	client := p.httpClient
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
-	}
+	client := NoRedirectClient(p.httpClient, 5*time.Second)
 	nowFn := p.nowFn
 	if nowFn == nil {
 		nowFn = time.Now

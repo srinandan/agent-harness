@@ -127,7 +127,7 @@ type a2aCardSkill struct {
 }
 
 func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Vary", "Authorization, X-Goog-IAP-JWT-Assertion, Host, X-Forwarded-Proto")
+	w.Header().Set("Vary", "Authorization, X-Goog-IAP-JWT-Assertion, "+s.userAssertionHeader()+", Host, X-Forwarded-Proto")
 	schemeKey, httpScheme, caller, authenticated, _ := s.authenticateA2A(r)
 	if authenticated && s.deps.DirectCallerCallbackOnly && !caller.Delegated {
 		authenticated = false
@@ -150,6 +150,10 @@ func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request)
 	if !authenticated {
 		if errors.Is(authErr, errUntrustedAssertionCaller) {
 			writeError(w, http.StatusForbidden, "untrusted_assertion_caller", "caller is not authorized to supply delegated user assertions")
+			return
+		}
+		if errors.Is(authErr, errAmbiguousAssertionCaller) {
+			writeError(w, http.StatusForbidden, "ambiguous_assertion_caller", errAmbiguousAssertionCaller.Error())
 			return
 		}
 		if errors.Is(authErr, errMissingUserAssertion) {

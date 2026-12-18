@@ -90,12 +90,18 @@ func NewHandler(deps HandlerDeps) (*Handler, error) {
 	if deps.Config.UserAssertionMode != "" && deps.Config.OIDCVerifyMode == OIDCVerifyNone {
 		return nil, errors.New("gchat handler: delegated user assertions cannot be enabled when GCHAT_OIDC_VERIFY=none")
 	}
+	if deps.Config.UserAssertionMode == UserAssertionModeSAJWT && deps.Config.OIDCVerifyMode == OIDCVerifyCloudRunIAM && !deps.Config.AllowSAJWTWithCloudRunIAM {
+		return nil, errors.New("gchat handler: GCHAT_USER_ASSERTION_MODE=sa_jwt with GCHAT_OIDC_VERIFY=cloud_run_iam requires GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM=true")
+	}
 	if deps.Config.UserAssertionMode == UserAssertionModeSAJWT && deps.AssertionSigner == nil {
 		return nil, errors.New("gchat handler: assertion signer is required when GCHAT_USER_ASSERTION_MODE=sa_jwt")
 	}
 	sessions := deps.Sessions
 	if sessions == nil {
 		sessions = NewSessionStore()
+	}
+	if deps.Config.UserAssertionMode != "" {
+		sessions.SetPerUser(true)
 	}
 	tasks := deps.Tasks
 	if tasks == nil {
@@ -298,27 +304,28 @@ func (h *Handler) handleAppCommand(ctx context.Context, user *User, p *AppComman
 		cmdID = p.AppCommandMetadata.AppCommandID
 	}
 
+	ownerName := chatUserName(user)
 	switch cmdID {
 	case CommandIDNew:
 		h.sessions.Reset(p.Space, user, threadName)
-		return BuildSyncCreate(OutgoingMessage{
+		return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, ownerName, OutgoingMessage{
 			Text:         "Started a fresh conversation session. Send your next message whenever you are ready.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		})), false
 	case CommandIDHelp:
 		card := h.fetchAgentCardBestEffort(ctx)
 		return BuildSyncCreate(RenderHelp(card, h.cfg, threadName)), false
 	case CommandIDStatus:
 		card := h.fetchAgentCardBestEffort(ctx)
 		activeCtx := h.sessions.Get(p.Space, user, threadName)
-		return BuildSyncCreate(RenderStatus(card, h.cfg, activeCtx, p.Space, threadName)), false
+		return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, ownerName, RenderStatus(card, h.cfg, activeCtx, p.Space, threadName))), false
 	default:
-		return BuildSyncCreate(OutgoingMessage{
+		return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, ownerName, OutgoingMessage{
 			Text:         "Unknown command. Use `/help` to see available commands.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		})), false
 	}
 }
 
@@ -332,30 +339,27 @@ func (h *Handler) handleMessage(ctx context.Context, authObj *AuthorizationEvent
 		}), false
 	}
 
+	callerName := chatUserName(user)
 	prompt := extractPromptText(p.Message)
 	if prompt == "" {
-		return BuildSyncCreate(OutgoingMessage{
+		return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 			Text:         "Please include a message for the agent, or use `/help` to see available commands.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		})), false
 	}
 
 	// Enforce pending plan/consent ownership in shared spaces so a non-owner
 	// cannot type "@bot approve" (or reject/revise) in plain text to bypass
 	// card-button owner enforcement.
 	if pendingOwner := h.sessions.PendingOwner(p.Space, user, threadName); pendingOwner != "" {
-		callerName := ""
-		if user != nil {
-			callerName = strings.TrimSpace(user.Name)
-		}
 		if callerName == "" || callerName != pendingOwner {
 			h.logger.Warn("denied non-owner plain-text message while approval pending")
-			return BuildSyncCreate(OutgoingMessage{
+			return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 				Text:         "A plan or authorization request is pending in this thread. Only the user who started it can approve, reject, or continue it.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(threadName),
-			}), false
+			})), false
 		}
 	}
 
@@ -380,12 +384,13 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		actionName = strings.TrimSpace(common.Parameters["action"])
 		localTaskID = strings.TrimSpace(common.Parameters["task_id"])
 	}
+	callerName := chatUserName(user)
 	if actionName == "" || localTaskID == "" {
-		return BuildSyncUpdate(OutgoingMessage{
+		return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 			Text:         "That card action is missing required parameters.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		})), false
 	}
 
 	rec, ok := h.tasks.Get(localTaskID)
@@ -394,30 +399,26 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 			h.logger.Warn("blocked 3LO auth resume because neither delegated user assertions nor GCHAT_ALLOW_SHARED_SA_3LO is enabled", "task_id", localTaskID)
 			return BuildSyncUpdate(renderAuthDisabledMessage(threadName)), false
 		}
-		return BuildSyncUpdate(OutgoingMessage{
+		return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 			Text:         "This task has expired. Please send your message again.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		})), false
 	}
 
 	// Authorize the clicking user server-side against the task owner, space,
 	// and (for threaded chat_api replies) thread.
-	callerName := ""
-	if user != nil {
-		callerName = strings.TrimSpace(user.Name)
-	}
 	spaceName := ""
 	if p.Space != nil {
 		spaceName = strings.TrimSpace(p.Space.Name)
 	}
 	if reason := h.buttonClickDenialReason(rec, callerName, spaceName, threadName, p.Space); reason != "" {
 		h.logger.Warn("denied unauthorized button click", "action", actionName, "reason", reason)
-		return BuildSyncCreate(OutgoingMessage{
+		return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 			Text:         "Only the user who started this request can act on its card.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		})), false
 	}
 
 	if !h.allow3LO() && actionName == actionAuthResume {
@@ -440,19 +441,19 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		if rec.Result != nil {
 			return BuildSyncUpdate(*rec.Result), false
 		}
-		return BuildSyncUpdate(OutgoingMessage{
+		return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 			Text:         "The task completed without a response.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(rec.ThreadName),
-		}), false
+		})), false
 
 	case actionPlanApprove:
 		if rec.A2ATaskID == "" {
-			return BuildSyncUpdate(OutgoingMessage{
+			return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 				Text:         "Cannot approve: missing underlying A2A task.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(rec.ThreadName),
-			}), false
+			})), false
 		}
 		userAssertion, err := h.resolveUserAssertion(ctx, user, authObj)
 		if err != nil {
@@ -460,18 +461,18 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		}
 		claimedRec, found, claimed := h.tasks.ClaimAction(localTaskID, actionPlanApprove)
 		if !found {
-			return BuildSyncUpdate(OutgoingMessage{
+			return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 				Text:         "This task has expired. Please send your message again.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(threadName),
-			}), false
+			})), false
 		}
 		if !claimed {
-			return BuildSyncCreate(OutgoingMessage{
+			return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 				Text:         "This action has already been submitted.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(claimedRec.ThreadName),
-			}), false
+			})), false
 		}
 		return h.executeTurnWithRelease(ctx, p.Space, user, claimedRec.ThreadName, A2ASendRequest{
 			ContextID: claimedRec.A2AContextID,
@@ -486,11 +487,11 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 
 	case actionPlanReject:
 		if rec.A2ATaskID == "" {
-			return BuildSyncUpdate(OutgoingMessage{
+			return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 				Text:         "Cannot reject: missing underlying A2A task.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(rec.ThreadName),
-			}), false
+			})), false
 		}
 		userAssertion, err := h.resolveUserAssertion(ctx, user, authObj)
 		if err != nil {
@@ -498,44 +499,44 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		}
 		claimedRec, found, claimed := h.tasks.ClaimAction(localTaskID, actionPlanReject)
 		if !found {
-			return BuildSyncUpdate(OutgoingMessage{
+			return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 				Text:         "This task has expired. Please send your message again.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(threadName),
-			}), false
+			})), false
 		}
 		if !claimed {
-			return BuildSyncCreate(OutgoingMessage{
+			return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 				Text:         "This action has already been submitted.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(claimedRec.ThreadName),
-			}), false
+			})), false
 		}
 		callCtx, cancel := context.WithTimeout(ctx, h.cfg.SyncBudget)
 		defer cancel()
 		if _, err := h.agent.CancelTask(callCtx, claimedRec.A2ATaskID, userAssertion); err != nil {
 			h.tasks.ReleaseAction(localTaskID)
 			h.logger.Warn("cancel task failed", "error", err)
-			return BuildSyncUpdate(OutgoingMessage{
+			return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 				Text:         "Failed to cancel the pending plan. Please try again.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(claimedRec.ThreadName),
-			}), false
+			})), false
 		}
 		h.sessions.ClearPendingOwner(p.Space, user, claimedRec.ThreadName)
-		return BuildSyncUpdate(OutgoingMessage{
+		return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 			Text:         "Plan rejected and task canceled.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(claimedRec.ThreadName),
-		}), false
+		})), false
 
 	case actionAuthResume:
 		if rec.A2ATaskID == "" {
-			return BuildSyncUpdate(OutgoingMessage{
+			return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 				Text:         "Cannot resume authorization: missing underlying A2A task.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(rec.ThreadName),
-			}), false
+			})), false
 		}
 		userAssertion, err := h.resolveUserAssertion(ctx, user, authObj)
 		if err != nil {
@@ -543,18 +544,18 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		}
 		claimedRec, found, claimed := h.tasks.ClaimAction(localTaskID, actionAuthResume)
 		if !found {
-			return BuildSyncUpdate(OutgoingMessage{
+			return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 				Text:         "This task has expired. Please send your message again.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(threadName),
-			}), false
+			})), false
 		}
 		if !claimed {
-			return BuildSyncCreate(OutgoingMessage{
+			return BuildSyncCreate(h.scopeOutgoingPrivacy(p.Space, rec.OwnerUserName, OutgoingMessage{
 				Text:         "This action has already been submitted.",
 				MarkupSyntax: MarkupSyntaxMarkdown,
 				Thread:       threadRef(claimedRec.ThreadName),
-			}), false
+			})), false
 		}
 		resumeText := claimedRec.PendingPrompt
 		if resumeText == "" {
@@ -569,11 +570,11 @@ func (h *Handler) handleButtonClicked(ctx context.Context, common *CommonEventOb
 		}, true, func() { h.tasks.ReleaseAction(localTaskID) })
 
 	default:
-		return BuildSyncUpdate(OutgoingMessage{
+		return BuildSyncUpdate(h.scopeOutgoingPrivacy(p.Space, callerName, OutgoingMessage{
 			Text:         "Unsupported card action.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		})), false
 	}
 }
 
@@ -599,11 +600,11 @@ func (h *Handler) executeTurnWithRelease(ctx context.Context, space *Space, user
 		if onRejected != nil {
 			onRejected()
 		}
-		return wrapSync(isUpdate, OutgoingMessage{
+		return wrapSync(isUpdate, h.scopeOutgoingPrivacy(space, ownerName, OutgoingMessage{
 			Text:         "Too many requests are currently in flight. Please retry in a moment.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		})), false
 	}
 
 	// All Chat traffic reaches Brain under the adapter's single service account,
@@ -671,11 +672,11 @@ func (h *Handler) executeTurnWithRelease(ctx context.Context, space *Space, user
 		if ok && snap.Result != nil {
 			return wrapSync(isUpdate, *snap.Result), false
 		}
-		return wrapSync(isUpdate, OutgoingMessage{
+		return wrapSync(isUpdate, h.scopeOutgoingPrivacy(space, ownerName, OutgoingMessage{
 			Text:         "The agent finished without returning a message.",
 			MarkupSyntax: MarkupSyntaxMarkdown,
 			Thread:       threadRef(threadName),
-		}), false
+		})), false
 	case <-timer.C:
 		return wrapSync(isUpdate, h.scopeOutgoingPrivacy(space, ownerName, RenderWorkingCard(h.cfg.ActionEndpoint(), cardTitle, rec.LocalID, threadName, time.Since(rec.CreatedAt)))), false
 	case <-ctx.Done():
@@ -918,17 +919,15 @@ func unverifiedJWTSubject(rawToken string) (string, error) {
 	return claims.Sub, nil
 }
 
+func chatUserName(user *User) string {
+	if user == nil {
+		return ""
+	}
+	return strings.TrimSpace(user.Name)
+}
+
 func isDirectMessage(space *Space) bool {
-	if space == nil {
-		return false
-	}
-	if space.SingleUserBotDm {
-		return true
-	}
-	// Allow explicit 1:1 DM even when SingleUserBotDm is omitted in simple test payloads
-	// only if SpaceType is not a multi-user SPACE/GROUP_CHAT.
-	st := strings.ToUpper(strings.TrimSpace(space.SpaceType))
-	return st == "" && strings.ToUpper(strings.TrimSpace(space.Type)) == "DM"
+	return space != nil && space.SingleUserBotDm
 }
 
 func (h *Handler) spaceAllowed(space *Space) bool {

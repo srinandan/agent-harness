@@ -78,3 +78,47 @@ func TestRandomIDFormatAndUniqueness(t *testing.T) {
 		t.Fatalf("unexpected randomID values: %q, %q", id1, id2)
 	}
 }
+
+func TestSessionStorePerUserIsolation(t *testing.T) {
+	store := NewSessionStore()
+	store.SetPerUser(true)
+	space := &Space{Name: "spaces/TEAM", SpaceType: "SPACE"}
+	thread := "spaces/TEAM/threads/T1"
+	alice := &User{Name: "users/1001"}
+	bob := &User{Name: "users/2002"}
+
+	store.Set(space, alice, thread, "ctx-alice")
+	store.Set(space, bob, thread, "ctx-bob")
+	if got := store.Get(space, alice, thread); got != "ctx-alice" {
+		t.Fatalf("alice ctx = %q, want ctx-alice", got)
+	}
+	if got := store.Get(space, bob, thread); got != "ctx-bob" {
+		t.Fatalf("bob ctx = %q, want ctx-bob", got)
+	}
+	// Missing user fails closed in per-user mode.
+	store.Set(space, nil, thread, "ctx-anon")
+	if got := store.Get(space, nil, thread); got != "" {
+		t.Fatalf("nil user ctx = %q, want empty", got)
+	}
+
+	ep := store.SpaceEpoch(space.Name)
+	store.SetPendingOwnerIfEpoch(space, alice, thread, alice.Name, ep)
+	if got := store.PendingOwner(space, bob, thread); got != "" {
+		t.Fatalf("bob pending owner = %q, want empty", got)
+	}
+	// Bob's reset must not touch Alice's session or pending owner.
+	store.Reset(space, bob, thread)
+	if got := store.Get(space, alice, thread); got != "ctx-alice" {
+		t.Fatalf("alice ctx after bob reset = %q, want ctx-alice", got)
+	}
+	if got := store.PendingOwner(space, alice, thread); got != alice.Name {
+		t.Fatalf("alice pending owner after bob reset = %q, want %q", got, alice.Name)
+	}
+	// PurgeSpace removes all users in the space.
+	if removed := store.PurgeSpace(space.Name); removed != 1 {
+		t.Fatalf("PurgeSpace removed = %d, want 1", removed)
+	}
+	if got := store.Get(space, alice, thread); got != "" {
+		t.Fatalf("alice ctx after PurgeSpace = %q, want empty", got)
+	}
+}

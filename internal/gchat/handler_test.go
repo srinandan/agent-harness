@@ -2476,3 +2476,135 @@ func TestHandlerUserIDTokenMode(t *testing.T) {
 		t.Fatalf("logs leaked user_id_token: %s", logs)
 	}
 }
+
+func TestHandlerSharedSpacePerUserSessionsAndLegacyDM(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.OIDCVerifyMode = OIDCVerifyCloudRunIAM
+	cfg.UserAssertionMode = UserAssertionModeSAJWT
+	if _, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: &stubAgentClient{}, AssertionSigner: &stubAssertionSigner{}}); err == nil {
+		t.Fatal("expected NewHandler to reject sa_jwt + cloud_run_iam without opt-in")
+	}
+
+	cfg.OIDCVerifyMode = OIDCVerifyStrict
+	cfg.MultiuserSpaces = false
+	dmOnlyHandler, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: &stubAgentClient{}, AssertionSigner: &stubAssertionSigner{}})
+	if err != nil {
+		t.Fatalf("NewHandler dmOnly: %v", err)
+	}
+	legacyGroupDM := &Space{Name: "spaces/GDM1", Type: "DM"}
+	alice := &User{Name: "users/1001"}
+	bob := &User{Name: "users/2002"}
+	denyRec := postEvent(t, dmOnlyHandler.Routes(), Event{Chat: &ChatEvent{
+		User:           alice,
+		MessagePayload: &MessagePayload{Space: legacyGroupDM, Message: &IncomingMessage{Text: "hi"}},
+	}})
+	if got := decodeSync(t, denyRec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message.Text; !strings.Contains(got, "1:1 direct messages only") {
+		t.Fatalf("expected legacy DM without singleUserBotDm rejected when MultiuserSpaces=false, got %q", got)
+	}
+
+	cfg.MultiuserSpaces = true
+	signer := &stubAssertionSigner{}
+	agent := &stubAgentClient{
+		sendFn: func(_ context.Context, req A2ASendRequest) (A2ATask, error) {
+			ctxID := "ctx-alice"
+			if req.UserAssertion == "sa-jwt-for-2002" {
+				ctxID = "ctx-bob"
+			}
+			return A2ATask{
+				ID:        "task-" + ctxID,
+				ContextID: ctxID,
+				Status:    A2ATaskStatus{State: TaskStateInputRequired},
+				Metadata:  map[string]any{"plan": map[string]any{"summary": "step 1"}},
+			}, nil
+		},
+	}
+	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: agent, AssertionSigner: signer})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	routes := h.Routes()
+	shared := &Space{Name: "spaces/TEAM", SpaceType: "SPACE"}
+	thread := &Thread{Name: "spaces/TEAM/threads/T1"}
+
+	// Alice starts a session in the shared thread.
+	aliceRec := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:           alice,
+		MessagePayload: &MessagePayload{Space: shared, Message: &IncomingMessage{Text: "hello", Thread: thread}},
+	}})
+	aliceMsg := decodeSync(t, aliceRec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	if aliceMsg.PrivateMessageViewer == nil || aliceMsg.PrivateMessageViewer.Name != alice.Name {
+		t.Fatalf("alice reply viewer = %+v, want %s", aliceMsg.PrivateMessageViewer, alice.Name)
+	}
+
+	// Bob's /status is private and does not disclose Alice's context ID.
+	statusRec := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: bob,
+		AppCommandPayload: &AppCommandPayload{
+			Space:              shared,
+			Message:            &IncomingMessage{Thread: thread},
+			AppCommandMetadata: &AppCommandMetadata{AppCommandID: CommandIDStatus},
+		},
+	}})
+	statusMsg := decodeSync(t, statusRec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	if statusMsg.PrivateMessageViewer == nil || statusMsg.PrivateMessageViewer.Name != bob.Name {
+		t.Fatalf("bob /status viewer = %+v, want %s", statusMsg.PrivateMessageViewer, bob.Name)
+	}
+	if strings.Contains(statusMsg.Text, "ctx-alice") {
+		t.Fatalf("bob /status leaked alice session: %q", statusMsg.Text)
+	}
+
+	// Bob's /new is private and leaves Alice's session intact; Bob's next turn starts with empty contextID.
+	newRec := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User: bob,
+		AppCommandPayload: &AppCommandPayload{
+			Space:              shared,
+			Message:            &IncomingMessage{Thread: thread},
+			AppCommandMetadata: &AppCommandMetadata{AppCommandID: CommandIDNew},
+		},
+	}})
+	newMsg := decodeSync(t, newRec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message
+	if newMsg.PrivateMessageViewer == nil || newMsg.PrivateMessageViewer.Name != bob.Name {
+		t.Fatalf("bob /new viewer = %+v, want %s", newMsg.PrivateMessageViewer, bob.Name)
+	}
+	postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:           bob,
+		MessagePayload: &MessagePayload{Space: shared, Message: &IncomingMessage{Text: "bob turn", Thread: thread}},
+	}})
+	if got := agent.sent[1].ContextID; got != "" {
+		t.Fatalf("bob turn inherited contextID %q, want empty", got)
+	}
+	if got := h.sessions.Get(shared, alice, thread.Name); got != "ctx-alice" {
+		t.Fatalf("alice session after bob /new = %q, want ctx-alice", got)
+	}
+
+	// Empty prompt and unauthorized button click in shared space are scoped privately.
+	emptyRec := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:           bob,
+		MessagePayload: &MessagePayload{Space: shared, Message: &IncomingMessage{Text: "   ", Thread: thread}},
+	}})
+	if v := decodeSync(t, emptyRec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message.PrivateMessageViewer; v == nil || v.Name != bob.Name {
+		t.Fatalf("empty prompt viewer = %+v, want %s", v, bob.Name)
+	}
+
+	aliceTaskID := aliceMsg.CardsV2[0].Card.Sections[0].Widgets[1].ButtonList.Buttons[0].OnClick.Action.Parameters[1].Value
+	btnRec := postEvent(t, routes, Event{
+		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanApprove, "task_id": aliceTaskID}},
+		Chat:              &ChatEvent{User: bob, ButtonClickedPayload: &ButtonClickedPayload{Space: shared, Message: &IncomingMessage{Thread: thread}}},
+	})
+	if v := decodeSync(t, btnRec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message.PrivateMessageViewer; v == nil || v.Name != bob.Name {
+		t.Fatalf("unauthorized button denial viewer = %+v, want %s", v, bob.Name)
+	}
+
+	// Legacy Type=DM without SingleUserBotDm is treated as shared for privacy and removal.
+	gdmRec := postEvent(t, routes, Event{Chat: &ChatEvent{
+		User:           alice,
+		MessagePayload: &MessagePayload{Space: legacyGroupDM, Message: &IncomingMessage{Text: "hi"}},
+	}})
+	if v := decodeSync(t, gdmRec).HostAppDataAction.ChatDataAction.CreateMessageAction.Message.PrivateMessageViewer; v == nil || v.Name != alice.Name {
+		t.Fatalf("legacy group DM viewer = %+v, want %s", v, alice.Name)
+	}
+	postEvent(t, routes, Event{Chat: &ChatEvent{User: alice, RemovedFromSpacePayload: &RemovedFromSpacePayload{Space: legacyGroupDM}}})
+	if signer.cleared != 1 || len(signer.evicted) != 0 {
+		t.Fatalf("legacy group DM removal = (cleared=%d evicted=%v), want (1, [])", signer.cleared, signer.evicted)
+	}
+}

@@ -318,4 +318,22 @@ func TestServiceAccountJWTVerifierVerifyClaims(t *testing.T) {
 			}
 		})
 	}
+
+	// MaxTTL upper cap is enforced at construction.
+	if _, err := NewServiceAccountJWTVerifier(ServiceAccountJWTVerifierConfig{
+		ServiceAccountEmail: saEmail,
+		Audience:            aud,
+		JWKSURL:             jwksSrv.URL,
+		MaxTTL:              MaxAllowedServiceAccountJWTMaxTTL,
+	}); err != nil {
+		t.Fatalf("expected MaxAllowedServiceAccountJWTMaxTTL accepted, got %v", err)
+	}
+	if _, err := NewServiceAccountJWTVerifier(ServiceAccountJWTVerifierConfig{
+		ServiceAccountEmail: saEmail,
+		Audience:            aud,
+		JWKSURL:             jwksSrv.URL,
+		MaxTTL:              MaxAllowedServiceAccountJWTMaxTTL + time.Second,
+	}); err == nil || !strings.Contains(err.Error(), "must not exceed") {
+		t.Fatalf("expected excessive MaxTTL rejected, got %v", err)
+	}
 }

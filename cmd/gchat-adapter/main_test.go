@@ -577,6 +577,11 @@ func TestBuildAppSAJWTAndCloudRunIAMWarning(t *testing.T) {
 	cfg.UserAssertionAudience = cfg.A2ATargetURL
 	cfg.UserAssertionTTL = 60 * time.Second
 
+	if _, _, _, err := buildApp(context.Background(), cfg); err == nil {
+		t.Fatal("expected buildApp to reject sa_jwt + cloud_run_iam without AllowSAJWTWithCloudRunIAM")
+	}
+	cfg.AllowSAJWTWithCloudRunIAM = true
+
 	srv, handler, _, err := buildApp(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("buildApp(sa_jwt): %v", err)

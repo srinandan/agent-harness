@@ -205,6 +205,20 @@ func TestLoadConfigAndValidate(t *testing.T) {
 			t.Fatalf("TTL = %s, want clamped %s", cfgHigh.UserAssertionTTL, MaxUserAssertionTTL)
 		}
 
+		t.Setenv("GCHAT_OIDC_VERIFY", OIDCVerifyCloudRunIAM)
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM") {
+			t.Fatalf("expected sa_jwt + cloud_run_iam rejected without opt-in, got %v", err)
+		}
+		t.Setenv("GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM", "true")
+		if _, err := LoadConfig(); err != nil {
+			t.Fatalf("expected sa_jwt + cloud_run_iam accepted with opt-in, got %v", err)
+		}
+		t.Setenv("GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM", "false")
+		t.Setenv("GCHAT_USER_ASSERTION_MODE", UserAssertionModeIDToken)
+		if _, err := LoadConfig(); err != nil {
+			t.Fatalf("expected user_id_token + cloud_run_iam accepted without opt-in, got %v", err)
+		}
+
 		t.Setenv("GCHAT_OIDC_VERIFY", OIDCVerifyNone)
 		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "GCHAT_OIDC_VERIFY=none") {
 			t.Fatalf("expected failure with GCHAT_OIDC_VERIFY=none, got %v", err)

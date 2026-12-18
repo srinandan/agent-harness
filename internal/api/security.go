@@ -29,6 +29,7 @@ const authConsentCSRFCookie = "ah_consent_csrf"
 
 var (
 	errUntrustedAssertionCaller = errors.New("caller is not authorized to supply delegated user assertions")
+	errAmbiguousAssertionCaller = errors.New("caller matches multiple trusted assertion verifier entries")
 	errMissingUserAssertion     = errors.New("delegated user assertion header is required for trusted assertion callers")
 	errMultipleContinueURI      = errors.New("multiple X-Auth-Continue-URI headers are not allowed")
 	errForbiddenContinueURI     = errors.New("caller is not authorized to specify X-Auth-Continue-URI")

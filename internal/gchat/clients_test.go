@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -334,5 +335,42 @@ func TestChatBotTokenProviderSurvivesFirstRequestCtxCancel(t *testing.T) {
 	cancel()
 	if _, err := prov.AccessToken(canceledCtx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled for already-canceled ctx, got %v", err)
+	}
+}
+
+func TestHTTPA2AClientDoesNotFollowRedirects(t *testing.T) {
+	var leaked atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	brain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer brain.Close()
+
+	base := brain.Client()
+	client, err := NewHTTPA2AClient(A2AClientConfig{
+		TargetURL:  brain.URL,
+		HTTPClient: base,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPA2AClient: %v", err)
+	}
+	if base.CheckRedirect != nil {
+		t.Fatal("expected NewHTTPA2AClient not to mutate caller HTTPClient")
+	}
+	_, err = client.SendMessage(context.Background(), A2ASendRequest{
+		Text:            "hi",
+		UserAssertion:   "secret-user-assertion",
+		AuthContinueURI: "https://brain.example/v1/auth/callback",
+	})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+		t.Fatalf("SendMessage err = %v, want HTTP 302", err)
+	}
+	if leaked.Load() {
+		t.Fatal("redirect target must not receive forwarded assertion headers")
 	}
 }

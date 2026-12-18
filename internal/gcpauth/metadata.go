@@ -66,10 +66,7 @@ func (c *metadataProjectClient) projectNumber(ctx context.Context, expectedProje
 	if baseURL == "" {
 		baseURL = defaultMetadataProjectBaseURL
 	}
-	client := c.httpClient
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
-	}
+	client := NoRedirectClient(c.httpClient, 5*time.Second)
 	if expected != "" {
 		projectID, err := fetchMetadataValue(ctx, client, baseURL+"/project-id", maxMetadataProjectBytes)
 		if err != nil {
@@ -92,7 +89,7 @@ func (c *metadataProjectClient) projectNumber(ctx context.Context, expectedProje
 // MetadataServiceAccountEmail queries the GCE/Cloud Run metadata server for the
 // default runtime service account email.
 func MetadataServiceAccountEmail(ctx context.Context) (string, error) {
-	return fetchMetadataServiceAccountEmail(ctx, &http.Client{Timeout: 5 * time.Second}, defaultMetadataSAEmailURL)
+	return fetchMetadataServiceAccountEmail(ctx, NoRedirectClient(nil, 5*time.Second), defaultMetadataSAEmailURL)
 }
 
 func fetchMetadataServiceAccountEmail(ctx context.Context, client *http.Client, reqURL string) (string, error) {

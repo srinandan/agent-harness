@@ -230,16 +230,17 @@ export OBO_DIRECT_CALLER_CALLBACK_ONLY=true
 make deploy IAP_ENABLED=true OBO_PROVIDER=auth_manager
 ```
 
-  3. Deploy `gchat-adapter` with `GCHAT_USER_ASSERTION_MODE=sa_jwt` (or `user_id_token` when the Add-on supplies `authorizationEventObject.userIdToken`) and `GCHAT_AUTH_CONTINUE_URI="${BRAIN_URL}/v1/auth/callback"`. `scripts/deploy_gchat.sh` automatically grants resource-level `roles/iam.serviceAccountTokenCreator` to `${GCHAT_SA}` **on itself** (never project-level; set `GCHAT_GRANT_SELF_TOKEN_CREATOR=false` if pre-provisioned). Make sure `iamcredentials.googleapis.com` is enabled:
+  3. Deploy `gchat-adapter` with `GCHAT_USER_ASSERTION_MODE=sa_jwt` (or `user_id_token` when the Add-on supplies `authorizationEventObject.userIdToken`) and `GCHAT_AUTH_CONTINUE_URI="${BRAIN_URL}/v1/auth/callback"`. `scripts/deploy_gchat.sh` automatically grants resource-level `roles/iam.serviceAccountTokenCreator` to `${GCHAT_SA}` **on itself** (never project-level; set `GCHAT_GRANT_SELF_TOKEN_CREATOR=false` if pre-provisioned). Make sure `iamcredentials.googleapis.com` is enabled. Because `make gchat-deploy` defaults `GCHAT_OIDC_VERIFY=cloud_run_iam`, pairing it with `sa_jwt` requires explicitly setting `GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM=true` (when the project has no untrusted `run.routes.invoke` principals) or switching to `GCHAT_OIDC_VERIFY=strict_oidc` (with `invoker-iam-disabled`):
 
 ```bash
 make gchat-deploy \
   GCHAT_CHAT_PROJECT_ID="${CHAT_PROJECT_ID:-$PROJECT_ID}" \
   GCHAT_USER_ASSERTION_MODE=sa_jwt \
+  GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM=true \
   GCHAT_AUTH_CONTINUE_URI="${BRAIN_URL}/v1/auth/callback"
 ```
 
-  4. **Trust boundary & smoke-test notes:** Startup fails closed if `GCHAT_OIDC_VERIFY=none` when `GCHAT_USER_ASSERTION_MODE` is set. With `GCHAT_OIDC_VERIFY=cloud_run_iam`, any principal holding `roles/run.invoker` on the adapter can forge `event.chat.user.name`, so omit `GCHAT_SIMULATOR_SA` on production redeploys (which revokes its `roles/run.invoker` binding automatically) and avoid granting project-level `roles/run.invoker`, or switch to `GCHAT_OIDC_VERIFY=strict_oidc`. When testing with `GCHAT_USER_ASSERTION_MODE=sa_jwt`, ensure simulated `event.chat.user.name` values use the numeric `users/<digits>` format and verify with two distinct Google accounts that consent grants and sessions stay isolated.
+  4. **Trust boundary & smoke-test notes:** Startup fails closed if `GCHAT_OIDC_VERIFY=none` when `GCHAT_USER_ASSERTION_MODE` is set, and fails closed if `sa_jwt` is paired with `cloud_run_iam` without `GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM=true`. `scripts/deploy_gchat.sh` also refuses `GCHAT_SIMULATOR_SA` alongside `sa_jwt` unless `GCHAT_ALLOW_SIMULATOR_WITH_SA_JWT=true` is passed for isolated testing. Under `cloud_run_iam`, any principal holding `run.routes.invoke` (including inherited project/folder roles) can forge `event.chat.user.name`, so omit `GCHAT_SIMULATOR_SA` on production redeploys (which revokes its `roles/run.invoker` binding automatically) and avoid granting project-level `roles/run.invoker`, or switch to `GCHAT_OIDC_VERIFY=strict_oidc`. When testing with `GCHAT_USER_ASSERTION_MODE=sa_jwt`, ensure simulated `event.chat.user.name` values use the numeric `users/<digits>` format and verify with two distinct Google accounts that consent grants and sessions stay isolated.
 - **When to keep Chat in your consuming app instead:** If your downstream application enforces domain trust boundaries in a custom BFF (such as custom approval cards, independent reviewer orchestration, or trade execution), place Chat in front of your BFF rather than pointing the generic adapter directly at Brain.
 
 ---

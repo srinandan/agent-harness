@@ -20,8 +20,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -149,15 +152,43 @@ func ValidateEndpointURL(raw string) error {
 	}
 }
 
-// ValidateContinueURI requires an exact https:// (or http:// loopback) URL with
-// no wildcards, userinfo, query string, fragment, or whitespace/control bytes.
+// NoRedirectClient returns an *http.Client that never follows HTTP 3xx
+// redirects, preventing bearer tokens or custom headers (such as
+// X-User-Assertion or Metadata-Flavor) from leaking across redirects. When
+// base is nil, a new client with defaultTimeout is returned; when base is
+// non-nil with a nil CheckRedirect, a shallow copy is returned so the caller's
+// client is not mutated.
+func NoRedirectClient(base *http.Client, defaultTimeout time.Duration) *http.Client {
+	if base == nil {
+		return &http.Client{
+			Timeout:       defaultTimeout,
+			CheckRedirect: rejectRedirects,
+		}
+	}
+	if base.CheckRedirect != nil {
+		return base
+	}
+	cp := *base
+	cp.CheckRedirect = rejectRedirects
+	return &cp
+}
+
+func rejectRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// ValidateContinueURI requires an exact https:// (or http:// loopback off Cloud
+// Run) URL with no wildcards, backslashes, userinfo, dot-dot path segments,
+// query string, fragment, or whitespace/control/format characters.
 func ValidateContinueURI(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return fmt.Errorf("must be a valid https:// URL")
 	}
-	if strings.ContainsAny(trimmed, " \t\r\n\x00*") {
-		return fmt.Errorf("must not contain wildcards or whitespace")
+	for _, r := range trimmed {
+		if r == '*' || r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("must not contain wildcards, backslashes, whitespace, or control/format characters")
+		}
 	}
 	if strings.ContainsAny(trimmed, "?#") {
 		return fmt.Errorf("must not contain a query string or fragment")
@@ -169,8 +200,16 @@ func ValidateContinueURI(raw string) error {
 	if err != nil {
 		return fmt.Errorf("must be a valid https:// URL")
 	}
+	if strings.EqualFold(u.Scheme, "http") && strings.TrimSpace(os.Getenv("K_SERVICE")) != "" {
+		return fmt.Errorf("http:// is disallowed on Cloud Run (must use https://)")
+	}
 	if u.User != nil {
 		return fmt.Errorf("must not contain userinfo")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." {
+			return fmt.Errorf("must not contain '..' path segments")
+		}
 	}
 	return nil
 }

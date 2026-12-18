@@ -78,12 +78,13 @@ type Config struct {
 	OIDCJWKSURL         string
 
 	// Delegated per-user assertion settings for multi-user 3LO OBO.
-	UserAssertionMode     string
-	UserAssertionHeader   string
-	UserAssertionAudience string
-	UserAssertionTTL      time.Duration
-	UserAssertionSAEmail  string
-	AuthContinueURI       string
+	UserAssertionMode         string
+	UserAssertionHeader       string
+	UserAssertionAudience     string
+	UserAssertionTTL          time.Duration
+	UserAssertionSAEmail      string
+	AuthContinueURI           string
+	AllowSAJWTWithCloudRunIAM bool
 
 	// Delivery mode and Google Chat REST API settings.
 	AsyncMode        string
@@ -102,28 +103,29 @@ type Config struct {
 func LoadConfig() (Config, error) {
 	targetURL := strings.TrimRight(envString("A2A_TARGET_URL", ""), "/")
 	cfg := Config{
-		Port:                  envString("PORT", "8080"),
-		LogLevel:              strings.ToLower(envString("LOG_LEVEL", "info")),
-		A2ATargetURL:          targetURL,
-		A2AIAPAudience:        envString("A2A_IAP_AUDIENCE", ""),
-		A2AUseCloudRunIAM:     envBool("A2A_USE_CLOUD_RUN_IAM", false),
-		OIDCVerifyMode:        strings.ToLower(envString("GCHAT_OIDC_VERIFY", OIDCVerifyStrict)),
-		HTTPEndpoint:          strings.TrimSpace(os.Getenv("GCHAT_HTTP_ENDPOINT")),
-		AllowedCallerEmails:   parseCSV(os.Getenv("GCHAT_ALLOWED_CALLER_EMAILS")),
-		OIDCJWKSURL:           strings.TrimSpace(os.Getenv("GCHAT_OIDC_JWKS_URL")),
-		UserAssertionMode:     strings.ToLower(strings.TrimSpace(os.Getenv("GCHAT_USER_ASSERTION_MODE"))),
-		UserAssertionHeader:   envString("GCHAT_USER_ASSERTION_HEADER", DefaultUserAssertionHeader),
-		UserAssertionAudience: envString("GCHAT_USER_ASSERTION_AUDIENCE", targetURL),
-		UserAssertionSAEmail:  strings.TrimSpace(os.Getenv("GCHAT_USER_ASSERTION_SA_EMAIL")),
-		AuthContinueURI:       strings.TrimSpace(os.Getenv("GCHAT_AUTH_CONTINUE_URI")),
-		AsyncMode:             strings.ToLower(envString("GCHAT_ASYNC_MODE", AsyncModeCardRefresh)),
-		ChatAPIBaseURL:        strings.TrimRight(envString("GCHAT_API_BASE_URL", DefaultChatAPIBaseURL), "/"),
-		MultiuserSpaces:       envBool("GCHAT_MULTIUSER_SPACES", false),
-		AllowSharedSA3LO:      envBool("GCHAT_ALLOW_SHARED_SA_3LO", false),
-		WelcomeMessage:        strings.TrimSpace(os.Getenv("GCHAT_WELCOME_MESSAGE")),
-		CardTitle:             strings.TrimSpace(os.Getenv("GCHAT_CARD_TITLE")),
-		MaxInflightTasks:      envInt("GCHAT_MAX_INFLIGHT_TASKS", DefaultMaxInflight),
-		MaxBodyBytes:          int64(envInt("GCHAT_MAX_BODY_BYTES", int(DefaultMaxBodyBytes))),
+		Port:                      envString("PORT", "8080"),
+		LogLevel:                  strings.ToLower(envString("LOG_LEVEL", "info")),
+		A2ATargetURL:              targetURL,
+		A2AIAPAudience:            envString("A2A_IAP_AUDIENCE", ""),
+		A2AUseCloudRunIAM:         envBool("A2A_USE_CLOUD_RUN_IAM", false),
+		OIDCVerifyMode:            strings.ToLower(envString("GCHAT_OIDC_VERIFY", OIDCVerifyStrict)),
+		HTTPEndpoint:              strings.TrimSpace(os.Getenv("GCHAT_HTTP_ENDPOINT")),
+		AllowedCallerEmails:       parseCSV(os.Getenv("GCHAT_ALLOWED_CALLER_EMAILS")),
+		OIDCJWKSURL:               strings.TrimSpace(os.Getenv("GCHAT_OIDC_JWKS_URL")),
+		UserAssertionMode:         strings.ToLower(strings.TrimSpace(os.Getenv("GCHAT_USER_ASSERTION_MODE"))),
+		UserAssertionHeader:       envString("GCHAT_USER_ASSERTION_HEADER", DefaultUserAssertionHeader),
+		UserAssertionAudience:     envString("GCHAT_USER_ASSERTION_AUDIENCE", targetURL),
+		UserAssertionSAEmail:      strings.TrimSpace(os.Getenv("GCHAT_USER_ASSERTION_SA_EMAIL")),
+		AuthContinueURI:           strings.TrimSpace(os.Getenv("GCHAT_AUTH_CONTINUE_URI")),
+		AllowSAJWTWithCloudRunIAM: envBool("GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM", false),
+		AsyncMode:                 strings.ToLower(envString("GCHAT_ASYNC_MODE", AsyncModeCardRefresh)),
+		ChatAPIBaseURL:            strings.TrimRight(envString("GCHAT_API_BASE_URL", DefaultChatAPIBaseURL), "/"),
+		MultiuserSpaces:           envBool("GCHAT_MULTIUSER_SPACES", false),
+		AllowSharedSA3LO:          envBool("GCHAT_ALLOW_SHARED_SA_3LO", false),
+		WelcomeMessage:            strings.TrimSpace(os.Getenv("GCHAT_WELCOME_MESSAGE")),
+		CardTitle:                 strings.TrimSpace(os.Getenv("GCHAT_CARD_TITLE")),
+		MaxInflightTasks:          envInt("GCHAT_MAX_INFLIGHT_TASKS", DefaultMaxInflight),
+		MaxBodyBytes:              int64(envInt("GCHAT_MAX_BODY_BYTES", int(DefaultMaxBodyBytes))),
 	}
 
 	var err error
@@ -221,6 +223,9 @@ func (c Config) validateUserAssertion() error {
 	}
 	if c.UserAssertionMode != "" && c.OIDCVerifyMode == OIDCVerifyNone {
 		return fmt.Errorf("GCHAT_USER_ASSERTION_MODE=%s cannot be enabled when GCHAT_OIDC_VERIFY=none", c.UserAssertionMode)
+	}
+	if c.UserAssertionMode == UserAssertionModeSAJWT && c.OIDCVerifyMode == OIDCVerifyCloudRunIAM && !c.AllowSAJWTWithCloudRunIAM {
+		return fmt.Errorf("GCHAT_USER_ASSERTION_MODE=sa_jwt with GCHAT_OIDC_VERIFY=cloud_run_iam requires GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM=true (or use GCHAT_OIDC_VERIFY=strict_oidc)")
 	}
 	if hdr := strings.TrimSpace(c.UserAssertionHeader); hdr != "" && !strings.EqualFold(hdr, DefaultUserAssertionHeader) {
 		if _, err := auth.ValidateForwardHeader(hdr); err != nil {

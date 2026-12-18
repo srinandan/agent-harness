@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	defaultIAMCredentialsBaseURL = "https://iamcredentials.googleapis.com/v1"
+	defaultIAMCredentialsBaseURL = "https://iamcredentials.googleapis.com/v1" //nolint:gosec // G101: public GCP IAM Credentials API base URL, not a credential
 	DefaultSignJWTTTL            = 60 * time.Second
 	MinSignJWTTTL                = 15 * time.Second
 	MaxSignJWTTTL                = 5 * time.Minute
@@ -133,10 +133,7 @@ func NewServiceAccountJWTSigner(cfg ServiceAccountJWTSignerConfig) (*ServiceAcco
 	if tokens == nil {
 		tokens = NewADCTokenProvider()
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
+	client := NoRedirectClient(cfg.HTTPClient, 10*time.Second)
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now

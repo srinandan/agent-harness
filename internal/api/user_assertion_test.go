@@ -826,3 +826,55 @@ func TestAuthContinueURIHeaderValidationAndReservation(t *testing.T) {
 		})
 	}
 }
+
+func TestAmbiguousTrustedAssertionCallerRejected(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	store := state.NewInMemoryStore()
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    hands.NewLocalExecutor(t.TempDir()),
+		Harness:  brain.StubHarness{},
+		Logger:   logger,
+		IAPTokenVerifier: mapTokenVerifier{
+			"dual-outer": {Subject: "accounts.google.com:777", Email: "svc@demo.iam.gserviceaccount.com", EmailVerified: true},
+		},
+		TrustedAssertionVerifiers: []TrustedAssertionCaller{
+			{Subject: "777", Verifier: mapTokenVerifier{"alice": {Subject: "accounts.google.com:1001"}}},
+			{Subject: "svc@demo.iam.gserviceaccount.com", Verifier: mapTokenVerifier{"alice": {Subject: "accounts.google.com:1001"}}},
+		},
+	})
+	h := srv.Handler()
+
+	restReq := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	restReq.Header.Set("X-Goog-IAP-JWT-Assertion", "dual-outer")
+	restReq.Header.Set("X-User-Assertion", "alice")
+	restRec := httptest.NewRecorder()
+	h.ServeHTTP(restRec, restReq)
+	if restRec.Code != http.StatusForbidden || !strings.Contains(restRec.Body.String(), "ambiguous_assertion_caller") {
+		t.Fatalf("REST = (%d, %s), want 403 ambiguous_assertion_caller", restRec.Code, restRec.Body.String())
+	}
+
+	extReq := httptest.NewRequest(http.MethodGet, "/extendedAgentCard", nil)
+	extReq.Header.Set("X-Goog-IAP-JWT-Assertion", "dual-outer")
+	extReq.Header.Set("X-User-Assertion", "alice")
+	extRec := httptest.NewRecorder()
+	h.ServeHTTP(extRec, extReq)
+	if extRec.Code != http.StatusForbidden || !strings.Contains(extRec.Body.String(), "ambiguous_assertion_caller") {
+		t.Fatalf("extendedAgentCard = (%d, %s), want 403 ambiguous_assertion_caller", extRec.Code, extRec.Body.String())
+	}
+
+	a2aReq := newJSONPost("/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":[{"text":"hi"}]}}}`))
+	a2aReq.Header.Set("X-Goog-IAP-JWT-Assertion", "dual-outer")
+	a2aReq.Header.Set("X-User-Assertion", "alice")
+	a2aRec := httptest.NewRecorder()
+	h.ServeHTTP(a2aRec, a2aReq)
+	if !strings.Contains(a2aRec.Body.String(), "-31003") {
+		t.Fatalf("A2A = (%d, %s), want JSON-RPC -31003", a2aRec.Code, a2aRec.Body.String())
+	}
+
+	if logs := logBuf.String(); !strings.Contains(logs, "caller_subject_hash") || !strings.Contains(logs, auth.SubjectHash("accounts.google.com:777")) {
+		t.Fatalf("expected warning log with caller_subject_hash, got %s", logs)
+	}
+}

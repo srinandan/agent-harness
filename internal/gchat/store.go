@@ -38,6 +38,7 @@ type sessionKey struct {
 	tenant     string
 	spaceName  string
 	threadName string
+	userName   string
 }
 
 type sessionEntry struct {
@@ -48,20 +49,31 @@ type sessionEntry struct {
 }
 
 // SessionStore partitions A2A contextId mappings (and any pending plan/consent
-// owner) by (tenant, space, thread) across both 1:1 DMs and shared spaces
-// (falling back to (tenant, space, "") when a message carries no thread name),
-// with explicit /new resets per thread. Entries are bounded by LRU capacity
-// and idle TTL, and guarded against stale writes racing with PurgeSpace.
+// owner) by (tenant, space, thread) by default, or by (tenant, space, thread,
+// user) when SetPerUser(true) is enabled (used with delegated user assertions
+// so shared Spaces keep per-caller Brain sessions isolated). Entries are
+// bounded by LRU capacity and idle TTL, and guarded against stale writes racing
+// with PurgeSpace.
 type SessionStore struct {
 	mu                sync.Mutex
 	entries           map[sessionKey]*list.Element
 	lru               *list.List // front = most recently used, back = least recently used
 	maxEntries        int
 	idleTTL           time.Duration
+	perUser           bool
 	nowFn             func() time.Time
 	purgeSeq          uint64
 	spacePurgeSeq     map[string]uint64
 	evictedPurgeFloor uint64
+}
+
+// SetPerUser configures whether session keys include the trimmed Chat user
+// resource name (users/...). When enabled, requests with an empty user name are
+// not stored or matched.
+func (s *SessionStore) SetPerUser(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.perUser = enabled
 }
 
 // NewSessionStore creates a bounded in-memory SessionStore with default LRU
@@ -104,16 +116,29 @@ func TenantKey(space *Space, user *User) string {
 	return "default"
 }
 
-func makeSessionKey(space *Space, user *User, threadName string) sessionKey {
+func (s *SessionStore) sessionKeyLocked(space *Space, user *User, threadName string) (sessionKey, bool) {
 	sName := ""
 	if space != nil {
 		sName = strings.TrimSpace(space.Name)
+	}
+	if sName == "" {
+		return sessionKey{}, false
+	}
+	uName := ""
+	if s.perUser {
+		if user != nil {
+			uName = strings.TrimSpace(user.Name)
+		}
+		if uName == "" {
+			return sessionKey{}, false
+		}
 	}
 	return sessionKey{
 		tenant:     TenantKey(space, user),
 		spaceName:  sName,
 		threadName: strings.TrimSpace(threadName),
-	}
+		userName:   uName,
+	}, true
 }
 
 func isHistoryOff(space *Space) bool {
@@ -155,12 +180,12 @@ func (s *SessionStore) Get(space *Space, user *User, threadName string) string {
 	if isHistoryOff(space) {
 		return ""
 	}
-	key := makeSessionKey(space, user, threadName)
-	if key.spaceName == "" {
-		return ""
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	key, ok := s.sessionKeyLocked(space, user, threadName)
+	if !ok {
+		return ""
+	}
 	now := s.nowFn()
 	s.pruneExpiredLocked(now)
 	elem, ok := s.entries[key]
@@ -190,12 +215,15 @@ func (s *SessionStore) setContext(space *Space, user *User, threadName, contextI
 		return false
 	}
 	ctxID := strings.TrimSpace(contextID)
-	key := makeSessionKey(space, user, threadName)
-	if key.spaceName == "" || ctxID == "" {
+	if ctxID == "" {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	key, ok := s.sessionKeyLocked(space, user, threadName)
+	if !ok {
+		return false
+	}
 	now := s.nowFn()
 	s.pruneExpiredLocked(now)
 	if checkEpoch && s.spaceEpochLocked(key.spaceName) != expectedEpoch {
@@ -224,12 +252,12 @@ func (s *SessionStore) PendingOwner(space *Space, user *User, threadName string)
 	if isHistoryOff(space) {
 		return ""
 	}
-	key := makeSessionKey(space, user, threadName)
-	if key.spaceName == "" {
-		return ""
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	key, ok := s.sessionKeyLocked(space, user, threadName)
+	if !ok {
+		return ""
+	}
 	s.pruneExpiredLocked(s.nowFn())
 	elem, ok := s.entries[key]
 	if !ok {
@@ -245,12 +273,15 @@ func (s *SessionStore) SetPendingOwnerIfEpoch(space *Space, user *User, threadNa
 		return false
 	}
 	owner := strings.TrimSpace(ownerUserName)
-	key := makeSessionKey(space, user, threadName)
-	if key.spaceName == "" || owner == "" {
+	if owner == "" {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	key, ok := s.sessionKeyLocked(space, user, threadName)
+	if !ok {
+		return false
+	}
 	now := s.nowFn()
 	s.pruneExpiredLocked(now)
 	if s.spaceEpochLocked(key.spaceName) != expectedEpoch {
@@ -275,12 +306,12 @@ func (s *SessionStore) SetPendingOwnerIfEpoch(space *Space, user *User, threadNa
 
 // ClearPendingOwner clears any pending plan/consent owner for this conversation.
 func (s *SessionStore) ClearPendingOwner(space *Space, user *User, threadName string) {
-	key := makeSessionKey(space, user, threadName)
-	if key.spaceName == "" {
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	key, ok := s.sessionKeyLocked(space, user, threadName)
+	if !ok {
+		return
+	}
 	elem, ok := s.entries[key]
 	if !ok {
 		return
@@ -296,12 +327,12 @@ func (s *SessionStore) ClearPendingOwner(space *Space, user *User, threadName st
 // Reset clears the active A2A contextId and any pending owner for this
 // conversation (used by /new).
 func (s *SessionStore) Reset(space *Space, user *User, threadName string) {
-	key := makeSessionKey(space, user, threadName)
-	if key.spaceName == "" {
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	key, ok := s.sessionKeyLocked(space, user, threadName)
+	if !ok {
+		return
+	}
 	if elem, ok := s.entries[key]; ok {
 		s.lru.Remove(elem)
 		delete(s.entries, key)

@@ -39,6 +39,8 @@ GCHAT_USER_ASSERTION_HEADER="${GCHAT_USER_ASSERTION_HEADER:-}"
 GCHAT_USER_ASSERTION_AUDIENCE="${GCHAT_USER_ASSERTION_AUDIENCE:-}"
 GCHAT_USER_ASSERTION_TTL="${GCHAT_USER_ASSERTION_TTL:-}"
 GCHAT_AUTH_CONTINUE_URI="${GCHAT_AUTH_CONTINUE_URI:-}"
+GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM="${GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM:-false}"
+GCHAT_ALLOW_SIMULATOR_WITH_SA_JWT="${GCHAT_ALLOW_SIMULATOR_WITH_SA_JWT:-false}"
 GCHAT_GRANT_SELF_TOKEN_CREATOR="${GCHAT_GRANT_SELF_TOKEN_CREATOR:-true}"
 GCHAT_WELCOME_MESSAGE="${GCHAT_WELCOME_MESSAGE:-}"
 GCHAT_CARD_TITLE="${GCHAT_CARD_TITLE:-}"
@@ -48,6 +50,19 @@ GCHAT_SIMULATOR_SA="${GCHAT_SIMULATOR_SA:-}"
 if [[ -z "${PROJECT_ID}" ]]; then
   echo "Usage: $0 <PROJECT_ID> [REGION] [SERVICE_NAME]" >&2
   exit 1
+fi
+
+ASSERTION_MODE_LOWER="$(printf '%s' "${GCHAT_USER_ASSERTION_MODE}" | tr '[:upper:]' '[:lower:]')"
+OIDC_VERIFY_LOWER="$(printf '%s' "${GCHAT_OIDC_VERIFY}" | tr '[:upper:]' '[:lower:]')"
+if [[ "${ASSERTION_MODE_LOWER}" == "sa_jwt" ]]; then
+  if [[ -n "${GCHAT_SIMULATOR_SA}" && "${GCHAT_ALLOW_SIMULATOR_WITH_SA_JWT}" != "true" ]]; then
+    echo "ERROR: Refusing to deploy GCHAT_USER_ASSERTION_MODE=sa_jwt with GCHAT_SIMULATOR_SA set (the simulator SA can mint assertions for any users/<digits>). Omit GCHAT_SIMULATOR_SA, or pass GCHAT_ALLOW_SIMULATOR_WITH_SA_JWT=true for isolated testing." >&2
+    exit 1
+  fi
+  if [[ "${OIDC_VERIFY_LOWER}" == "cloud_run_iam" && "${GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM}" != "true" ]]; then
+    echo "ERROR: Refusing to deploy GCHAT_USER_ASSERTION_MODE=sa_jwt with GCHAT_OIDC_VERIFY=cloud_run_iam by default. Under cloud_run_iam, any principal with run.routes.invoke (including inherited project/folder roles) can forge event.chat.user.name and mint sa_jwt assertions for any user. Use GCHAT_OIDC_VERIFY=strict_oidc (with invoker-iam-disabled) or set GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM=true when this project has no untrusted run.routes.invoke principals." >&2
+    exit 1
+  fi
 fi
 
 TMP_FILES=()
@@ -87,7 +102,7 @@ if ! gcloud iam service-accounts describe "${GCHAT_RUNTIME_SA}" --project="${PRO
     --display-name="Agent Harness Google Chat Adapter" \
     --description="Least-privilege runtime identity for the optional Google Chat companion adapter"
 fi
-if [[ "${GCHAT_USER_ASSERTION_MODE}" == "sa_jwt" && "${GCHAT_GRANT_SELF_TOKEN_CREATOR}" == "true" ]]; then
+if [[ "${ASSERTION_MODE_LOWER}" == "sa_jwt" && "${GCHAT_GRANT_SELF_TOKEN_CREATOR}" == "true" ]]; then
   gcloud iam service-accounts add-iam-policy-binding "${GCHAT_RUNTIME_SA}" \
     --project="${PROJECT_ID}" \
     --member="serviceAccount:${GCHAT_RUNTIME_SA}" \
@@ -200,7 +215,7 @@ render_and_replace() {
   local rendered
   rendered="$(mktemp -t gchat-service-XXXXXX.yaml)"
   TMP_FILES+=("${rendered}")
-  export GCHAT_SERVICE_NAME GCHAT_RUNTIME_SA GCHAT_IMAGE A2A_TARGET_URL A2A_IAP_AUDIENCE A2A_USE_CLOUD_RUN_IAM A2A_REQUEST_TIMEOUT GCHAT_OIDC_VERIFY GCHAT_HTTP_ENDPOINT GCHAT_ALLOWED_CALLER_EMAILS GCHAT_ASYNC_MODE GCHAT_SYNC_BUDGET GCHAT_MULTIUSER_SPACES GCHAT_ALLOW_SHARED_SA_3LO GCHAT_USER_ASSERTION_MODE GCHAT_USER_ASSERTION_HEADER GCHAT_USER_ASSERTION_AUDIENCE GCHAT_USER_ASSERTION_TTL GCHAT_AUTH_CONTINUE_URI GCHAT_WELCOME_MESSAGE GCHAT_CARD_TITLE
+  export GCHAT_SERVICE_NAME GCHAT_RUNTIME_SA GCHAT_IMAGE A2A_TARGET_URL A2A_IAP_AUDIENCE A2A_USE_CLOUD_RUN_IAM A2A_REQUEST_TIMEOUT GCHAT_OIDC_VERIFY GCHAT_HTTP_ENDPOINT GCHAT_ALLOWED_CALLER_EMAILS GCHAT_ASYNC_MODE GCHAT_SYNC_BUDGET GCHAT_MULTIUSER_SPACES GCHAT_ALLOW_SHARED_SA_3LO GCHAT_USER_ASSERTION_MODE GCHAT_USER_ASSERTION_HEADER GCHAT_USER_ASSERTION_AUDIENCE GCHAT_USER_ASSERTION_TTL GCHAT_AUTH_CONTINUE_URI GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM GCHAT_WELCOME_MESSAGE GCHAT_CARD_TITLE
   python3 - <<'PY' > "${rendered}"
 import json, os, re
 
@@ -227,6 +242,7 @@ keys = {
     "GCHAT_USER_ASSERTION_AUDIENCE",
     "GCHAT_USER_ASSERTION_TTL",
     "GCHAT_AUTH_CONTINUE_URI",
+    "GCHAT_ALLOW_SA_JWT_WITH_CLOUD_RUN_IAM",
     "GCHAT_WELCOME_MESSAGE",
     "GCHAT_CARD_TITLE",
 }

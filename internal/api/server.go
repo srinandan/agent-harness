@@ -1080,6 +1080,10 @@ func (s *Server) requireRESTCallerWithPolicy(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusForbidden, "untrusted_assertion_caller", "caller is not authorized to supply delegated user assertions")
 			return auth.CallerIdentity{}, false
 		}
+		if errors.Is(authErr, errAmbiguousAssertionCaller) {
+			writeError(w, http.StatusForbidden, "ambiguous_assertion_caller", errAmbiguousAssertionCaller.Error())
+			return auth.CallerIdentity{}, false
+		}
 		if errors.Is(authErr, errMissingUserAssertion) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-harness"`)
 			writeError(w, http.StatusUnauthorized, "missing_user_assertion", errMissingUserAssertion.Error())
@@ -1160,7 +1164,13 @@ func (s *Server) authenticateCaller(r *http.Request) (auth.CallerIdentity, bool,
 	if len(assertionValues) == 1 {
 		delegatedAssertion = stripBearerScheme(assertionValues[0])
 	}
-	assertionVerifier, trustedCaller := matchTrustedAssertionCaller(caller, s.trustedAssertionVerifiers)
+	assertionVerifier, trustedCaller, ambiguousCaller := matchTrustedAssertionCaller(caller, s.trustedAssertionVerifiers)
+	if ambiguousCaller {
+		s.deps.Logger.WarnContext(r.Context(), "caller matched multiple trusted assertion verifier entries",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return auth.CallerIdentity{}, false, errAmbiguousAssertionCaller
+	}
 	if delegatedAssertion != "" {
 		if !trustedCaller || assertionVerifier == nil {
 			s.deps.Logger.WarnContext(r.Context(), "untrusted caller attempted delegated user assertion",
@@ -1221,24 +1231,35 @@ func normalizeTrustedAssertionVerifiers(deps Dependencies) []TrustedAssertionCal
 	return out
 }
 
-func matchTrustedAssertionCaller(caller auth.CallerIdentity, entries []TrustedAssertionCaller) (TokenVerifier, bool) {
+func matchTrustedAssertionCaller(caller auth.CallerIdentity, entries []TrustedAssertionCaller) (TokenVerifier, bool, bool) {
 	if len(entries) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	callerCanonSub := auth.CanonicalGoogleSubject(caller.Subject)
+	var (
+		matched TokenVerifier
+		count   int
+	)
 	for _, entry := range entries {
 		e := strings.TrimSpace(entry.Subject)
 		if e == "" || entry.Verifier == nil {
 			continue
 		}
-		if e == caller.Subject || (callerCanonSub != "" && auth.CanonicalGoogleSubject(e) == callerCanonSub) {
-			return entry.Verifier, true
+		subMatch := e == caller.Subject || (callerCanonSub != "" && auth.CanonicalGoogleSubject(e) == callerCanonSub)
+		emailMatch := caller.EmailVerified && caller.Email != "" && strings.EqualFold(e, caller.Email)
+		if !subMatch && !emailMatch {
+			continue
 		}
-		if caller.EmailVerified && caller.Email != "" && strings.EqualFold(e, caller.Email) {
-			return entry.Verifier, true
+		count++
+		if count > 1 {
+			return nil, false, true
 		}
+		matched = entry.Verifier
 	}
-	return nil, false
+	if count == 1 {
+		return matched, true, false
+	}
+	return nil, false, false
 }
 
 func stripBearerScheme(raw string) string {

@@ -78,7 +78,7 @@ func buildApp(ctx context.Context, cfg gchat.Config) (*http.Server, *gchat.Handl
 		IAPAudience:         cfg.A2AIAPAudience,
 		UseCloudRunIAM:      cfg.A2AUseCloudRunIAM,
 		UserAssertionHeader: cfg.UserAssertionHeader,
-		HTTPClient:          &http.Client{Timeout: cfg.A2ARequestTimeout},
+		HTTPClient:          gcpauth.NoRedirectClient(nil, cfg.A2ARequestTimeout),
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("init a2a client: %w", err)

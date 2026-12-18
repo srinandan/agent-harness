@@ -156,10 +156,7 @@ func NewHTTPA2AClient(cfg A2AClientConfig) (*HTTPA2AClient, error) {
 	if target == "" {
 		return nil, fmt.Errorf("a2a client: target URL is required")
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: DefaultRequestTimeout}
-	}
+	client := gcpauth.NoRedirectClient(cfg.HTTPClient, DefaultRequestTimeout)
 	ttl := cfg.CardCacheTTL
 	if ttl <= 0 {
 		ttl = DefaultAgentCardMaxAge

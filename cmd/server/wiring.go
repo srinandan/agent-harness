@@ -686,7 +686,7 @@ func reservedControlPlaneForwardHeaders(cfg config.Config) []string {
 }
 
 func buildCallerVerifiers(cfg config.Config, sharedTransport *http.Transport) (callerVerifiers, error) {
-	jwksClient := newSharedHTTPClient(sharedTransport, 10*time.Second)
+	jwksClient := gcpauth.NoRedirectClient(newSharedHTTPClient(sharedTransport, 10*time.Second), 10*time.Second)
 	var out callerVerifiers
 	if cfg.CallerVerifyJWTAudience != "" {
 		verifier, err := gcpauth.NewGoogleOIDCVerifier(gcpauth.OIDCVerifierConfig{

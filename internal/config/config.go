@@ -409,6 +409,13 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	if len(trustedAssertionCallers) > 0 && callerAud == "" && iapAud == "" {
 		return Config{}, fmt.Errorf("CALLER_VERIFY_JWT_AUDIENCE or IAP_VERIFY_JWT_AUDIENCE is required when OBO_TRUSTED_ASSERTION_CALLERS is set")
 	}
+	if oboProvider == "sts" {
+		for i, entry := range trustedAssertionCallers {
+			if entry.Mode == "sa_jwt" {
+				return Config{}, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d]: mode \"sa_jwt\" is not supported when OBO_PROVIDER=sts", i)
+			}
+		}
+	}
 	if rawTrustedCallers == "" && len(trustedAssertionSubjects) > 0 {
 		trustedAssertionCallers = make([]TrustedAssertionCaller, 0, len(trustedAssertionSubjects))
 		for _, subj := range trustedAssertionSubjects {
@@ -420,7 +427,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 			})
 		}
 	}
-	oboAllowedContinueURIs, err := parseAllowedContinueURIs(getenv("OBO_ALLOWED_CONTINUE_URIS"))
+	oboAllowedContinueURIs, err := parseAllowedContinueURIs(getenv("OBO_ALLOWED_CONTINUE_URIS"), onCloudRun)
 	if err != nil {
 		return Config{}, err
 	}
@@ -763,6 +770,9 @@ func parseTrustedAssertionCallers(raw string) ([]TrustedAssertionCaller, error) 
 			if err != nil {
 				return nil, err
 			}
+			if d > gcpauth.MaxAllowedServiceAccountJWTMaxTTL {
+				return nil, fmt.Errorf("invalid OBO_TRUSTED_ASSERTION_CALLERS[%d].max_ttl %s: must not exceed %s", i, d, gcpauth.MaxAllowedServiceAccountJWTMaxTTL)
+			}
 			maxTTL = d
 		}
 		out = append(out, TrustedAssertionCaller{
@@ -783,7 +793,7 @@ func trustedCallerDedupKey(subject string) string {
 	return "sub:" + auth.CanonicalGoogleSubject(subject)
 }
 
-func parseAllowedContinueURIs(raw string) ([]string, error) {
+func parseAllowedContinueURIs(raw string, onCloudRun bool) ([]string, error) {
 	items := parseCSVEnv(raw)
 	if len(items) == 0 {
 		return nil, nil
@@ -793,6 +803,9 @@ func parseAllowedContinueURIs(raw string) ([]string, error) {
 	for _, item := range items {
 		if err := gcpauth.ValidateContinueURI(item); err != nil {
 			return nil, fmt.Errorf("invalid OBO_ALLOWED_CONTINUE_URIS entry %q: %w", item, err)
+		}
+		if onCloudRun && strings.HasPrefix(strings.ToLower(item), "http://") {
+			return nil, fmt.Errorf("invalid OBO_ALLOWED_CONTINUE_URIS entry %q: http:// is disallowed on Cloud Run (must use https://)", item)
 		}
 		if _, dup := seen[item]; dup {
 			continue
