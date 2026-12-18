@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -626,5 +627,252 @@ func TestExtractServiceResourceNameAndResolveSourceAgentURN(t *testing.T) {
 	staticProv.InvalidateBindingsCache()
 	if got, err := staticProv.resolveSourceAgentURN(context.Background()); err != nil || got != "urn:agent:static:pinned" {
 		t.Fatalf("static sourceURN after invalidation = (%q, %v), want urn:agent:static:pinned", got, err)
+	}
+}
+
+func TestRuntimeReferenceNumericProjectNumberAndRejectionLogs(t *testing.T) {
+	if _, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:     "my-proj",
+		ProjectNumber: "not-numeric",
+		Tokens:        gcpauth.StaticTokenProvider("tok"),
+	}); err == nil || !strings.Contains(err.Error(), "project_number must be numeric") {
+		t.Fatalf("expected non-numeric project_number error, got %v", err)
+	}
+
+	p, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:        "my-proj",
+		ProjectNumber:    " 123456789012 ",
+		Location:         "global",
+		BindingsLocation: "us-central1",
+		Tokens:           gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatalf("NewAgentRegistryProvider: %v", err)
+	}
+
+	mkAttrs := func(uri string) map[string]json.RawMessage {
+		raw, _ := json.Marshal(map[string]string{"uri": uri})
+		return map[string]json.RawMessage{runtimeReferenceAttrKey: raw}
+	}
+
+	for _, tc := range []struct {
+		uri  string
+		want string
+	}{
+		{
+			uri:  "//agentregistry.googleapis.com/projects/my-proj/locations/us-central1/services/my-mcp",
+			want: "projects/my-proj/locations/us-central1/services/my-mcp",
+		},
+		{
+			uri:  "//agentregistry.googleapis.com/projects/123456789012/locations/us-central1/services/my-mcp",
+			want: "projects/123456789012/locations/us-central1/services/my-mcp",
+		},
+		{
+			uri:  "//agentregistry.googleapis.com/projects/123456789012/locations/global/services/my-mcp",
+			want: "projects/123456789012/locations/global/services/my-mcp",
+		},
+	} {
+		got, ok := p.extractServiceResourceName(mkAttrs(tc.uri))
+		if !ok || got != tc.want {
+			t.Fatalf("extractServiceResourceName(%q) = (%q, %v), want (%q, true)", tc.uri, got, ok, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		attrs      map[string]json.RawMessage
+		wantReason string
+	}{
+		{
+			name:       "different numeric project",
+			attrs:      mkAttrs("//agentregistry.googleapis.com/projects/999999999999/locations/us-central1/services/my-mcp"),
+			wantReason: "project_mismatch",
+		},
+		{
+			name:       "different string project",
+			attrs:      mkAttrs("//agentregistry.googleapis.com/projects/other-proj/locations/us-central1/services/my-mcp"),
+			wantReason: "project_mismatch",
+		},
+		{
+			name:       "different location",
+			attrs:      mkAttrs("//agentregistry.googleapis.com/projects/123456789012/locations/europe-west1/services/my-mcp"),
+			wantReason: "location_mismatch",
+		},
+		{
+			name:       "non-service runtime reference",
+			attrs:      mkAttrs("//run.googleapis.com/projects/123456789012/locations/us-central1/services/my-mcp"),
+			wantReason: "non_service_runtime_reference",
+		},
+		{
+			name:       "empty uri",
+			attrs:      mkAttrs("   "),
+			wantReason: "empty_runtime_reference_uri",
+		},
+		{
+			name:       "malformed json",
+			attrs:      map[string]json.RawMessage{runtimeReferenceAttrKey: json.RawMessage(`{bad`)},
+			wantReason: "malformed_runtime_reference",
+		},
+		{
+			name:       "path traversal in service id",
+			attrs:      mkAttrs("//agentregistry.googleapis.com/projects/123456789012/locations/us-central1/services/bad..svc"),
+			wantReason: "invalid_service_resource",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, _, reason, ok := p.parseServiceResourceName(tc.attrs); ok || reason != tc.wantReason {
+				t.Fatalf("parseServiceResourceName = (%q, %q, %v), want reason %q and ok=false", got, reason, ok, tc.wantReason)
+			}
+		})
+	}
+
+	// Numeric ProjectID matches directly even when ProjectNumber is unset.
+	numericOnly, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:        "123456789012",
+		Location:         "global",
+		BindingsLocation: "us-central1",
+		Tokens:           gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatalf("NewAgentRegistryProvider(numeric): %v", err)
+	}
+	if _, ok := numericOnly.extractServiceResourceName(mkAttrs("//agentregistry.googleapis.com/projects/123456789012/locations/us-central1/services/my-mcp")); !ok {
+		t.Fatal("expected numeric ProjectID to match without ProjectNumber")
+	}
+
+	// Numeric RuntimeReference passes Pass 1 exact match in resolveSourceAgentURN and fetches Service TOOL_SPEC.
+	var specHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/projects/my-proj/locations/us-central1/agents":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"agents": []map[string]any{
+					{
+						"name":        "projects/my-proj/locations/us-central1/agents/decoy",
+						"agentId":     "urn:agent:run:decoy",
+						"displayName": "agent-harness",
+						"attributes": map[string]any{
+							runtimeReferenceAttrKey: map[string]string{
+								"uri": "//run.googleapis.com/projects/999999999999/locations/us-central1/services/agent-harness",
+							},
+						},
+					},
+					{
+						"name":        "projects/my-proj/locations/us-central1/agents/real",
+						"agentId":     "urn:agent:run:real-num",
+						"displayName": "other-display",
+						"attributes": map[string]any{
+							runtimeReferenceAttrKey: map[string]string{
+								"uri": "//run.googleapis.com/projects/123456789012/locations/us-central1/services/agent-harness/",
+							},
+						},
+					},
+				},
+			})
+		case "/v1/projects/123456789012/locations/us-central1/services/my-mcp":
+			specHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "projects/123456789012/locations/us-central1/services/my-mcp",
+				"mcpServerSpec": map[string]any{
+					"type": "TOOL_SPEC",
+					"content": map[string]any{
+						"tools": []map[string]any{
+							{"name": "example_tool", "inputSchema": map[string]any{"type": "object"}},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	liveProv, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:         "my-proj",
+		ProjectNumber:     "123456789012",
+		Location:          "global",
+		BindingsLocation:  "us-central1",
+		BindingsBaseURL:   srv.URL + "/v1",
+		SourceServiceName: "agent-harness",
+		HTTPClient:        srv.Client(),
+		Tokens:            gcpauth.StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatalf("NewAgentRegistryProvider(live): %v", err)
+	}
+	if urn, err := liveProv.resolveSourceAgentURN(context.Background()); err != nil || urn != "urn:agent:run:real-num" {
+		t.Fatalf("resolveSourceAgentURN = (%q, %v), want urn:agent:run:real-num", urn, err)
+	}
+	tools, source, authoritative, transient := liveProv.resolveMCPServerTools(context.Background(), arMCPServer{
+		Name:       "projects/my-proj/locations/us-central1/mcpServers/my-mcp",
+		Attributes: mkAttrs("//agentregistry.googleapis.com/projects/123456789012/locations/us-central1/services/my-mcp"),
+		Tools:      []arMCPTool{{Name: "example_tool"}},
+	})
+	if source != "service_tool_spec" || !authoritative || transient || len(tools) != 1 || specHits.Load() != 1 {
+		t.Fatalf("resolveMCPServerTools = (len=%d, %q, auth=%v, transient=%v, hits=%d), want service_tool_spec authoritative",
+			len(tools), source, authoritative, transient, specHits.Load())
+	}
+
+	// Without ProjectNumber, a numeric Service RuntimeReference logs a warning with a hint and falls back.
+	var warnBuf bytes.Buffer
+	noNumProv, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:        "my-proj",
+		Location:         "global",
+		BindingsLocation: "us-central1",
+		BindingsBaseURL:  srv.URL + "/v1",
+		HTTPClient:       srv.Client(),
+		Tokens:           gcpauth.StaticTokenProvider("tok"),
+		Logger:           slog.New(slog.NewTextHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+	})
+	if err != nil {
+		t.Fatalf("NewAgentRegistryProvider(noNum): %v", err)
+	}
+	_, source, authoritative, _ = noNumProv.resolveMCPServerTools(context.Background(), arMCPServer{
+		Name:       "projects/my-proj/locations/us-central1/mcpServers/my-mcp",
+		Attributes: mkAttrs("//agentregistry.googleapis.com/projects/123456789012/locations/us-central1/services/my-mcp"),
+		Tools:      []arMCPTool{{Name: "example_tool"}},
+	})
+	if source != "mcp_server_tools" || authoritative {
+		t.Fatalf("fallback = (%q, auth=%v), want (mcp_server_tools, false)", source, authoritative)
+	}
+	if gotLog := warnBuf.String(); !strings.Contains(gotLog, "project_mismatch") || !strings.Contains(gotLog, "GOOGLE_CLOUD_PROJECT_NUMBER") {
+		t.Fatalf("expected warning with project_mismatch and GOOGLE_CLOUD_PROJECT_NUMBER hint, got %q", gotLog)
+	}
+
+	// Non-service RuntimeReference (e.g. Cloud Run) logs at debug only, not warning.
+	warnBuf.Reset()
+	noNumProv.resolveMCPServerTools(context.Background(), arMCPServer{
+		Name:       "projects/my-proj/locations/us-central1/mcpServers/run-mcp",
+		Attributes: mkAttrs("//run.googleapis.com/projects/123456789012/locations/us-central1/services/run-mcp"),
+		Tools:      []arMCPTool{{Name: "run_tool"}},
+	})
+	if warnBuf.Len() != 0 {
+		t.Fatalf("expected no warning for non-service RuntimeReference, got %q", warnBuf.String())
+	}
+
+	// With ProjectNumber configured, an unrelated project still logs a warning with project_number_configured=true.
+	var mismatchBuf bytes.Buffer
+	configuredProv, err := NewAgentRegistryProvider(AgentRegistryConfig{
+		ProjectID:        "my-proj",
+		ProjectNumber:    "123456789012",
+		Location:         "global",
+		BindingsLocation: "us-central1",
+		BindingsBaseURL:  srv.URL + "/v1",
+		HTTPClient:       srv.Client(),
+		Tokens:           gcpauth.StaticTokenProvider("tok"),
+		Logger:           slog.New(slog.NewTextHandler(&mismatchBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+	})
+	if err != nil {
+		t.Fatalf("NewAgentRegistryProvider(configured): %v", err)
+	}
+	configuredProv.resolveMCPServerTools(context.Background(), arMCPServer{
+		Name:       "projects/my-proj/locations/us-central1/mcpServers/other-mcp",
+		Attributes: mkAttrs("//agentregistry.googleapis.com/projects/999999999999/locations/us-central1/services/other-mcp"),
+		Tools:      []arMCPTool{{Name: "other_tool"}},
+	})
+	if gotLog := mismatchBuf.String(); !strings.Contains(gotLog, "project_mismatch") || !strings.Contains(gotLog, "project_number_configured=true") {
+		t.Fatalf("expected mismatch warning with project_number_configured=true, got %q", gotLog)
 	}
 }

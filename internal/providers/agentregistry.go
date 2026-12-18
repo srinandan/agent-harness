@@ -30,6 +30,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,6 +44,7 @@ const (
 	defaultAgentRegistryBaseURL         = "https://agentregistry.googleapis.com/v1alpha"
 	defaultAgentRegistryBindingsBaseURL = "https://agentregistry.googleapis.com/v1"
 	defaultAgentRegistryMCPURL          = "https://agentregistry.googleapis.com/mcp"
+	runtimeReferenceAttrKey             = "agentregistry.googleapis.com/system/RuntimeReference"
 	maxArchiveBytes                     = 16 << 20   // 16 MiB archive cap
 	maxExtractedFileBytes               = 4 << 20    // 4 MiB per file cap
 	maxExtractedTotalBytes              = 16 << 20   // 16 MiB total uncompressed cap
@@ -120,6 +122,7 @@ var (
 // AgentRegistryConfig configures the Agent Registry REST and MCP provider.
 type AgentRegistryConfig struct {
 	ProjectID                   string
+	ProjectNumber               string // optional numeric GCP project number for matching RuntimeReference URIs
 	Location                    string
 	BaseURL                     string
 	BindingsBaseURL             string // defaults to v1 GA endpoint for bindings/agents/mcpServers
@@ -141,6 +144,7 @@ type AgentRegistryConfig struct {
 // MCP server spec for lazy Brain-driven catalog search.
 type AgentRegistryProvider struct {
 	projectID                   string
+	projectNumber               string
 	location                    string
 	baseURL                     string
 	bindingsBaseURL             string
@@ -174,8 +178,13 @@ type AgentRegistryProvider struct {
 
 // NewAgentRegistryProvider constructs an Agent Registry dynamic provider.
 func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, error) {
-	if strings.TrimSpace(cfg.ProjectID) == "" {
+	projectID := strings.TrimSpace(cfg.ProjectID)
+	if projectID == "" {
 		return nil, fmt.Errorf("agent registry provider: project_id is required")
+	}
+	projectNumber := strings.TrimSpace(cfg.ProjectNumber)
+	if projectNumber != "" && !gcpauth.IsProjectNumber(projectNumber) {
+		return nil, fmt.Errorf("agent registry provider: project_number must be numeric")
 	}
 	loc := strings.TrimSpace(cfg.Location)
 	if loc == "" {
@@ -227,7 +236,8 @@ func NewAgentRegistryProvider(cfg AgentRegistryConfig) (*AgentRegistryProvider, 
 	}
 	staticSourceURN := strings.TrimSpace(cfg.SourceAgentURN)
 	return &AgentRegistryProvider{
-		projectID:                   cfg.ProjectID,
+		projectID:                   projectID,
+		projectNumber:               projectNumber,
 		location:                    loc,
 		baseURL:                     baseURL,
 		bindingsBaseURL:             bindingsBaseURL,
@@ -778,7 +788,9 @@ func deepCloneValue(v any) any {
 func (p *AgentRegistryProvider) resolveMCPServerTools(ctx context.Context, srv arMCPServer) ([]RegistryToolSpec, string, bool, bool) {
 	hadTransientErr := false
 	if !p.disableServiceToolSpecFetch {
-		if svcResource, ok := p.extractServiceResourceName(srv.Attributes); ok {
+		svcResource, uri, reason, ok := p.parseServiceResourceName(srv.Attributes)
+		switch {
+		case ok:
 			tools, authoritative, err := p.fetchServiceToolSpec(ctx, svcResource)
 			if err != nil {
 				if ctx.Err() != nil || isTransientToolSpecError(err) {
@@ -792,6 +804,29 @@ func (p *AgentRegistryProvider) resolveMCPServerTools(ctx context.Context, srv a
 			} else if len(tools) > 0 {
 				return tools, "service_tool_spec", authoritative, false
 			}
+		case reason == "non_service_runtime_reference":
+			p.logger.DebugContext(ctx, "agent registry McpServer RuntimeReference does not point to an Agent Registry Service; skipping TOOL_SPEC lookup",
+				"server_name", boundMCPServerName(srv),
+				"runtime_reference_uri", uri,
+				"reason", reason,
+			)
+		case reason == "project_mismatch" && p.projectNumber == "":
+			p.logger.WarnContext(ctx, "agent registry McpServer RuntimeReference rejected; falling back to McpServer.tools",
+				"server_name", boundMCPServerName(srv),
+				"runtime_reference_uri", uri,
+				"reason", reason,
+				"project_id", p.projectID,
+				"project_number_configured", false,
+				"hint", "set GOOGLE_CLOUD_PROJECT_NUMBER if Agent Registry emits numeric project numbers",
+			)
+		case reason != "":
+			p.logger.WarnContext(ctx, "agent registry McpServer RuntimeReference rejected; falling back to McpServer.tools",
+				"server_name", boundMCPServerName(srv),
+				"runtime_reference_uri", uri,
+				"reason", reason,
+				"project_id", p.projectID,
+				"project_number_configured", p.projectNumber != "",
+			)
 		}
 	}
 	if tools := normalizeRegistryTools(srv.Tools); len(tools) > 0 {
@@ -818,42 +853,67 @@ func isTransientToolSpecError(err error) bool {
 	return errors.As(err, &netErr)
 }
 
-func (p *AgentRegistryProvider) extractServiceResourceName(attrs map[string]json.RawMessage) (string, bool) {
-	if len(attrs) == 0 {
-		return "", false
+func (p *AgentRegistryProvider) matchesProject(project string) bool {
+	if project == "" {
+		return false
 	}
-	rawRef, ok := attrs["agentregistry.googleapis.com/system/RuntimeReference"]
+	if project == p.projectID {
+		return true
+	}
+	return p.projectNumber != "" && project == p.projectNumber
+}
+
+func extractRuntimeReferenceURI(attrs map[string]json.RawMessage) (string, bool, error) {
+	if len(attrs) == 0 {
+		return "", false, nil
+	}
+	rawRef, ok := attrs[runtimeReferenceAttrKey]
 	if !ok {
-		return "", false
+		return "", false, nil
 	}
 	var ref struct {
 		URI string `json:"uri"`
 	}
 	if err := json.Unmarshal(rawRef, &ref); err != nil {
-		return "", false
+		return "", true, err
 	}
-	uri := strings.TrimSpace(ref.URI)
+	return strings.TrimSpace(ref.URI), true, nil
+}
+
+func (p *AgentRegistryProvider) extractServiceResourceName(attrs map[string]json.RawMessage) (string, bool) {
+	rel, _, _, ok := p.parseServiceResourceName(attrs)
+	return rel, ok
+}
+
+func (p *AgentRegistryProvider) parseServiceResourceName(attrs map[string]json.RawMessage) (resource, uri, reason string, ok bool) {
+	uri, present, err := extractRuntimeReferenceURI(attrs)
+	if !present {
+		return "", "", "", false
+	}
+	if err != nil {
+		return "", "", "malformed_runtime_reference", false
+	}
+	if uri == "" {
+		return "", "", "empty_runtime_reference_uri", false
+	}
 	const prefix = "//agentregistry.googleapis.com/"
-	rel, ok := strings.CutPrefix(uri, prefix)
-	if !ok {
-		return "", false
+	rel, hasPrefix := strings.CutPrefix(uri, prefix)
+	if !hasPrefix {
+		return "", uri, "non_service_runtime_reference", false
 	}
 	rel = strings.TrimLeft(rel, "/")
 	m := serviceResourcePattern.FindStringSubmatch(rel)
-	if m == nil {
-		return "", false
+	if m == nil || strings.Contains(m[3], "..") {
+		return "", uri, "invalid_service_resource", false
 	}
-	if m[1] != p.projectID {
-		return "", false
+	if !p.matchesProject(m[1]) {
+		return "", uri, "project_mismatch", false
 	}
 	loc := m[2]
 	if loc != p.bindingsLocation && loc != p.location && loc != "global" {
-		return "", false
+		return "", uri, "location_mismatch", false
 	}
-	if strings.Contains(m[3], "..") {
-		return "", false
-	}
-	return rel, true
+	return rel, uri, "", true
 }
 
 func (p *AgentRegistryProvider) fetchServiceToolSpec(ctx context.Context, serviceResource string) ([]RegistryToolSpec, bool, error) {
@@ -978,7 +1038,7 @@ func (p *AgentRegistryProvider) resolveSourceAgentURN(ctx context.Context) (stri
 			}
 			// Pass 1: prefer an exact Cloud Run RuntimeReference pinned to this
 			// project and configured location(s).
-			if matchesExactServiceAgent(ag, p.projectID, p.sourceServiceName, p.bindingsLocation, p.location) {
+			if p.matchesExactServiceAgent(ag, p.sourceServiceName, p.bindingsLocation, p.location) {
 				p.sourceURNMu.Lock()
 				p.sourceURN = agentID
 				p.sourceURNMu.Unlock()
@@ -1003,41 +1063,28 @@ func (p *AgentRegistryProvider) resolveSourceAgentURN(ctx context.Context) (stri
 	return "", nil
 }
 
-func matchesExactServiceAgent(ag arAgent, projectID, serviceName string, locations ...string) bool {
-	if projectID == "" || serviceName == "" {
+func (p *AgentRegistryProvider) matchesExactServiceAgent(ag arAgent, serviceName string, locations ...string) bool {
+	if serviceName == "" {
 		return false
 	}
-	rawRef, ok := ag.Attributes["agentregistry.googleapis.com/system/RuntimeReference"]
+	uri, present, err := extractRuntimeReferenceURI(ag.Attributes)
+	if !present || err != nil {
+		return false
+	}
+	rel, ok := strings.CutPrefix(strings.TrimRight(uri, "/"), "//run.googleapis.com/")
 	if !ok {
 		return false
 	}
-	var ref struct {
-		URI string `json:"uri"`
-	}
-	if json.Unmarshal(rawRef, &ref) != nil {
+	m := serviceResourcePattern.FindStringSubmatch(rel)
+	if m == nil || !p.matchesProject(m[1]) || m[3] != serviceName || strings.Contains(m[3], "..") {
 		return false
 	}
-	uri := strings.TrimRight(strings.TrimSpace(ref.URI), "/")
-	for _, loc := range locations {
-		if loc == "" {
-			continue
-		}
-		want := fmt.Sprintf("//run.googleapis.com/projects/%s/locations/%s/services/%s", projectID, loc, serviceName)
-		if uri == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(locations, m[2])
 }
 
 func matchesServiceAgent(ag arAgent, serviceName, svcSuffix string) bool {
-	if rawRef, ok := ag.Attributes["agentregistry.googleapis.com/system/RuntimeReference"]; ok {
-		var ref struct {
-			URI string `json:"uri"`
-		}
-		if json.Unmarshal(rawRef, &ref) == nil && strings.HasSuffix(strings.TrimRight(ref.URI, "/"), svcSuffix) {
-			return true
-		}
+	if uri, present, err := extractRuntimeReferenceURI(ag.Attributes); present && err == nil && strings.HasSuffix(strings.TrimRight(uri, "/"), svcSuffix) {
+		return true
 	}
 	return strings.EqualFold(strings.TrimSpace(ag.DisplayName), serviceName) ||
 		strings.EqualFold(shortResourceID(ag.Name), serviceName)

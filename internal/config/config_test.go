@@ -882,6 +882,22 @@ func TestLoadFromEnvRegistrySchemaAndUserAssertion(t *testing.T) {
 			wantErr: "invalid MCP_SCHEMA_AUDIT_DRIFT",
 		},
 		{
+			name: "google cloud project number trimmed when numeric",
+			env: map[string]string{
+				"GOOGLE_CLOUD_PROJECT_NUMBER": "  123456789012  ",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.GoogleCloudProjectNumber != "123456789012" {
+					t.Fatalf("GoogleCloudProjectNumber = %q, want 123456789012", cfg.GoogleCloudProjectNumber)
+				}
+			},
+		},
+		{
+			name:    "invalid non-numeric google cloud project number rejected",
+			env:     map[string]string{"GOOGLE_CLOUD_PROJECT_NUMBER": "my-project"},
+			wantErr: "invalid GOOGLE_CLOUD_PROJECT_NUMBER",
+		},
+		{
 			name: "obo user assertion mode explicit iap normalized",
 			env: map[string]string{
 				"OBO_USER_ASSERTION_MODE": "  IAP  ",
