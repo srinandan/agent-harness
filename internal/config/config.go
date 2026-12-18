@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/srinandan/agent-harness/internal/gcpauth"
 	"github.com/srinandan/agent-harness/internal/hands"
 	"github.com/srinandan/agent-harness/internal/outputschema"
 	"github.com/srinandan/agent-harness/internal/state"
@@ -78,6 +79,7 @@ type Config struct {
 	MCPSchemaAuditDrift            bool
 	MCPEagerServers                []string
 	GoogleCloudProject             string
+	GoogleCloudProjectNumber       string
 	OTelMode                       string
 	OTelEndpoint                   string
 	OTelServiceName                string
@@ -206,6 +208,10 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	}
 	mcpEagerServers := parseUniqueCSVEnv(getenv("MCP_EAGER_SERVERS"))
 	gcpProject := strings.TrimSpace(getenv("GOOGLE_CLOUD_PROJECT"))
+	gcpProjectNumber := strings.TrimSpace(getenv("GOOGLE_CLOUD_PROJECT_NUMBER"))
+	if gcpProjectNumber != "" && !gcpauth.IsProjectNumber(gcpProjectNumber) {
+		return Config{}, fmt.Errorf("invalid GOOGLE_CLOUD_PROJECT_NUMBER %q: must be numeric", gcpProjectNumber)
+	}
 	geapEngineID := strings.TrimSpace(getenv("GEAP_AGENT_ENGINE_ID"))
 	if arEnabled && gcpProject == "" {
 		return Config{}, fmt.Errorf("GOOGLE_CLOUD_PROJECT is required when AGENT_REGISTRY_ENABLED=true")
@@ -531,6 +537,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		MCPSchemaAuditDrift:            mcpSchemaAuditDrift,
 		MCPEagerServers:                mcpEagerServers,
 		GoogleCloudProject:             gcpProject,
+		GoogleCloudProjectNumber:       gcpProjectNumber,
 		OTelMode:                       otelMode,
 		OTelEndpoint:                   otelEndpoint,
 		OTelServiceName:                serviceName,

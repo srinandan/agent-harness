@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -405,6 +406,27 @@ func buildHandsAndWorkspace(
 	return handsExec, workspaceStore, nil
 }
 
+const metadataProjectNumberTimeout = 2 * time.Second
+
+var metadataProjectNumberFn = gcpauth.MetadataProjectNumber
+
+func resolveAgentRegistryProjectNumber(ctx context.Context, cfg config.Config, logger *slog.Logger) string {
+	if cfg.GoogleCloudProjectNumber != "" || strings.TrimSpace(os.Getenv("K_SERVICE")) == "" || gcpauth.IsProjectNumber(cfg.GoogleCloudProject) {
+		return cfg.GoogleCloudProjectNumber
+	}
+	metaCtx, cancel := context.WithTimeout(ctx, metadataProjectNumberTimeout)
+	defer cancel()
+	num, err := metadataProjectNumberFn(metaCtx, cfg.GoogleCloudProject)
+	if err != nil {
+		logger.WarnContext(ctx, "failed to resolve numeric project number from metadata server; set GOOGLE_CLOUD_PROJECT_NUMBER if Agent Registry RuntimeReference URIs use project numbers",
+			"project_id", cfg.GoogleCloudProject,
+			"error", err,
+		)
+		return ""
+	}
+	return num
+}
+
 func buildSkillAndToolProviders(
 	ctx context.Context,
 	cfg config.Config,
@@ -442,6 +464,7 @@ func buildSkillAndToolProviders(
 	if cfg.AgentRegistryEnabled {
 		arProvider, err := providers.NewAgentRegistryProvider(providers.AgentRegistryConfig{
 			ProjectID:                   cfg.GoogleCloudProject,
+			ProjectNumber:               resolveAgentRegistryProjectNumber(ctx, cfg, logger),
 			Location:                    cfg.AgentRegistryLocation,
 			BaseURL:                     cfg.AgentRegistryBaseURL,
 			BindingsBaseURL:             cfg.AgentRegistryBindingsBaseURL,

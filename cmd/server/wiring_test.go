@@ -1366,3 +1366,76 @@ done
 		}
 	}
 }
+
+func TestResolveAgentRegistryProjectNumber(t *testing.T) {
+	orig := metadataProjectNumberFn
+	t.Cleanup(func() { metadataProjectNumberFn = orig })
+
+	t.Run("explicit project number skips metadata lookup", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "agent-harness")
+		called := false
+		metadataProjectNumberFn = func(context.Context, string) (string, error) {
+			called = true
+			return "999", nil
+		}
+		cfg := config.Config{GoogleCloudProject: "my-proj", GoogleCloudProjectNumber: "123456789012"}
+		if got := resolveAgentRegistryProjectNumber(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil))); got != "123456789012" || called {
+			t.Fatalf("got (%q, called=%v), want (123456789012, false)", got, called)
+		}
+	})
+
+	t.Run("unset K_SERVICE skips metadata lookup", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "")
+		called := false
+		metadataProjectNumberFn = func(context.Context, string) (string, error) {
+			called = true
+			return "123456789012", nil
+		}
+		cfg := config.Config{GoogleCloudProject: "my-proj"}
+		if got := resolveAgentRegistryProjectNumber(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil))); got != "" || called {
+			t.Fatalf("got (%q, called=%v), want (\"\", false)", got, called)
+		}
+	})
+
+	t.Run("numeric project ID skips metadata lookup", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "agent-harness")
+		called := false
+		metadataProjectNumberFn = func(context.Context, string) (string, error) {
+			called = true
+			return "123456789012", nil
+		}
+		cfg := config.Config{GoogleCloudProject: "123456789012"}
+		if got := resolveAgentRegistryProjectNumber(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil))); got != "" || called {
+			t.Fatalf("got (%q, called=%v), want (\"\", false)", got, called)
+		}
+	})
+
+	t.Run("Cloud Run resolves numeric project number from metadata", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "agent-harness")
+		var gotExpected string
+		metadataProjectNumberFn = func(_ context.Context, expected string) (string, error) {
+			gotExpected = expected
+			return "123456789012", nil
+		}
+		cfg := config.Config{GoogleCloudProject: "my-proj"}
+		if got := resolveAgentRegistryProjectNumber(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil))); got != "123456789012" || gotExpected != "my-proj" {
+			t.Fatalf("got (%q, expected=%q), want (123456789012, my-proj)", got, gotExpected)
+		}
+	})
+
+	t.Run("metadata failure logs warning and returns empty", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "agent-harness")
+		metadataProjectNumberFn = func(context.Context, string) (string, error) {
+			return "", fmt.Errorf("metadata unreachable")
+		}
+		var logBuf bytes.Buffer
+		cfg := config.Config{GoogleCloudProject: "my-proj"}
+		got := resolveAgentRegistryProjectNumber(context.Background(), cfg, slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		if got != "" {
+			t.Fatalf("got %q, want empty", got)
+		}
+		if s := logBuf.String(); !strings.Contains(s, "GOOGLE_CLOUD_PROJECT_NUMBER") || !strings.Contains(s, "metadata unreachable") {
+			t.Fatalf("unexpected warning log: %q", s)
+		}
+	})
+}

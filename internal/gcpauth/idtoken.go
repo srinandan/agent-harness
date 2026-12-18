@@ -19,7 +19,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -77,30 +76,10 @@ func (p *MetadataIDTokenProvider) IDToken(ctx context.Context, audience string) 
 	}
 
 	reqURL := endpoint + "?audience=" + url.QueryEscape(aud) + "&format=full"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	tok, err := fetchMetadataValue(ctx, client, reqURL, maxMetadataIDTokenBytes)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("gcpauth id token: build request: %w", err)
+		return "", time.Time{}, fmt.Errorf("gcpauth id token: %w", err)
 	}
-	req.Header.Set("Metadata-Flavor", "Google")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("gcpauth id token: metadata request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataIDTokenBytes+1))
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("gcpauth id token: read metadata response: %w", err)
-	}
-	if len(body) > maxMetadataIDTokenBytes {
-		return "", time.Time{}, fmt.Errorf("gcpauth id token: metadata response exceeds %d bytes", maxMetadataIDTokenBytes)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("gcpauth id token: metadata server returned HTTP %d", resp.StatusCode)
-	}
-
-	tok := strings.TrimSpace(string(body))
 	if tok == "" {
 		return "", time.Time{}, fmt.Errorf("gcpauth id token: metadata server returned empty token")
 	}
