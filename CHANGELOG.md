@@ -2,6 +2,15 @@
 
 Notable changes to this repository are tracked here using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [v0.9.9] - 2026-12-18
+
+### Changed
+- Bumped `internal/version.Version` and `docs/spec/03-contracts.md` example version to `0.9.9`.
+
+### Fixed
+- **Numeric project numbers in Agent Registry `RuntimeReference` URIs (#203, #204):** Updated `AgentRegistryProvider` (`extractServiceResourceName` and `matchesExactServiceAgent`) to accept either `ProjectID` or a verified numeric `ProjectNumber` via a shared `matchesProject` helper while continuing to reject unrelated project IDs and numbers, keeping `Service.mcpServerSpec` (`TOOL_SPEC`) Tier 1 classification working when Agent Registry emits numeric project numbers. Added `GOOGLE_CLOUD_PROJECT_NUMBER` validation (`internal/config`, `internal/providers`), `gcpauth.IsProjectNumber` and `gcpauth.MetadataProjectNumber` (verifying `/project/project-id` matches `GOOGLE_CLOUD_PROJECT` before returning `/project/numeric-project-id`), automatic Cloud Run metadata resolution at startup when `K_SERVICE` is set, warning/debug logging on rejected `RuntimeReference` URIs (with a `GOOGLE_CLOUD_PROJECT_NUMBER` hint when unset), and deploy wiring across `.env.example`, `Makefile`, `scripts/deploy.sh`, and `deploy/service.yaml.tmpl`.
+- **Google Chat `card_refresh` button-click thread authorization (#205, #206):** Skipped the strict `threadName != rec.ThreadName` check in `gchat.Handler.handleButtonClicked` for `card_refresh` mode (where Google Chat posts synchronous `createMessageAction` replies to top-level messages and DMs under a fresh `thread.name`, and follow-up `updateMessageAction` clicks remain in that thread) and for 1:1 DMs (`singleUserBotDm`) or `UNTHREADED_MESSAGES` spaces (`ThreadingUnthreaded`). Kept strict `owner` and `space` authorization everywhere, kept strict `thread` matching in threaded `chat_api` spaces, and added a non-PII `reason` attribute (`owner`, `space`, or `thread`) to `denied unauthorized button click` warnings.
+
 ## [v0.9.8] - 2026-12-18
 
 ### Added
