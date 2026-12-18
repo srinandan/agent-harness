@@ -1807,9 +1807,17 @@ func TestHandlerBlocksSharedSA3LOByDefault(t *testing.T) {
 }
 
 func TestHandlerRejectsNilSpaceAndMismatchedButtonThread(t *testing.T) {
+	var logBuf bytes.Buffer
 	cfg := validTestConfig()
 	cfg.MultiuserSpaces = true
-	h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Agent: &stubAgentClient{}})
+	cfg.AsyncMode = AsyncModeChatAPI
+	h, err := NewHandler(HandlerDeps{
+		Config:   cfg,
+		Verifier: stubVerifier{},
+		Poster:   &stubPoster{},
+		Agent:    &stubAgentClient{},
+		Logger:   slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1817,7 +1825,7 @@ func TestHandlerRejectsNilSpaceAndMismatchedButtonThread(t *testing.T) {
 		t.Fatal("spaceAllowed(nil) must return false even when MultiuserSpaces=true")
 	}
 
-	// handleButtonClicked rejects empty rec.SpaceName and mismatched threadName.
+	// handleButtonClicked rejects empty rec.SpaceName and mismatched threadName in threaded chat_api spaces.
 	emptySpaceRec, err := h.tasks.Create("users/alice", "", "", "hi", false)
 	if err != nil {
 		t.Fatal(err)
@@ -1829,18 +1837,22 @@ func TestHandlerRejectsNilSpaceAndMismatchedButtonThread(t *testing.T) {
 	if !strings.Contains(resp.HostAppDataAction.ChatDataAction.CreateMessageAction.Message.Text, "Only the user who started") {
 		t.Fatalf("expected denial for task with empty SpaceName, got %+v", resp)
 	}
+	if got := logBuf.String(); !strings.Contains(got, "reason=space") || strings.Contains(got, "users/alice") {
+		t.Fatalf("expected non-PII reason=space warning, got %q", got)
+	}
 
 	threadedRec, err := h.tasks.Create("users/alice", "spaces/S1", "spaces/S1/threads/T1", "hi", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.tasks.Complete(threadedRec.LocalID, A2ATask{ID: "t1"}, OutgoingMessage{Text: "ok"}, "")
+	logBuf.Reset()
 	wrongThreadResp := decodeSync(t, postEvent(t, h.Routes(), Event{
 		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": threadedRec.LocalID}},
 		Chat: &ChatEvent{
 			User: &User{Name: "users/alice"},
 			ButtonClickedPayload: &ButtonClickedPayload{
-				Space:   &Space{Name: "spaces/S1"},
+				Space:   &Space{Name: "spaces/S1", SpaceThreadingState: ThreadingThreaded},
 				Message: &IncomingMessage{Thread: &Thread{Name: "spaces/S1/threads/T2"}},
 			},
 		},
@@ -1848,12 +1860,15 @@ func TestHandlerRejectsNilSpaceAndMismatchedButtonThread(t *testing.T) {
 	if !strings.Contains(wrongThreadResp.HostAppDataAction.ChatDataAction.CreateMessageAction.Message.Text, "Only the user who started") {
 		t.Fatalf("expected denial for mismatched threadName, got %+v", wrongThreadResp)
 	}
+	if got := logBuf.String(); !strings.Contains(got, "reason=thread") || strings.Contains(got, "users/alice") {
+		t.Fatalf("expected non-PII reason=thread warning, got %q", got)
+	}
 	rightThreadResp := decodeSync(t, postEvent(t, h.Routes(), Event{
 		CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": threadedRec.LocalID}},
 		Chat: &ChatEvent{
 			User: &User{Name: "users/alice"},
 			ButtonClickedPayload: &ButtonClickedPayload{
-				Space:   &Space{Name: "spaces/S1"},
+				Space:   &Space{Name: "spaces/S1", SpaceThreadingState: ThreadingThreaded},
 				Message: &IncomingMessage{Thread: &Thread{Name: "spaces/S1/threads/T1"}},
 			},
 		},
@@ -1861,6 +1876,252 @@ func TestHandlerRejectsNilSpaceAndMismatchedButtonThread(t *testing.T) {
 	if rightThreadResp.HostAppDataAction.ChatDataAction.UpdateMessageAction == nil || rightThreadResp.HostAppDataAction.ChatDataAction.UpdateMessageAction.Message.Text != "ok" {
 		t.Fatalf("expected success for matching threadName, got %+v", rightThreadResp)
 	}
+}
+
+func TestHandlerButtonClickThreadHandlingAndDenialReasons(t *testing.T) {
+	findTaskID := func(t *testing.T, msg OutgoingMessage, wantAction string) string {
+		t.Helper()
+		for _, c := range msg.CardsV2 {
+			for _, sec := range c.Card.Sections {
+				for _, w := range sec.Widgets {
+					if w.ButtonList == nil {
+						continue
+					}
+					for _, b := range w.ButtonList.Buttons {
+						var action, taskID string
+						for _, p := range b.OnClick.Action.Parameters {
+							switch p.Key {
+							case "action":
+								action = p.Value
+							case "task_id":
+								taskID = p.Value
+							}
+						}
+						if action == wantAction && taskID != "" {
+							return taskID
+						}
+					}
+				}
+			}
+		}
+		t.Fatalf("missing %q button with task_id in message %+v", wantAction, msg)
+		return ""
+	}
+
+	alice := &User{Name: "users/alice", DomainID: "dom1"}
+	bob := &User{Name: "users/bob", DomainID: "dom1"}
+
+	// card_refresh in both a 1:1 DM and a threaded shared space accepts button clicks
+	// when Google Chat posts the synchronous reply card under a fresh thread.name.
+	for _, tc := range []struct {
+		name  string
+		space *Space
+	}{
+		{
+			name:  "card_refresh 1:1 DM reply gets new thread",
+			space: &Space{Name: "spaces/DM_CR", SingleUserBotDm: true},
+		},
+		{
+			name:  "card_refresh top-level threaded space reply gets new thread",
+			space: &Space{Name: "spaces/ROOM_CR", SpaceType: "SPACE", SpaceThreadingState: ThreadingThreaded},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			var turn atomic.Int32
+			cfg := validTestConfig()
+			cfg.MultiuserSpaces = true
+			cfg.AsyncMode = AsyncModeCardRefresh
+			cfg.SyncBudget = 100 * time.Millisecond
+			h, err := NewHandler(HandlerDeps{
+				Config:   cfg,
+				Verifier: stubVerifier{},
+				Agent: &stubAgentClient{
+					sendFn: func(_ context.Context, _ A2ASendRequest) (A2ATask, error) {
+						if turn.Add(1) == 1 {
+							<-release
+							return A2ATask{
+								ID:        "a2a-plan-1",
+								ContextID: "ctx-1",
+								Status: A2ATaskStatus{
+									State:   TaskStateInputRequired,
+									Message: &A2AMessage{Parts: []A2APart{{Text: "Approve?"}}},
+								},
+							}, nil
+						}
+						return A2ATask{
+							ID:        "a2a-plan-1",
+							ContextID: "ctx-1",
+							Status:    A2ATaskStatus{State: TaskStateCompleted},
+							Artifacts: []A2AArtifact{{Parts: []A2APart{{Text: "All done"}}}},
+						}, nil
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			routes := h.Routes()
+			userThread := tc.space.Name + "/threads/T_user"
+			botThread := tc.space.Name + "/threads/T_bot"
+
+			workingResp := decodeSync(t, postEvent(t, routes, Event{
+				Chat: &ChatEvent{
+					User: alice,
+					MessagePayload: &MessagePayload{
+						Space:   tc.space,
+						Message: &IncomingMessage{Text: "do work", Thread: &Thread{Name: userThread}},
+					},
+				},
+			}))
+			if workingResp.HostAppDataAction.ChatDataAction.CreateMessageAction == nil {
+				t.Fatalf("expected createMessageAction working card, got %+v", workingResp)
+			}
+			taskID := findTaskID(t, workingResp.HostAppDataAction.ChatDataAction.CreateMessageAction.Message, actionRefresh)
+
+			close(release)
+			if err := h.Wait(context.Background()); err != nil {
+				t.Fatalf("Wait: %v", err)
+			}
+
+			// Refresh clicked on the bot's card (T_bot != T_user) returns the plan card.
+			refreshResp := decodeSync(t, postEvent(t, routes, Event{
+				CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": taskID}},
+				Chat: &ChatEvent{
+					User: alice,
+					ButtonClickedPayload: &ButtonClickedPayload{
+						Space:   tc.space,
+						Message: &IncomingMessage{Thread: &Thread{Name: botThread}},
+					},
+				},
+			}))
+			if refreshResp.HostAppDataAction.ChatDataAction.UpdateMessageAction == nil {
+				t.Fatalf("expected updateMessageAction on refresh with T_bot, got %+v", refreshResp)
+			}
+			planTaskID := findTaskID(t, refreshResp.HostAppDataAction.ChatDataAction.UpdateMessageAction.Message, actionPlanApprove)
+
+			// Approve clicked on the same updated card (T_bot != T_user) completes the turn.
+			approveResp := decodeSync(t, postEvent(t, routes, Event{
+				CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionPlanApprove, "task_id": planTaskID}},
+				Chat: &ChatEvent{
+					User: alice,
+					ButtonClickedPayload: &ButtonClickedPayload{
+						Space:   tc.space,
+						Message: &IncomingMessage{Thread: &Thread{Name: botThread}},
+					},
+				},
+			}))
+			if approveResp.HostAppDataAction.ChatDataAction.UpdateMessageAction == nil ||
+				!strings.Contains(approveResp.HostAppDataAction.ChatDataAction.UpdateMessageAction.Message.Text, "All done") {
+				t.Fatalf("expected completed reply on plan approve with T_bot, got %+v", approveResp)
+			}
+			if err := h.Wait(context.Background()); err != nil {
+				t.Fatalf("Wait after approve: %v", err)
+			}
+		})
+	}
+
+	// chat_api skips the thread check in 1:1 DMs and UNTHREADED_MESSAGES spaces.
+	for _, tc := range []struct {
+		name  string
+		space *Space
+	}{
+		{
+			name:  "chat_api 1:1 DM allows different thread",
+			space: &Space{Name: "spaces/DM_API", SingleUserBotDm: true},
+		},
+		{
+			name:  "chat_api unthreaded space allows different thread",
+			space: &Space{Name: "spaces/GRP_API", SpaceThreadingState: " unthreaded_messages "},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.MultiuserSpaces = true
+			cfg.AsyncMode = AsyncModeChatAPI
+			h, err := NewHandler(HandlerDeps{Config: cfg, Verifier: stubVerifier{}, Poster: &stubPoster{}, Agent: &stubAgentClient{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := h.tasks.Create(alice.Name, tc.space.Name, tc.space.Name+"/threads/T_user", "hi", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.tasks.Complete(rec.LocalID, A2ATask{ID: "t1"}, OutgoingMessage{Text: "ok"}, "")
+			resp := decodeSync(t, postEvent(t, h.Routes(), Event{
+				CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": rec.LocalID}},
+				Chat: &ChatEvent{
+					User: alice,
+					ButtonClickedPayload: &ButtonClickedPayload{
+						Space:   tc.space,
+						Message: &IncomingMessage{Thread: &Thread{Name: tc.space.Name + "/threads/T_bot"}},
+					},
+				},
+			}))
+			if resp.HostAppDataAction.ChatDataAction.UpdateMessageAction == nil || resp.HostAppDataAction.ChatDataAction.UpdateMessageAction.Message.Text != "ok" {
+				t.Fatalf("expected updateMessageAction ok, got %+v", resp)
+			}
+		})
+	}
+
+	// card_refresh still enforces owner and space and logs non-PII denial reasons.
+	t.Run("card_refresh rejects wrong owner, empty owner, and wrong space with non-PII reason", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		cfg := validTestConfig()
+		cfg.MultiuserSpaces = true
+		cfg.AsyncMode = AsyncModeCardRefresh
+		h, err := NewHandler(HandlerDeps{
+			Config:   cfg,
+			Verifier: stubVerifier{},
+			Agent:    &stubAgentClient{},
+			Logger:   slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := h.tasks.Create(alice.Name, "spaces/S1", "spaces/S1/threads/T_user", "hi", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyOwnerRec, err := h.tasks.Create("", "spaces/S1", "spaces/S1/threads/T_user", "hi", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name       string
+			taskID     string
+			caller     *User
+			space      *Space
+			wantReason string
+		}{
+			{"wrong owner", rec.LocalID, bob, &Space{Name: "spaces/S1", SingleUserBotDm: true}, "reason=owner"},
+			{"empty owner", emptyOwnerRec.LocalID, alice, &Space{Name: "spaces/S1", SingleUserBotDm: true}, "reason=owner"},
+			{"wrong space", rec.LocalID, alice, &Space{Name: "spaces/S2", SingleUserBotDm: true}, "reason=space"},
+			{"nil space", rec.LocalID, alice, nil, "reason=space"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				logBuf.Reset()
+				resp := decodeSync(t, postEvent(t, h.Routes(), Event{
+					CommonEventObject: &CommonEventObject{Parameters: map[string]string{"action": actionRefresh, "task_id": tc.taskID}},
+					Chat: &ChatEvent{
+						User: tc.caller,
+						ButtonClickedPayload: &ButtonClickedPayload{
+							Space:   tc.space,
+							Message: &IncomingMessage{Thread: &Thread{Name: "spaces/S1/threads/T_bot"}},
+						},
+					},
+				}))
+				if !strings.Contains(resp.HostAppDataAction.ChatDataAction.CreateMessageAction.Message.Text, "Only the user who started") {
+					t.Fatalf("expected denial, got %+v", resp)
+				}
+				got := logBuf.String()
+				if !strings.Contains(got, tc.wantReason) || strings.Contains(got, "users/alice") || strings.Contains(got, "users/bob") {
+					t.Fatalf("expected non-PII %s warning, got %q", tc.wantReason, got)
+				}
+			})
+		}
+	})
 }
 
 func TestRunBackgroundAndPostSkipsStaleSpaceEpoch(t *testing.T) {
