@@ -110,6 +110,7 @@ type UpstreamSpec struct {
 type TurnBinding struct {
 	Caller           auth.CallerIdentity
 	ForwardedHeaders map[string]string
+	ContinueURI      string
 	// ReadOnly restricts tools/call during read-only phases (such as the
 	// planning phase of plan_execute_review) to servers constrained by
 	// AllowedToolPrefixes and tools explicitly annotated with
@@ -153,6 +154,7 @@ type activeTurn struct {
 	spanCtx          trace.SpanContext
 	caller           auth.CallerIdentity
 	forwardedHeaders map[string]string // immutable after BindSessionTurn
+	continueURI      string
 	readOnly         bool
 	beforeToolCall   func() error
 	onConsent        func(auth.ConsentRequiredError)
@@ -635,6 +637,7 @@ func (p *Proxy) BindSessionTurn(sessionID string, ctx context.Context, binding T
 		spanCtx:          trace.SpanContextFromContext(ctx),
 		caller:           binding.Caller,
 		forwardedHeaders: p.cloneForwardedHeaders(binding.ForwardedHeaders),
+		continueURI:      strings.TrimSpace(binding.ContinueURI),
 		readOnly:         binding.ReadOnly,
 		beforeToolCall:   binding.BeforeToolCall,
 		onConsent:        binding.OnConsentRequired,
@@ -989,6 +992,9 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	})
 	start := time.Now()
 
+	if turn.continueURI != "" {
+		target.ContinueURI = turn.continueURI
+	}
 	authRes, fromCache, err := p.resolveAuth(spanCtx, sessionID, target, turn.caller, "")
 	if err != nil {
 		p.handleAuthError(spanCtx, w, sessionID, target, oboProviderName, subjectHash, turn, isJSONRPC, rpcReq, err, start, endSpan)

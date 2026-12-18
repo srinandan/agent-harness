@@ -51,6 +51,7 @@ type testServerConfig struct {
 	TrustedAssertionCallers   []string
 	TrustedAssertionVerifiers []TrustedAssertionCaller
 	UserAssertionHeader       string
+	AllowedContinueURIs       []string
 	DirectCallerCallbackOnly  bool
 	ForwardedHeaderAllowlist  []string
 	AgentName                 string
@@ -131,6 +132,7 @@ func newServerForTest(cfg testServerConfig) *Server {
 		TrustedAssertionCallers:   cfg.TrustedAssertionCallers,
 		TrustedAssertionVerifiers: cfg.TrustedAssertionVerifiers,
 		UserAssertionHeader:       cfg.UserAssertionHeader,
+		AllowedContinueURIs:       cfg.AllowedContinueURIs,
 		DirectCallerCallbackOnly:  cfg.DirectCallerCallbackOnly,
 		ForwardedHeaderAllowlist:  cfg.ForwardedHeaderAllowlist,
 		AgentName:                 cfg.AgentName,

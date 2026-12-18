@@ -147,7 +147,7 @@ func ValidateCredentialHeaderName(name string) error {
 	switch strings.ToLower(h) {
 	case "host", "content-length", "transfer-encoding", "connection", "keep-alive",
 		"proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade",
-		"x-serverless-authorization", "x-user-assertion", "x-goog-iap-jwt-assertion",
+		"x-serverless-authorization", "x-user-assertion", "x-auth-continue-uri", "x-goog-iap-jwt-assertion",
 		"x-goog-authenticated-user-email", "x-goog-authenticated-user-id",
 		"x-harness-proxy-token", "metadata-flavor":
 		return fmt.Errorf("protected HTTP header %q is not allowed", h)

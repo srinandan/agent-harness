@@ -1290,5 +1290,41 @@ func TestTrustedAssertionCallersAndCallbackOnlyConfig(t *testing.T) {
 			},
 			wantErr: "requires at least one trusted assertion caller",
 		},
+		{
+			name: "allowed continue URIs valid and deduplicated",
+			env: map[string]string{
+				"OBO_ALLOWED_CONTINUE_URIS": "https://brain.example/v1/auth/callback, https://web.example/cb, https://brain.example/v1/auth/callback, http://127.0.0.1:8080/v1/auth/callback",
+			},
+			check: func(t *testing.T, cfg Config) {
+				if len(cfg.OBOAllowedContinueURIs) != 3 {
+					t.Fatalf("len(OBOAllowedContinueURIs) = %d, want 3 (%v)", len(cfg.OBOAllowedContinueURIs), cfg.OBOAllowedContinueURIs)
+				}
+			},
+		},
+		{
+			name:    "continue URI wildcard rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "https://*.example/cb"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI query rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "https://brain.example/cb?next=1"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI fragment rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "https://brain.example/cb#frag"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI userinfo rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "https://user:pass@brain.example/cb"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
+		{
+			name:    "continue URI non-loopback http rejected",
+			env:     map[string]string{"OBO_ALLOWED_CONTINUE_URIS": "http://brain.example/cb"},
+			wantErr: "OBO_ALLOWED_CONTINUE_URIS",
+		},
 	})
 }

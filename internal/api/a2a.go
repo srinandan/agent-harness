@@ -243,6 +243,15 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 		writeA2AError(w, req.ID, -32602, fwdErr.Error())
 		return
 	}
+	continueURI, uriErr := s.extractAuthContinueURI(r, caller)
+	if uriErr != nil {
+		if errors.Is(uriErr, errForbiddenContinueURI) {
+			writeA2AError(w, req.ID, a2aErrForbidden, uriErr.Error())
+			return
+		}
+		writeA2AError(w, req.ID, -32602, uriErr.Error())
+		return
+	}
 	var params a2aSendMessageParams
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		writeA2AError(w, req.ID, -32602, "invalid message params")
@@ -466,6 +475,7 @@ func (s *Server) handleA2ASend(w http.ResponseWriter, r *http.Request, req a2aRP
 			PlanDecision:        planDecision,
 			Caller:              caller,
 			ForwardedHeaders:    forwardedHeaders,
+			ContinueURI:         continueURI,
 		},
 		BeforeExecute: func(ctx context.Context, sess state.Session, msg string) (context.Context, string, func(), error) {
 			if len(fileParts) > 0 {

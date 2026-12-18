@@ -19,6 +19,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -146,5 +148,98 @@ func TestTokenCacheKeyIsolation(t *testing.T) {
 		if other == kBase {
 			t.Fatalf("expected distinct cache key when %s differs", name)
 		}
+	}
+
+	// ContinueURI must NOT alter the token cache key so Web UI and Chat share cached tokens.
+	tCont := base
+	tCont.ContinueURI = "https://brain.example/v1/auth/callback"
+	if kCont, _ := buildTokenCacheKey(tCont, caller); kCont != kBase {
+		t.Fatalf("expected ContinueURI not to change cache key: got %+v, want %+v", kCont, kBase)
+	}
+}
+
+func TestTurnBindingContinueURIOverrideAndCacheReuse(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
+	}))
+	defer upstream.Close()
+
+	var (
+		mu            sync.Mutex
+		seenContinues []string
+		shouldCache   atomic.Bool
+	)
+	fakeOBO := auth.NewStaticFakeProvider()
+	fakeOBO.SetResolveFunc(func(_ context.Context, req auth.OBOContext) (auth.TokenResult, error) {
+		mu.Lock()
+		seenContinues = append(seenContinues, req.ContinueURI)
+		mu.Unlock()
+		res := auth.TokenResult{AccessToken: "tok-1"}
+		if shouldCache.Load() {
+			res.ExpiresAt = time.Now().Add(10 * time.Minute)
+		}
+		return res, nil
+	})
+
+	proxy, err := StartProxy(Options{OBOProvider: fakeOBO})
+	if err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+	defer func() { _ = proxy.Close(context.Background()) }()
+
+	ep, err := proxy.EndpointForSession("sess-cont", UpstreamSpec{
+		Name:        "srv",
+		URL:         upstream.URL + "/mcp",
+		AuthMode:    auth.ModeOBO,
+		ContinueURI: "https://web.example/callback",
+	})
+	if err != nil {
+		t.Fatalf("EndpointForSession: %v", err)
+	}
+
+	call := func() {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ep.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		for k, v := range ep.Headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("proxy call: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("proxy status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	caller := auth.CallerIdentity{Subject: "accounts.google.com:1001", Assertion: "same-assertion"}
+	// Turn 1: override active.
+	u1 := proxy.BindSessionTurn("sess-cont", context.Background(), TurnBinding{
+		Caller:      caller,
+		ContinueURI: "https://brain.example/v1/auth/callback",
+	})
+	call()
+	u1()
+
+	// Turn 2: no override -> falls back to target.ContinueURI (stored target not mutated), now cacheable.
+	shouldCache.Store(true)
+	u2 := proxy.BindSessionTurn("sess-cont", context.Background(), TurnBinding{Caller: caller})
+	call()
+	u2()
+
+	// Turn 3: different override hits cache from Turn 2 (no new Resolve call).
+	u3 := proxy.BindSessionTurn("sess-cont", context.Background(), TurnBinding{
+		Caller:      caller,
+		ContinueURI: "https://other.example/v1/auth/callback",
+	})
+	call()
+	u3()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenContinues) != 2 || seenContinues[0] != "https://brain.example/v1/auth/callback" || seenContinues[1] != "https://web.example/callback" {
+		t.Fatalf("seenContinues = %v, want [https://brain.example/v1/auth/callback https://web.example/callback]", seenContinues)
 	}
 }

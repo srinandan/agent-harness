@@ -137,6 +137,7 @@ type Config struct {
 	OBOUserAssertionJWKSURL        string
 	OBOTrustedAssertionSubjects    []string
 	OBOTrustedAssertionCallers     []TrustedAssertionCaller
+	OBOAllowedContinueURIs         []string
 	OBODirectCallerCallbackOnly    bool
 	TurnTimeout                    time.Duration
 	MaxToolCallsPerTurn            int
@@ -419,6 +420,10 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 			})
 		}
 	}
+	oboAllowedContinueURIs, err := parseAllowedContinueURIs(getenv("OBO_ALLOWED_CONTINUE_URIS"))
+	if err != nil {
+		return Config{}, err
+	}
 	oboDirectCallerCallbackOnly, err := parseBoolEnv(getenv, "OBO_DIRECT_CALLER_CALLBACK_ONLY", false)
 	if err != nil {
 		return Config{}, err
@@ -627,6 +632,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		OBOUserAssertionJWKSURL:        oboUserAssertionJWKSURL,
 		OBOTrustedAssertionSubjects:    trustedAssertionSubjects,
 		OBOTrustedAssertionCallers:     trustedAssertionCallers,
+		OBOAllowedContinueURIs:         oboAllowedContinueURIs,
 		OBODirectCallerCallbackOnly:    oboDirectCallerCallbackOnly,
 		TurnTimeout:                    turnTimeout,
 		MaxToolCallsPerTurn:            maxToolCallsPerTurn,
@@ -775,6 +781,26 @@ func trustedCallerDedupKey(subject string) string {
 		return "email:" + strings.ToLower(subject)
 	}
 	return "sub:" + auth.CanonicalGoogleSubject(subject)
+}
+
+func parseAllowedContinueURIs(raw string) ([]string, error) {
+	items := parseCSVEnv(raw)
+	if len(items) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if err := gcpauth.ValidateContinueURI(item); err != nil {
+			return nil, fmt.Errorf("invalid OBO_ALLOWED_CONTINUE_URIS entry %q: %w", item, err)
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out, nil
 }
 
 func parseCSVEnv(raw string) []string {

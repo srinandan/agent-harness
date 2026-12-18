@@ -80,6 +80,7 @@ type Dependencies struct {
 	TrustedAssertionCallers   []string
 	TrustedAssertionVerifiers []TrustedAssertionCaller
 	UserAssertionHeader       string
+	AllowedContinueURIs       []string
 	DirectCallerCallbackOnly  bool
 	ForwardedHeaderAllowlist  []string
 	AgentName                 string
@@ -103,6 +104,7 @@ type Server struct {
 	mux                       *http.ServeMux
 	forwardedHeaders          []string
 	trustedAssertionVerifiers []TrustedAssertionCaller
+	allowedContinueURIs       map[string]struct{}
 
 	taskMu     sync.RWMutex
 	tasks      map[taskCacheKey]trackedA2ATask
@@ -131,7 +133,8 @@ func NewServer(deps Dependencies) *Server {
 		activeTasks: make(map[taskCacheKey]*activeA2ATask),
 	}
 	s.trustedAssertionVerifiers = normalizeTrustedAssertionVerifiers(deps)
-	s.forwardedHeaders = filterForwardedHeaderAllowlist(deps.ForwardedHeaderAllowlist, s.userAssertionHeader())
+	s.allowedContinueURIs = normalizeAllowedContinueURIs(deps.AllowedContinueURIs)
+	s.forwardedHeaders = filterForwardedHeaderAllowlist(deps.ForwardedHeaderAllowlist, s.userAssertionHeader(), auth.AuthContinueURIHeader)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/health", s.handleHealthz)
 	s.mux.HandleFunc("GET /.well-known/agent-card.json", s.handleAgentCard)
@@ -553,6 +556,15 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	continueURI, err := s.extractAuthContinueURI(r, caller)
+	if err != nil {
+		if errors.Is(err, errForbiddenContinueURI) {
+			writeError(w, http.StatusForbidden, "forbidden", err.Error())
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	if !requireJSONContentType(w, r, false) {
 		return
 	}
@@ -635,6 +647,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			PlanDecision:        planDecision,
 			Caller:              caller,
 			ForwardedHeaders:    forwardedHeaders,
+			ContinueURI:         continueURI,
 		},
 		BeforeStream: func(_ state.Session) error {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -930,11 +943,16 @@ func (s *Server) userAssertionHeader() string {
 	return "X-User-Assertion"
 }
 
-func filterForwardedHeaderAllowlist(allowlist []string, assertionHeader string) []string {
+func filterForwardedHeaderAllowlist(allowlist []string, reservedHeaders ...string) []string {
 	if len(allowlist) == 0 {
 		return nil
 	}
-	reservedAssertion := strings.TrimSpace(assertionHeader)
+	reserved := make([]string, 0, len(reservedHeaders))
+	for _, r := range reservedHeaders {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			reserved = append(reserved, trimmed)
+		}
+	}
 	seen := make(map[string]struct{}, len(allowlist))
 	out := make([]string, 0, len(allowlist))
 	for _, raw := range allowlist {
@@ -942,7 +960,14 @@ func filterForwardedHeaderAllowlist(allowlist []string, assertionHeader string) 
 		if err != nil {
 			continue
 		}
-		if reservedAssertion != "" && strings.EqualFold(canon, reservedAssertion) {
+		blocked := false
+		for _, r := range reserved {
+			if strings.EqualFold(canon, r) {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
 			continue
 		}
 		if _, dup := seen[canon]; dup {
@@ -956,6 +981,49 @@ func filterForwardedHeaderAllowlist(allowlist []string, assertionHeader string) 
 	}
 	slices.Sort(out)
 	return out
+}
+
+func normalizeAllowedContinueURIs(raw []string) map[string]struct{} {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(raw))
+	for _, u := range raw {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			out[trimmed] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (s *Server) extractAuthContinueURI(r *http.Request, caller auth.CallerIdentity) (string, error) {
+	vals := r.Header.Values(auth.AuthContinueURIHeader)
+	if len(vals) == 0 {
+		return "", nil
+	}
+	if len(vals) > 1 {
+		s.deps.Logger.WarnContext(r.Context(), "multiple auth continue URI headers rejected",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return "", errMultipleContinueURI
+	}
+	uri := strings.TrimSpace(vals[0])
+	if uri == "" {
+		return "", nil
+	}
+	if !caller.Delegated {
+		s.deps.Logger.WarnContext(r.Context(), "untrusted caller attempted to supply X-Auth-Continue-URI",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return "", errForbiddenContinueURI
+	}
+	if _, ok := s.allowedContinueURIs[uri]; !ok {
+		s.deps.Logger.WarnContext(r.Context(), "unlisted X-Auth-Continue-URI rejected",
+			"caller_subject_hash", auth.SubjectHash(caller.Subject),
+		)
+		return "", errUnlistedContinueURI
+	}
+	return uri, nil
 }
 
 func (s *Server) extractForwardedHeaders(r *http.Request, caller auth.CallerIdentity, authenticated bool) (map[string]string, error) {

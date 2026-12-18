@@ -148,3 +148,29 @@ func ValidateEndpointURL(raw string) error {
 		return fmt.Errorf("unsupported scheme %q (must use https://)", u.Scheme)
 	}
 }
+
+// ValidateContinueURI requires an exact https:// (or http:// loopback) URL with
+// no wildcards, userinfo, query string, fragment, or whitespace/control bytes.
+func ValidateContinueURI(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("must be a valid https:// URL")
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n\x00*") {
+		return fmt.Errorf("must not contain wildcards or whitespace")
+	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return fmt.Errorf("must not contain a query string or fragment")
+	}
+	if err := ValidateEndpointURL(trimmed); err != nil {
+		return err
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("must be a valid https:// URL")
+	}
+	if u.User != nil {
+		return fmt.Errorf("must not contain userinfo")
+	}
+	return nil
+}

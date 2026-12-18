@@ -24,9 +24,15 @@ import (
 	"strings"
 )
 
-// MaxForwardedHeaderValueBytes bounds the length of any per-turn forwarded
-// inbound HTTP header value accepted by the API server and MCP proxy.
-const MaxForwardedHeaderValueBytes = 4096
+const (
+	// MaxForwardedHeaderValueBytes bounds the length of any per-turn forwarded
+	// inbound HTTP header value accepted by the API server and MCP proxy.
+	MaxForwardedHeaderValueBytes = 4096
+
+	// AuthContinueURIHeader carries an optional per-turn allowlisted OAuth 3LO
+	// continue URI supplied by a trusted delegated assertion caller.
+	AuthContinueURIHeader = "X-Auth-Continue-URI"
+)
 
 // ValidateForwardHeader verifies that name is a syntactically valid RFC 9110
 // HTTP header token and is not in the reserved control-plane, hop-by-hop,
@@ -48,6 +54,7 @@ func ValidateForwardHeader(name string) (string, error) {
 		"proxy-authorization",
 		"x-serverless-authorization",
 		"x-user-assertion",
+		"x-auth-continue-uri",
 		"x-goog-iap-jwt-assertion",
 		"x-goog-authenticated-user-email",
 		"x-goog-authenticated-user-id",

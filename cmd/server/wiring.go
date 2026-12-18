@@ -288,6 +288,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		IAPTokenVerifier:          verifiers.iap,
 		TrustedAssertionVerifiers: verifiers.trustedAssertion,
 		UserAssertionHeader:       cfg.OBOUserAssertionHeader,
+		AllowedContinueURIs:       cfg.OBOAllowedContinueURIs,
 		DirectCallerCallbackOnly:  cfg.OBODirectCallerCallbackOnly,
 		ForwardedHeaderAllowlist:  provs.forwardHeaders,
 		AgentName:                 agentName,
@@ -447,9 +448,7 @@ func buildSkillAndToolProviders(
 	}
 	staticSkills := providers.NewStaticSkillProvider(cfg.StaticSkillsDir)
 	staticTools := providers.NewStaticToolProvider(cfg.StaticMCPConfig)
-	if cfg.OBOUserAssertionHeader != "" {
-		staticTools.SetReservedForwardHeaders(cfg.OBOUserAssertionHeader)
-	}
+	staticTools.SetReservedForwardHeaders(reservedControlPlaneForwardHeaders(cfg)...)
 	if cfg.StaticMCPConfig != "" {
 		if _, err := staticTools.ListMCPServers(ctx); err != nil {
 			return providerBundle{}, fmt.Errorf("validate STATIC_MCP_CONFIG %q: %w", cfg.StaticMCPConfig, err)
@@ -659,10 +658,6 @@ func buildAndStartMCPProxy(
 		oboProvider = sts
 	}
 
-	var reservedForwardHeaders []string
-	if cfg.OBOUserAssertionHeader != "" {
-		reservedForwardHeaders = []string{cfg.OBOUserAssertionHeader}
-	}
 	mcpProxy, err := mcpproxy.StartProxy(mcpproxy.Options{
 		PlatformTokens:         sharedTokens,
 		OBOProvider:            oboProvider,
@@ -671,7 +666,7 @@ func buildAndStartMCPProxy(
 		QuotaProject:           cfg.GoogleCloudProject,
 		EmptySpecPolicy:        cfg.MCPSchemaEmptySpecPolicy,
 		AuditDrift:             cfg.MCPSchemaAuditDrift,
-		ReservedForwardHeaders: reservedForwardHeaders,
+		ReservedForwardHeaders: reservedControlPlaneForwardHeaders(cfg),
 		AllowedToolPrefixes:    allowedToolPrefixes,
 		GenAI:                  genAI,
 		Logger:                 logger,
@@ -680,6 +675,14 @@ func buildAndStartMCPProxy(
 		return nil, fmt.Errorf("start loopback mcp auth proxy: %w", err)
 	}
 	return mcpProxy, nil
+}
+
+func reservedControlPlaneForwardHeaders(cfg config.Config) []string {
+	out := []string{auth.AuthContinueURIHeader}
+	if cfg.OBOUserAssertionHeader != "" {
+		out = append(out, cfg.OBOUserAssertionHeader)
+	}
+	return out
 }
 
 func buildCallerVerifiers(cfg config.Config, sharedTransport *http.Transport) (callerVerifiers, error) {

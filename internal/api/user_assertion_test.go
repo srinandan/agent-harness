@@ -703,3 +703,126 @@ func TestDirectCallerCallbackOnlyGuard(t *testing.T) {
 		t.Fatalf("POST /v1/auth/finalize by Alice = (%d, %s), want 200 Authorization complete", finRec.Code, finRec.Body.String())
 	}
 }
+
+func TestAuthContinueURIHeaderValidationAndReservation(t *testing.T) {
+	// X-Auth-Continue-URI is rejected by auth.ValidateForwardHeader and filtered out of allowlists.
+	if _, err := auth.ValidateForwardHeader(auth.AuthContinueURIHeader); err == nil {
+		t.Fatalf("expected auth.ValidateForwardHeader(%q) to fail", auth.AuthContinueURIHeader)
+	}
+	if got := filterForwardedHeaderAllowlist([]string{"X-Trace-Tag", "X-Auth-Continue-URI", "x-auth-continue-uri"}, "X-User-Assertion", auth.AuthContinueURIHeader); len(got) != 1 || got[0] != "X-Trace-Tag" {
+		t.Fatalf("filterForwardedHeaderAllowlist = %v, want [X-Trace-Tag]", got)
+	}
+
+	const allowedURI = "https://brain.example/v1/auth/callback"
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		Harness:  brain.StubHarness{},
+		IAPTokenVerifier: mapTokenVerifier{
+			"gchat-outer":  {Subject: "accounts.google.com:gchat", Email: "gchat@demo.iam.gserviceaccount.com", EmailVerified: true},
+			"alice-direct": {Subject: "accounts.google.com:1001", Email: "alice@example.com", EmailVerified: true},
+		},
+		TrustedAssertionVerifiers: []TrustedAssertionCaller{
+			{
+				Subject: "gchat@demo.iam.gserviceaccount.com",
+				Verifier: mapTokenVerifier{
+					"alice-sajwt": {Subject: "accounts.google.com:1001"},
+				},
+			},
+		},
+		AllowedContinueURIs: []string{allowedURI},
+	})
+	h := srv.Handler()
+
+	// Seed session owned by Alice.
+	seedReq := newJSONPost("/v1/sessions", strings.NewReader(`{}`))
+	seedReq.Header.Set("X-Goog-IAP-JWT-Assertion", "gchat-outer")
+	seedReq.Header.Set("X-User-Assertion", "alice-sajwt")
+	seedRec := httptest.NewRecorder()
+	h.ServeHTTP(seedRec, seedReq)
+	var seeded struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(seedRec.Body.Bytes(), &seeded); err != nil {
+		t.Fatalf("decode seeded session: %v", err)
+	}
+
+	a2aBody := `{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","contextId":"` + seeded.SessionID + `","parts":[{"text":"hi"}]}}}`
+	restPath := "/v1/sessions/" + seeded.SessionID + "/messages"
+
+	cases := []struct {
+		name           string
+		headers        map[string][]string
+		wantRESTStatus int
+		wantA2ACode    string
+	}{
+		{
+			name: "delegated caller with allowed URI succeeds",
+			headers: map[string][]string{
+				"X-Goog-IAP-JWT-Assertion": {"gchat-outer"},
+				"X-User-Assertion":         {"alice-sajwt"},
+				"X-Auth-Continue-URI":      {allowedURI},
+			},
+			wantRESTStatus: http.StatusOK,
+		},
+		{
+			name: "delegated caller with unlisted URI rejected",
+			headers: map[string][]string{
+				"X-Goog-IAP-JWT-Assertion": {"gchat-outer"},
+				"X-User-Assertion":         {"alice-sajwt"},
+				"X-Auth-Continue-URI":      {"https://evil.example/cb"},
+			},
+			wantRESTStatus: http.StatusBadRequest,
+			wantA2ACode:    "-32602",
+		},
+		{
+			name: "duplicate X-Auth-Continue-URI rejected",
+			headers: map[string][]string{
+				"X-Goog-IAP-JWT-Assertion": {"gchat-outer"},
+				"X-User-Assertion":         {"alice-sajwt"},
+				"X-Auth-Continue-URI":      {allowedURI, allowedURI},
+			},
+			wantRESTStatus: http.StatusBadRequest,
+			wantA2ACode:    "-32602",
+		},
+		{
+			name: "untrusted non-delegated caller rejected",
+			headers: map[string][]string{
+				"X-Goog-IAP-JWT-Assertion": {"alice-direct"},
+				"X-Auth-Continue-URI":      {allowedURI},
+			},
+			wantRESTStatus: http.StatusForbidden,
+			wantA2ACode:    "-31003",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rReq := newJSONPost(restPath, strings.NewReader(`{"message":"hi"}`))
+			aReq := newJSONPost("/a2a", strings.NewReader(a2aBody))
+			for k, vals := range tc.headers {
+				for _, v := range vals {
+					rReq.Header.Add(k, v)
+					aReq.Header.Add(k, v)
+				}
+			}
+			rRec := httptest.NewRecorder()
+			h.ServeHTTP(rRec, rReq)
+			if rRec.Code != tc.wantRESTStatus {
+				t.Fatalf("REST = (%d, %s), want %d", rRec.Code, rRec.Body.String(), tc.wantRESTStatus)
+			}
+			aRec := httptest.NewRecorder()
+			h.ServeHTTP(aRec, aReq)
+			if tc.wantA2ACode != "" {
+				if !strings.Contains(aRec.Body.String(), tc.wantA2ACode) {
+					t.Fatalf("A2A = (%d, %s), want JSON-RPC %s", aRec.Code, aRec.Body.String(), tc.wantA2ACode)
+				}
+			} else if strings.Contains(aRec.Body.String(), `"error"`) {
+				t.Fatalf("A2A unexpected error: %s", aRec.Body.String())
+			}
+		})
+	}
+}

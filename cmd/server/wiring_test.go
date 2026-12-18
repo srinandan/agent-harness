@@ -1288,6 +1288,14 @@ func TestBuildServerForwardHeadersValidationAndCustomAssertionHeader(t *testing.
 		t.Fatalf("expected startup failure when forward_headers matches OBO_USER_ASSERTION_HEADER, got: %v", err)
 	}
 
+	// X-Auth-Continue-URI cannot be listed in forward_headers either.
+	contPath := writeMCP(`[{"name":"portfolio","url":"https://portfolio.example.com/mcp","forward_headers":["X-Auth-Continue-URI"]}]`)
+	contCfg := baseStubConfig(t)
+	contCfg.StaticMCPConfig = contPath
+	if _, err := buildServer(ctx, contCfg); err == nil || !strings.Contains(err.Error(), "STATIC_MCP_CONFIG") {
+		t.Fatalf("expected startup failure when forward_headers includes X-Auth-Continue-URI, got: %v", err)
+	}
+
 	// buildAndStartMCPProxy also reserves OBO_USER_ASSERTION_HEADER against EndpointForSession.
 	proxy, err := buildAndStartMCPProxy(
 		config.Config{OBOUserAssertionHeader: "X-Custom-Assertion"},

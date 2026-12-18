@@ -50,6 +50,7 @@ type harnessPhaseParams struct {
 	readOnly         bool
 	caller           auth.CallerIdentity
 	forwardedHeaders map[string]string
+	continueURI      string
 	bufferTextDeltas bool
 	cb               TurnCallbacks
 	budget           *turnBudget
@@ -136,6 +137,7 @@ func (c *Coordinator) runBoundHarnessPhase(ctx context.Context, p harnessPhasePa
 		unbindProxy = c.deps.MCPProxy.BindSessionTurn(p.sess.SessionID, ctx, mcpproxy.TurnBinding{
 			Caller:           p.caller,
 			ForwardedHeaders: p.forwardedHeaders,
+			ContinueURI:      p.continueURI,
 			ReadOnly:         p.readOnly,
 			BeforeToolCall:   p.budget.allowToolExecution,
 			OnConsentRequired: func(ce auth.ConsentRequiredError) {
