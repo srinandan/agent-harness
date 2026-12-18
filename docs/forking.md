@@ -207,6 +207,39 @@ make gchat-configure GCHAT_CHAT_PROJECT_ID="${CHAT_PROJECT_ID:-$PROJECT_ID}" \
   - `chat_api`: For same-project Workspace deployments where the adapter's runtime SA can call the Google Chat REST API (`https://www.googleapis.com/auth/chat.bot`) to post an in-thread acknowledgement (`messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`) and patch the final reply in place past Google Chat's 30-second webhook deadline. Guarantees threaded replies even on brand-new top-level DM and Space messages.
   - `card_refresh` *(default)*: Waits up to `GCHAT_SYNC_BUDGET` (default `15s`) for a direct reply; if Brain is still running, keeps the A2A turn alive in the background and returns a Card v2 **"Check result"** button showing elapsed time. Works with zero Chat REST API credentials, including cross-project deployments (note that Google Chat's synchronous `createMessageAction` threads replies when triggered inside an existing thread, but posts top-level replies for brand-new top-level messages).
 - **1:1 DMs vs. Spaces & local simulation:** Defaults to 1:1 DMs (`GCHAT_MULTIUSER_SPACES=false`) with `/new`, `/help`, and `/status` slash commands; set `GCHAT_MULTIUSER_SPACES=true` to also allow shared Spaces. Both 1:1 DMs and multi-user Spaces partition A2A sessions by `(tenant, space.name, thread.name)` by default (replies inside a thread continue that thread's session, while each new top-level question outside the thread starts a fresh session; per-user GEAP Memory Bank scope `gchat:<user.Name>` carries across DM threads). Verify end to end locally or against Cloud Run with `make local-run-gchat`, `make gchat-smoke-test`, or `./scripts/simulate_gchat.sh --interactive`.
+- **Multi-user standalone 3LO OBO (and BFF coexistence):** By default, `GCHAT_ALLOW_SHARED_SA_3LO=false` blocks 3LO OAuth in Chat so users never share the adapter's service account token. To enable per-user 3LO without deploying a web UI or exposing `gchat-adapter` to `allUsers`, keep `gchat-adapter` private and reuse Brain's IAP-protected `GET /v1/auth/callback` endpoint:
+  1. Grant end users `roles/iap.httpsResourceAccessor` on Brain so their browsers can finish OAuth consent at `https://<brain-url>/v1/auth/callback`. Set `OBO_DIRECT_CALLER_CALLBACK_ONLY=true` on Brain so direct human callers are blocked (`403 direct_caller_forbidden` on REST, `-31003` on A2A) from `/a2a`, `/extendedAgentCard`, `/v1/sessions*`, and `/v1/memories*` while still accessing `GET /v1/auth/callback`, `POST /v1/auth/finalize`, `/v1/health`, and the plain public agent card.
+  2. Configure per-caller delegated assertion verification on Brain via `OBO_TRUSTED_ASSERTION_CALLERS` (mutually exclusive with `OBO_TRUSTED_ASSERTION_SUBJECTS`) and allowlist Brain's callback URL via `OBO_ALLOWED_CONTINUE_URIS` (exact URLs, no wildcards/queries/fragments; `X-Auth-Continue-URI` is reserved from MCP `forward_headers`):
+
+```bash
+BRAIN_URL="$(gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)')"
+GCHAT_SA="${SERVICE_NAME}-gchat-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+BFF_SA="frontend-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+
+# Include the BFF entry when a web UI/BFF coexists on the same Brain; omit it for standalone Chat.
+export OBO_TRUSTED_ASSERTION_CALLERS="$(cat <<JSON
+[
+  {"subject":"${BFF_SA}","mode":"iap","audience":"/projects/${PROJECT_NUMBER}/locations/${REGION}/services/frontend"},
+  {"subject":"${GCHAT_SA}","mode":"sa_jwt","audience":"${BRAIN_URL}","max_ttl":"5m"}
+]
+JSON
+)"
+export OBO_ALLOWED_CONTINUE_URIS="${BRAIN_URL}/v1/auth/callback"
+export OBO_DIRECT_CALLER_CALLBACK_ONLY=true
+
+make deploy IAP_ENABLED=true OBO_PROVIDER=auth_manager
+```
+
+  3. Deploy `gchat-adapter` with `GCHAT_USER_ASSERTION_MODE=sa_jwt` (or `user_id_token` when the Add-on supplies `authorizationEventObject.userIdToken`) and `GCHAT_AUTH_CONTINUE_URI="${BRAIN_URL}/v1/auth/callback"`. `scripts/deploy_gchat.sh` automatically grants resource-level `roles/iam.serviceAccountTokenCreator` to `${GCHAT_SA}` **on itself** (never project-level; set `GCHAT_GRANT_SELF_TOKEN_CREATOR=false` if pre-provisioned). Make sure `iamcredentials.googleapis.com` is enabled:
+
+```bash
+make gchat-deploy \
+  GCHAT_CHAT_PROJECT_ID="${CHAT_PROJECT_ID:-$PROJECT_ID}" \
+  GCHAT_USER_ASSERTION_MODE=sa_jwt \
+  GCHAT_AUTH_CONTINUE_URI="${BRAIN_URL}/v1/auth/callback"
+```
+
+  4. **Trust boundary & smoke-test notes:** Startup fails closed if `GCHAT_OIDC_VERIFY=none` when `GCHAT_USER_ASSERTION_MODE` is set. With `GCHAT_OIDC_VERIFY=cloud_run_iam`, any principal holding `roles/run.invoker` on the adapter can forge `event.chat.user.name`, so omit `GCHAT_SIMULATOR_SA` on production redeploys (which revokes its `roles/run.invoker` binding automatically) and avoid granting project-level `roles/run.invoker`, or switch to `GCHAT_OIDC_VERIFY=strict_oidc`. When testing with `GCHAT_USER_ASSERTION_MODE=sa_jwt`, ensure simulated `event.chat.user.name` values use the numeric `users/<digits>` format and verify with two distinct Google accounts that consent grants and sessions stay isolated.
 - **When to keep Chat in your consuming app instead:** If your downstream application enforces domain trust boundaries in a custom BFF (such as custom approval cards, independent reviewer orchestration, or trade execution), place Chat in front of your BFF rather than pointing the generic adapter directly at Brain.
 
 ---
@@ -273,7 +306,7 @@ When `OBO_PROVIDER` is enabled (`auth_manager` or `sts`), the control plane requ
 | **Native Cloud Run IAP (`IAP_ENABLED=true`)** *(Recommended for multi-user, UI, and OBO)* | Enables IAP directly on Cloud Run (`run.googleapis.com/iap-enabled: "true"`). IAP authenticates callers at the edge and injects a freshly signed ES256 JWT in `X-Goog-IAP-JWT-Assertion`. The server verifies it via `IAP_VERIFY_JWT_AUDIENCE=/projects/<PROJECT_NUMBER>/locations/<REGION>/services/<SERVICE_NAME>`. | Edge protection plus full cryptographic verification inside the container; real human `sub`/`email` for browser UIs and `GET /v1/auth/callback` 3LO redirects; zero signature-stripping issues. | CLI/CI and `make smoke-test` cannot use human `gcloud auth print-identity-token` credentials and must authenticate via a Service Account (`roles/iap.httpsResourceAccessor`); cross-origin pure browser SPAs (without a BFF or shared LB) hit cookie and login-redirect friction; external A2A callers need IAP access. |
 | **Cloud Run IAM only (`IAP_ENABLED=false`, `OBO_PROVIDER=none`)** *(Default quickstart)* | Cloud Run IAM (`--no-allow-unauthenticated`) gates traffic at the edge using `roles/run.invoker`. No in-container JWT verifier is configured. | Fastest 5-minute setup; works directly with `gcloud auth print-identity-token` and `make smoke-test`. | No per-user `owner_subject` isolation or multi-user 3LO OBO; cannot run `OBO_PROVIDER=auth_manager` or `sts` without setting `OBO_ALLOW_UNVERIFIED_CALLER=true` (local dev only). |
 | **Container-only OIDC (`--allow-unauthenticated` + `CALLER_VERIFY_JWT_AUDIENCE`)** | Disables Cloud Run IAM at the edge so GFE forwards `Authorization: Bearer <jwt>` intact; the Go server verifies RS256 tokens directly against Google JWKS. | Standard `Authorization: Bearer` works for A2A clients, backends, and CLIs with full RS256 verification. | Removes edge IAM protection (often blocked by GCP org policies forbidding `allUsers`); unauthenticated traffic reaches the container; no CORS support for cross-origin browser SPAs (use a BFF or shared origin instead). |
-| **BFF / Gateway + `X-User-Assertion`** | A trusted Backend-for-Frontend (BFF) authenticates to the agent (via IAP or container OIDC) using its Service Account, and forwards the end user's signed Google OIDC JWT in `X-User-Assertion` (configured with both `OBO_TRUSTED_ASSERTION_SUBJECTS` and `OBO_USER_ASSERTION_JWT_AUDIENCE`). | Decouples frontend UX from the agent backend while preserving per-user isolation and 3LO OBO across hops (Google IdP tokens only; third-party IdP support is deferred). | Requires running a BFF service in front of the agent. |
+| **BFF / Gateway / Chat Adapter + `X-User-Assertion`** | A trusted BFF or `gchat-adapter` authenticates to the agent (via IAP or container OIDC) using its Service Account, and forwards a per-user assertion in `X-User-Assertion` (configured with per-caller rules in `OBO_TRUSTED_ASSERTION_CALLERS` supporting `iap`, `oidc`, and `sa_jwt`, or the legacy single-mode pair `OBO_TRUSTED_ASSERTION_SUBJECTS` + `OBO_USER_ASSERTION_JWT_AUDIENCE`). | Decouples frontend UX from the agent backend, supports multiple coexisting callers (such as a BFF and standalone Google Chat) sharing canonical `accounts.google.com:<sub>` identities, and preserves per-user isolation and 3LO OBO across hops. | Requires configuring `OBO_TRUSTED_ASSERTION_CALLERS` (and `OBO_DIRECT_CALLER_CALLBACK_ONLY=true` if end users also hold IAP access for `/v1/auth/callback`). |
 
 #### Choosing a UI topology with IAP
 
