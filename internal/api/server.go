@@ -189,7 +189,7 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-ID", reqID)
 		// Apply strict default HTTP security headers before routing; individual
 		// handlers (such as SSE streams and the OAuth confirmation page) may
-		// override Cache-Control or Content-Security-Policy when needed.
+		// override Cache-Control, Content-Security-Policy, or Referrer-Policy when needed.
 		hdr := w.Header()
 		hdr.Set("X-Content-Type-Options", "nosniff")
 		hdr.Set("X-Frame-Options", "DENY")
@@ -915,6 +915,9 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	// Override the global no-referrer policy so browsers send the real same-origin
+	// Origin header (rather than "null") when submitting the POST confirmation form.
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
 	w.WriteHeader(http.StatusOK)

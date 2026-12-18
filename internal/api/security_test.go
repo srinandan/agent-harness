@@ -270,6 +270,143 @@ func TestAuthCallbackCSRFProtectionAndFileDownloadNoStore(t *testing.T) {
 	}
 }
 
+func TestAuthCallbackReferrerPolicyAndFinalizeOrigin(t *testing.T) {
+	store := state.NewInMemoryStore()
+	exec := hands.NewLocalExecutor(t.TempDir())
+
+	var finalizeCalls atomic.Int32
+	fakeOBO := auth.NewStaticFakeProvider()
+	fakeOBO.SetFinalizeFunc(func(_ context.Context, _ auth.FinalizeConsentRequest) error {
+		finalizeCalls.Add(1)
+		return nil
+	})
+	proxy, err := mcpproxy.StartProxy(mcpproxy.Options{OBOProvider: fakeOBO})
+	if err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+	defer func() { _ = proxy.Close(context.Background()) }()
+
+	const brainOrigin = "https://agent.example.run.app"
+	srv := newServerForTest(testServerConfig{
+		Sessions: store,
+		Memories: store,
+		Hands:    exec,
+		MCPProxy: proxy,
+		Harness:  brain.StubHarness{},
+		IAPTokenVerifier: mapTokenVerifier{
+			"iap-alice": {Subject: "accounts.google.com:alice", Email: "alice@example.com", EmailVerified: true},
+		},
+		PublicBaseURL: brainOrigin,
+	})
+	h := srv.Handler()
+
+	// Unmatched callback errors and other routes retain the strict global no-referrer policy.
+	for _, target := range []string{"/v1/health", "/v1/auth/callback?user_id_validation_state=missing&uuid=uid-none"} {
+		req := httptest.NewRequest(http.MethodGet, "http://agent.example.run.app"+target, nil)
+		req.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-alice")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Fatalf("GET %s Referrer-Policy = %q, want no-referrer", target, got)
+		}
+	}
+
+	sess := testCreateSession(t, srv, "sess-ref-origin-1", "default", "accounts.google.com:alice", nil, "auto", false, "direct")
+	if err := store.UpdateSessionState(context.Background(), sess.SessionID, map[string]any{
+		"pending_consent": map[string]any{
+			"server_name":      "bigquery_mcp",
+			"auth_provider_id": "projects/p/locations/us-central1/authProviders/bq",
+			"consent_nonce":    "nonce-ref-1",
+			"uid":              "uid-ref-1",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate TLS terminated upstream (e.g., Cloud Run ambient sidecar) where PublicBaseURL supplies https.
+	cbReq := httptest.NewRequest(http.MethodGet, "http://agent.example.run.app/v1/auth/callback?user_id_validation_state=state-1&uuid=uid-ref-1", nil)
+	cbReq.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-alice")
+	cbReq.Header.Set("X-Forwarded-Proto", "http")
+	cbRec := httptest.NewRecorder()
+	h.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/auth/callback = %d %s, want 200", cbRec.Code, cbRec.Body.String())
+	}
+	// WHATWG Fetch sets Origin: null on same-origin POST form submissions when Referrer-Policy is no-referrer.
+	if got := cbRec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("GET /v1/auth/callback Referrer-Policy = %q, want same-origin", got)
+	}
+	if csp := cbRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("GET /v1/auth/callback CSP = %q, want form-action 'self' and frame-ancestors 'none'", csp)
+	}
+	csrfCookie := findCookie(t, cbRec.Result().Cookies(), authConsentCSRFCookie)
+	if !csrfCookie.HttpOnly || !csrfCookie.Secure {
+		t.Fatalf("CSRF cookie must be HttpOnly and Secure when PublicBaseURL is https: %+v", csrfCookie)
+	}
+
+	for _, rawNull := range []string{"null", "NULL"} {
+		if _, _, ok := normalizeOrigin(rawNull); ok {
+			t.Fatalf("normalizeOrigin(%q) = ok, want false", rawNull)
+		}
+	}
+
+	form := url.Values{
+		"csrf_token":               {csrfCookie.Value},
+		"session_id":               {sess.SessionID},
+		"user_id_validation_state": {"state-1"},
+		"consent_nonce":            {"nonce-ref-1"},
+	}
+	for _, tc := range []struct {
+		name           string
+		origin         string
+		wantCode       int
+		wantBodySubstr string
+		wantCalls      int32
+	}{
+		{
+			name:           "null origin denied",
+			origin:         "null",
+			wantCode:       http.StatusForbidden,
+			wantBodySubstr: `"code":"cross_origin_denied"`,
+			wantCalls:      0,
+		},
+		{
+			name:           "cross origin denied",
+			origin:         "https://evil.example",
+			wantCode:       http.StatusForbidden,
+			wantBodySubstr: `"code":"cross_origin_denied"`,
+			wantCalls:      0,
+		},
+		{
+			name:           "same origin finalized",
+			origin:         brainOrigin,
+			wantCode:       http.StatusOK,
+			wantBodySubstr: "Authorization complete",
+			wantCalls:      1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://agent.example.run.app/v1/auth/finalize", strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-alice")
+			req.Header.Set("X-Forwarded-Proto", "http")
+			req.Header.Set("Origin", tc.origin)
+			req.AddCookie(csrfCookie)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode || !strings.Contains(rec.Body.String(), tc.wantBodySubstr) {
+				t.Fatalf("Origin=%q POST /v1/auth/finalize = %d %s, want %d containing %q", tc.origin, rec.Code, rec.Body.String(), tc.wantCode, tc.wantBodySubstr)
+			}
+			if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+				t.Fatalf("Origin=%q POST /v1/auth/finalize Referrer-Policy = %q, want no-referrer", tc.origin, got)
+			}
+			if got := finalizeCalls.Load(); got != tc.wantCalls {
+				t.Fatalf("Origin=%q finalizeCalls = %d, want %d", tc.origin, got, tc.wantCalls)
+			}
+		})
+	}
+}
+
 func TestIsHTTPSRequestAndPublicBaseURL(t *testing.T) {
 	store := state.NewInMemoryStore()
 	exec := hands.NewLocalExecutor(t.TempDir())
