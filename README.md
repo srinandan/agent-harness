@@ -57,7 +57,7 @@ Agent Harness is a small, headless Go REST and SSE agent server built for Cloud 
 |---|---|
 | Swappable Brain over ACP | Drives `agy acp` over JSON-RPC stdio behind a Go `Harness` interface with a declarative Markdown agent profile ([`agents/default.md`](agents/default.md)), so another ACP harness (such as Pi) can plug in without touching the HTTP server or sandbox layer. |
 | Brain and Hands isolation | Keeps planning, sessions, and model calls in the main container with host shell execution blocked. Skill scripts and Python code run inside ephemeral distroless Python 3 Cloud Run Sandboxes holding zero model or cloud-admin credentials. |
-| Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with dynamic skill and authorized MCP server discovery through Agent Registry. |
+| Static and dynamic tools and skills | Combines local `SKILL.md` bundles and static MCP configs with dynamic skill and authorized MCP server discovery through Agent Registry ([`docs/discovery-flow.md`](docs/discovery-flow.md)). |
 | Dual-identity MCP auth & OBO proxy | Routes remote MCP servers through an in-process loopback Auth Proxy that injects fresh per-request credentials (Agent Identity for platform MCPs, Auth Manager for vaulted API keys, and per-user OBO tokens with 3LO consent handoff for user-data MCPs) and enforces 3-tier Agent Registry-authoritative MCP tool schemas against rug-pull drift and shadow tools when Agent Registry is enabled ([`ADR-0022`](docs/adr/0022-registry-authoritative-mcp-tool-schemas.md)). |
 | Managed state with local fallback | Persists sessions, turns, durable workflow state, and long-term memories in GEAP Sessions and Memory Bank on Cloud Run with configurable retention TTLs (`SESSION_TTL`, `MEMORY_BANK_TTL`, and per-profile overrides; default 60 days, [`ADR-0025`](docs/adr/0025-configurable-geap-session-and-memory-bank-ttl.md)), plus Model Armor-screened UTF-8 text workspace files in Cloud Firestore ([`ADR-0026`](docs/adr/0026-firestore-text-only-workspace-persistence.md)), with automatic in-memory/ephemeral fallbacks and TTL parity for offline development and tests. |
 | Dual-layer Model Armor guardrails & turn budgets | Pairs project-wide Model Armor Floor Settings with a regional Model Armor and Cloud DLP template to screen prompts, tool outputs, plans, and responses, alongside configurable per-turn time, tool-call, and token budgets. |
@@ -89,7 +89,7 @@ Start with the specifications under [`docs/spec/`](docs/spec/):
 - [`02-architecture.md`](docs/spec/02-architecture.md) outlines the stack, Go seams, and Cloud Run Sandbox topology.
 - [`03-contracts.md`](docs/spec/03-contracts.md) specifies the HTTP/SSE schemas, Go interfaces, and Hands MCP tools.
 
-Design decisions live in [`docs/adr/`](docs/adr/). To adapt a fork into your own custom domain agent, follow [`docs/forking.md`](docs/forking.md). Coding-agent workflows and engineering rules live in [`AGENTS.md`](AGENTS.md) and [`.agent/skills/`](.agent/skills/).
+Design decisions live in [`docs/adr/`](docs/adr/). For the end-to-end prompt walkthrough covering skill discovery, MCP binding attachment, multi-skill prompts, and eager versus lazy tool schemas, read [`docs/discovery-flow.md`](docs/discovery-flow.md). To adapt a fork into your own custom domain agent, follow [`docs/forking.md`](docs/forking.md). Coding-agent workflows and engineering rules live in [`AGENTS.md`](AGENTS.md) and [`.agent/skills/`](.agent/skills/).
 
 ## Quickstart
 
