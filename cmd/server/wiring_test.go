@@ -47,6 +47,7 @@ import (
 	"github.com/srinandan/agent-harness/internal/gcpauth"
 	"github.com/srinandan/agent-harness/internal/guardrails"
 	"github.com/srinandan/agent-harness/internal/mcpproxy"
+	"github.com/srinandan/agent-harness/internal/outputschema"
 )
 
 func writeFakeACPBinary(t *testing.T, name string) string {
@@ -1520,6 +1521,51 @@ func TestResolveAgentRegistryProjectNumber(t *testing.T) {
 		}
 		if s := logBuf.String(); !strings.Contains(s, "GOOGLE_CLOUD_PROJECT_NUMBER") || !strings.Contains(s, "metadata unreachable") {
 			t.Fatalf("unexpected warning log: %q", s)
+		}
+	})
+}
+
+func TestBuildContextHints(t *testing.T) {
+	t.Run("disabled without output schema returns nil", func(t *testing.T) {
+		got := buildContextHints(config.Config{GoogleCloudProject: "demo", AgentRegistryLocation: "global"}, false, nil)
+		if len(got) != 0 {
+			t.Fatalf("got %d hints, want 0: %v", len(got), got)
+		}
+	})
+
+	t.Run("registry enabled includes parent and discovery contract", func(t *testing.T) {
+		cfg := config.Config{GoogleCloudProject: "demo-proj", AgentRegistryLocation: "global"}
+		joined := strings.Join(buildContextHints(cfg, true, nil), "\n")
+		for _, want := range []string{
+			`parent="projects/demo-proj/locations/global"`,
+			"list_*",
+			"search_skills",
+			`filter="state=ACTIVE"`,
+			`searchType="SEMANTIC"`,
+			"Do not call `list_skills`",
+			"stage_skill",
+			"urn:skill:",
+			"/revisions/",
+			"search_mcp_servers",
+			"list_mcp_servers",
+			"does not attach servers",
+			"sandbox_exec",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("hints missing %q:\n%s", want, joined)
+			}
+		}
+	})
+
+	t.Run("appends output schema hint when configured", func(t *testing.T) {
+		spec := &outputschema.Spec{
+			Mode:         outputschema.ModeRequired,
+			ToolName:     "emit_structured_output",
+			ArtifactName: "reviewer_verdict",
+		}
+		got := buildContextHints(config.Config{}, false, spec)
+		if len(got) != 1 || !strings.Contains(got[0], "emit_structured_output") {
+			t.Fatalf("got %v, want single output schema hint", got)
 		}
 	})
 }

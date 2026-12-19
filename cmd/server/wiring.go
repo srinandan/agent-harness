@@ -235,16 +235,7 @@ func buildServer(ctx context.Context, cfg config.Config) (*builtServer, error) {
 		return nil, err
 	}
 
-	var contextHints []string
-	if provs.registryMCP != nil {
-		contextHints = append(contextHints,
-			fmt.Sprintf("When using the agentregistry MCP server to search skills, pass parent=%q and prefer search_skills over list_skills (and keyword-only search_mcp_servers over list_mcp_servers to narrow catalog MCP server lookups).", fmt.Sprintf("projects/%s/locations/%s", cfg.GoogleCloudProject, cfg.AgentRegistryLocation)),
-			"Never run host shell commands. Use `stage_skill` and `sandbox_exec` on the `hands` MCP server.",
-		)
-	}
-	if outputSchema != nil {
-		contextHints = append(contextHints, outputSchema.ContextHint())
-	}
+	contextHints := buildContextHints(cfg, provs.registryMCP != nil, outputSchema)
 
 	coord := coordinator.New(coordinator.Dependencies{
 		Logger:                      logger,
@@ -821,6 +812,26 @@ func buildEvaluators(
 		reviewer = vertexJudge
 	}
 	return evaluator, reviewer, nil
+}
+
+func buildContextHints(cfg config.Config, hasRegistryMCP bool, outputSchema *outputschema.Spec) []string {
+	var hints []string
+	if hasRegistryMCP {
+		parent := fmt.Sprintf("projects/%s/locations/%s", cfg.GoogleCloudProject, cfg.AgentRegistryLocation)
+		hints = append(hints,
+			fmt.Sprintf("On `agentregistry` MCP calls that take `parent`, pass `parent=%q`. Only read-only tools (`list_*`, `get_*`, `search_*`, `fetch_*`) are allowed.", parent),
+			"To find skills, call `search_skills` on `agentregistry` with `filter=\"state=ACTIVE\"`, `searchString`, and `searchType=\"SEMANTIC\"` (or `\"KEYWORD\"`). Do not call `list_skills`; `search_skills` enforces per-skill IAM ACLs.",
+			"`search_skills` returns metadata only. To load a skill, call `stage_skill` on `hands` with the skill `name` or short ID (not a `urn:skill:` URI or `/revisions/` path).",
+			"`stage_skill` returns `SKILL.md` and extracts files under `.agents/skills/`. If `search_skills` does not return a required skill, report it unavailable instead of simulating it.",
+			"For catalog MCP server lookups, call `search_mcp_servers` instead of `list_mcp_servers` with a keyword `searchString` (`mcpServerId`, `name`, or `displayName`). It is keyword-only, does not enforce per-resource IAM ACLs, and does not attach servers to this session.",
+			"Skip other `agentregistry` catalog tools (agents, services, endpoints, bindings, AI applications, and skill drafts) unless the user asks to inspect the catalog.",
+			"Never run host shell commands. Use `stage_skill`, `sandbox_read_file`, and `sandbox_exec` on `hands`.",
+		)
+	}
+	if hint := outputSchema.ContextHint(); hint != "" {
+		hints = append(hints, hint)
+	}
+	return hints
 }
 
 func resolveStateTTLs(cfg config.Config, profile *brain.AgentProfile) (sessionTTL, memoryBankTTL time.Duration, memoryBankOverride *time.Duration) {
