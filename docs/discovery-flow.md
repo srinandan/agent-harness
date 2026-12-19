@@ -1,16 +1,16 @@
 # Runtime skill and MCP discovery flow
 
-This document traces what happens when a user prompt arrives in Agent Harness: how skills and MCP servers are discovered, where the Go control plane ends and the Brain LLM begins, how multi-skill prompts work, and which guarantees are enforced in code versus by the system prompt.
+When a prompt arrives in Agent Harness, the Go control plane prepares bound MCP servers before the turn, and the Brain LLM discovers skills during the turn. Understanding that split helps you write predictable agent profiles, tune eager versus lazy tool loading, and place mandatory governance gates in the right layer.
 
-For Go interfaces and component boundaries, see [`docs/spec/02-architecture.md`](spec/02-architecture.md). For auth modes and API behavior, see [`docs/spec/01-functional.md`](spec/01-functional.md). For design rationale, see [ADR-0003](adr/0003-pluggable-tool-and-skill-providers.md) and [ADR-0022](adr/0022-registry-authoritative-mcp-tool-schemas.md).
+See the [architecture spec](spec/02-architecture.md) for Go interfaces, the [functional spec](spec/01-functional.md) for API flows and auth modes, and [ADR-0003](adr/0003-pluggable-tool-and-skill-providers.md) plus [ADR-0022](adr/0022-registry-authoritative-mcp-tool-schemas.md) for design rationale.
 
-## Short mental model
+## Turn sequence and overview
 
-- **Skills are discovered lazily by the Brain LLM during the turn.** Agent Harness does not run a pre-LLM router that queries Agent Registry before invoking the model.
-- **MCP servers are attached up front by the Go control plane.** The control plane attaches static MCP configs and Agent Registry Bindings (`bindings:fetchAvailable`) before the Brain runs. Skills never attach MCP servers dynamically.
-- **Multi-skill prompts have no separate planner or DAG in default `"direct"` mode.** The Brain LLM uses its own tool-calling loop to discover, stage, and sequence multiple skills and MCP tools within `MAX_TOOL_CALLS_PER_TURN` (default `25`) and `TURN_TIMEOUT` (default `240s`).
+**The Go control plane attaches MCP servers up front, while the Brain LLM discovers skills lazily during the turn.**
 
-## Sequence overview
+- The Brain discovers and stages skills during the turn rather than relying on a pre-LLM router that queries Agent Registry beforehand.
+- The control plane attaches static MCP configs and Agent Registry bindings before the Brain runs; skills do not attach MCP servers dynamically.
+- In default direct mode, the Brain handles multi-skill prompts inside its own tool-calling loop, bounded by `MAX_TOOL_CALLS_PER_TURN` (default 25) and `TURN_TIMEOUT` (four minutes, 240s).
 
 ```mermaid
 sequenceDiagram
@@ -60,79 +60,78 @@ sequenceDiagram
     CP-->>User: Screened response (or auth_required)
 ```
 
-## 1. Skills: LLM-driven discovery and control-plane staging
+## Dynamic skill discovery and staging
 
-### Before the Brain runs
+**Agent Harness leaves dynamic skills unstaged at session start when the hosted Agent Registry MCP server is enabled.**
 
-In `resolveAndStageProvidersWithSpecs` ([`internal/coordinator/providers.go`](../internal/coordinator/providers.go)):
+During setup, [`resolveAndStageProvidersWithSpecs`](../internal/coordinator/providers.go) chooses which skills to stage before the first turn:
 
-- If the caller explicitly passes `"skills": [...]` when calling `POST /v1/sessions`, the control plane fetches and stages those skills before the first turn (`stage_trigger: "session_init"`).
-- Otherwise, the control plane loads only static skills from `STATIC_SKILLS_DIR` (if any). It calls `DynamicSkills.ListSkills` only when `c.deps.RegistryMCP == nil`.
-- When `AGENT_REGISTRY_ENABLED=true` with the hosted Agent Registry MCP (`AGENT_REGISTRY_MCP_URL`), `RegistryMCP` is attached, so **zero dynamic skills are pre-staged** automatically.
-- In [`cmd/server/wiring.go`](../cmd/server/wiring.go), when `RegistryMCP` is enabled, the control plane injects a context hint telling the Brain to pass `parent="projects/<PROJECT_ID>/locations/<AGENT_REGISTRY_LOCATION>"` and prefer `search_skills` over `list_skills` (and `search_mcp_servers` over `list_mcp_servers`).
+- Callers that pass an explicit `skills` list to `POST /v1/sessions` get those skills fetched and staged immediately, recorded with `session_init` provenance.
+- When callers omit `skills`, the control plane loads local bundles from `STATIC_SKILLS_DIR` and invokes `DynamicSkills.ListSkills` only when no hosted Agent Registry MCP server is configured.
+- With `AGENT_REGISTRY_ENABLED` set to true and `AGENT_REGISTRY_MCP_URL` pointing to the hosted registry MCP server, the control plane attaches `agentregistry` and stages zero dynamic skills ahead of time.
+- Server wiring in [`cmd/server/wiring.go`](../cmd/server/wiring.go) adds a context hint instructing the Brain to pass `parent` set to `projects/<PROJECT_ID>/locations/<AGENT_REGISTRY_LOCATION>` and prefer `search_skills` over `list_skills` (and `search_mcp_servers` over `list_mcp_servers`).
 
-### During the turn
+Four steps run for skill discovery and integrity during active turns:
 
-1. **Search:** Guided by the agent profile (`HARNESS_AGENT_FILE`, default [`agents/default.md`](../agents/default.md)), the Brain calls `search_skills` on the attached `agentregistry` MCP server (for example, with `filter="state=ACTIVE"` and `searchType="SEMANTIC"` or keywords). Agent Registry enforces per-skill IAM ACLs on `search_skills`, returning only authorized skill metadata, descriptions, and resource names (not ZIP payloads).
-2. **Read-only permission gate:** The ACP permission policy (`DefaultPermissionPolicyConfig` in [`internal/brain/acp/permission.go`](../internal/brain/acp/permission.go)) limits `agentregistry` tool calls to read-only verb prefixes (`list_`, `get_`, `search_`, `fetch_`), denying mutating registry calls from untrusted prompts.
-3. **Stage:** The Brain calls `stage_skill(skill_id=...)` on the loopback `hands` MCP server ([`internal/hands/mcp.go`](../internal/hands/mcp.go)). The Go control plane downloads the immutable revision ZIP via `SkillProvider.GetSkill`, rejects Zip Slip, symlink, and duplicate normalized entry paths, extracts files into `/workspaces/<session_id>/.agents/skills/<name>/`, screens `SKILL.md` with Model Armor `ScreenToolOutput` (when enabled), records provenance (`stage_trigger: "lazy_stage_skill"`), and returns `SKILL.md` plus the staged file list to the Brain.
-4. **Integrity across turns and cold starts:** On subsequent turns or after container restarts, `ensureSessionSkillsStaged` ([`internal/coordinator/providers.go`](../internal/coordinator/providers.go)) verifies staged skill digests against the workspace, removes and re-stages missing or tampered skills, and screens `SKILL.md` with Model Armor when guardrails are enabled.
+1. Following `HARNESS_AGENT_FILE` (default [`agents/default.md`](../agents/default.md)), the Brain calls `search_skills` on `agentregistry` using `SEMANTIC` or keyword search filtered to active state. Agent Registry enforces per-skill IAM ACLs on that call and returns only authorized metadata, descriptions, and resource names without ZIP payloads.
+2. The ACP permission policy in [`DefaultPermissionPolicyConfig`](../internal/brain/acp/permission.go) restricts `agentregistry` calls to read-only verb prefixes (`list_`, `get_`, `search_`, and `fetch_`) and blocks mutating registry calls from untrusted prompts.
+3. The Brain calls `stage_skill` on the loopback `hands` server in [`internal/hands/mcp.go`](../internal/hands/mcp.go). The control plane fetches the immutable revision ZIP through `SkillProvider.GetSkill`, rejects Zip Slip, symlink, and duplicate normalized paths, and extracts files into `/workspaces/<session_id>/.agents/skills/<name>/`. It screens `SKILL.md` with Model Armor `ScreenToolOutput` when guardrails are enabled, records `lazy_stage_skill` provenance, and returns the instructions plus staged file list.
+4. On later turns or after container restarts, [`ensureSessionSkillsStaged`](../internal/coordinator/providers.go) checks staged file digests against the workspace, removes and re-stages missing or tampered skills, and re-screens `SKILL.md` with Model Armor when guardrails are enabled.
 
-## 2. MCP servers: bound up front, not attached by skills
+## Bound MCP server attachment
 
-MCP server discovery is decoupled from skill discovery. A skill never adds a new MCP server to a running session.
+**The control plane defines the hard MCP authorization boundary up front, and skills cannot attach new servers during a session.**
 
-### Hard authorization boundary
+During turn preparation, [`prepareSessionProviders`](../internal/coordinator/turn_runner.go) calls `buildSessionMCPSpecs` to attach three groups of MCP servers.
 
-During turn preparation (`prepareSessionProviders` in [`internal/coordinator/turn_runner.go`](../internal/coordinator/turn_runner.go) calling `buildSessionMCPSpecs` in [`internal/coordinator/providers.go`](../internal/coordinator/providers.go)), the control plane attaches the session's full allowed MCP list:
+| Server group | Transport and auth | Role |
+|---|---|---|
+| **`hands`** | Loopback MCP server; zero external credentials | Exposes `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `stage_skill`, `get_mcp_tool_schema`, and the optional structured-output tool ([ADR-0020](adr/0020-configurable-structured-output-schemas.md)). |
+| **`agentregistry`** | Loopback proxy using `platform_adc` | Proxies the hosted Agent Registry MCP server for read-only catalog search. |
+| **Static and bound MCPs** | Loopback proxy with per-server auth mode | Merges `STATIC_MCP_CONFIG` entries with bindings returned by `bindings:fetchAvailable` in [`ListBoundMCPServers`](../internal/providers/agentregistry.go) for the agent URN. |
 
-1. **`hands`** (loopback): `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `stage_skill`, `get_mcp_tool_schema`, plus the optional structured-output tool ([ADR-0020](adr/0020-configurable-structured-output-schemas.md)).
-2. **`agentregistry`** (hosted Agent Registry MCP): authenticated with the agent's identity (`platform_adc`).
-3. **Static and bound data-plane MCP servers:** entries from `STATIC_MCP_CONFIG` merged with MCP servers discovered from Agent Registry `bindings:fetchAvailable` for the agent's `urn:agent:...` URN (`ListBoundMCPServers` in [`internal/providers/agentregistry.go`](../internal/providers/agentregistry.go)). Binding lookups use a 60-second TTL cache (`defaultBindingsCacheTTL`) unless `refreshProviders` invalidates the cache.
+The control plane caches binding lookups for one minute (60s via `defaultBindingsCacheTTL`) unless a provider refresh invalidates the cache. It routes all remote MCP traffic through [`mcpproxy`](../internal/mcpproxy/proxy.go) so raw OAuth, API-key, ID-token, and user OBO credentials stay out of `agy acp` and Hands ([ADR-0014](adr/0014-on-behalf-of-mcp-auth-and-loopback-proxy.md)). `PruneSessionTargets` drops servers removed from the active list.
 
-Every remote MCP server routes through the loopback proxy ([`internal/mcpproxy/proxy.go`](../internal/mcpproxy/proxy.go)) so raw OAuth, API-key, ID-token, or user OBO credentials never reach `agy acp` or Hands ([ADR-0014](adr/0014-on-behalf-of-mcp-auth-and-loopback-proxy.md)). Removed targets are dropped via `PruneSessionTargets`.
+Under ADR-0022 Tier 1, `mcpproxy` answers `tools/list` from pinned Agent Registry schemas (`Service.mcpServerSpec` or `McpServer.tools`) without contacting the upstream server. Upstream initialization, Auth Manager or OBO token injection, and lazy 3LO consent (`auth_required` in SSE or `TASK_STATE_AUTH_REQUIRED` in A2A) run only when the Brain invokes `tools/call`.
 
-Under [ADR-0022](adr/0022-registry-authoritative-mcp-tool-schemas.md) (Tier 1), `mcpproxy` serves pinned tool schemas (`Service.mcpServerSpec` `TOOL_SPEC` or `McpServer.tools[].inputSchema`) from Agent Registry during `tools/list` without contacting the upstream server. Upstream initialization, Auth Manager or OBO token injection, and lazy 3LO consent (`auth_required` in SSE or `TASK_STATE_AUTH_REQUIRED` in A2A) happen only on `tools/call`.
+[`newSessionMetaBuilder`](../internal/brain/agy/adapter.go) controls schema visibility:
 
-### Eager versus lazy tool schemas
+- The adapter places `hands` and any server listed in `MCP_EAGER_SERVERS` into `eagerMcpServers` and loads their tool schemas up front.
+- All other attached MCP servers default to lazy loading to stay within `agy`'s customization token budget; the Brain inspects a lazy schema with `get_mcp_tool_schema` before invoking `call_mcp_tool`.
+- Agent Harness exposes no dynamic server-attachment tool. Even when `search_mcp_servers` (keyword-only, without per-resource IAM ACL filtering) finds an unbound catalog server, the Brain cannot attach or call it.
 
-In `newSessionMetaBuilder` ([`internal/brain/agy/adapter.go`](../internal/brain/agy/adapter.go)):
+## Multi-skill prompts and tool selection
 
-- `hands` is always placed in `eagerMcpServers`, alongside any server named in `MCP_EAGER_SERVERS`.
-- All other attached MCP servers default to **lazy** loading to stay within `agy`'s customization token budget. The Brain inspects a lazy tool's schema with `hands.get_mcp_tool_schema(server_name, tool_name)` before invoking `call_mcp_tool`.
+**Default direct mode has no separate skill planner or dependency graph; the Brain coordinates multiple skills and tools inside its own loop.**
 
-### No dynamic MCP attachment
+The Brain handles prompts requiring more than one skill in three ways:
 
-Agent Harness exposes no `attach_mcp_server` tool. Even if the Brain calls `search_mcp_servers` (which supports keyword search only and does not apply per-resource IAM ACL filtering) and locates an unbound catalog server, it cannot attach or call it.
+1. A single broad `search_skills` call returns multiple ranked skills, and the Brain calls `stage_skill` for each one in parallel or sequentially.
+2. The Brain splits a compound prompt into sub-topics, runs separate `search_skills` queries, and stages matching skills as needed.
+3. A staged skill's prose instructions state that it runs after another skill, which prompts the Brain to discover and stage the prerequisite if it loaded the downstream skill first.
 
-## 3. Handling prompts that need more than one skill
+Two control-plane mechanisms add stronger ordering when direct mode is not enough:
 
-In default `"direct"` mode, Agent Harness does not run a deterministic skill planner or evaluate a `requires`/`produces` dependency graph. Instead, the Brain handles multi-skill prompts inside its own tool-calling loop in three ways:
+1. In opt-in `plan_execute_review` mode ([ADR-0013](adr/0013-opt-in-plan-execute-review-mode.md)), the read-only planning phase allows `search_skills` while denying `stage_skill`. The Brain writes an ordered plan with acceptance criteria, calls `stage_skill` during the execute phase, and goes through an independent reviewer pass.
+2. For mandatory governance gates such as compliance review or human approval before a mutating action, do not rely on the Brain picking a skill. Emit a structured output artifact under ADR-0020 and enforce the gate in the calling control plane or BFF, for example by calling a separate reviewer agent over A2A.
 
-1. **Multiple hits from one `search_skills` call:** A broad query returns multiple ranked skills, and the Brain calls `stage_skill` for each needed skill (in parallel or sequentially).
-2. **Multiple `search_skills` calls:** The Brain splits a compound prompt into sub-topics, runs separate `search_skills` queries, and stages each matching skill as needed.
-3. **Prose cross-references inside `SKILL.md`:** A skill's `SKILL.md` can state that it depends on or runs after another skill. If the Brain stages the downstream skill first, reading it prompts the Brain to discover and stage the prerequisite.
+Inside the attached bound MCP servers, tool selection draws from three layers:
 
-### Related control-plane patterns
+1. Staged skill instructions name the target MCP server and tool names; a single skill can span multiple bound MCP servers, and multiple skills share the same attached server set.
+2. The agent profile (`HARNESS_AGENT_FILE`) can map user intents to bound MCP servers and specify preferred tools.
+3. Pinned tool schemas from `mcpproxy` supply tool names, descriptions, and JSON `inputSchema` definitions, either loaded eagerly or fetched via `get_mcp_tool_schema`.
 
-- **Opt-in `plan_execute_review` mode ([ADR-0013](adr/0013-opt-in-plan-execute-review-mode.md)):** During the read-only planning phase, read-only catalog discovery (`search_skills`) is allowed while `stage_skill` is denied ([`internal/hands/mcp.go`](../internal/hands/mcp.go)). The Brain produces an ordered plan with acceptance criteria, calls `stage_skill` during the execute phase, and runs through an independent reviewer pass.
-- **Deterministic governance gates:** When a workflow must guarantee an independent step (such as mandatory compliance review or human approval before a mutating action), do not rely on the Brain choosing a skill. Emit a structured output artifact ([ADR-0020](adr/0020-configurable-structured-output-schemas.md)) and enforce the gate in the calling control plane or BFF (for example, invoking a separate reviewer agent over A2A and running deterministic checks before proceeding).
+## Tradeoffs and scaling considerations
 
-## 4. How the Brain picks MCP servers and tools
+**Prompt-driven skill discovery and decoupled Agent Registry bindings keep the control plane small, at the cost of softer orchestration guarantees.**
 
-Inside the hard boundary of already-attached bound MCP servers, tool selection relies on three layers:
-
-1. **Staged `SKILL.md` instructions:** Each skill names the MCP server(s) and tool(s) to invoke. A single skill may reference tools across multiple bound MCP servers, and multiple skills staged in the same turn share the same attached server set.
-2. **Agent profile guidance (`HARNESS_AGENT_FILE`):** System-prompt rules can map user intents to bound MCP servers and highlight preferred tools.
-3. **Pinned tool schemas:** Tool names, descriptions, and JSON `inputSchema` definitions served by `mcpproxy` (loaded up front for `MCP_EAGER_SERVERS`, or fetched on demand via `get_mcp_tool_schema` for lazy servers).
-
-## 5. Tradeoffs and scaling considerations
+The table below pairs each architectural choice with its operational effect and recommended mitigation.
 
 | Dimension | Current behavior | Implication and mitigation |
 |---|---|---|
-| Skill discovery enforcement | Prompt-driven via `HARNESS_AGENT_FILE`, not enforced in Go | When domain MCP servers are in `MCP_EAGER_SERVERS`, the Brain already sees their tool schemas and can call them directly without calling `search_skills` or `stage_skill`. Pair clear profile instructions with evals, or pre-stage required skills via `POST /v1/sessions` (`"skills": [...]`). |
-| Compound-query recall | Depends on the Brain's `search_skills` query wording | A single semantic query on a multi-part prompt can surface top-K results for only one half of the request. Encourage splitting compound queries in the profile and adding explicit prerequisite references in `SKILL.md`. |
-| Skill-to-MCP coupling | Decoupled `Skill` and `Binding` resources in Agent Registry | An agent receives the union of MCP servers required by all of its skills rather than attaching an MCP server when a skill is staged. For small tool sets (a few MCP servers), `MCP_EAGER_SERVERS` avoids extra schema-lookup turns. At larger scale (dozens of bound MCP servers), keep them out of `MCP_EAGER_SERVERS` so schemas load lazily via `get_mcp_tool_schema`. |
-| Revocation and freshness | Skills checked live on search/get; bindings cached for 60s | Revoking a skill in Agent Registry takes effect immediately for subsequent `search_skills` and `GetSkill` calls (and on cold-start or digest re-stage). Adding or removing a binding takes effect once `defaultBindingsCacheTTL` (`60s`) expires or `refreshProviders` invalidates the cache, at which point `PruneSessionTargets` drops removed servers. |
+| **Discovery enforcement** | Prompt-driven via `HARNESS_AGENT_FILE`, not enforced in Go | When domain MCP servers sit in `MCP_EAGER_SERVERS`, the Brain sees their schemas and can call them without staging a skill first. Pair clear profile instructions with evals, or pre-stage required skills via `POST /v1/sessions`. |
+| **Compound-query recall** | Depends on the Brain's `search_skills` query wording | A single semantic query on a multi-part prompt can return top-K matches for only one half of the request. Instruct the Brain to split compound queries and add explicit prerequisite notes in skill prose. |
+| **Skill-to-MCP coupling** | Decoupled skill and binding resources in Agent Registry | An agent receives the union of MCP servers needed across its skills rather than attaching a server when staging a skill. Keep small tool sets in `MCP_EAGER_SERVERS` to skip lookup turns, and leave larger sets (dozens of servers) lazy via `get_mcp_tool_schema`. |
+| **Revocation and freshness** | Skills checked live; bindings cached for one minute (60s) | Revoking a skill in Agent Registry takes effect immediately for subsequent `search_skills` and `GetSkill` calls, plus cold-start or digest re-stage. Binding changes apply once `defaultBindingsCacheTTL` expires or a refresh clears the cache, when `PruneSessionTargets` removes dropped servers. |
 
-See [`docs/forking.md`](forking.md) for downstream profile rules, `MCP_EAGER_SERVERS` configuration, and binding setup examples.
+See the [forking guide](forking.md) for downstream profile rules, `MCP_EAGER_SERVERS` configuration, and binding setup steps.
